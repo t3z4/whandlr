@@ -1,8 +1,16 @@
 name: Release
 
-# Manual only, per project policy: releases are cut by hand with
-# workflow_dispatch, never from a push or a tag push.
+# Builds run automatically on every push to main and on every
+# version tag push (v*). A push to main only builds and uploads
+# artifacts. Publishing a GitHub Release stays with the tag push
+# and workflow_dispatch paths. workflow_dispatch takes an
+# explicit tag and publishes the same way a tag push does.
 on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       tag:
@@ -44,7 +52,7 @@ jobs:
     steps:
       - name: Validate the release tag
         env:
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         shell: bash
         run: |
           set -eu
@@ -58,7 +66,7 @@ jobs:
       - name: Check out the release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ inputs.tag || github.ref_name }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -71,7 +79,7 @@ jobs:
       - name: Package (unix)
         if: runner.os != 'Windows'
         env:
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         shell: bash
         run: |
           set -eu
@@ -85,7 +93,7 @@ jobs:
       - name: Package (windows)
         if: runner.os == 'Windows'
         env:
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         shell: pwsh
         run: |
           $archive = "whandlr-$env:TAG-windows-x86_64.zip"
@@ -99,12 +107,13 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: whandlr-${{ inputs.tag }}-${{ matrix.artifact_os }}-${{ matrix.artifact_arch }}
+          name: whandlr-${{ inputs.tag || github.ref_name }}-${{ matrix.artifact_os }}-${{ matrix.artifact_arch }}
           path: ${{ env.ARCHIVE }}
           if-no-files-found: error
 
   release:
     name: Publish release
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -112,7 +121,7 @@ jobs:
     steps:
       - name: Validate the release tag
         env:
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         shell: bash
         run: |
           set -eu
@@ -126,7 +135,7 @@ jobs:
       - name: Check out the release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ inputs.tag || github.ref_name }}
 
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
@@ -147,7 +156,7 @@ jobs:
       # from the matching section of CHANGELOG.md.
       - name: Extract release notes from CHANGELOG.md
         env:
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         shell: bash
         run: |
           set -eu
@@ -166,7 +175,7 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         shell: bash
         run: |
           set -eu
