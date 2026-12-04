@@ -1861,6 +1861,93 @@ mod tests {
         assert_eq!(actor.state, SessionState::Connecting);
     }
 
+    #[tokio::test]
+    async fn critic_pair_resurrects_vetoed_attempt() {
+        // The daemon vetoed the in-flight attempt (pairing_live
+        // cleared). A Pair command for the same in-flight connect
+        // must not re-arm it: its link emits no pairing_success.
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(store, id.clone());
+        actor.state = SessionState::Connecting;
+        *lock(&actor.state_shared) = SessionState::Connecting;
+        actor.pairing_armed = true;
+        actor.pairing_presented_at = Some(now_unix());
+        actor
+            .pairing_live
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // The daemon settle vetoes the attempt.
+        actor
+            .pairing_live
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut receiver = actor.hub.subscribe();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let exits = actor
+            .handle_command(Command::Pair {
+                phone: None,
+                reply: reply_tx,
+            })
+            .await;
+        assert!(!exits);
+        assert!(matches!(reply_rx.await, Ok(Ok(()))));
+        let mut connection =
+            NormalizedEvent::new(id.clone(), EventKind::Connection, now_unix());
+        connection.state = Some(SessionState::Online);
+        actor.handle_event(connection);
+        let mut successes = 0;
+        while let Ok(event) = receiver.try_recv() {
+            if event.kind == EventKind::PairingSuccess {
+                successes += 1;
+            }
+        }
+        assert_eq!(successes, 0, "a vetoed attempt must stay dead");
+    }
+
+    #[tokio::test]
+    async fn critic_pair_stale_stamp_suppresses_fresh_link() {
+        // A predecessor attempt presented long past the TTL and
+        // never linked. A fresh Pair flow starts a new connect; the
+        // stale stamp must not suppress the fresh link's
+        // pairing_success.
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(store, id.clone());
+        actor.pairing_armed = true;
+        actor.pairing_presented_at = Some(now_unix() - PAIRING_TTL_SECS - 60);
+        actor
+            .pairing_live
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut receiver = actor.hub.subscribe();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let exits = actor
+            .handle_command(Command::Pair {
+                phone: None,
+                reply: reply_tx,
+            })
+            .await;
+        assert!(!exits);
+        assert!(matches!(reply_rx.await, Ok(Ok(()))));
+        // Drain the fresh connect's queued adapter events through
+        // the actor, as the run loop would.
+        let mut queued = Vec::new();
+        while let Ok(event) = actor.event_rx.try_recv() {
+            queued.push(event);
+        }
+        assert!(!queued.is_empty(), "the fresh connect queued events");
+        for event in queued {
+            actor.handle_event(event);
+        }
+        let mut successes = 0;
+        while let Ok(event) = receiver.try_recv() {
+            if event.kind == EventKind::PairingSuccess {
+                successes += 1;
+            }
+        }
+        assert_eq!(successes, 1, "the fresh link must emit pairing_success");
+    }
+
     #[test]
     fn actor_publish_continues_seq_loaded_from_store() {
         let store = Arc::new(Store::open_in_memory().unwrap());

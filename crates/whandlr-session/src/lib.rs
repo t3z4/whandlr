@@ -5898,6 +5898,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn critic_expired_attempt_emits_after_pair_session_rearm() -> TestResult {
+        // An attempt that expired and was settled by a status read is
+        // dead. A later plain pair_session must not re-arm that same
+        // attempt: when its held connect finally links, no
+        // pairing_success may be published for it.
+        let (daemon, cfg, id) = daemon_with_session("critic-expired-rearm").await?;
+        daemon.ensure_actor(&id)?;
+        let handle = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after actor spawn")?;
+        handle.hold_pairing();
+        let mut receiver = match daemon.subscribe(&id) {
+            Some(receiver) => receiver,
+            None => unreachable!("session must be subscribable"),
+        };
+        let start = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(start.view.status, PairingAttemptStatus::Pending);
+        let expired = daemon.pairing_status_at(&Caller::Admin, &id, start.view.expires_unix)?;
+        assert_eq!(expired.status, PairingAttemptStatus::Expired);
+        let _ = daemon.pair_session(&Caller::Local, &id).await?;
+        handle.complete_pairing();
+        let mut online = false;
+        for _ in 0..50 {
+            if daemon.session_view(&id)?.state == SessionState::Online {
+                online = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(online, "late link brings the session online");
+        let mut successes = 0;
+        let collect = async {
+            while let Ok(event) = receiver.recv().await {
+                if event.kind == EventKind::PairingSuccess {
+                    successes += 1;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), collect).await;
+        assert_eq!(
+            successes, 0,
+            "no pairing_success for an expired attempt re-armed by pair_session"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pairing_success_after_restart_is_once_ordered_and_not_duplicated() -> TestResult {
+        // The PairRestart path (a replacement start_pairing) must
+        // still emit: exactly one pairing_success, immediately after
+        // the connection event that links the session (consecutive
+        // seq), and a duplicate Online report must not emit a second.
+        let (daemon, cfg, id) = daemon_with_session("critic-restart-emits").await?;
+        daemon.ensure_actor(&id)?;
+        let handle = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after actor spawn")?;
+        handle.hold_pairing();
+        let mut receiver = match daemon.subscribe(&id) {
+            Some(receiver) => receiver,
+            None => unreachable!("session must be subscribable"),
+        };
+        let first = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(first.view.status, PairingAttemptStatus::Pending);
+        let second = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(second.view.status, PairingAttemptStatus::Pending);
+        assert_ne!(second.view.generation, first.view.generation);
+        handle.complete_pairing();
+        let view = daemon.wait_pairing(&Caller::Admin, &id, 10).await?;
+        assert_eq!(view.status, PairingAttemptStatus::Linked);
+        handle.inject_connection();
+        let mut events: Vec<NormalizedEvent> = Vec::new();
+        let collect = async {
+            while let Ok(event) = receiver.recv().await {
+                events.push(event);
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), collect).await;
+        let successes: Vec<&NormalizedEvent> = events
+            .iter()
+            .filter(|event| event.kind == EventKind::PairingSuccess)
+            .collect();
+        assert_eq!(successes.len(), 1, "exactly one pairing_success: {events:?}");
+        let success = successes[0];
+        let connection = events
+            .iter()
+            .find(|event| {
+                event.kind == EventKind::Connection && event.state == Some(SessionState::Online)
+            })
+            .ok_or("the linking connection event must be published")?;
+        assert_eq!(
+            success.seq.0,
+            connection.seq.0 + 1,
+            "pairing_success follows the connection event with the next seq"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn session_pairing_attempt_failed_carries_fake_reason() -> TestResult {
         let (daemon, cfg, id) = daemon_with_session("pair-fail").await?;
         daemon.ensure_actor(&id)?;
