@@ -51,6 +51,30 @@ Follow it exactly, step by step, and run every check it lists. Setup is read-onl
 
 Full agent setup details, including how write confirmations work, are in [docs/agents.md](docs/agents.md).
 
+## See it in action
+
+Real sessions, captured from a live account. Phone numbers are masked; everything else is unedited.
+
+Inbox:
+
+![An agent checking the WhatsApp inbox with whandlr](docs/assets/shot-inbox.png)
+
+Search:
+
+![An agent searching WhatsApp messages with whandlr](docs/assets/shot-search.png)
+
+Daily summary:
+
+![An agent summarizing the day's WhatsApp activity with whandlr](docs/assets/shot-summary.png)
+
+Draft reply:
+
+![An agent drafting a WhatsApp reply with whandlr](docs/assets/shot-draft.png)
+
+Session status:
+
+![An agent checking the whandlr session status](docs/assets/shot-status.png)
+
 ## Quick start
 
 ```sh
@@ -61,7 +85,9 @@ whandlr session connect main
 whandlr messages unread --session main --json
 ```
 
-The first command pairs an account (keep your phone nearby to scan the QR code or type the pairing code) and creates the session in one flow; pairing only works while the daemon is stopped, which is why it comes first. `session connect` then brings the paired account online in the daemon so new messages sync. The daemon listens on `127.0.0.1:9741`.
+The first command pairs an account (keep your phone nearby to scan the QR code or type the pairing code) and creates the session in one flow; with the daemon stopped it pairs in-process, and with the daemon running it drives the daemon pairing endpoints instead. `session connect` then brings the paired account online in the daemon so new messages sync. The daemon listens on `127.0.0.1:9741`.
+
+If the daemon is already running when you add a session, the wizard talks to it over the API and needs a saved admin token: run the `token create` command first, then `session add`.
 
 ## Features
 
@@ -69,7 +95,7 @@ The first command pairs an account (keep your phone nearby to scan the QR code o
 - Multi-session: up to 20 WhatsApp accounts in one daemon, each with its own store, lock, and state machine
 - REST API and a WebSocket event stream with the same normalized message schema everywhere
 - A native MCP server with a full tool catalog: agents read freely, sends need human confirmation
-- Four bundled agent Skills in the agentskills.io standard layout: check inbox, draft a reply, daily summary, search messages
+- Five bundled agent Skills in the agentskills.io standard layout: check inbox, draft a reply, daily summary, search messages, load context before replying
 - WhatsApp Business through the companion path: business profile, catalog reading, labels, and quick reply save and delete
 - Guardrails in daemon code, not in prompts: per-session tokens, a recipient allowlist, send rate limits, idempotent sends, and an audit log
 - Realtime without polling: WebSocket push for new messages and receipts, plus a blocking wait-for-new-message call

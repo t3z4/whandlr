@@ -29,6 +29,46 @@ something does not connect.
   whandlr token create --scope admin --json
   ```
 
+## Pairing a new account through the daemon
+
+Pairing runs in the daemon, so an agent with an admin token can drive
+it over REST while the daemon is running. The user never opens a
+terminal: the agent does every step below, and the user's only action
+is approving the link on their phone.
+
+1. Create the session: `POST /v1/sessions` with `{"id": "<name>"}`.
+2. Start an attempt: `POST /v1/sessions/<name>/pair` with
+   `{"method": "qr"}` to get the QR payload string, or
+   `{"method": "code", "phone": "<international format>"}` to get an
+   8 digit pairing code back.
+3. Show it to the user:
+   - QR: the payload is a standard QR string. Render it into a QR
+     image with any QR encoder (a qrcode library, the `qrencode`
+     tool, or an equivalent) and show the user the image, for
+     example in chat. The user scans it with WhatsApp: Settings,
+     Linked devices, Link a device.
+   - Code: relay the 8 digit code and tell the user to open
+     WhatsApp, go to Settings, Linked devices, Link a device, tap
+     "Link with phone number instead", and type the code there.
+4. Wait for the result: `GET /v1/sessions/<name>/pair/wait?timeout_secs=120`
+   blocks until the attempt is `linked`, `expired`, or `failed`;
+   `GET /v1/sessions/<name>/pair/status` is the non-blocking form.
+   On `expired`, start a fresh attempt and show the new code or QR;
+   the previous one stops working at once.
+5. On `linked`, connect the session (`whandlr session connect <name>`,
+   or `POST /v1/sessions/<name>/start` with the
+   `x-whandlr-confirm: true` header, which that route requires) and
+   confirm the session state is `online`.
+
+Rules that matter: one active attempt per session name, and starting
+a new attempt replaces the previous code at once. Attempts expire
+after 120 seconds. Pairing starts are rate limited per session.
+Pairing codes and QR payloads are secrets: they appear only in the
+start response, never in status responses, logs, or the audit log.
+Pairing is never an MCP tool. The interactive alternative is
+`whandlr session add <name>`, which drives the same daemon endpoints
+when the daemon is running and pairs in-process when it is stopped.
+
 ## Connect over MCP (HTTP only)
 
 The daemon serves MCP over HTTP only. Clients send requests to
@@ -91,7 +131,8 @@ confirms through MCP elicitation; without confirmation the daemon
 refuses. L4 (destructive class) tools need the highest-class elicitation
 with a second confirmation.
 Pairing is never an MCP tool, and token management is not one either;
-they stay on the local CLI. Logout and remove are the exception:
+pairing stays on the daemon REST surface (admin token) and the local
+CLI, token management on the local CLI. Logout and remove are the exception:
 `session_logout` and `session_remove` are MCP tools, guarded by the L4
 double elicitation.
 
@@ -123,7 +164,30 @@ npx skills add t3z4/whandlr@check-inbox
 ```
 
 The bundled skills are `check-inbox`, `draft-reply`,
-`daily-summary`, and `search-messages`.
+`daily-summary`, `search-messages`, and `load-context`.
+
+## Tell the agent who the owner is
+
+An agent that replies in chats should know whose account it is acting
+for. Set the account owner's own JID in the daemon environment before
+starting it:
+
+```sh
+WHANDLR_OWNER_JID=15550100001@s.whatsapp.net whandlr daemon serve
+```
+
+Use the owner's user JID (number at `s.whatsapp.net`). The daemon
+reads the variable once at startup and reports it on the identity
+surface: the MCP tool `identity_get_own_info`, the REST route
+`GET /v1/sessions/{id}/identity`, and `whandlr session identity <id>`
+all return `configured_owner` (status `configured`, `not_configured`,
+or `invalid`, plus the JID when configured) and
+`own_is_configured_owner`. When the variable is unset the status is
+`not_configured` and the daemon never guesses an owner; when the
+value is not a valid user JID the status is `invalid` and the raw
+value is not echoed anywhere. The `load-context` skill teaches the
+agent to read this, the group participants and admins, and the recent
+chat history before replying.
 
 ## Troubleshooting
 

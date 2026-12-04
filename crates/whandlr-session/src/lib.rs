@@ -23,10 +23,10 @@ use whandlr_core::{
     clamp_page_limit, effective_limit, now_unix, paginate_by_key, BusinessProfile, CatalogProduct,
     ChatSummary, Confirmation, ContactInfo, EventKind, GroupInfo, GroupParticipant, Jid, JidKind,
     LabelInfo, MediaDownload, MessageId, MessageKind, MessageTarget, NewsletterInfo,
-    NormalizedEvent, NormalizedMessage, OperationId, OwnInfo, Page, QuickReplyInfo, QuoteRef,
-    ReadGroup, RegisteredCheck, SendOutcome, SessionId, SessionState, WaError, MAX_MEDIA_BYTES,
-    MAX_PAGE_SIZE, MAX_TEXT_CHARS, PAGE_DEFAULT_CHATS, PAGE_DEFAULT_CONTACTS, PAGE_DEFAULT_GROUPS,
-    PAGE_DEFAULT_MESSAGES, PAGE_DEFAULT_SEARCH, PAGE_DEFAULT_SESSIONS,
+    NormalizedEvent, NormalizedMessage, OperationId, OwnInfo, OwnerConfig, Page, QuickReplyInfo,
+    QuoteRef, ReadGroup, RegisteredCheck, SendOutcome, SessionId, SessionState, WaError,
+    MAX_MEDIA_BYTES, MAX_PAGE_SIZE, MAX_TEXT_CHARS, PAGE_DEFAULT_CHATS, PAGE_DEFAULT_CONTACTS,
+    PAGE_DEFAULT_GROUPS, PAGE_DEFAULT_MESSAGES, PAGE_DEFAULT_SEARCH, PAGE_DEFAULT_SESSIONS,
 };
 
 pub use util::{CalcResult, DateTimeReport, UreqFetcher, WeatherFetcher, WeatherReport};
@@ -52,12 +52,17 @@ pub struct DaemonConfig {
     pub media_root: PathBuf,
     pub max_sessions: usize,
     pub adapter_mode: AdapterMode,
+    pub owner: OwnerConfig,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
     #[error("session not found")]
     NotFound,
+    #[error("message not found")]
+    MessageNotFound,
+    #[error("chat not found")]
+    ChatNotFound,
     #[error("session is not ready in state {state:?}")]
     NotReady { state: SessionState },
     #[error("session is logged out and needs human re-pairing")]
@@ -86,6 +91,8 @@ pub enum SessionError {
     AlreadyExists,
     #[error("session needs repair by re-pairing")]
     NeedsRepair,
+    #[error("no pairing attempt exists for this session")]
+    NoPairingAttempt,
     #[error("caller may not access this session")]
     Forbidden,
     #[error("util error: {0}")]
@@ -100,6 +107,8 @@ impl SessionError {
     fn pair(&self) -> (&'static str, u16) {
         match self {
             Self::NotFound => ("SESSION_NOT_FOUND", 404),
+            Self::MessageNotFound => ("MESSAGE_NOT_FOUND", 404),
+            Self::ChatNotFound => ("CHAT_NOT_FOUND", 404),
             Self::NotReady { .. } => ("SESSION_NOT_READY", 409),
             Self::LoggedOut => ("SESSION_LOGGED_OUT", 409),
             Self::NotInAllowlist => ("NOT_IN_ALLOWLIST", 403),
@@ -114,6 +123,7 @@ impl SessionError {
             Self::Timeout => ("TIMEOUT", 504),
             Self::AlreadyExists => ("SESSION_EXISTS", 409),
             Self::NeedsRepair => ("SESSION_NEEDS_REPAIR", 409),
+            Self::NoPairingAttempt => ("PAIRING_NOT_FOUND", 404),
             Self::Forbidden => ("FORBIDDEN", 403),
             Self::Util(_) => ("UTIL_ERROR", 502),
             Self::Store(StoreError::TooBroad(_)) => ("VALIDATION_ERROR", 400),
@@ -162,13 +172,109 @@ pub struct PairingInfo {
     pub code: Option<String>,
 }
 
-/// Result of starting a pairing flow. The pairing payload is only
-/// handed to local callers; token callers start the flow but never see
-/// the QR code or pairing code.
+/// Result of starting a pairing flow. The pairing payload is handed
+/// to local and admin callers only; a session scoped caller can never
+/// start pairing and never sees a payload.
 #[derive(Clone, Debug, Serialize)]
 pub struct PairingStart {
     pub state: SessionState,
     pub pairing: Option<PairingInfo>,
+}
+
+pub const PAIRING_TTL_SECS: i64 = 120;
+pub const PAIRING_WAIT_MAX_SECS: u64 = 120;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingMethod {
+    Code,
+    Qr,
+}
+
+impl PairingMethod {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Qr => "qr",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingAttemptStatus {
+    Pending,
+    Linked,
+    Expired,
+    Failed,
+}
+
+impl PairingAttemptStatus {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Linked => "linked",
+            Self::Expired => "expired",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        !matches!(self, Self::Pending)
+    }
+}
+
+/// One daemon held pairing attempt. The payload lives only in this
+/// struct and in the start response: it is never logged, audited, or
+/// included in a status view.
+#[derive(Clone, Debug)]
+struct PairingAttempt {
+    generation: u64,
+    method: PairingMethod,
+    payload: PairingInfo,
+    status: PairingAttemptStatus,
+    failure_reason: Option<String>,
+    started_unix: i64,
+    expires_unix: i64,
+    /// True while the start that published this attempt is still in
+    /// flight (a replacement placeholder). Status reads report the
+    /// stored status for a starting attempt instead of deriving a
+    /// terminal state from the previous connection state.
+    starting: bool,
+}
+
+/// Status of a pairing attempt, safe to hand to any caller that may
+/// read the session: it carries no pairing payload.
+#[derive(Clone, Debug, Serialize)]
+pub struct PairingAttemptView {
+    pub session: SessionId,
+    pub generation: u64,
+    pub method: PairingMethod,
+    pub status: PairingAttemptStatus,
+    pub failure_reason: Option<String>,
+    pub started_unix: i64,
+    pub expires_unix: i64,
+}
+
+fn attempt_view(id: &SessionId, attempt: &PairingAttempt) -> PairingAttemptView {
+    PairingAttemptView {
+        session: id.clone(),
+        generation: attempt.generation,
+        method: attempt.method,
+        status: attempt.status,
+        failure_reason: attempt.failure_reason.clone(),
+        started_unix: attempt.started_unix,
+        expires_unix: attempt.expires_unix,
+    }
+}
+
+/// Result of `Daemon::start_pairing`: the attempt view plus the one
+/// payload half the chosen method needs.
+#[derive(Clone, Debug, Serialize)]
+pub struct PairingAttemptStart {
+    pub view: PairingAttemptView,
+    pub code: Option<String>,
+    pub qr: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -184,6 +290,19 @@ pub struct DoctorCheck {
     pub name: String,
     pub ok: bool,
     pub detail: String,
+}
+
+/// The identity surface payload: the session own account info plus the
+/// configured owner. `own_is_configured_owner` is null unless an owner
+/// is configured, so callers never have to guess from a missing field.
+#[derive(Clone, Debug, Serialize)]
+pub struct IdentityContext {
+    pub jid: Jid,
+    pub lid: Option<Jid>,
+    pub name: Option<String>,
+    pub phone: Option<String>,
+    pub configured_owner: OwnerConfig,
+    pub own_is_configured_owner: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -495,6 +614,8 @@ pub struct Daemon {
     /// and the registry lock is never held across an await.
     registry_lock: Mutex<()>,
     hub: Mutex<HashMap<SessionId, broadcast::Sender<NormalizedEvent>>>,
+    pairing_attempts: Mutex<HashMap<SessionId, PairingAttempt>>,
+    pairing_generation: Mutex<u64>,
     fake_handles: Arc<Mutex<HashMap<SessionId, FakeHandle>>>,
     seq_high_water: Arc<Mutex<HashMap<SessionId, u64>>>,
     daemon_lock_file: std::fs::File,
@@ -515,6 +636,7 @@ impl Daemon {
             data_dir: data_dir.to_path_buf(),
             max_sessions: whandlr_core::DEFAULT_MAX_SESSIONS,
             adapter_mode: AdapterMode::Fake,
+            owner: OwnerConfig::NotConfigured,
         })
         .await
     }
@@ -579,6 +701,8 @@ impl Daemon {
             lifecycle: tokio::sync::Mutex::new(()),
             registry_lock: Mutex::new(()),
             hub: Mutex::new(HashMap::new()),
+            pairing_attempts: Mutex::new(HashMap::new()),
+            pairing_generation: Mutex::new(0),
             fake_handles: Arc::new(Mutex::new(HashMap::new())),
             seq_high_water: Arc::new(Mutex::new(HashMap::new())),
             daemon_lock_file: lock_file,
@@ -988,8 +1112,22 @@ impl Daemon {
     /// Send a lifecycle command (Start or Pair) to a spawned actor,
     /// dropping a dead handle so a later call can retry.
     async fn lifecycle_command(&self, id: &SessionId, pair: bool) -> Result<(), SessionError> {
-        let sent = if pair {
-            self.send_command(id, |reply| Command::Pair { reply }).await
+        self.lifecycle_command_mode(id, pair, false, None).await
+    }
+
+    async fn lifecycle_command_mode(
+        &self,
+        id: &SessionId,
+        pair: bool,
+        restart: bool,
+        phone: Option<String>,
+    ) -> Result<(), SessionError> {
+        let sent = if pair && restart {
+            self.send_command(id, |reply| Command::PairRestart { phone, reply })
+                .await
+        } else if pair {
+            self.send_command(id, |reply| Command::Pair { phone, reply })
+                .await
         } else {
             self.send_command(id, |reply| Command::Start { reply })
                 .await
@@ -1098,7 +1236,11 @@ impl Daemon {
             return Err(self.forbidden(caller, id, "session_stop", ""));
         }
         self.session_record(id)?;
-        self.stop_actor(id, false).await
+        let result = self.stop_actor(id, false).await;
+        if result.is_ok() {
+            self.fail_pending_pairing_attempt(id, "session stopped during pairing");
+        }
+        result
     }
 
     pub async fn logout_session(
@@ -1136,6 +1278,12 @@ impl Daemon {
             None => self.fallback_state(id) == SessionState::Created,
         };
         let result = self.stop_actor(id, true).await;
+        if result.is_ok() {
+            self.fail_pending_pairing_attempt(
+                id,
+                "session is logged out and needs human re-pairing",
+            );
+        }
         // A logout from Created is a plain stop at the actor, so the
         // stored state follows the actor outcome.
         if was_created {
@@ -1209,6 +1357,7 @@ impl Daemon {
             }
         }
         self.store.remove_session(id)?;
+        lock(&self.pairing_attempts).remove(id);
         lock(&self.policies).remove(id);
         lock(&self.hub).remove(id);
         lock(&self.fake_handles).remove(id);
@@ -1238,8 +1387,18 @@ impl Daemon {
         caller: &Caller,
         id: &SessionId,
     ) -> Result<PairingStart, SessionError> {
-        // Starting a pairing flow needs a local or admin caller; the
-        // pairing payload itself is only ever returned to local callers.
+        self.pair_session_locked_mode(caller, id, false, None).await
+    }
+
+    async fn pair_session_locked_mode(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        restart: bool,
+        phone: Option<String>,
+    ) -> Result<PairingStart, SessionError> {
+        // Starting a pairing flow needs a local or admin caller, and
+        // only those caller classes ever receive the pairing payload.
         if !matches!(caller, Caller::Admin | Caller::Local) {
             return Err(self.forbidden(caller, id, "session_pair", ""));
         }
@@ -1257,13 +1416,8 @@ impl Daemon {
         // a logged out session, while Pair is the legal re-pair path
         // out of LoggedOut.
         self.ensure_actor(id)?;
-        self.lifecycle_command(id, true).await?;
-        if !matches!(caller, Caller::Local) {
-            return Ok(PairingStart {
-                state: self.session_view(id)?.state,
-                pairing: None,
-            });
-        }
+        self.lifecycle_command_mode(id, true, restart, phone)
+            .await?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         // The first moment the poll loop observes the session Online
         // with an empty pairing slot. The no-payload return below
@@ -1344,6 +1498,238 @@ impl Daemon {
                 });
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Start a daemon held pairing attempt for an existing session.
+    /// Admin and local callers only. Starting an attempt replaces any
+    /// previous attempt for the session at once, so the old payload
+    /// stops being the live one immediately. The phone number is only
+    /// used to validate the code method request; it is never stored,
+    /// logged, or audited.
+    pub async fn start_pairing(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        method: PairingMethod,
+        phone: Option<&str>,
+    ) -> Result<PairingAttemptStart, SessionError> {
+        if !matches!(caller, Caller::Admin | Caller::Local) {
+            return Err(self.forbidden(caller, id, "session_pair", ""));
+        }
+        self.session_record(id)?;
+        if method == PairingMethod::Code {
+            let phone = phone.ok_or_else(|| {
+                SessionError::Validation("the code pairing method needs a phone number".to_owned())
+            })?;
+            let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
+            let shape_ok = phone
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '+' || c == ' ' || c == '-')
+                && (7..=15).contains(&digits.len());
+            if !shape_ok {
+                return Err(SessionError::Validation(
+                    "phone number must be 7 to 15 digits in international format".to_owned(),
+                ));
+            }
+        }
+        {
+            let mut policies = lock(&self.policies);
+            let policy = policies.entry(id.clone()).or_default();
+            if !policy.allow_pairing_start(now_unix()) {
+                let err = SessionError::RateLimited;
+                self.audit_deny(caller, id, "session_pair", "", err.code());
+                return Err(err);
+            }
+        }
+        // Invalidate the previous attempt before the new flow starts,
+        // so its payload can never be read as current again. A still
+        // pending attempt also restarts the actor connect, which is
+        // what makes the old code stop working upstream.
+        let _guard = self.lifecycle.lock().await;
+        let previous = lock(&self.pairing_attempts).remove(id);
+        // Restart when a previous attempt is being replaced, and also
+        // when an unpaired connect is already in flight without an
+        // attempt (a plain session start): a plain Pair command
+        // returns at once while Connecting, so the phone would never
+        // reach the in-flight connect.
+        let restart = match &previous {
+            Some(previous) => previous.status != PairingAttemptStatus::Linked,
+            None => matches!(
+                self.session_view(id)?.state,
+                SessionState::Connecting | SessionState::Backoff { .. } | SessionState::Pairing
+            ),
+        };
+        // One generation and start time for the whole replacement:
+        // the placeholder below and the finished attempt share them,
+        // so a status caller never sees the attempt identity change
+        // mid-start.
+        let generation = {
+            let mut counter = lock(&self.pairing_generation);
+            *counter += 1;
+            *counter
+        };
+        let started = now_unix();
+        if let Some(mut previous) = previous {
+            // Keep payload-free metadata for the previous attempt
+            // while the replacement starts, so status and wait
+            // callers keep seeing a pending attempt instead of a
+            // spurious missing one. The new attempt overwrites it
+            // below; a failed start marks it failed instead. The
+            // starting flag keeps status reads from deriving a
+            // terminal state out of the previous connection state
+            // while this start is still in flight.
+            previous.payload = PairingInfo::default();
+            previous.status = PairingAttemptStatus::Pending;
+            previous.failure_reason = None;
+            previous.method = method;
+            previous.generation = generation;
+            previous.started_unix = started;
+            previous.expires_unix = started + PAIRING_TTL_SECS;
+            previous.starting = true;
+            lock(&self.pairing_attempts).insert(id.clone(), previous);
+        }
+        if let Some(handle) = self.actor_handle(id) {
+            *lock(&handle.pairing) = PairingInfo::default();
+        }
+        let pair_phone = if method == PairingMethod::Code {
+            phone.map(|raw| {
+                raw.chars()
+                    .filter(|c| c.is_ascii_digit())
+                    .collect::<String>()
+            })
+        } else {
+            None
+        };
+        let start = match self
+            .pair_session_locked_mode(caller, id, restart, pair_phone)
+            .await
+        {
+            Ok(start) => start,
+            Err(err) => {
+                self.fail_pending_pairing_attempt(id, "pairing start failed");
+                return Err(err);
+            }
+        };
+        let (code, qr) = match (method, &start.pairing) {
+            (PairingMethod::Code, Some(info)) => (info.code.clone(), None),
+            (PairingMethod::Qr, Some(info)) => (None, info.qr.clone()),
+            _ => (None, None),
+        };
+        if start.pairing.is_some() && code.is_none() && qr.is_none() {
+            self.fail_pending_pairing_attempt(id, "pairing start failed");
+            return Err(SessionError::Wa(WaError::Upstream(format!(
+                "the adapter did not provide a {} pairing payload",
+                method.name()
+            ))));
+        }
+        let linked = start.state == SessionState::Online && start.pairing.is_none();
+        let attempt = PairingAttempt {
+            generation,
+            method,
+            payload: start.pairing.clone().unwrap_or_default(),
+            status: if linked {
+                PairingAttemptStatus::Linked
+            } else {
+                PairingAttemptStatus::Pending
+            },
+            failure_reason: None,
+            started_unix: started,
+            expires_unix: started + PAIRING_TTL_SECS,
+            starting: false,
+        };
+        let view = attempt_view(id, &attempt);
+        lock(&self.pairing_attempts).insert(id.clone(), attempt);
+        Ok(PairingAttemptStart { view, code, qr })
+    }
+
+    /// Settle a still pending pairing attempt as failed, with its
+    /// payload cleared. Used when the session leaves the pairing
+    /// flow (stop, logout, a failed replacement start) so the
+    /// reported attempt result never depends on when a status poll
+    /// happens to run. Terminal attempts are left untouched.
+    fn fail_pending_pairing_attempt(&self, id: &SessionId, reason: &str) {
+        if let Some(attempt) = lock(&self.pairing_attempts).get_mut(id) {
+            if attempt.status == PairingAttemptStatus::Pending {
+                attempt.status = PairingAttemptStatus::Failed;
+                attempt.failure_reason = Some(reason.to_owned());
+                attempt.payload = PairingInfo::default();
+            }
+        }
+    }
+
+    pub fn pairing_status(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+    ) -> Result<PairingAttemptView, SessionError> {
+        self.pairing_status_at(caller, id, now_unix())
+    }
+
+    fn pairing_status_at(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        now: i64,
+    ) -> Result<PairingAttemptView, SessionError> {
+        self.check_read(caller, id)?;
+        let mut attempts = lock(&self.pairing_attempts);
+        let attempt = attempts.get_mut(id).ok_or(SessionError::NoPairingAttempt)?;
+        if attempt.status == PairingAttemptStatus::Pending && !attempt.starting {
+            let failure = self
+                .fake_handle(id)
+                .and_then(|handle| handle.pairing_failure());
+            if let Some(reason) = failure {
+                attempt.status = PairingAttemptStatus::Failed;
+                attempt.failure_reason = Some(reason);
+                attempt.payload = PairingInfo::default();
+            } else if self.session_view(id)?.state == SessionState::Online {
+                attempt.status = PairingAttemptStatus::Linked;
+                attempt.payload = PairingInfo::default();
+            } else if now >= attempt.expires_unix {
+                attempt.status = PairingAttemptStatus::Expired;
+                attempt.payload = PairingInfo::default();
+            } else {
+                match self.session_view(id)?.state {
+                    SessionState::LoggedOut => {
+                        attempt.status = PairingAttemptStatus::Failed;
+                        attempt.failure_reason =
+                            Some("session is logged out and needs human re-pairing".to_owned());
+                        attempt.payload = PairingInfo::default();
+                    }
+                    SessionState::Stopped { .. } => {
+                        attempt.status = PairingAttemptStatus::Failed;
+                        attempt.failure_reason = Some("session stopped during pairing".to_owned());
+                        attempt.payload = PairingInfo::default();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(attempt_view(id, attempt))
+    }
+
+    /// Long poll form of `pairing_status`: blocks until the attempt
+    /// reaches a terminal status or the bounded timeout passes, then
+    /// returns the current view either way.
+    pub async fn wait_pairing(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        timeout_secs: u64,
+    ) -> Result<PairingAttemptView, SessionError> {
+        if timeout_secs == 0 || timeout_secs > PAIRING_WAIT_MAX_SECS {
+            return Err(SessionError::Validation(format!(
+                "timeout_secs must be between 1 and {PAIRING_WAIT_MAX_SECS}"
+            )));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+        loop {
+            let view = self.pairing_status(caller, id)?;
+            if view.status.is_terminal() || std::time::Instant::now() >= deadline {
+                return Ok(view);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
 
@@ -2209,6 +2595,8 @@ impl Daemon {
             media: None,
             is_from_me: true,
             quoted_id: quote.map(|quote| quote.message_id.clone()),
+            sender_alt: None,
+            recipient_alt: None,
         };
         if let Err(err) = self.store.upsert_message(id, &message) {
             tracing::warn!("persisting a sent message failed: {err}");
@@ -2355,8 +2743,9 @@ impl Daemon {
     }
 
     /// Resolve the protocol target of a stored message. A message that is
-    /// not in the store is an explicit NotFound: guessing from_me or the
-    /// group participant would address the wrong message on the wire.
+    /// not in the store is an explicit MessageNotFound: guessing from_me
+    /// or the group participant would address the wrong message on the
+    /// wire.
     fn resolve_target(
         &self,
         id: &SessionId,
@@ -2366,14 +2755,14 @@ impl Daemon {
         let stored = self
             .store
             .get_message(id, chat, message_id)?
-            .ok_or(SessionError::NotFound)?;
+            .ok_or(SessionError::MessageNotFound)?;
         Ok(MessageTarget::from_message(&stored, chat))
     }
 
     /// Group the ids a mark read will cover by their stored sender. With
     /// no explicit ids the store unread set is used; an explicit id that
-    /// is not stored is NotFound, and own messages are never grouped
-    /// because read receipts only address incoming messages.
+    /// is not stored is MessageNotFound, and own messages are never
+    /// grouped because read receipts only address incoming messages.
     fn group_read_ids(
         &self,
         id: &SessionId,
@@ -2390,7 +2779,7 @@ impl Daemon {
             let stored = self
                 .store
                 .get_message(id, chat, message_id)?
-                .ok_or(SessionError::NotFound)?;
+                .ok_or(SessionError::MessageNotFound)?;
             if stored.is_from_me {
                 continue;
             }
@@ -2559,7 +2948,33 @@ impl Daemon {
                 reply,
             })
             .await?;
-        result.map_err(SessionError::from)
+        let info = result.map_err(SessionError::from)?;
+        // A successful fetch proves the group exists, but only
+        // membership proves it belongs in this session's lists: record
+        // it only when the account's own jid is among the participants,
+        // so a read-only lookup of a foreign group does not list it.
+        let own_jid = self
+            .session_record(id)
+            .ok()
+            .and_then(|record| record.own_jid);
+        if let Some(own) = own_jid {
+            if info.participants.iter().any(|p| p.jid == own) {
+                self.record_group_chat(id, &info);
+            }
+        }
+        Ok(info)
+    }
+
+    /// Record a fetched or created group in the store, with its
+    /// subject as the chat name when the fetch reported one.
+    fn record_group_chat(&self, id: &SessionId, info: &GroupInfo) {
+        let recorded = match &info.subject {
+            Some(subject) => self.store.set_chat_name(id, &info.jid, subject),
+            None => self.store.ensure_chat(id, &info.jid),
+        };
+        if let Err(err) = recorded {
+            tracing::warn!("recording a group chat failed: {err}");
+        }
     }
 
     pub fn audit_list(
@@ -2834,6 +3249,30 @@ impl Daemon {
             .await
     }
 
+    pub fn configured_owner(&self) -> &OwnerConfig {
+        &self.cfg.owner
+    }
+
+    pub async fn identity_context(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+    ) -> Result<IdentityContext, SessionError> {
+        let own = self.own_info(caller, id).await?;
+        let owner = self.cfg.owner.clone();
+        let own_is_configured_owner = owner.jid().map(|_| {
+            owner.is_owner(&own.jid) || own.lid.as_ref().is_some_and(|lid| owner.is_owner(lid))
+        });
+        Ok(IdentityContext {
+            jid: own.jid,
+            lid: own.lid,
+            name: own.name,
+            phone: own.phone,
+            configured_owner: owner,
+            own_is_configured_owner,
+        })
+    }
+
     pub async fn contact_check(
         &self,
         caller: &Caller,
@@ -2990,6 +3429,20 @@ impl Daemon {
         Ok(self.group_info(caller, id, group).await?.participants)
     }
 
+    pub async fn group_admins(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        group: &Jid,
+    ) -> Result<Vec<GroupParticipant>, SessionError> {
+        Ok(self
+            .group_participants(caller, id, group)
+            .await?
+            .into_iter()
+            .filter(|participant| participant.is_admin)
+            .collect())
+    }
+
     pub fn group_list(
         &self,
         caller: &Caller,
@@ -3052,7 +3505,7 @@ impl Daemon {
             }
             match page.next_cursor {
                 Some(next) => cursor = Some(next),
-                None => return Err(SessionError::NotFound),
+                None => return Err(SessionError::ChatNotFound),
             }
         }
     }
@@ -3067,7 +3520,7 @@ impl Daemon {
         self.check_read_and_rate(caller, id)?;
         self.store
             .get_message(id, chat, message_id)?
-            .ok_or(SessionError::NotFound)
+            .ok_or(SessionError::MessageNotFound)
     }
 
     // ---- Light writes --------------------------------------------------
@@ -3346,11 +3799,23 @@ impl Daemon {
         }
         self.ensure_ready(id)?;
         let target_owned = target.to_owned();
-        self.call_value(id, |reply| Command::GroupJoin {
-            target: target_owned,
-            reply,
-        })
-        .await
+        let outcome = self
+            .call_value(id, |reply| Command::GroupJoin {
+                target: target_owned,
+                reply,
+            })
+            .await?;
+        // Membership is the listing source: a joined group is
+        // recorded at join time, before any message exists in it.
+        // A join still waiting for admin approval is not membership
+        // yet, so it is only recorded once a later fetch or message
+        // proves it.
+        if !outcome.pending_approval {
+            if let Err(err) = self.store.ensure_chat(id, &outcome.group) {
+                tracing::warn!("recording a joined group failed: {err}");
+            }
+        }
+        Ok(())
     }
 
     pub async fn presence_set(
@@ -3638,7 +4103,13 @@ impl Daemon {
                 reply,
             }
         })
-        .await
+        .await?;
+        // A successful leave ends membership, so the recorded chat
+        // row that listed the group must go as well. Only the listing
+        // row goes: leaving a group does not delete its stored
+        // message history, unlike the separate chat_delete operation.
+        self.store.remove_chat_listing(id, group)?;
+        Ok(())
     }
 
     pub async fn group_set_picture(
@@ -3769,6 +4240,7 @@ impl Daemon {
             "done",
             None,
         );
+        self.record_group_chat(id, &info);
         Ok(info)
     }
 
@@ -3892,23 +4364,39 @@ impl Daemon {
         let chat_owned = chat.clone();
         let message_owned = message_id.clone();
         let text_owned = text.to_owned();
-        self.confirmed_send(
-            caller,
-            id,
-            op,
-            Some(chat),
-            chat,
-            confirmed,
-            "edit_message",
-            &hash,
-            |reply| Command::EditMessage {
-                chat: chat_owned,
-                message_id: message_owned,
-                text: text_owned,
-                reply,
-            },
-        )
-        .await
+        let receipt = self
+            .confirmed_send(
+                caller,
+                id,
+                op,
+                Some(chat),
+                chat,
+                confirmed,
+                "edit_message",
+                &hash,
+                |reply| Command::EditMessage {
+                    chat: chat_owned,
+                    message_id: message_owned,
+                    text: text_owned,
+                    reply,
+                },
+            )
+            .await?;
+        // Reflect the edit in the store: without this the stored
+        // message kept its pre-edit body forever and the id the edit
+        // returned fetched nothing. A replayed receipt re-applies the
+        // same edit, which is a no-op the second time.
+        let edit_id = receipt
+            .message_id
+            .as_ref()
+            .map(|raw| MessageId(raw.clone()));
+        if let Err(err) = self
+            .store
+            .apply_edit(id, chat, message_id, text, edit_id.as_ref())
+        {
+            tracing::warn!("persisting a message edit failed: {err}");
+        }
+        Ok(receipt)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4286,6 +4774,7 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use whandlr_core::{PresenceKind, ReceiptKind};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -4303,6 +4792,7 @@ mod tests {
             data_dir: dir,
             max_sessions: 20,
             adapter_mode: AdapterMode::Fake,
+            owner: OwnerConfig::NotConfigured,
         }
     }
 
@@ -4764,6 +5254,8 @@ mod tests {
                 media: None,
                 is_from_me: false,
                 quoted_id: None,
+                sender_alt: None,
+                recipient_alt: None,
             },
         )?;
         Ok(())
@@ -4898,6 +5390,269 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_created_group_is_listed_without_any_messages() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-listing").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        prepare_writable(&daemon, &id).await?;
+        let member = jid(DM_JID)?;
+        let info = daemon
+            .group_create(&Caller::Local, &id, "Quiet Group", &[member], true)
+            .await?;
+        // No message was ever stored in the new group, yet membership
+        // alone must list it as a group and as a chat.
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            groups.iter().any(|group| group.jid == info.jid),
+            "created group missing from group_list: {groups:?}"
+        );
+        let named = groups
+            .iter()
+            .find(|group| group.jid == info.jid)
+            .expect("created group listed");
+        assert_eq!(named.name.as_deref(), Some("Quiet Group"));
+        let chats = daemon.list_chats(&Caller::Local, &id, 50, false, None)?;
+        assert!(
+            chats.iter().any(|chat| chat.jid == info.jid),
+            "created group missing from chat list"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_joined_group_is_listed_without_any_messages() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-join-listing").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let joined = jid("120207000000000099@g.us")?;
+        daemon.set_allowlist(&Caller::Local, &id, vec![joined.as_str().to_owned()])?;
+        daemon.set_writes_enabled(&Caller::Local, &id, true)?;
+        daemon
+            .group_join(&Caller::Local, &id, joined.as_str())
+            .await?;
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            groups.iter().any(|group| group.jid == joined),
+            "joined group missing from group_list: {groups:?}"
+        );
+        let messages = daemon.list_messages(&Caller::Local, &id, &joined, 10, None)?;
+        assert!(messages.is_empty());
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_left_group_is_not_listed() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-leave-listing").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let member = prepare_writable(&daemon, &id).await?;
+        let info = daemon
+            .group_create(&Caller::Local, &id, "Leave Me Group", &[member], true)
+            .await?;
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            groups.iter().any(|group| group.jid == info.jid),
+            "created group missing from group_list before leave: {groups:?}"
+        );
+        daemon.set_allowlist(
+            &Caller::Local,
+            &id,
+            vec![
+                DM_JID.to_owned(),
+                GROUP_JID.to_owned(),
+                info.jid.as_str().to_owned(),
+            ],
+        )?;
+        daemon
+            .group_leave(
+                &Caller::Local,
+                &id,
+                &info.jid,
+                Confirmation::InteractiveLocal,
+            )
+            .await?;
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            !groups.iter().any(|group| group.jid == info.jid),
+            "left group still in group_list: {groups:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_left_group_keeps_message_history() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-leave-history").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let member = prepare_writable(&daemon, &id).await?;
+        let info = daemon
+            .group_create(&Caller::Local, &id, "Leave History Group", &[member], true)
+            .await?;
+        daemon.set_allowlist(
+            &Caller::Local,
+            &id,
+            vec![
+                DM_JID.to_owned(),
+                GROUP_JID.to_owned(),
+                info.jid.as_str().to_owned(),
+            ],
+        )?;
+        daemon
+            .send_text(
+                &Caller::Local,
+                &id,
+                &OperationId::new_random(),
+                &info.jid,
+                "history must survive leaving",
+                true,
+            )
+            .await?;
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            groups.iter().any(|group| group.jid == info.jid),
+            "created group missing from group_list before leave: {groups:?}"
+        );
+        let messages = daemon.list_messages(&Caller::Local, &id, &info.jid, 10, None)?;
+        assert_eq!(
+            messages.len(),
+            1,
+            "sent message must be stored: {messages:?}"
+        );
+        daemon
+            .group_leave(
+                &Caller::Local,
+                &id,
+                &info.jid,
+                Confirmation::InteractiveLocal,
+            )
+            .await?;
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            !groups.iter().any(|group| group.jid == info.jid),
+            "left group still in group_list: {groups:?}"
+        );
+        let messages = daemon.list_messages(&Caller::Local, &id, &info.jid, 10, None)?;
+        assert_eq!(
+            messages.len(),
+            1,
+            "leaving a group must not delete its stored messages: {messages:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_group_info_for_non_member_group_does_not_list_it() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-info-non-member").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let member = prepare_writable(&daemon, &id).await?;
+        let info = daemon
+            .group_create(&Caller::Local, &id, "Foreign Group", &[member], true)
+            .await?;
+        daemon.set_allowlist(
+            &Caller::Local,
+            &id,
+            vec![
+                DM_JID.to_owned(),
+                GROUP_JID.to_owned(),
+                info.jid.as_str().to_owned(),
+            ],
+        )?;
+        // Remove the account itself, so the group is no longer one it
+        // belongs to, then clear the recorded row so only the info
+        // fetch below could bring it back.
+        let own = jid("15550100001@s.whatsapp.net")?;
+        daemon
+            .group_remove_participants(
+                &Caller::Local,
+                &id,
+                &info.jid,
+                std::slice::from_ref(&own),
+                Confirmation::InteractiveLocal,
+            )
+            .await?;
+        daemon
+            .chat_delete(
+                &Caller::Local,
+                &id,
+                &info.jid,
+                Confirmation::InteractiveLocal,
+            )
+            .await?;
+        assert!(!daemon
+            .group_list(&Caller::Local, &id)?
+            .iter()
+            .any(|group| group.jid == info.jid));
+        let fetched = daemon.group_info(&Caller::Local, &id, &info.jid).await?;
+        assert!(
+            !fetched.participants.iter().any(|p| p.jid == own),
+            "test setup must yield a non-member group: {fetched:?}"
+        );
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            !groups.iter().any(|group| group.jid == info.jid),
+            "non-member group listed after group_info: {groups:?}"
+        );
+        let chats = daemon.list_chats(&Caller::Local, &id, 50, false, None)?;
+        assert!(
+            !chats.iter().any(|chat| chat.jid == info.jid),
+            "non-member group listed as a chat after group_info"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_group_info_for_member_group_lists_it() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-info-member").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let member = prepare_writable(&daemon, &id).await?;
+        let info = daemon
+            .group_create(&Caller::Local, &id, "Member Group", &[member], true)
+            .await?;
+        daemon.set_allowlist(
+            &Caller::Local,
+            &id,
+            vec![
+                DM_JID.to_owned(),
+                GROUP_JID.to_owned(),
+                info.jid.as_str().to_owned(),
+            ],
+        )?;
+        daemon
+            .chat_delete(
+                &Caller::Local,
+                &id,
+                &info.jid,
+                Confirmation::InteractiveLocal,
+            )
+            .await?;
+        assert!(!daemon
+            .group_list(&Caller::Local, &id)?
+            .iter()
+            .any(|group| group.jid == info.jid));
+        daemon.group_info(&Caller::Local, &id, &info.jid).await?;
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            groups.iter().any(|group| group.jid == info.jid),
+            "member group missing from group_list after group_info: {groups:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn session_fake_pairing_info_available() -> TestResult {
         let (daemon, cfg, id) = daemon_with_session("pairing").await?;
         let start = daemon.pair_session(&Caller::Local, &id).await?;
@@ -4907,6 +5662,306 @@ mod tests {
         };
         assert_eq!(pairing.qr.as_deref(), Some("FAKE-QR-PAYLOAD"));
         assert_eq!(pairing.code.as_deref(), Some("FAKE1234"));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_start_pairing_by_code_and_qr_returns_one_payload_half() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pair-start").await?;
+        let by_code = daemon
+            .start_pairing(
+                &Caller::Admin,
+                &id,
+                PairingMethod::Code,
+                Some("+1 555 010 0001"),
+            )
+            .await?;
+        assert_eq!(by_code.code.as_deref(), Some("FAKE1234"));
+        assert!(by_code.qr.is_none());
+        // The phone number reached the adapter digits only, as the
+        // protocol pair code request expects.
+        let handle = daemon.fake_handle(&id).ok_or("fake handle missing")?;
+        assert_eq!(handle.pair_phone().as_deref(), Some("15550100001"));
+        assert_eq!(by_code.view.expires_unix - by_code.view.started_unix, 120);
+        // A linked session cannot pair again, so the QR method runs
+        // against a second fresh session.
+        let beta = sid("beta")?;
+        daemon.create_session(&Caller::Local, beta.clone(), false)?;
+        let by_qr = daemon
+            .start_pairing(&Caller::Admin, &beta, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(by_qr.qr.as_deref(), Some("FAKE-QR-PAYLOAD"));
+        assert!(by_qr.code.is_none());
+        // A session scoped caller can never start pairing.
+        let scoped = Caller::Session(id.clone());
+        assert!(matches!(
+            daemon
+                .start_pairing(&scoped, &id, PairingMethod::Qr, None)
+                .await,
+            Err(SessionError::Forbidden)
+        ));
+        // The code method validates the phone shape without storing it.
+        assert!(matches!(
+            daemon
+                .start_pairing(&Caller::Admin, &id, PairingMethod::Code, Some("12"))
+                .await,
+            Err(SessionError::Validation(_))
+        ));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pairing_attempt_pending_then_linked_via_fake() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pair-held").await?;
+        // Spawn the actor first so the test can hold the fake adapter
+        // before the pairing connect runs.
+        daemon.ensure_actor(&id)?;
+        let handle = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after actor spawn")?;
+        handle.hold_pairing();
+        let start = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(start.view.status, PairingAttemptStatus::Pending);
+        assert_eq!(start.qr.as_deref(), Some("FAKE-QR-PAYLOAD-1"));
+        let status = daemon.pairing_status(&Caller::Admin, &id)?;
+        assert_eq!(status.status, PairingAttemptStatus::Pending);
+        handle.complete_pairing();
+        let view = daemon.wait_pairing(&Caller::Admin, &id, 10).await?;
+        assert_eq!(view.status, PairingAttemptStatus::Linked);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pairing_attempt_failed_carries_fake_reason() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pair-fail").await?;
+        daemon.ensure_actor(&id)?;
+        let handle = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after actor spawn")?;
+        handle.hold_pairing();
+        let start = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(start.view.status, PairingAttemptStatus::Pending);
+        handle.fail_pairing("link rejected by phone");
+        let view = daemon.wait_pairing(&Caller::Admin, &id, 10).await?;
+        assert_eq!(view.status, PairingAttemptStatus::Failed);
+        assert_eq!(
+            view.failure_reason.as_deref(),
+            Some("link rejected by phone")
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pairing_attempt_expires_and_new_attempt_invalidates_old() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pair-expire").await?;
+        daemon.ensure_actor(&id)?;
+        let handle = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after actor spawn")?;
+        handle.hold_pairing();
+        let first = daemon
+            .start_pairing(
+                &Caller::Admin,
+                &id,
+                PairingMethod::Code,
+                Some("15550100001"),
+            )
+            .await?;
+        assert_eq!(first.code.as_deref(), Some("12340001"));
+        // Expiry is computed from the attempt timestamps, so the test
+        // fast forwards the clock instead of sleeping 120 seconds.
+        let expired = daemon.pairing_status_at(&Caller::Admin, &id, first.view.expires_unix)?;
+        assert_eq!(expired.status, PairingAttemptStatus::Expired);
+        let second = daemon
+            .start_pairing(
+                &Caller::Admin,
+                &id,
+                PairingMethod::Code,
+                Some("15550100001"),
+            )
+            .await?;
+        assert_eq!(second.code.as_deref(), Some("12340002"));
+        assert_ne!(first.code, second.code);
+        let status = daemon.pairing_status(&Caller::Admin, &id)?;
+        assert_eq!(status.status, PairingAttemptStatus::Pending);
+        assert_eq!(status.started_unix, second.view.started_unix);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pairing_replacement_never_reports_the_old_attempt_as_expired() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pair-replace-poll").await?;
+        daemon.ensure_actor(&id)?;
+        let handle = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after actor spawn")?;
+        handle.hold_pairing();
+        let first = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(first.view.status, PairingAttemptStatus::Pending);
+        assert_eq!(first.view.method, PairingMethod::Qr);
+        // Force the first attempt expired the way the documented flow
+        // observes it: a status read at its expiry instant settles it
+        // as Expired.
+        let expired = daemon.pairing_status_at(&Caller::Admin, &id, first.view.expires_unix)?;
+        assert_eq!(expired.status, PairingAttemptStatus::Expired);
+        assert_eq!(expired.generation, first.view.generation);
+        // Pairing timestamps are whole seconds, so wait until the
+        // clock moves past the first attempt's start second. A
+        // replacement stamped in the same second would share the old
+        // expiry instant and could not be told apart from the old
+        // attempt by a status read at that instant.
+        while now_unix() <= first.view.started_unix {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        // Drive the replacement start by hand instead of spawning
+        // it: the fake connect completes in a single scheduler pass,
+        // so a spawned starter can finish before a polling task is
+        // ever scheduled. Polling the future manually runs it up to
+        // the point where it waits for the actor, with the
+        // replacement placeholder already installed, and the future
+        // then stays in flight while the status polls below run.
+        // That is exactly the window a wait_pairing caller polling
+        // during the restart observes.
+        let caller = Caller::Admin;
+        let mut starter =
+            Box::pin(daemon.start_pairing(&caller, &id, PairingMethod::Code, Some("15550100001")));
+        let mut polled: Vec<PairingAttemptView> = Vec::new();
+        {
+            use std::future::Future as _;
+            use std::task::{Context, Poll};
+            let waker = std::task::Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            // Advance the starter until the placeholder it installs
+            // reads as Pending, the sign the replacement has begun
+            // (before that, the settled Expired view of the old
+            // attempt is the only view there is). The starter cannot
+            // complete under manual polling: its actor reply can
+            // only arrive once the test awaits it for real.
+            let mut begun = false;
+            for _ in 0..20 {
+                if let Ok(view) = daemon.pairing_status(&caller, &id) {
+                    if view.status == PairingAttemptStatus::Pending {
+                        begun = true;
+                        break;
+                    }
+                }
+                assert!(
+                    matches!(starter.as_mut().poll(&mut cx), Poll::Pending),
+                    "replacement start finished while being driven by hand, \
+                     so there was no in flight window to poll"
+                );
+            }
+            assert!(
+                begun,
+                "no poll ever saw the replacement in flight as pending"
+            );
+            // Poll the status while the replacement is still in
+            // flight: on the real clock, and at the old attempt's
+            // expiry instant, the read that used to flip the
+            // placeholder back to a terminal Expired for the old
+            // generation.
+            for _ in 0..5 {
+                polled.push(daemon.pairing_status(&caller, &id)?);
+                polled.push(daemon.pairing_status_at(&caller, &id, first.view.expires_unix)?);
+            }
+        }
+        let second = starter.await?;
+        assert_eq!(second.view.status, PairingAttemptStatus::Pending);
+        assert_eq!(second.view.method, PairingMethod::Code);
+        assert_ne!(second.view.generation, first.view.generation);
+        assert!(second.code.is_some());
+        // The polls must have observed the in flight replacement, not
+        // only the finished attempt, or the assertions below are
+        // vacuous. The placeholder and the finished attempt share one
+        // generation, so the in flight views carry the finished
+        // attempt's generation; the manual polling above guarantees
+        // they were taken before the start completed.
+        assert!(
+            polled
+                .iter()
+                .all(|view| view.generation == second.view.generation),
+            "a poll observed a different attempt than the one that finished: {polled:?}"
+        );
+        for view in &polled {
+            assert!(
+                !(view.status.is_terminal() && view.generation == first.view.generation),
+                "poll during replacement reported a terminal status for the old \
+                 generation: {view:?}"
+            );
+            assert_ne!(
+                view.method,
+                PairingMethod::Qr,
+                "poll during replacement reported the old method: {view:?}"
+            );
+        }
+        let status = daemon.pairing_status_at(&Caller::Admin, &id, first.view.expires_unix)?;
+        assert_eq!(status.status, PairingAttemptStatus::Pending);
+        assert_eq!(status.generation, second.view.generation);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pairing_starts_are_rate_limited() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pair-rate").await?;
+        for _ in 0..whandlr_policy::PAIRING_START_LIMIT_PER_MINUTE {
+            daemon
+                .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+                .await?;
+        }
+        assert!(matches!(
+            daemon
+                .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+                .await,
+            Err(SessionError::RateLimited)
+        ));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pairing_secrets_never_reach_audit_log() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pair-redact").await?;
+        let start = daemon
+            .start_pairing(
+                &Caller::Admin,
+                &id,
+                PairingMethod::Code,
+                Some("15550100001"),
+            )
+            .await?;
+        let code = start.code.clone().unwrap_or_default();
+        assert_eq!(code, "FAKE1234");
+        let _ = daemon.pairing_status(&Caller::Admin, &id)?;
+        let rows = daemon.store().list_audit(Some(&id), 100)?;
+        let blob = format!("{rows:?}");
+        assert!(!blob.contains(&code), "pairing code leaked into audit");
+        assert!(
+            !blob.contains("FAKE-QR-PAYLOAD"),
+            "QR payload leaked into audit"
+        );
+        assert!(
+            !blob.contains("15550100001"),
+            "full phone number leaked into audit"
+        );
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
@@ -4957,7 +6012,7 @@ mod tests {
         let join = tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
-                    actor::Command::Pair { reply } => {
+                    actor::Command::Pair { reply, .. } => {
                         *actor::lock(&stub_state) = SessionState::Online;
                         let _ = reply.send(Ok(()));
                     }
@@ -5011,7 +6066,7 @@ mod tests {
         let join = tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
-                    actor::Command::Pair { reply } => {
+                    actor::Command::Pair { reply, .. } => {
                         *actor::lock(&stub_state) = SessionState::Online;
                         let delayed_pairing = Arc::clone(&stub_pairing);
                         tokio::spawn(async move {
@@ -5073,7 +6128,7 @@ mod tests {
         let join = tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
-                    actor::Command::Pair { reply } => {
+                    actor::Command::Pair { reply, .. } => {
                         actor::lock(&stub_pairing).qr = Some("FAKE-QR-PAYLOAD".to_owned());
                         let delayed_pairing = Arc::clone(&stub_pairing);
                         tokio::spawn(async move {
@@ -5218,6 +6273,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_own_text_send_reaches_event_subscribers() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("own-send-event").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = prepare_writable(&daemon, &id).await?;
+        let waiter = {
+            let daemon = Arc::clone(&daemon);
+            let id = id.clone();
+            let dm = dm.clone();
+            tokio::spawn(async move {
+                daemon
+                    .wait_new_message(&Caller::Local, &id, Some(&dm), 10)
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let receipt = daemon
+            .send_text(
+                &Caller::Local,
+                &id,
+                &OperationId::new_random(),
+                &dm,
+                "own event probe",
+                true,
+            )
+            .await?;
+        let found = waiter.await??;
+        let message = found.expect("own send must reach event subscribers");
+        assert!(message.is_from_me);
+        assert_eq!(message.body.as_deref(), Some("own event probe"));
+        assert_eq!(message.id.0, receipt.message_id.expect("send receipt id"));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_stream_events_reach_subscribers() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("stream-events").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let mut receiver = match daemon.subscribe(&id) {
+            Some(receiver) => receiver,
+            None => unreachable!("session must be subscribable"),
+        };
+        while receiver.try_recv().is_ok() {}
+        let handle = match daemon.fake_handle(&id) {
+            Some(handle) => handle,
+            None => unreachable!("fake session must expose its handle"),
+        };
+        let dm = jid(DM_JID)?;
+        handle.inject_receipt(
+            &dm,
+            &dm,
+            vec![MessageId("FAKE-M1".to_owned())],
+            ReceiptKind::Read,
+        );
+        handle.inject_presence(&dm, PresenceKind::Available, None);
+        handle.inject_chat_presence(&dm, &dm, PresenceKind::Typing);
+        handle.inject_identity_change(&dm, None, false);
+
+        let mut receipt = None;
+        let mut global_presence = None;
+        let mut chat_presence = None;
+        let mut security = None;
+        let collect = async {
+            while receipt.is_none()
+                || global_presence.is_none()
+                || chat_presence.is_none()
+                || security.is_none()
+            {
+                match receiver.recv().await {
+                    Ok(event) => match event.kind {
+                        EventKind::Receipt => receipt = event.receipt,
+                        EventKind::Presence => match event.presence {
+                            Some(info) if info.chat_jid.is_some() => chat_presence = Some(info),
+                            Some(info) => global_presence = Some(info),
+                            None => {}
+                        },
+                        EventKind::Security => security = event.security,
+                        _ => {}
+                    },
+                    Err(_) => break,
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), collect).await;
+
+        let receipt = receipt.expect("receipt event must reach subscribers");
+        assert_eq!(receipt.chat_jid, dm);
+        assert_eq!(receipt.sender_jid, dm);
+        assert_eq!(receipt.message_ids, vec![MessageId("FAKE-M1".to_owned())]);
+        assert_eq!(receipt.kind, ReceiptKind::Read);
+        let global = global_presence.expect("presence event must reach subscribers");
+        assert_eq!(global.kind, PresenceKind::Available);
+        assert_eq!(global.chat_jid, None);
+        let chat = chat_presence.expect("chat presence event must reach subscribers");
+        assert_eq!(chat.kind, PresenceKind::Typing);
+        assert_eq!(chat.chat_jid.as_ref(), Some(&dm));
+        let security = security.expect("security event must reach subscribers");
+        assert_eq!(security.user_jid, dm);
+        assert!(!security.implicit);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn session_unread_from_fake_fixtures() -> TestResult {
         let (daemon, cfg, id) = daemon_with_session("unread").await?;
         daemon.start_session(&Caller::Local, &id).await?;
@@ -5263,6 +6426,60 @@ mod tests {
             Some(handle) => assert_eq!(handle.sent_log().len(), 1),
             None => unreachable!("fake handle missing"),
         }
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_edit_message_updates_the_store_and_aliases_the_edit_id() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("edit-store").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = prepare_writable(&daemon, &id).await?;
+        let original = MessageId("FAKE-M1".to_owned());
+        let before = daemon.message_get(&Caller::Local, &id, &dm, &original)?;
+        assert_eq!(before.body.as_deref(), Some("Hi, is the invoice ready?"));
+        let receipt = daemon
+            .edit_message(
+                &Caller::Local,
+                &id,
+                &OperationId::new_random(),
+                &dm,
+                &original,
+                "the payment has been sent",
+                true,
+            )
+            .await?;
+        assert_eq!(receipt.status, "sent");
+        let edit_id = receipt
+            .message_id
+            .clone()
+            .expect("edit receipt carries the edit message id");
+        // The stored message shows the edited body under its original id.
+        let after = daemon.message_get(&Caller::Local, &id, &dm, &original)?;
+        assert_eq!(after.body.as_deref(), Some("the payment has been sent"));
+        // The id the edit returned resolves to the same stored message.
+        let by_edit_id = daemon.message_get(&Caller::Local, &id, &dm, &MessageId(edit_id))?;
+        assert_eq!(by_edit_id.id, original);
+        assert_eq!(
+            by_edit_id.body.as_deref(),
+            Some("the payment has been sent")
+        );
+        // Search follows the edited body, not the replaced one.
+        let hits = daemon.search(
+            &Caller::Local,
+            &id,
+            "payment has been sent",
+            None,
+            None,
+            None,
+            None,
+            10,
+        )?;
+        assert!(hits.iter().any(|hit| hit.id == original));
+        let stale = daemon.search(&Caller::Local, &id, "invoice", None, None, None, None, 10)?;
+        assert!(stale.iter().all(|hit| hit.id != original));
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
@@ -5371,6 +6588,57 @@ mod tests {
             .ok_or("the sent group message must be stored")?;
         assert_eq!(stored.sender_jid, own);
         assert!(stored.is_from_me);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_identity_context_reports_configured_owner() -> TestResult {
+        let mut cfg = test_cfg("identity-owner");
+        cfg.owner = OwnerConfig::from_env_value(Some("15550100001@s.whatsapp.net"));
+        let daemon = Daemon::start(cfg.clone()).await?;
+        let id = sid("alpha")?;
+        daemon.create_session(&Caller::Local, id.clone(), false)?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let context = daemon.identity_context(&Caller::Local, &id).await?;
+        assert_eq!(context.jid.as_str(), "15550100001@s.whatsapp.net");
+        assert_eq!(context.configured_owner.status(), "configured");
+        assert_eq!(context.own_is_configured_owner, Some(true));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_identity_context_without_owner_is_not_configured() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("identity-no-owner").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let context = daemon.identity_context(&Caller::Local, &id).await?;
+        assert_eq!(context.configured_owner.status(), "not_configured");
+        assert_eq!(context.configured_owner.jid(), None);
+        assert_eq!(context.own_is_configured_owner, None);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_group_admins_filters_participants() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-admins").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let group = jid(GROUP_JID)?;
+        let participants = daemon
+            .group_participants(&Caller::Local, &id, &group)
+            .await?;
+        assert_eq!(participants.len(), 3);
+        let admins = daemon.group_admins(&Caller::Local, &id, &group).await?;
+        assert_eq!(admins.len(), 1);
+        assert_eq!(admins[0].jid.as_str(), "15550100001@s.whatsapp.net");
+        assert!(admins[0].is_admin && admins[0].is_super_admin);
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
@@ -6167,7 +7435,7 @@ mod tests {
                 "ok",
             )
             .await;
-        assert!(matches!(missing, Err(SessionError::NotFound)));
+        assert!(matches!(missing, Err(SessionError::MessageNotFound)));
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
@@ -6196,7 +7464,7 @@ mod tests {
         let missing = daemon
             .mark_read(&Caller::Local, &id, &group, &[MessageId("NOPE".to_owned())])
             .await;
-        assert!(matches!(missing, Err(SessionError::NotFound)));
+        assert!(matches!(missing, Err(SessionError::MessageNotFound)));
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
@@ -6956,7 +8224,7 @@ mod tests {
                     actor::Command::Start { reply } => {
                         let _ = reply.send(Ok(()));
                     }
-                    actor::Command::Pair { reply } => {
+                    actor::Command::Pair { reply, .. } => {
                         let _ = reply.send(Ok(()));
                     }
                     _ => {}
@@ -7327,6 +8595,44 @@ mod tests {
         let dm = jid(DM_JID)?;
         let denied = daemon.group_info(&Caller::Local, &id, &dm).await;
         assert!(matches!(denied, Err(SessionError::Validation(_))));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_message_and_chat_report_their_own_not_found_codes() -> TestResult {
+        let cfg = test_cfg("entity-not-found");
+        let daemon = Daemon::start(cfg.clone()).await?;
+        let alpha = sid("alpha")?;
+        daemon.create_session(&Caller::Local, alpha.clone(), false)?;
+        let chat = jid("15550109999@s.whatsapp.net")?;
+        // The session exists; the entities under it do not. Each miss
+        // must name the entity that is actually missing, so an API
+        // caller can tell a bad message or chat id apart from a bad
+        // session id.
+        let message = daemon.message_get(
+            &Caller::Local,
+            &alpha,
+            &chat,
+            &MessageId("NOPE-1".to_owned()),
+        );
+        assert!(
+            matches!(message, Err(SessionError::MessageNotFound)),
+            "missing message: {message:?}"
+        );
+        if let Err(err) = &message {
+            assert_eq!(err.code(), "MESSAGE_NOT_FOUND");
+            assert_eq!(err.http_status(), 404);
+        }
+        let chat_lookup = daemon.chat_get(&Caller::Local, &alpha, &chat);
+        assert!(
+            matches!(chat_lookup, Err(SessionError::ChatNotFound)),
+            "missing chat: {chat_lookup:?}"
+        );
+        if let Err(err) = &chat_lookup {
+            assert_eq!(err.code(), "CHAT_NOT_FOUND");
+        }
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())

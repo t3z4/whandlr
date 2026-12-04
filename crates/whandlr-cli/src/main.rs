@@ -29,7 +29,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use whandlr_core::{Confirmation, Jid, OperationId, SessionId};
 use whandlr_policy::Caller;
-use whandlr_session::{AdapterMode, Daemon, DaemonConfig};
+use whandlr_session::{AdapterMode, Daemon, DaemonConfig, PairingMethod};
 use whandlr_store::{hash_token, Store};
 
 mod menu;
@@ -132,7 +132,7 @@ enum Command {
         #[command(subcommand)]
         action: DaemonCommand,
     },
-    /// Pair a session in-process (the daemon must not be running).
+    /// Pair a session in-process (for a running daemon use `session pair`).
     Pair {
         #[arg(long)]
         session: String,
@@ -263,6 +263,8 @@ enum SessionCommand {
     },
     /// Show one session.
     Status { id: String },
+    /// Show the session identity and the configured owner.
+    Identity { id: String },
 }
 
 #[derive(Subcommand)]
@@ -311,6 +313,16 @@ enum GroupsCommand {
         limit: usize,
         #[arg(long)]
         cursor: Option<String>,
+    },
+    /// List the participants of one group, with their admin flags.
+    Participants {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        group: String,
+        /// Only list the group admins.
+        #[arg(long)]
+        admins_only: bool,
     },
 }
 
@@ -1541,6 +1553,9 @@ fn daemon_config(cli: &Cli, adapter: Adapter) -> DaemonConfig {
         media_root: dir.join("media"),
         max_sessions: whandlr_core::DEFAULT_MAX_SESSIONS,
         adapter_mode: adapter.to_mode(),
+        owner: whandlr_core::OwnerConfig::from_env_value(
+            std::env::var("WHANDLR_OWNER_JID").ok().as_deref(),
+        ),
     }
 }
 
@@ -1834,8 +1849,8 @@ async fn cmd_pair(cli: &Cli, session: &str, adapter: Adapter) -> CliResult<()> {
         .map_err(|e| {
             CliError::rejected(format!(
                 "could not start an in-process daemon ({e}). If the main daemon is already \
-             running it holds the session lock, and pairing through the running daemon \
-             is not supported in 0.5.0. Stop the daemon first, then run pair again."
+             running it holds the session lock; pair through it with \
+             `whandlr session pair <name>`, or stop it first and run pair again."
             ))
         })?;
     if daemon.session_status(&Caller::Local, &sid).is_err() {
@@ -1913,6 +1928,22 @@ fn prompt_line(prompt: &str) -> CliResult<String> {
     Ok(line)
 }
 
+/// `prompt_line` against an explicit line source instead of the
+/// process stdin. Multi prompt flows (the pairing wizard) read every
+/// answer through one shared reader, and tests script the answers
+/// through a cursor instead of a terminal.
+fn prompt_line_from(input: &mut impl std::io::BufRead, prompt: &str) -> CliResult<String> {
+    print!("{prompt}");
+    std::io::stdout()
+        .flush()
+        .map_err(|e| CliError::general(format!("writing the prompt failed: {e}")))?;
+    let mut line = String::new();
+    input
+        .read_line(&mut line)
+        .map_err(|e| CliError::general(format!("reading input failed: {e}")))?;
+    Ok(line)
+}
+
 /// L4 gate: `--yes`, or typing the exact session name in a terminal.
 /// Anything else is a rejection (exit 4), never a silent destructive run.
 fn require_type_name_confirmation(yes: bool, name: &str, label: &str) -> CliResult<()> {
@@ -1963,19 +1994,6 @@ fn chmod_session_db_private(db: &Path) -> bool {
 #[cfg(not(unix))]
 fn set_session_db_private(cli: &Cli, sid: &SessionId) {
     let _ = (cli, sid);
-}
-
-/// Why pairing cannot run while the daemon is up: pairing payloads are
-/// local only by design, so the REST pair route can never hand the wizard
-/// a QR payload or a pairing code. Mirrors the guidance `cmd_pair` gives
-/// for its own daemon running case, with the concrete stop command.
-const PAIRING_DAEMON_RUNNING_MESSAGE: &str =
-    "pairing runs in-process, and pairing through the running daemon \
-     is not supported in 0.5.0 because pairing payloads are local only. \
-     Stop the daemon first with `whandlr daemon stop`, then run this command again.";
-
-fn daemon_running_pairing_error() -> CliError {
-    CliError::rejected(PAIRING_DAEMON_RUNNING_MESSAGE)
 }
 
 /// Whether the local daemon lock for `dir` is currently held. This is
@@ -2039,21 +2057,10 @@ fn local_daemon_running(dir: &std::path::Path) -> bool {
     daemon_lock_held(dir) || daemon_pid_alive(dir)
 }
 
-/// Fail fast, before anything is created, when the local daemon for
-/// this data dir is running: the pairing wizard must run in-process
-/// instead, and `Daemon::start` would refuse the lock anyway.
-fn ensure_daemon_not_running_for_pairing(dir: &std::path::Path) -> CliResult<()> {
-    if local_daemon_running(dir) {
-        Err(daemon_running_pairing_error())
-    } else {
-        Ok(())
-    }
-}
-
-/// Pairing backend for the wizard. Pairing always runs against an
-/// in-process daemon; the `Rest` variant is kept only as a defense in
-/// depth seam whose `pair` refuses with the daemon running guidance, and
-/// so the REST paths stay unit testable against a fake backend.
+/// Pairing backend for the wizard. With the daemon stopped the
+/// wizard pairs in-process (`Local`); with the daemon running it
+/// drives the daemon pairing endpoints (`Rest`), which return the
+/// pairing payload to admin token callers.
 #[derive(Clone)]
 #[allow(dead_code)]
 enum PairBackend {
@@ -2119,29 +2126,42 @@ impl PairBackend {
         }
     }
 
-    async fn pair(&self, sid: &SessionId) -> CliResult<(Option<String>, Option<String>)> {
+    async fn pair(
+        &self,
+        sid: &SessionId,
+        use_qr: bool,
+        phone: Option<&str>,
+    ) -> CliResult<(Option<String>, Option<String>)> {
         match self {
-            Self::Rest(_) => {
-                // Defense in depth: the wizard refuses a running daemon
-                // before it ever builds this backend, but if this path is
-                // reached anyway, fail with the same actionable guidance
-                // instead of a payload free `(None, None)` that surfaces
-                // later as a confusing adapter error. No REST pair call is
-                // made: the route cannot return a pairing payload.
-                let _ = sid;
-                Err(daemon_running_pairing_error())
+            Self::Rest(rest) => {
+                let value = rest
+                    .post(
+                        &format!("/v1/sessions/{}/pair", sid.as_str()),
+                        Some(json!({
+                            "method": if use_qr { "qr" } else { "code" },
+                            "phone": phone,
+                        })),
+                        false,
+                    )
+                    .await?;
+                let data = data_of(&value);
+                Ok((field_str(&data, &["qr"]), field_str(&data, &["code"])))
             }
             Self::Local(daemon) => {
+                // Use the same method-and-phone-aware start as the
+                // REST path: pair_session alone always runs QR
+                // pairing and would silently drop the phone number
+                // the wizard collected for the code method.
+                let method = if use_qr {
+                    PairingMethod::Qr
+                } else {
+                    PairingMethod::Code
+                };
                 let start = daemon
-                    .pair_session(&Caller::Local, sid)
+                    .start_pairing(&Caller::Local, sid, method, phone)
                     .await
                     .map_err(|e| CliError::general(format!("pairing session {sid} failed: {e}")))?;
-                match start.pairing {
-                    Some(info) => Ok((info.qr, info.code)),
-                    None => Err(CliError::general(format!(
-                        "pairing session {sid} returned no pairing payload for a local caller"
-                    ))),
-                }
+                Ok((start.qr, start.code))
             }
         }
     }
@@ -2248,7 +2268,9 @@ enum WaitOutcome {
     Cancelled,
 }
 
-/// Poll a session until it is online or the timeout passes.
+/// Poll a session until it is online or the timeout passes. The
+/// second return value is the last state a poll observed, so a caller
+/// timing out can name what it waited for and what it last saw.
 ///
 /// This helper deliberately has no Ctrl-C handling of its own. Its only
 /// caller is the pairing wizard (`complete_pairing`), whose global Ctrl-C
@@ -2263,18 +2285,99 @@ async fn wait_online(
     sid: &SessionId,
     interval: Duration,
     timeout: Duration,
-) -> WaitOutcome {
+) -> (WaitOutcome, Option<String>) {
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_state: Option<String> = None;
     loop {
         if let Ok((state, _)) = backend.status(sid).await {
             if state == "online" {
-                return WaitOutcome::Online;
+                return (WaitOutcome::Online, Some(state));
             }
+            last_state = Some(state);
         }
         if tokio::time::Instant::now() >= deadline {
-            return WaitOutcome::TimedOut;
+            return (WaitOutcome::TimedOut, last_state);
         }
         tokio::time::sleep(interval).await;
+    }
+}
+
+/// How many answers the save confirmation reads before giving up. A
+/// first answer that is not an exact `yes` no longer aborts the
+/// wizard: a stray empty line (an Enter pressed during the link wait,
+/// or a driving harness that sends a newline ahead of the answer) is
+/// asked again instead of throwing away a session whose device has
+/// already linked.
+const SAVE_CONFIRM_ATTEMPTS: u32 = 3;
+
+/// How long the save step re-polls the session state after the typed
+/// `yes`, riding out a brief reconnect flap before it saves.
+const SAVE_VERIFY_INTERVAL: Duration = Duration::from_millis(500);
+const SAVE_VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn not_saved_suffix(is_add: bool) -> &'static str {
+    if is_add {
+        ", nothing was saved"
+    } else {
+        ""
+    }
+}
+
+/// The step 3 save gate: read the typed confirmation, then re-check
+/// the linked state by polling before the caller saves the session.
+///
+/// Every failure names what actually happened: the input ending
+/// before an answer, the bounded answers running out (with the last
+/// answer shown, debug escaped so whitespace is visible), or the
+/// state never polling back to online (with the last state seen).
+/// The bare "session not confirmed" this replaces hid all three,
+/// including the case where the device had linked fine and only the
+/// confirmation read went wrong.
+async fn confirm_session_save(
+    backend: &PairBackend,
+    sid: &SessionId,
+    is_add: bool,
+    input: &mut impl std::io::BufRead,
+    verify_interval: Duration,
+    verify_timeout: Duration,
+) -> CliResult<()> {
+    let mut attempt = 0_u32;
+    loop {
+        attempt += 1;
+        let answer = prompt_line_from(input, "Type yes to save this session: ")?;
+        if answer.is_empty() {
+            // Zero bytes read: the input ended before an answer
+            // arrived on this attempt (a real empty line reads as
+            // "\n", not as an empty string).
+            return Err(CliError::rejected(format!(
+                "session not confirmed: the input ended before 'yes' was typed{}",
+                not_saved_suffix(is_add)
+            )));
+        }
+        if wizard::confirm_typed_yes(&answer) {
+            break;
+        }
+        if attempt >= SAVE_CONFIRM_ATTEMPTS {
+            let last = answer.trim_end_matches(['\n', '\r']);
+            let last: String = last.chars().take(40).collect();
+            return Err(CliError::rejected(format!(
+                "session not confirmed: no exact 'yes' after {SAVE_CONFIRM_ATTEMPTS} \
+                 attempts (last answer: {last:?}){}",
+                not_saved_suffix(is_add)
+            )));
+        }
+        println!("That answer was not an exact 'yes'. Type exactly: yes");
+    }
+    let (outcome, last_state) = wait_online(backend, sid, verify_interval, verify_timeout).await;
+    match outcome {
+        WaitOutcome::Online => Ok(()),
+        WaitOutcome::TimedOut | WaitOutcome::Cancelled => Err(CliError::rejected(format!(
+            "session not confirmed: waited {}s for the session to be online after \
+             the 'yes' (last seen state: '{}'){}",
+            verify_timeout.as_secs(),
+            last_state.as_deref().unwrap_or("unknown"),
+            not_saved_suffix(is_add)
+        ))),
     }
 }
 
@@ -2285,6 +2388,7 @@ async fn complete_pairing(
     is_add: bool,
     use_qr: bool,
     pairing: (Option<String>, Option<String>),
+    input: &mut impl std::io::BufRead,
 ) -> CliResult<()> {
     let (qr, code) = pairing;
     if use_qr {
@@ -2305,6 +2409,7 @@ async fn complete_pairing(
         Duration::from_secs(120),
     )
     .await
+    .0
     {
         WaitOutcome::Online => {}
         WaitOutcome::TimedOut => {
@@ -2350,14 +2455,15 @@ async fn complete_pairing(
     } else {
         println!("Name: {name}");
     }
-    let answer = prompt_line("Type yes to save this session: ")?;
-    if !wizard::confirm_typed_yes(&answer) {
-        return Err(CliError::rejected(if is_add {
-            "session not confirmed, nothing was saved"
-        } else {
-            "session not confirmed"
-        }));
-    }
+    confirm_session_save(
+        backend,
+        sid,
+        is_add,
+        input,
+        SAVE_VERIFY_INTERVAL,
+        SAVE_VERIFY_TIMEOUT,
+    )
+    .await?;
     set_session_db_private(cli, sid);
     println!("Session saved: {sid}");
     println!("Number: {number}");
@@ -2434,6 +2540,9 @@ async fn pairing_wizard_inner(
     is_add: bool,
     cleanup_state: &WizardCleanupState,
 ) -> CliResult<()> {
+    // Every wizard answer is read through this one reader, so no
+    // prompt can swallow a line a later prompt was meant to read.
+    let mut input = StdinLineReader::stdin();
     println!("Step 1 of 3: session name");
     if is_add {
         if backend.exists(sid).await {
@@ -2447,7 +2556,7 @@ async fn pairing_wizard_inner(
     }
     println!("Step 2 of 3: link a device");
     println!("1) Pairing code  2) QR code");
-    let choice = prompt_line("Choose pairing method [1/2]: ")?;
+    let choice = prompt_line_from(&mut input, "Choose pairing method [1/2]: ")?;
     let use_qr = match choice.trim() {
         "1" => false,
         "2" => true,
@@ -2455,6 +2564,17 @@ async fn pairing_wizard_inner(
             return Err(CliError::validation(
                 "choose 1 for pairing code or 2 for QR code",
             ));
+        }
+    };
+    let phone = if use_qr {
+        None
+    } else {
+        let line = prompt_line("Phone number (international format, digits only): ")?;
+        let trimmed = line.trim().to_owned();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
         }
     };
     if is_add {
@@ -2471,9 +2591,11 @@ async fn pairing_wizard_inner(
             },
         );
     }
-    let pairing = backend.pair(sid).await;
+    let pairing = backend.pair(sid, use_qr, phone.as_deref()).await;
     let result = match pairing {
-        Ok(pairing) => complete_pairing(cli, backend, sid, is_add, use_qr, pairing).await,
+        Ok(pairing) => {
+            complete_pairing(cli, backend, sid, is_add, use_qr, pairing, &mut input).await
+        }
         Err(err) => Err(err),
     };
     if result.is_err() {
@@ -2497,20 +2619,26 @@ async fn cmd_pairing_wizard(cli: &Cli, id: &str, autostart: bool, is_add: bool) 
     }
     wizard::ensure_interactive(std::io::stdin().is_terminal()).map_err(CliError::rejected)?;
     let sid = parse_session(id)?;
-    // Pairing payloads are local only, so a running daemon can never serve
-    // this wizard. Refuse before creating a session, starting pairing, or
-    // deleting anything, with the stop and re-run guidance. The check is
-    // local only (daemon lock and pid file for this data dir): an
-    // unrelated service answering on the API URL must not block pairing.
-    ensure_daemon_not_running_for_pairing(&data_dir(cli))?;
-    let backend = match Daemon::start(daemon_config(cli, Adapter::Upstream)).await {
-        Ok(daemon) => PairBackend::Local(daemon),
-        Err(e) => {
-            return Err(CliError::rejected(format!(
-                "could not start an in-process daemon ({e}). If the main daemon is \
-                 already running it holds the session lock; stop it first, then \
-                 run the wizard again."
-            )));
+    // With the daemon running, the wizard drives the daemon pairing
+    // endpoints over REST (the stored CLI token is an admin token).
+    // With it stopped, pairing runs in-process as before. The running
+    // check is local only (daemon lock and pid file for this data
+    // dir): an unrelated service answering on the API URL must not
+    // switch the wizard onto the REST path.
+    let backend = if local_daemon_running(&data_dir(cli)) {
+        let rest = Rest::new(cli)?;
+        rest.require_daemon().await?;
+        PairBackend::Rest(rest)
+    } else {
+        match Daemon::start(daemon_config(cli, Adapter::Upstream)).await {
+            Ok(daemon) => PairBackend::Local(daemon),
+            Err(e) => {
+                return Err(CliError::rejected(format!(
+                    "could not start an in-process daemon ({e}). If the main daemon is \
+                     already running it holds the session lock; stop it first, then \
+                     run the wizard again."
+                )));
+            }
         }
     };
     let cleanup_state = new_wizard_cleanup_state();
@@ -2706,6 +2834,15 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 }
             }
         }
+        SessionCommand::Identity { id } => {
+            let sid = parse_session(id)?;
+            rest.require_daemon().await?;
+            let value = rest
+                .get(&format!("/v1/sessions/{}/identity", sid.as_str()))
+                .await?;
+            print_value(cli, &value, render_generic);
+            Ok(())
+        }
         SessionCommand::Start { id } => {
             let sid = parse_session(id)?;
             rest.require_daemon().await?;
@@ -2879,6 +3016,25 @@ async fn cmd_groups(cli: &Cli, rest: &Rest, action: &GroupsCommand) -> CliResult
             }
             let value = rest.get(&path).await?;
             print_value(cli, &value, render_chats);
+            Ok(())
+        }
+        GroupsCommand::Participants {
+            session,
+            group,
+            admins_only,
+        } => {
+            let sid = parse_session(session)?;
+            let jid = parse_jid(group)?;
+            let mut path = format!(
+                "/v1/sessions/{}/groups/{}/participants",
+                sid.as_str(),
+                url_encode(jid.as_str())
+            );
+            if *admins_only {
+                path.push_str("?admins_only=true");
+            }
+            let value = rest.get(&path).await?;
+            print_value(cli, &value, render_generic);
             Ok(())
         }
     }
@@ -3270,7 +3426,6 @@ async fn cmd_doctor(cli: &Cli, rest: &Rest) -> CliResult<()> {
     #[cfg(unix)]
     {
         check_file_mode(&mut lines, "whandlr.db", &dir.join("whandlr.db"));
-        check_file_mode(&mut lines, "session.db", &dir.join("session.db"));
         check_cli_token_mode(&mut lines, &dir.join("cli.token"));
         let sessions_dir = dir.join("sessions");
         if let Ok(entries) = std::fs::read_dir(&sessions_dir) {
@@ -3970,7 +4125,9 @@ mod tests {
         strict_seen: AtomicBool,
         existing_id: Option<String>,
         session_state: Mutex<String>,
+        state_script: Mutex<std::collections::VecDeque<String>>,
         last_create_body: Mutex<Option<Value>>,
+        last_pair_body: Mutex<Option<Value>>,
     }
 
     impl FakeRest {
@@ -3982,7 +4139,17 @@ mod tests {
                 strict_seen: AtomicBool::new(false),
                 existing_id: existing_id.map(ToOwned::to_owned),
                 session_state: Mutex::new(session_state.to_owned()),
+                state_script: Mutex::new(std::collections::VecDeque::new()),
                 last_create_body: Mutex::new(None),
+                last_pair_body: Mutex::new(None),
+            }
+        }
+
+        /// Queue the states the next session GETs report, in order.
+        /// Once the script runs out, GETs fall back to `session_state`.
+        fn script_states(&self, states: &[&str]) {
+            if let Ok(mut script) = self.state_script.lock() {
+                script.extend(states.iter().map(|state| (*state).to_owned()));
             }
         }
     }
@@ -4025,20 +4192,40 @@ mod tests {
         axum::extract::Path(id): axum::extract::Path<String>,
     ) -> axum::Json<Value> {
         fake.session_gets.fetch_add(1, Ordering::SeqCst);
-        let state = match fake.session_state.lock() {
-            Ok(state) => state.clone(),
-            Err(_) => "pairing".to_owned(),
+        let scripted = match fake.state_script.lock() {
+            Ok(mut script) => script.pop_front(),
+            Err(_) => None,
+        };
+        let state = match scripted {
+            Some(state) => state,
+            None => match fake.session_state.lock() {
+                Ok(state) => state.clone(),
+                Err(_) => "pairing".to_owned(),
+            },
         };
         axum::Json(json!({ "ok": true, "data": { "id": id, "state": state } }))
     }
 
     async fn fake_pair_session(
         axum::extract::State(fake): axum::extract::State<Arc<FakeRest>>,
+        axum::Json(body): axum::Json<Value>,
     ) -> axum::Json<Value> {
         fake.pair_calls.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut last) = fake.last_pair_body.lock() {
+            *last = Some(body.clone());
+        }
+        let (qr, code) = if body.get("method").and_then(Value::as_str) == Some("code") {
+            (Value::Null, json!("FAKE1234"))
+        } else {
+            (json!("FAKE-QR-PAYLOAD"), Value::Null)
+        };
         axum::Json(json!({
             "ok": true,
-            "data": { "state": "pairing", "pairing": "started; complete it in the local CLI" },
+            "data": {
+                "session": "main", "method": body.get("method").cloned().unwrap_or(Value::Null),
+                "status": "pending", "code": code, "qr": qr,
+                "started_unix": 1, "expires_unix": 121,
+            },
         }))
     }
 
@@ -4457,7 +4644,7 @@ mod tests {
     }
 
     #[test]
-    fn wizard_fails_fast_when_the_local_daemon_lock_is_held() -> TestResult {
+    fn wizard_backend_choice_detects_a_held_local_daemon_lock() -> TestResult {
         use fs2::FileExt;
         let dir = guard_temp_dir("lock-held");
         // Hold daemon.lock exactly the way Daemon::start does.
@@ -4467,41 +4654,30 @@ mod tests {
             .write(true)
             .open(dir.join("daemon.lock"))?;
         lock_file.try_lock_exclusive()?;
-        let err = match ensure_daemon_not_running_for_pairing(&dir) {
-            Ok(()) => return Err("the wizard guard accepted a held daemon lock".into()),
-            Err(err) => err,
-        };
-        assert_eq!(err.code, EXIT_REJECTED);
-        assert!(err.message.contains("pairing runs in-process"));
-        assert!(err.message.contains("whandlr daemon stop"));
-        assert!(err.message.contains("run this command again"));
+        assert!(local_daemon_running(&dir));
         let _ = lock_file.unlock();
-        // Once the lock is released the guard passes again.
-        ensure_daemon_not_running_for_pairing(&dir)?;
+        // Once the lock is released the daemon no longer reads as running.
+        assert!(!local_daemon_running(&dir));
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 
     #[test]
-    fn wizard_guard_uses_local_state_not_the_api_url() -> TestResult {
-        // No lock file and no pid file: no local daemon, guard passes.
-        // The guard takes no URL at all, so a healthy unrelated service
-        // on the configured API URL cannot block pairing.
+    fn wizard_backend_choice_uses_local_state_not_the_api_url() -> TestResult {
+        // No lock file and no pid file: no local daemon. The check
+        // takes no URL at all, so a healthy unrelated service on the
+        // configured API URL cannot switch the wizard to REST.
         let dir = guard_temp_dir("no-daemon");
-        ensure_daemon_not_running_for_pairing(&dir)?;
+        assert!(!local_daemon_running(&dir));
         // An unlocked lock file is not a running daemon either.
         std::fs::write(dir.join("daemon.lock"), "")?;
-        ensure_daemon_not_running_for_pairing(&dir)?;
+        assert!(!local_daemon_running(&dir));
         // A stale pid file naming a dead process is not a daemon.
         std::fs::write(dir.join("daemon.pid"), "999999")?;
-        ensure_daemon_not_running_for_pairing(&dir)?;
+        assert!(!local_daemon_running(&dir));
         // A pid file naming a live process is a running daemon.
         std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
-        let err = match ensure_daemon_not_running_for_pairing(&dir) {
-            Ok(()) => return Err("the wizard guard accepted a live daemon pid".into()),
-            Err(err) => err,
-        };
-        assert_eq!(err.code, EXIT_REJECTED);
+        assert!(local_daemon_running(&dir));
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -4579,20 +4755,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rest_pair_backend_refuses_with_the_daemon_running_guidance() -> TestResult {
+    async fn rest_pair_backend_drives_the_daemon_pairing_endpoints() -> TestResult {
         let fake = Arc::new(FakeRest::new(None, "pairing"));
         let base = spawn_fake_rest(&fake).await?;
         let backend = PairBackend::Rest(rest_at(base));
         let sid = SessionId::new("main").map_err(bx)?;
-        let err = match backend.pair(&sid).await {
-            Ok(_) => return Err("the REST pair backend returned a pairing payload".into()),
-            Err(err) => err,
+        let (qr, code) = backend
+            .pair(&sid, false, Some("15550100001"))
+            .await
+            .map_err(bx)?;
+        assert_eq!(code.as_deref(), Some("FAKE1234"));
+        assert!(qr.is_none());
+        let (qr, code) = backend.pair(&sid, true, None).await.map_err(bx)?;
+        assert_eq!(qr.as_deref(), Some("FAKE-QR-PAYLOAD"));
+        assert!(code.is_none());
+        assert_eq!(fake.pair_calls.load(Ordering::SeqCst), 2);
+        let last = match fake.last_pair_body.lock() {
+            Ok(last) => last.clone(),
+            Err(_) => None,
         };
-        assert_eq!(err.code, EXIT_REJECTED);
-        assert_eq!(err.message, PAIRING_DAEMON_RUNNING_MESSAGE);
-        assert!(err.message.contains("whandlr daemon stop"));
-        // The refusal is local: no REST pair call was ever made.
-        assert_eq!(fake.pair_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            last.as_ref().and_then(|body| body.get("method")),
+            Some(&json!("qr"))
+        );
         Ok(())
     }
 
@@ -4631,7 +4816,7 @@ mod tests {
         let online_fake = Arc::new(FakeRest::new(None, "online"));
         let base = spawn_fake_rest(&online_fake).await?;
         let backend = PairBackend::Rest(rest_at(base));
-        let outcome = wait_online(
+        let (outcome, last_state) = wait_online(
             &backend,
             &sid,
             Duration::from_millis(5),
@@ -4639,11 +4824,12 @@ mod tests {
         )
         .await;
         assert!(matches!(outcome, WaitOutcome::Online));
+        assert_eq!(last_state.as_deref(), Some("online"));
 
         let pairing_fake = Arc::new(FakeRest::new(None, "pairing"));
         let base = spawn_fake_rest(&pairing_fake).await?;
         let backend = PairBackend::Rest(rest_at(base));
-        let outcome = wait_online(
+        let (outcome, last_state) = wait_online(
             &backend,
             &sid,
             Duration::from_millis(5),
@@ -4651,7 +4837,208 @@ mod tests {
         )
         .await;
         assert!(matches!(outcome, WaitOutcome::TimedOut));
+        assert_eq!(last_state.as_deref(), Some("pairing"));
         assert!(pairing_fake.session_gets.load(Ordering::SeqCst) > 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_save_reports_the_last_state_when_the_session_stays_offline() -> TestResult {
+        // The yes landed, but the session never polls back to online
+        // inside the verify window. The error must name the last
+        // state seen, not claim the user failed to confirm.
+        let fake = Arc::new(FakeRest::new(None, "connecting"));
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        let mut input = std::io::Cursor::new(b"yes\n".to_vec());
+        let err = match confirm_session_save(
+            &backend,
+            &sid,
+            true,
+            &mut input,
+            Duration::from_millis(5),
+            Duration::from_millis(60),
+        )
+        .await
+        {
+            Ok(()) => return Err("an offline session passed the save gate".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert!(
+            err.message.contains("last seen state: 'connecting'"),
+            "the error must name the last state seen: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("nothing was saved"),
+            "the error must keep the not saved consequence: {}",
+            err.message
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_save_eof_after_a_wrong_answer_still_names_the_input_end() -> TestResult {
+        // One wrong answer earns a reprompt; the input ending at the
+        // reprompt is reported as the end of input, not as another
+        // wrong answer.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        let mut input = std::io::Cursor::new(b"no\n".to_vec());
+        let err = match confirm_session_save(
+            &backend,
+            &sid,
+            true,
+            &mut input,
+            Duration::from_millis(5),
+            Duration::from_secs(5),
+        )
+        .await
+        {
+            Ok(()) => return Err("an unanswered confirmation saved the session".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert!(
+            err.message.contains("input ended"),
+            "the error must name the end of input: {}",
+            err.message
+        );
+        Ok(())
+    }
+
+    /// Drive `complete_pairing` against the fake REST backend with
+    /// scripted terminal input and return its result untouched. The
+    /// fake reports the session online, so every run reaches the
+    /// step 3 save confirmation with the link already complete,
+    /// exactly like a real pairing whose phone side linked fine.
+    async fn complete_pairing_result(
+        fake: &Arc<FakeRest>,
+        tag: &str,
+        input: &[u8],
+    ) -> Result<(), CliError> {
+        let base = spawn_fake_rest(fake)
+            .await
+            .map_err(|e| CliError::general(e.to_string()))?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(|e| CliError::general(e.to_string()))?;
+        let cli = Cli {
+            json: false,
+            data_dir: Some(guard_temp_dir(tag)),
+            api_url: None,
+            token: None,
+            command: None,
+        };
+        let mut input = std::io::Cursor::new(input.to_vec());
+        complete_pairing(
+            &cli,
+            &backend,
+            &sid,
+            true,
+            false,
+            (None, Some("FAKE1234".to_owned())),
+            &mut input,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn wizard_save_accepts_a_plain_yes() -> TestResult {
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        complete_pairing_result(&fake, "wizard-save-plain", b"yes\n")
+            .await
+            .map_err(bx)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_save_reprompts_after_a_stray_empty_line() -> TestResult {
+        // Regression test for the owner report of 5 Dec 2026: the
+        // wizard reached step 3 with the account linked, the typed
+        // confirmation did not land as the first line the wizard read
+        // (a stray empty line ahead of it), and the one-shot read
+        // aborted with "session not confirmed", discarding a session
+        // whose device had linked successfully.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        complete_pairing_result(&fake, "wizard-save-stray", b"\nyes\n")
+            .await
+            .map_err(bx)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_save_eof_error_names_what_happened() -> TestResult {
+        // The driving harness closed the input before any answer
+        // arrived. The error must say the input ended, not the bare
+        // "session not confirmed" that left the user with no idea
+        // what the wizard actually read.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        let err = match complete_pairing_result(&fake, "wizard-save-eof", b"").await {
+            Ok(()) => return Err("end of input saved the session".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert!(
+            err.message.contains("input ended"),
+            "the error must name the end of input: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("nothing was saved"),
+            "the error must keep the not saved consequence: {}",
+            err.message
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_save_attempts_error_shows_the_last_answer() -> TestResult {
+        // Bounded attempts, then an error that shows what was read
+        // last, so a mistyped answer is debuggable from the message
+        // alone.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        let err = match complete_pairing_result(&fake, "wizard-save-attempts", b"no\nnope\nnah\n")
+            .await
+        {
+            Ok(()) => return Err("three wrong answers saved the session".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert!(
+            err.message.contains("after 3 attempts"),
+            "the error must name the bounded attempts: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("\"nah\""),
+            "the error must show the last answer read: {}",
+            err.message
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_save_rechecks_the_state_after_the_yes() -> TestResult {
+        // The session state flaps right after the confirmation (a
+        // reconnect reads "connecting" for a moment). The save must
+        // poll the state again after the yes instead of trusting the
+        // one read from before the prompt: the scripted GETs are the
+        // online wait, the identity fallback read, then two
+        // "connecting" reads and back to "online" for the recheck.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        fake.script_states(&["online", "online", "connecting", "connecting", "online"]);
+        complete_pairing_result(&fake, "wizard-save-recheck", b"yes\n")
+            .await
+            .map_err(bx)?;
+        assert!(
+            fake.session_gets.load(Ordering::SeqCst) >= 5,
+            "the save must poll the state again after the yes, saw {} session GETs",
+            fake.session_gets.load(Ordering::SeqCst)
+        );
         Ok(())
     }
 

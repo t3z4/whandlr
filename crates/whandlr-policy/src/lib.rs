@@ -8,6 +8,7 @@ use whandlr_core::{Jid, SessionId};
 
 pub const READ_LIMIT_PER_MINUTE: usize = 240;
 pub const WRITE_LIMIT_PER_MINUTE: usize = 20;
+pub const PAIRING_START_LIMIT_PER_MINUTE: usize = 5;
 pub const RATE_WINDOW_SECS: i64 = 60;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +187,7 @@ pub struct Policy {
     allowlist: HashMap<String, HashSet<String>>,
     reads: Mutex<Vec<i64>>,
     writes: Mutex<Vec<i64>>,
+    pairing_starts: Mutex<Vec<i64>>,
 }
 
 impl Policy {
@@ -194,6 +196,7 @@ impl Policy {
             allowlist: HashMap::new(),
             reads: Mutex::new(Vec::new()),
             writes: Mutex::new(Vec::new()),
+            pairing_starts: Mutex::new(Vec::new()),
         }
     }
 
@@ -273,6 +276,23 @@ impl Policy {
         let cutoff = now_unix.saturating_sub(RATE_WINDOW_SECS);
         timestamps.retain(|t| *t > cutoff);
         if timestamps.len() < limit {
+            timestamps.push(now_unix);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Pairing starts get their own small window: each start mints a
+    /// fresh secret payload, so the limit is far tighter than writes.
+    pub fn allow_pairing_start(&self, now_unix: i64) -> bool {
+        let mut timestamps = match self.pairing_starts.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let cutoff = now_unix.saturating_sub(RATE_WINDOW_SECS);
+        timestamps.retain(|t| *t > cutoff);
+        if timestamps.len() < PAIRING_START_LIMIT_PER_MINUTE {
             timestamps.push(now_unix);
             true
         } else {
@@ -504,6 +524,20 @@ mod tests {
         }
         assert!(!policy.allow_rate(&session, false, now));
         assert!(policy.allow_rate(&session, false, now + 61));
+    }
+
+    #[test]
+    fn policy_pairing_start_limit_saturates_after_5() {
+        let policy = Policy::new();
+        let now = 3_000_000;
+        for _ in 0..PAIRING_START_LIMIT_PER_MINUTE {
+            assert!(policy.allow_pairing_start(now));
+        }
+        assert!(!policy.allow_pairing_start(now));
+        // The pairing window is separate from reads and writes.
+        let session = sid("alpha");
+        assert!(policy.allow_rate(&session, true, now));
+        assert!(policy.allow_pairing_start(now + 61));
     }
 
     #[test]

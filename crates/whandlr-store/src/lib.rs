@@ -1,6 +1,11 @@
 //! SQLite persistence for whandlr: sessions, chats, messages with FTS5
 //! search, bearer token hashes, idempotent operations, and the audit log.
 
+#![cfg_attr(
+    test,
+    allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)
+)]
+
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -143,6 +148,13 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     msg_id UNINDEXED,
     body
 );
+CREATE TABLE IF NOT EXISTS message_aliases (
+    session TEXT NOT NULL,
+    chat_jid TEXT NOT NULL,
+    alias_id TEXT NOT NULL,
+    canonical_id TEXT NOT NULL,
+    PRIMARY KEY (session, chat_jid, alias_id)
+);
 CREATE TABLE IF NOT EXISTS tokens (
     hash TEXT PRIMARY KEY,
     caller TEXT NOT NULL,
@@ -162,6 +174,12 @@ CREATE TABLE IF NOT EXISTS session_meta (
     value TEXT NOT NULL,
     PRIMARY KEY (session, key)
 );
+CREATE TABLE IF NOT EXISTS lid_pn_map (
+    session TEXT NOT NULL,
+    lid TEXT NOT NULL,
+    pn TEXT NOT NULL,
+    PRIMARY KEY (session, lid)
+);
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts_unix INTEGER NOT NULL,
@@ -177,6 +195,28 @@ CREATE TABLE IF NOT EXISTS audit (
 CREATE INDEX IF NOT EXISTS idx_audit_session ON audit (session, id DESC);
 CREATE INDEX IF NOT EXISTS idx_operations_session ON operations (session);
 ";
+
+/// Resolve a message id through the alias table (edit protocol ids
+/// point at the canonical stored message). One hop is enough:
+/// aliases are only ever recorded against canonical ids.
+fn resolve_alias(
+    conn: &Connection,
+    session: &SessionId,
+    chat: &Jid,
+    id: &MessageId,
+) -> Result<Option<MessageId>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT canonical_id FROM message_aliases \
+         WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+    )?;
+    let mut rows = stmt.query_map(params![session.as_str(), chat.as_str(), id.0], |row| {
+        row.get::<_, String>(0)
+    })?;
+    match rows.next() {
+        Some(raw) => Ok(Some(MessageId(raw?))),
+        None => Ok(None),
+    }
+}
 
 fn kind_str(kind: MessageKind) -> &'static str {
     match kind {
@@ -229,6 +269,126 @@ fn chat_kind_of(jid: &Jid) -> ChatKind {
     }
 }
 
+/// One (lid, pn) pair out of a JID and its alternate form, when one
+/// side is a LID and the other is a phone number JID. Any other
+/// combination teaches nothing.
+fn lid_pn_pair(a: &Jid, b: &Jid) -> Option<(String, String)> {
+    match (a.kind(), b.kind()) {
+        (JidKind::Lid, JidKind::User) => Some((a.as_str().to_owned(), b.as_str().to_owned())),
+        (JidKind::User, JidKind::Lid) => Some((b.as_str().to_owned(), a.as_str().to_owned())),
+        _ => None,
+    }
+}
+
+/// The canonical form of a direct chat JID given a connection: the
+/// phone number form when this LID is a known alternate of one,
+/// otherwise the JID unchanged.
+fn canonical_chat_conn(conn: &Connection, session: &str, chat: &Jid) -> Jid {
+    if chat.kind() != JidKind::Lid {
+        return chat.clone();
+    }
+    let found: Option<String> = conn
+        .query_row(
+            "SELECT pn FROM lid_pn_map WHERE session = ?1 AND lid = ?2",
+            params![session, chat.as_str()],
+            |row| row.get(0),
+        )
+        .ok();
+    match found.and_then(|raw| Jid::parse(&raw).ok()) {
+        Some(pn) => pn,
+        None => chat.clone(),
+    }
+}
+
+/// Move every stored row of a LID thread into its phone number
+/// thread: messages (rewriting the sender of direct messages the
+/// contact sent under the LID), full text rows, edit id aliases,
+/// and the chat row. Rows that already exist in the phone number
+/// thread win, except the read state of a duplicated message id,
+/// which is the union of both copies: a message read in either
+/// thread must not come back as unread after the merge. The whole
+/// move runs in one transaction, so a failure midway cannot leave
+/// a half merged pair of threads behind.
+fn merge_lid_thread(
+    conn: &Connection,
+    session: &str,
+    lid: &str,
+    pn: &str,
+) -> Result<(), StoreError> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE messages SET read_flag = MAX(read_flag, (\
+             SELECT dup.read_flag FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id)) \
+         WHERE session = ?1 AND chat_jid = ?3 \
+           AND EXISTS (SELECT 1 FROM messages AS dup \
+                       WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+                         AND dup.id = messages.id)",
+        params![session, lid, pn],
+    )?;
+    tx.execute(
+        "UPDATE messages SET sender_jid = ?3 \
+         WHERE session = ?1 AND chat_jid = ?2 AND sender_jid = ?2",
+        params![session, lid, pn],
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO messages \
+         (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
+          is_from_me, quoted_id, read_flag) \
+         SELECT session, ?3, id, sender_jid, ts, kind, body, media_json, \
+          is_from_me, quoted_id, read_flag \
+         FROM messages WHERE session = ?1 AND chat_jid = ?2",
+        params![session, lid, pn],
+    )?;
+    tx.execute(
+        "DELETE FROM messages WHERE session = ?1 AND chat_jid = ?2",
+        params![session, lid],
+    )?;
+    tx.execute(
+        "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?2 \
+         AND msg_id IN (SELECT msg_id FROM messages_fts \
+                        WHERE session = ?1 AND chat_jid = ?3)",
+        params![session, lid, pn],
+    )?;
+    tx.execute(
+        "UPDATE messages_fts SET chat_jid = ?3 \
+         WHERE session = ?1 AND chat_jid = ?2",
+        params![session, lid, pn],
+    )?;
+    // Edit id aliases are keyed by chat, and get_message resolves
+    // them under the canonical chat only, so the rows must follow
+    // the thread or edit ids stop resolving after the merge.
+    tx.execute(
+        "INSERT OR IGNORE INTO message_aliases \
+         (session, chat_jid, alias_id, canonical_id) \
+         SELECT session, ?3, alias_id, canonical_id \
+         FROM message_aliases WHERE session = ?1 AND chat_jid = ?2",
+        params![session, lid, pn],
+    )?;
+    tx.execute(
+        "DELETE FROM message_aliases WHERE session = ?1 AND chat_jid = ?2",
+        params![session, lid],
+    )?;
+    tx.execute(
+        "INSERT INTO chats (session, jid, kind, name, last_ts, last_preview) \
+         SELECT session, ?3, kind, name, last_ts, last_preview \
+         FROM chats WHERE session = ?1 AND jid = ?2 \
+         ON CONFLICT (session, jid) DO UPDATE SET \
+          name = COALESCE(chats.name, excluded.name), \
+          last_ts = CASE WHEN COALESCE(chats.last_ts, -1) <= COALESCE(excluded.last_ts, -1) \
+                         THEN excluded.last_ts ELSE chats.last_ts END, \
+          last_preview = CASE WHEN COALESCE(chats.last_ts, -1) <= COALESCE(excluded.last_ts, -1) \
+                         THEN excluded.last_preview ELSE chats.last_preview END",
+        params![session, lid, pn],
+    )?;
+    tx.execute(
+        "DELETE FROM chats WHERE session = ?1 AND jid = ?2",
+        params![session, lid],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn parse_jid(raw: Option<String>) -> Option<Jid> {
     raw.and_then(|value| Jid::parse(&value).ok())
 }
@@ -276,6 +436,8 @@ fn row_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<NormalizedMessage> {
         media,
         is_from_me: row.get::<_, i64>(8)? != 0,
         quoted_id: quoted_raw.map(MessageId),
+        sender_alt: None,
+        recipient_alt: None,
     })
 }
 
@@ -580,6 +742,83 @@ impl Store {
         })
     }
 
+    /// The canonical form of a direct chat JID: the phone number
+    /// form when this LID is a known alternate of one, otherwise the
+    /// JID unchanged. Non-LID JIDs are returned as they are.
+    fn canonical_chat(&self, session: &SessionId, chat: &Jid) -> Jid {
+        if chat.kind() != JidKind::Lid {
+            return chat.clone();
+        }
+        let conn = self.lock();
+        canonical_chat_conn(&conn, session.as_str(), chat)
+    }
+
+    /// Every stored sender form that can denote the same contact as
+    /// `sender`: the JID itself, its canonical form, and every LID
+    /// that maps to that canonical form. Direct messages store the
+    /// sender under the canonical (phone number) form once the
+    /// pairing is known, while group senders keep the form they
+    /// arrived in, so a sender filter given in either form must
+    /// consider both.
+    fn sender_match_forms(
+        &self,
+        session: &SessionId,
+        sender: &Jid,
+    ) -> Result<Vec<String>, StoreError> {
+        let canonical = self.canonical_chat(session, sender);
+        let mut forms: Vec<String> = vec![sender.as_str().to_owned()];
+        if canonical.as_str() != sender.as_str() {
+            forms.push(canonical.as_str().to_owned());
+        }
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT lid FROM lid_pn_map WHERE session = ?1 AND pn = ?2")?;
+        let rows = stmt.query_map(params![session.as_str(), canonical.as_str()], |row| {
+            row.get::<_, String>(0)
+        })?;
+        for row in rows {
+            let lid = row?;
+            if !forms.contains(&lid) {
+                forms.push(lid);
+            }
+        }
+        Ok(forms)
+    }
+
+    /// Record the LID and phone number pairings a message carries,
+    /// and merge the stored LID thread into the phone number thread
+    /// for each pairing learned for the first time.
+    fn learn_lid_pn_pairs(
+        &self,
+        conn: &Connection,
+        session: &SessionId,
+        msg: &NormalizedMessage,
+    ) -> Result<(), StoreError> {
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        if let Some(alt) = &msg.sender_alt {
+            if let Some(pair) = lid_pn_pair(&msg.sender_jid, alt) {
+                candidates.push(pair);
+            }
+            if let Some(pair) = lid_pn_pair(&msg.chat_jid, alt) {
+                candidates.push(pair);
+            }
+        }
+        if let Some(alt) = &msg.recipient_alt {
+            if let Some(pair) = lid_pn_pair(&msg.chat_jid, alt) {
+                candidates.push(pair);
+            }
+        }
+        for (lid, pn) in candidates {
+            let inserted = conn.execute(
+                "INSERT OR IGNORE INTO lid_pn_map (session, lid, pn) VALUES (?1, ?2, ?3)",
+                params![session.as_str(), lid, pn],
+            )?;
+            if inserted > 0 {
+                merge_lid_thread(conn, session.as_str(), &lid, &pn)?;
+            }
+        }
+        Ok(())
+    }
+
     fn lock_snapshots(&self) -> MutexGuard<'_, std::collections::HashMap<String, ChatSnapshot>> {
         self.chat_snapshots
             .lock()
@@ -800,6 +1039,14 @@ impl Store {
         )?;
         conn.execute("DELETE FROM chats WHERE session = ?1", params![id.as_str()])?;
         conn.execute(
+            "DELETE FROM message_aliases WHERE session = ?1",
+            params![id.as_str()],
+        )?;
+        conn.execute(
+            "DELETE FROM lid_pn_map WHERE session = ?1",
+            params![id.as_str()],
+        )?;
+        conn.execute(
             "DELETE FROM tokens WHERE session = ?1",
             params![id.as_str()],
         )?;
@@ -822,6 +1069,8 @@ impl Store {
         chat: &Jid,
         name: &str,
     ) -> Result<(), StoreError> {
+        let resolved = self.canonical_chat(session, chat);
+        let chat = &resolved;
         let conn = self.lock();
         conn.execute(
             "INSERT INTO chats (session, jid, kind, name, last_ts, last_preview) \
@@ -832,6 +1081,25 @@ impl Store {
                 chat.as_str(),
                 chat_kind_str(chat_kind_of(chat)),
                 name
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Record a chat the session is known to take part in, without
+    /// touching an existing row: group membership is learned from
+    /// joins, creates, and info fetches long before (or without)
+    /// any message being stored in the chat.
+    pub fn ensure_chat(&self, session: &SessionId, chat: &Jid) -> Result<(), StoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO chats (session, jid, kind, name, last_ts, last_preview) \
+             VALUES (?1, ?2, ?3, NULL, NULL, NULL) \
+             ON CONFLICT (session, jid) DO NOTHING",
+            params![
+                session.as_str(),
+                chat.as_str(),
+                chat_kind_str(chat_kind_of(chat)),
             ],
         )?;
         Ok(())
@@ -852,6 +1120,13 @@ impl Store {
             .map(|body| body.chars().take(120).collect());
         let read_flag: i64 = i64::from(msg.is_from_me);
         let conn = self.lock();
+        self.learn_lid_pn_pairs(&conn, session, msg)?;
+        let chat_jid = canonical_chat_conn(&conn, session.as_str(), &msg.chat_jid);
+        let sender_jid = if chat_kind_of(&msg.chat_jid) == ChatKind::Dm {
+            canonical_chat_conn(&conn, session.as_str(), &msg.sender_jid)
+        } else {
+            msg.sender_jid.clone()
+        };
         conn.execute(
             "INSERT INTO messages \
              (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
@@ -865,9 +1140,9 @@ impl Store {
               read_flag = MAX(messages.read_flag, excluded.read_flag)",
             params![
                 session.as_str(),
-                msg.chat_jid.as_str(),
+                chat_jid.as_str(),
                 msg.id.0,
-                msg.sender_jid.as_str(),
+                sender_jid.as_str(),
                 msg.timestamp_unix,
                 kind_str(msg.kind),
                 msg.body,
@@ -888,26 +1163,104 @@ impl Store {
                             THEN excluded.last_preview ELSE chats.last_preview END",
             params![
                 session.as_str(),
-                msg.chat_jid.as_str(),
-                chat_kind_str(chat_kind_of(&msg.chat_jid)),
+                chat_jid.as_str(),
+                chat_kind_str(chat_kind_of(&chat_jid)),
                 msg.timestamp_unix,
                 preview,
             ],
         )?;
         conn.execute(
             "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
-            params![session.as_str(), msg.chat_jid.as_str(), msg.id.0],
+            params![session.as_str(), chat_jid.as_str(), msg.id.0],
         )?;
         if let Some(body) = &msg.body {
             if !body.is_empty() {
                 conn.execute(
                     "INSERT INTO messages_fts (session, chat_jid, msg_id, body) \
                      VALUES (?1, ?2, ?3, ?4)",
-                    params![session.as_str(), msg.chat_jid.as_str(), msg.id.0, body],
+                    params![session.as_str(), chat_jid.as_str(), msg.id.0, body],
                 )?;
             }
         }
         Ok(())
+    }
+
+    /// Apply a successful edit to a stored message. The body is
+    /// replaced in place and the search index follows; the chat
+    /// preview is recomputed when the edited message is the newest
+    /// one in its chat. The message keeps its original id: that is
+    /// the id WhatsApp clients keep showing for an edited message.
+    /// `edit_id` (the id of the edit protocol message the send
+    /// returned, when the adapter reports one) is recorded as an
+    /// alias, so `get_message` with the edit id resolves to the same
+    /// stored message under its canonical id. An edit addressed at
+    /// an alias resolves through it, so repeated edits land on the
+    /// one stored row. Returns false when the message is not stored.
+    pub fn apply_edit(
+        &self,
+        session: &SessionId,
+        chat: &Jid,
+        original_id: &MessageId,
+        new_body: &str,
+        edit_id: Option<&MessageId>,
+    ) -> Result<bool, StoreError> {
+        let resolved = self.canonical_chat(session, chat);
+        let chat = &resolved;
+        let conn = self.lock();
+        let canonical = resolve_alias(&conn, session, chat, original_id)?;
+        let target = canonical.as_ref().unwrap_or(original_id);
+        let changed = conn.execute(
+            "UPDATE messages SET body = ?4 \
+             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+            params![session.as_str(), chat.as_str(), target.0, new_body],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        conn.execute(
+            "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
+            params![session.as_str(), chat.as_str(), target.0],
+        )?;
+        if !new_body.is_empty() {
+            conn.execute(
+                "INSERT INTO messages_fts (session, chat_jid, msg_id, body) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![session.as_str(), chat.as_str(), target.0, new_body],
+            )?;
+        }
+        if let Some(edit_id) = edit_id {
+            if edit_id != target {
+                conn.execute(
+                    "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                     VALUES (?1, ?2, ?3, ?4) \
+                     ON CONFLICT (session, chat_jid, alias_id) \
+                     DO UPDATE SET canonical_id = excluded.canonical_id",
+                    params![session.as_str(), chat.as_str(), edit_id.0, target.0],
+                )?;
+            }
+        }
+        // Refresh the chat row from the newest stored message, the
+        // same source upsert_message maintains, so a preview that
+        // quoted the pre-edit body cannot survive the edit.
+        let newest: Option<(Option<String>, i64)> = conn
+            .query_row(
+                "SELECT body, ts FROM messages \
+                 WHERE session = ?1 AND chat_jid = ?2 \
+                 ORDER BY ts DESC, id DESC LIMIT 1",
+                params![session.as_str(), chat.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok();
+        if let Some((body, ts)) = newest {
+            let preview: Option<String> =
+                body.as_ref().map(|text| text.chars().take(120).collect());
+            conn.execute(
+                "UPDATE chats SET last_ts = ?3, last_preview = ?4 \
+                 WHERE session = ?1 AND jid = ?2",
+                params![session.as_str(), chat.as_str(), ts, preview],
+            )?;
+        }
+        Ok(true)
     }
 
     pub fn list_chats(
@@ -1220,6 +1573,8 @@ impl Store {
         limit: usize,
         cursor: Option<&str>,
     ) -> Result<Page<NormalizedMessage>, StoreError> {
+        let resolved = self.canonical_chat(session, chat);
+        let chat = &resolved;
         let lookup_ts = |raw_id: &str| -> Result<Option<i64>, StoreError> {
             let conn = self.lock();
             let mut stmt = conn.prepare(
@@ -1369,6 +1724,12 @@ impl Store {
         limit: usize,
         cursor: Option<&str>,
     ) -> Result<Page<NormalizedMessage>, StoreError> {
+        let resolved_chat = chat.map(|jid| self.canonical_chat(session, jid));
+        let chat = resolved_chat.as_ref();
+        let sender_forms: Vec<String> = match sender {
+            Some(jid) => self.sender_match_forms(session, jid)?,
+            None => Vec::new(),
+        };
         let fts_query: String = query
             .split_whitespace()
             .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
@@ -1462,7 +1823,9 @@ impl Store {
         let mut matched: Vec<NormalizedMessage> = Vec::new();
         for chunk in candidates.chunks(SEARCH_PROBE_CHUNK) {
             let pairs = chunk.len();
-            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(1 + 2 * pairs + 7);
+            let sender_slots = sender_forms.len().max(1);
+            let mut values: Vec<rusqlite::types::Value> =
+                Vec::with_capacity(1 + 2 * pairs + 6 + sender_slots);
             values.push(rusqlite::types::Value::Text(session.as_str().to_owned()));
             for (chat_jid, msg_id) in chunk {
                 values.push(rusqlite::types::Value::Text(chat_jid.clone()));
@@ -1477,7 +1840,13 @@ impl Store {
                 None => rusqlite::types::Value::Null,
             };
             values.push(text_or_null(chat.map(|j| j.as_str())));
-            values.push(text_or_null(sender.map(|j| j.as_str())));
+            if sender_forms.is_empty() {
+                values.push(rusqlite::types::Value::Null);
+            } else {
+                for form in &sender_forms {
+                    values.push(rusqlite::types::Value::Text(form.clone()));
+                }
+            }
             values.push(int_or_null(after));
             values.push(int_or_null(before));
             values.push(int_or_null(cursor_ts));
@@ -1491,30 +1860,28 @@ impl Store {
                 placeholders.push_str(&format!("(?{}, ?{})", 2 + 2 * i, 3 + 2 * i));
             }
             let f = 2 + 2 * pairs;
+            let sender_first = f + 1;
+            let sender_placeholders = (0..sender_slots)
+                .map(|slot| format!("?{}", sender_first + slot))
+                .collect::<Vec<String>>()
+                .join(", ");
+            let after_idx = sender_first + sender_slots;
+            let before_idx = after_idx + 1;
+            let cursor_ts_idx = before_idx + 1;
+            let cursor_chat_idx = cursor_ts_idx + 1;
+            let cursor_id_idx = cursor_chat_idx + 1;
             let sql = format!(
                 "SELECT {MESSAGE_COLUMNS_PREFIXED} FROM messages m \
                  WHERE m.session = ?1 \
                  AND (m.chat_jid, m.id) IN (VALUES {placeholders}) \
                  AND (?{f} IS NULL OR m.chat_jid = ?{f}) \
-                 AND (?{} IS NULL OR m.sender_jid = ?{}) \
-                 AND (?{} IS NULL OR m.ts >= ?{}) \
-                 AND (?{} IS NULL OR m.ts <= ?{}) \
-                 AND (?{} IS NULL OR m.ts < ?{} \
-                      OR (m.ts = ?{} AND m.chat_jid > ?{}) \
-                      OR (m.ts = ?{} AND m.chat_jid = ?{} AND m.id > ?{}))",
-                f + 1,
-                f + 1,
-                f + 2,
-                f + 2,
-                f + 3,
-                f + 3,
-                f + 4,
-                f + 4,
-                f + 4,
-                f + 5,
-                f + 4,
-                f + 5,
-                f + 6,
+                 AND (?{sender_first} IS NULL OR m.sender_jid IN ({sender_placeholders})) \
+                 AND (?{after_idx} IS NULL OR m.ts >= ?{after_idx}) \
+                 AND (?{before_idx} IS NULL OR m.ts <= ?{before_idx}) \
+                 AND (?{cursor_ts_idx} IS NULL OR m.ts < ?{cursor_ts_idx} \
+                      OR (m.ts = ?{cursor_ts_idx} AND m.chat_jid > ?{cursor_chat_idx}) \
+                      OR (m.ts = ?{cursor_ts_idx} AND m.chat_jid = ?{cursor_chat_idx} \
+                          AND m.id > ?{cursor_id_idx}))"
             );
             let conn = self.lock();
             let mut stmt = conn.prepare(&sql)?;
@@ -1560,6 +1927,8 @@ impl Store {
         chat: &Jid,
         ids: &[MessageId],
     ) -> Result<Vec<MessageId>, StoreError> {
+        let resolved = self.canonical_chat(session, chat);
+        let chat = &resolved;
         let conn = self.lock();
         let marked: Vec<MessageId> = if ids.is_empty() {
             let mut stmt = conn.prepare(
@@ -1619,6 +1988,8 @@ impl Store {
         session: &SessionId,
         chat: &Jid,
     ) -> Result<Vec<MessageId>, StoreError> {
+        let resolved = self.canonical_chat(session, chat);
+        let chat = &resolved;
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT id FROM messages WHERE session = ?1 AND chat_jid = ?2 \
@@ -1641,21 +2012,48 @@ impl Store {
         chat: &Jid,
         id: &MessageId,
     ) -> Result<Option<NormalizedMessage>, StoreError> {
+        let resolved = self.canonical_chat(session, chat);
+        let chat = &resolved;
         let sql = format!(
             "SELECT {MESSAGE_COLUMNS} FROM messages \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3"
         );
         let conn = self.lock();
-        let mut stmt = conn.prepare(&sql)?;
-        let mut rows =
-            stmt.query_map(params![session.as_str(), chat.as_str(), id.0], row_message)?;
-        match rows.next() {
-            Some(row) => Ok(Some(row?)),
-            None => Ok(None),
+        let found = {
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows =
+                stmt.query_map(params![session.as_str(), chat.as_str(), id.0], row_message)?;
+            match rows.next() {
+                Some(row) => Some(row?),
+                None => None,
+            }
+        };
+        if found.is_some() {
+            return Ok(found);
+        }
+        // Edit protocol ids are aliases of the stored message: the
+        // id an edit call returned fetches the message it edited,
+        // under the canonical (original) id.
+        let canonical = resolve_alias(&conn, session, chat, id)?;
+        match canonical {
+            Some(canonical) if &canonical != id => {
+                let mut stmt = conn.prepare(&sql)?;
+                let mut rows = stmt.query_map(
+                    params![session.as_str(), chat.as_str(), canonical.0],
+                    row_message,
+                )?;
+                match rows.next() {
+                    Some(row) => Ok(Some(row?)),
+                    None => Ok(None),
+                }
+            }
+            _ => Ok(None),
         }
     }
 
     pub fn mark_chat_unread(&self, session: &SessionId, chat: &Jid) -> Result<usize, StoreError> {
+        let resolved = self.canonical_chat(session, chat);
+        let chat = &resolved;
         let conn = self.lock();
         let changed = conn.execute(
             "UPDATE messages SET read_flag = 0 \
@@ -1669,9 +2067,15 @@ impl Store {
     }
 
     pub fn delete_chat(&self, session: &SessionId, chat: &Jid) -> Result<(), StoreError> {
+        let resolved = self.canonical_chat(session, chat);
+        let chat = &resolved;
         let conn = self.lock();
         conn.execute(
             "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?2",
+            params![session.as_str(), chat.as_str()],
+        )?;
+        conn.execute(
+            "DELETE FROM message_aliases WHERE session = ?1 AND chat_jid = ?2",
             params![session.as_str(), chat.as_str()],
         )?;
         conn.execute(
@@ -1685,10 +2089,30 @@ impl Store {
         Ok(())
     }
 
+    /// Remove only the chat listing row for (session, chat), leaving
+    /// the stored messages and their full text index untouched. This
+    /// is the unlisting used when membership in a group ends: leaving
+    /// a group must not erase its message history the way
+    /// `delete_chat` does.
+    pub fn remove_chat_listing(&self, session: &SessionId, chat: &Jid) -> Result<(), StoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM chats WHERE session = ?1 AND jid = ?2",
+            params![session.as_str(), chat.as_str()],
+        )?;
+        Ok(())
+    }
+
     pub fn clear_chat(&self, session: &SessionId, chat: &Jid) -> Result<usize, StoreError> {
+        let resolved = self.canonical_chat(session, chat);
+        let chat = &resolved;
         let conn = self.lock();
         conn.execute(
             "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?2",
+            params![session.as_str(), chat.as_str()],
+        )?;
+        conn.execute(
+            "DELETE FROM message_aliases WHERE session = ?1 AND chat_jid = ?2",
             params![session.as_str(), chat.as_str()],
         )?;
         let changed = conn.execute(
@@ -2055,6 +2479,8 @@ mod tests {
             media: None,
             is_from_me: from_me,
             quoted_id: None,
+            sender_alt: None,
+            recipient_alt: None,
         }
     }
 
@@ -2877,6 +3303,74 @@ mod tests {
     }
 
     #[test]
+    fn store_apply_edit_updates_body_alias_search_and_preview() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, chat, sender)) = ready {
+            let m1 = msg("e1", &chat, &sender, 100, Some("original wording"), false);
+            let m2 = msg("e2", &chat, &sender, 200, Some("draft agenda"), false);
+            assert!(store.upsert_message(&session, &m1).is_ok());
+            assert!(store.upsert_message(&session, &m2).is_ok());
+            // Editing an unknown message reports false and changes nothing.
+            let missing = store.apply_edit(
+                &session,
+                &chat,
+                &MessageId("nope".to_owned()),
+                "nobody",
+                None,
+            );
+            assert!(matches!(missing, Ok(false)));
+            // Edit the newest message: body, alias, and preview move.
+            let edit_id = MessageId("EDIT-1".to_owned());
+            let applied = store.apply_edit(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "final agenda",
+                Some(&edit_id),
+            );
+            assert!(matches!(applied, Ok(true)));
+            let by_original = store.get_message(&session, &chat, &MessageId("e2".to_owned()));
+            if let Ok(Some(found)) = by_original {
+                assert_eq!(found.body.as_deref(), Some("final agenda"));
+            } else {
+                unreachable!("edited message missing under its original id");
+            }
+            let by_alias = store.get_message(&session, &chat, &edit_id);
+            if let Ok(Some(found)) = by_alias {
+                assert_eq!(found.id.0, "e2");
+                assert_eq!(found.body.as_deref(), Some("final agenda"));
+            } else {
+                unreachable!("edited message missing under the edit id");
+            }
+            let chats = store.list_chats(&session, 10, false, None);
+            if let Ok(chats) = chats {
+                assert_eq!(chats.len(), 1);
+                assert_eq!(chats[0].last_preview.as_deref(), Some("final agenda"));
+            } else {
+                unreachable!("list_chats failed");
+            }
+            // Search follows the new body only.
+            let hits = store.search(&session, "final", None, None, None, None, 10);
+            assert!(matches!(&hits, Ok(results) if results.len() == 1));
+            let stale = store.search(&session, "draft", None, None, None, None, 10);
+            if let Ok(results) = stale {
+                assert!(results.iter().all(|hit| hit.id.0 != "e2"));
+            }
+            // A second edit addressed at the first edit id lands on
+            // the same stored row.
+            let applied = store.apply_edit(&session, &chat, &edit_id, "final agenda v2", None);
+            assert!(matches!(applied, Ok(true)));
+            let after = store.get_message(&session, &chat, &MessageId("e2".to_owned()));
+            if let Ok(Some(found)) = after {
+                assert_eq!(found.body.as_deref(), Some("final agenda v2"));
+            } else {
+                unreachable!("message missing after the second edit");
+            }
+        }
+    }
+
+    #[test]
     fn store_exp_mark_chat_unread() {
         let ready = fixtures();
         assert!(ready.is_some());
@@ -2930,6 +3424,32 @@ mod tests {
             }
             if let Ok(results) = store.search(&session, "pumpkin", None, None, None, None, 10) {
                 assert!(results.is_empty(), "fts rows removed with chat");
+            }
+        }
+    }
+
+    #[test]
+    fn store_exp_remove_chat_listing_keeps_messages() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, chat, sender)) = ready {
+            let m1 = msg("r1", &chat, &sender, 100, Some("listing pumpkin"), false);
+            assert!(store.upsert_message(&session, &m1).is_ok());
+            assert!(store.remove_chat_listing(&session, &chat).is_ok());
+            if let Ok(chats) = store.list_chats(&session, 10, false, None) {
+                assert!(chats.is_empty(), "chat row removed");
+            } else {
+                unreachable!("list_chats after remove_chat_listing failed");
+            }
+            if let Ok(messages) = store.list_messages(&session, &chat, 10, None) {
+                assert_eq!(messages.len(), 1, "messages survive unlisting");
+            } else {
+                unreachable!("list_messages after remove_chat_listing failed");
+            }
+            if let Ok(results) = store.search(&session, "pumpkin", None, None, None, None, 10) {
+                assert_eq!(results.len(), 1, "fts rows survive unlisting");
+            } else {
+                unreachable!("search after remove_chat_listing failed");
             }
         }
     }
@@ -3718,5 +4238,398 @@ mod tests {
             "the swap race planted store sidecars next to the victim"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lid_and_pn_forms_of_one_contact_merge_into_the_pn_thread() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let me = Jid::parse("6285822421144@s.whatsapp.net").unwrap();
+
+        // Stored as the pre-fix build left it: incoming under the LID
+        // thread, outgoing under the phone number thread.
+        store
+            .upsert_message(
+                &session,
+                &msg("in1", &lid, &lid, 100, Some("hello one"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("out1", &pn, &me, 200, Some("reply text"), true),
+            )
+            .unwrap();
+
+        // The next incoming message carries the alternate form, which
+        // is how the store learns the two JIDs are one contact.
+        let mut second = msg("in2", &lid, &lid, 300, Some("hello two"), false);
+        second.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &second).unwrap();
+
+        let chats = store.list_chats(&session, 50, false, None).unwrap();
+        let dm_chats: Vec<&Jid> = chats
+            .iter()
+            .map(|chat| &chat.jid)
+            .filter(|jid| **jid == pn || **jid == lid)
+            .collect();
+        assert_eq!(
+            dm_chats,
+            vec![&pn],
+            "split threads must merge into the pn thread"
+        );
+
+        let history = store.list_messages(&session, &pn, 50, None).unwrap();
+        let ids: Vec<&str> = history.iter().map(|item| item.id.0.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["in2", "out1", "in1"],
+            "merged history under the pn thread"
+        );
+
+        let via_lid = store.list_messages(&session, &lid, 50, None).unwrap();
+        assert_eq!(
+            via_lid.len(),
+            3,
+            "a lid argument must resolve to the pn thread"
+        );
+
+        let found = store
+            .search(&session, "hello", None, None, None, None, 50)
+            .unwrap();
+        assert_eq!(
+            found.len(),
+            2,
+            "search must see both merged incoming messages"
+        );
+        assert!(
+            found.iter().all(|item| item.chat_jid == pn),
+            "search results must carry the pn chat jid"
+        );
+
+        let fetched = store
+            .get_message(&session, &lid, &MessageId("in1".to_owned()))
+            .unwrap();
+        assert!(
+            fetched.is_some(),
+            "get_message must resolve a lid chat argument"
+        );
+
+        let marked = store.mark_read(&session, &lid, &[]).unwrap();
+        assert_eq!(
+            marked.len(),
+            2,
+            "mark_read via the lid must clear both incoming"
+        );
+        let unread = store.unread_count(&session).unwrap();
+        assert_eq!(unread, 0);
+    }
+
+    #[test]
+    fn outgoing_message_recipient_alt_also_merges_the_threads() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let me = Jid::parse("6285822421144@s.whatsapp.net").unwrap();
+
+        store
+            .upsert_message(
+                &session,
+                &msg("in1", &lid, &lid, 100, Some("hello one"), false),
+            )
+            .unwrap();
+        // An outgoing message addressed to the LID whose recipient_alt
+        // names the phone number teaches the same mapping.
+        let mut sent = msg("out1", &lid, &me, 200, Some("reply text"), true);
+        sent.recipient_alt = Some(pn.clone());
+        store.upsert_message(&session, &sent).unwrap();
+
+        let history = store.list_messages(&session, &pn, 50, None).unwrap();
+        let ids: Vec<&str> = history.iter().map(|item| item.id.0.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["out1", "in1"],
+            "both messages must land in the pn thread"
+        );
+        assert!(
+            history.iter().all(|item| item.chat_jid == pn),
+            "the outgoing message itself must be stored under the pn thread"
+        );
+    }
+
+    #[test]
+    fn merge_keeps_the_read_state_of_a_duplicated_message_id() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+
+        // The same message id stored in both threads, as a pre-merge
+        // build left it. The user reads the conversation in the lid
+        // thread, where incoming messages land.
+        store
+            .upsert_message(
+                &session,
+                &msg("dup1", &lid, &lid, 100, Some("hello dup"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("dup1", &pn, &pn, 100, Some("hello dup"), false),
+            )
+            .unwrap();
+        let marked = store.mark_read(&session, &lid, &[]).unwrap();
+        assert_eq!(marked.len(), 1);
+        assert_eq!(
+            store.unread_count(&session).unwrap(),
+            1,
+            "the pn copy of dup1 is still unread before the merge"
+        );
+
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+
+        let history = store.list_messages(&session, &pn, 50, None).unwrap();
+        assert_eq!(
+            history.len(),
+            2,
+            "the duplicated id must collapse to one copy: {history:?}"
+        );
+        assert_eq!(
+            store.unread_count(&session).unwrap(),
+            1,
+            "only the trigger message is unread; dup1 was already read in the lid thread"
+        );
+    }
+
+    #[test]
+    fn remove_session_forgets_the_lid_pn_mapping() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+
+        store
+            .upsert_message(
+                &session,
+                &msg("in1", &lid, &lid, 100, Some("hello one"), false),
+            )
+            .unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 200, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+
+        store.remove_session(&session).unwrap();
+        store.register_session(&session, false).unwrap();
+
+        // A new session reusing the same id: a lid addressed message
+        // with no alternate form must stay in the lid thread, because
+        // this session never learned a mapping.
+        store
+            .upsert_message(
+                &session,
+                &msg("fresh1", &lid, &lid, 100, Some("fresh body"), false),
+            )
+            .unwrap();
+        let via_lid = store.list_messages(&session, &lid, 50, None).unwrap();
+        let via_pn = store.list_messages(&session, &pn, 50, None).unwrap();
+        assert_eq!(via_lid.len(), 1, "the fresh session keeps the lid thread");
+        assert_eq!(
+            via_pn.len(),
+            0,
+            "a stale mapping leaked across remove_session: {via_pn:?}"
+        );
+        let chats = store.list_chats(&session, 50, false, None).unwrap();
+        assert!(
+            chats.iter().all(|chat| chat.jid == lid),
+            "fresh session chats must not contain the old pn thread: {chats:?}"
+        );
+    }
+
+    #[test]
+    fn search_by_lid_sender_finds_merged_messages() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+
+        store
+            .upsert_message(
+                &session,
+                &msg("in1", &lid, &lid, 100, Some("hello one"), false),
+            )
+            .unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 200, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+
+        let by_pn = store
+            .search(&session, "hello", None, Some(&pn), None, None, 50)
+            .unwrap();
+        assert_eq!(by_pn.len(), 1, "control: search by pn sender finds in1");
+        let by_lid = store
+            .search(&session, "hello", None, Some(&lid), None, None, 50)
+            .unwrap();
+        assert_eq!(
+            by_lid.len(),
+            1,
+            "search by lid sender must resolve to the same contact after the merge"
+        );
+    }
+
+    #[test]
+    fn search_by_pn_sender_finds_group_messages_sent_under_the_lid() {
+        let Some((store, session, group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+
+        // Learn the pairing through a direct message first.
+        store
+            .upsert_message(
+                &session,
+                &msg("in1", &lid, &lid, 100, Some("hello one"), false),
+            )
+            .unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 200, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+
+        // Group senders keep the form they arrived in, so the group
+        // message stays under the lid even though the pairing is known.
+        store
+            .upsert_message(
+                &session,
+                &msg("g1", &group, &lid, 300, Some("group hello"), false),
+            )
+            .unwrap();
+        let by_lid = store
+            .search(&session, "group", None, Some(&lid), None, None, 50)
+            .unwrap();
+        assert_eq!(by_lid.len(), 1, "control: search by lid sender finds g1");
+        let by_pn = store
+            .search(&session, "group", None, Some(&pn), None, None, 50)
+            .unwrap();
+        assert_eq!(
+            by_pn.len(),
+            1,
+            "search by pn sender must also match group messages sent under the lid"
+        );
+    }
+
+    #[test]
+    fn merge_moves_edit_id_aliases_to_the_pn_thread() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+
+        store
+            .upsert_message(
+                &session,
+                &msg("in1", &lid, &lid, 100, Some("hello one"), false),
+            )
+            .unwrap();
+        let edit_id = MessageId("edit1".to_owned());
+        let applied = store
+            .apply_edit(
+                &session,
+                &lid,
+                &MessageId("in1".to_owned()),
+                "hello edited",
+                Some(&edit_id),
+            )
+            .unwrap();
+        assert!(applied, "the edit must land on the stored message");
+        assert!(
+            store
+                .get_message(&session, &lid, &edit_id)
+                .unwrap()
+                .is_some(),
+            "control: the edit id resolves before the merge"
+        );
+
+        let mut trigger = msg("in2", &lid, &lid, 200, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+
+        let fetched = store.get_message(&session, &pn, &edit_id).unwrap();
+        assert!(
+            fetched.is_some(),
+            "the edit id must still resolve after the merge"
+        );
+        if let Some(fetched) = fetched {
+            assert_eq!(fetched.id.0, "in1");
+            assert_eq!(fetched.body.as_deref(), Some("hello edited"));
+        }
+    }
+
+    #[test]
+    fn apply_edit_via_the_lid_lands_on_the_merged_thread() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+
+        store
+            .upsert_message(
+                &session,
+                &msg("in1", &lid, &lid, 100, Some("hello one"), false),
+            )
+            .unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 200, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+
+        // Control: editing via the pn works.
+        let via_pn = store
+            .apply_edit(
+                &session,
+                &pn,
+                &MessageId("in1".to_owned()),
+                "edited via pn",
+                None,
+            )
+            .unwrap();
+        assert!(via_pn, "control: apply_edit via pn must land");
+
+        // An edit addressed through the lid the caller may still
+        // hold must land on the merged message, and its edit id
+        // alias must be recorded under the pn chat.
+        let edit_id = MessageId("edit-after-merge".to_owned());
+        let via_lid = store
+            .apply_edit(
+                &session,
+                &lid,
+                &MessageId("in1".to_owned()),
+                "edited via lid",
+                Some(&edit_id),
+            )
+            .unwrap();
+        assert!(
+            via_lid,
+            "apply_edit via lid after merge must land on the merged message"
+        );
+        let fetched = store.get_message(&session, &pn, &edit_id).unwrap();
+        assert!(
+            fetched.is_some(),
+            "edit id recorded via lid must resolve under pn"
+        );
+        if let Some(fetched) = fetched {
+            assert_eq!(fetched.body.as_deref(), Some("edited via lid"));
+        }
     }
 }

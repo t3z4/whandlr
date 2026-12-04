@@ -9,6 +9,9 @@ description = "Domain types, identifiers, session state machine, and adapter por
 [lints]
 workspace = true
 
+[dev-dependencies]
+serde_json = { workspace = true }
+
 [dependencies]
 serde = { workspace = true }
 thiserror = { workspace = true }
