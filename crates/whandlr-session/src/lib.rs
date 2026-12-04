@@ -1549,6 +1549,15 @@ impl Daemon {
             previous.payload = PairingInfo::default();
             previous.status = PairingAttemptStatus::Pending;
             previous.failure_reason = None;
+            previous.method = method;
+            previous.generation = {
+                let mut counter = lock(&self.pairing_generation);
+                *counter += 1;
+                *counter
+            };
+            let now = now_unix();
+            previous.started_unix = now;
+            previous.expires_unix = now + PAIRING_TTL_SECS;
             lock(&self.pairing_attempts).insert(id.clone(), previous);
         }
         if let Some(handle) = self.actor_handle(id) {
