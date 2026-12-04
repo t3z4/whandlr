@@ -373,6 +373,12 @@ pub struct SessionActor {
     pairing_shared: Arc<Mutex<PairingInfo>>,
     adapter: Option<WaAdapter>,
     pair_phone: Option<String>,
+    /// True while a pairing attempt is in flight: the adapter has
+    /// presented a pairing payload for the current connect and the
+    /// session has not linked yet. The actor turns the link into the
+    /// single `pairing_success` event subscribers wait for; a plain
+    /// reconnect presents no payload, so it never sets this.
+    pairing_in_flight: bool,
     state: SessionState,
     seq: u64,
     seq_high_water: Arc<Mutex<HashMap<SessionId, u64>>>,
@@ -445,6 +451,7 @@ impl SessionActor {
             pairing_shared: Arc::clone(&pairing_shared),
             adapter: None,
             pair_phone: None,
+            pairing_in_flight: false,
             state: initial_state,
             seq,
             seq_high_water,
@@ -610,12 +617,39 @@ impl SessionActor {
                     self.set_state(state);
                 }
                 self.publish(event);
+                if event.state == Some(SessionState::Online)
+                    && self.state == SessionState::Online
+                    && self.pairing_in_flight
+                {
+                    // The pairing attempt that presented a payload
+                    // has linked. Publish exactly one pairing_success:
+                    // the flag is cleared here, and a reconnect of an
+                    // already linked session never sets it, so this
+                    // cannot fire twice or for a plain reconnect.
+                    self.pairing_in_flight = false;
+                    let success = NormalizedEvent::new(
+                        self.id.clone(),
+                        EventKind::PairingSuccess,
+                        now_unix(),
+                    );
+                    self.publish(success);
+                }
+                if matches!(
+                    event.state,
+                    Some(SessionState::LoggedOut) | Some(SessionState::Stopped { .. })
+                ) {
+                    // The attempt is over without linking; a later
+                    // connect starts a fresh one.
+                    self.pairing_in_flight = false;
+                }
             }
             EventKind::PairingQr => {
+                self.pairing_in_flight = true;
                 lock(&self.pairing_shared).qr = event.text.clone();
                 self.publish(event);
             }
             EventKind::PairingCode => {
+                self.pairing_in_flight = true;
                 lock(&self.pairing_shared).code = event.text.clone();
                 self.publish(event);
             }
@@ -856,6 +890,9 @@ impl SessionActor {
                 // stops working at once.
                 self.shutdown_adapter().await;
                 *lock(&self.pairing_shared) = PairingInfo::default();
+                // The replacement attempt starts clean: only payloads
+                // the new connect presents may mark it in flight.
+                self.pairing_in_flight = false;
                 if self.state == SessionState::LoggedOut {
                     // The only legal exit from LoggedOut is into
                     // Pairing; a direct move to Connecting is rejected

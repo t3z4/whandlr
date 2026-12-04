@@ -5686,6 +5686,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_pairing_success_event_fires_once_when_pairing_links() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pair-success-event").await?;
+        daemon.ensure_actor(&id)?;
+        let handle = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after actor spawn")?;
+        handle.hold_pairing();
+        let mut receiver = match daemon.subscribe(&id) {
+            Some(receiver) => receiver,
+            None => unreachable!("session must be subscribable"),
+        };
+        let start = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(start.view.status, PairingAttemptStatus::Pending);
+        handle.complete_pairing();
+        let view = daemon.wait_pairing(&Caller::Admin, &id, 10).await?;
+        assert_eq!(view.status, PairingAttemptStatus::Linked);
+        // Collect everything the hub publishes in a bounded window:
+        // exactly one pairing_success, with the plain envelope and no
+        // pairing payload on it.
+        let mut successes: Vec<NormalizedEvent> = Vec::new();
+        let collect = async {
+            loop {
+                match receiver.recv().await {
+                    Ok(event) => {
+                        if event.kind == EventKind::PairingSuccess {
+                            successes.push(event);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), collect).await;
+        assert_eq!(successes.len(), 1, "exactly one pairing_success event");
+        let event = &successes[0];
+        assert_eq!(event.session_id, id);
+        assert!(event.seq.0 > 0, "event carries a sequence number");
+        assert!(event.text.is_none(), "no pairing payload on the event");
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pairing_success_event_fires_once_for_pair_session_flow() -> TestResult {
+        // The plain pair flow: the fake connect presents its payloads
+        // and links in one pass, and the adapter emits no success
+        // event of its own on this path, so any pairing_success a
+        // subscriber sees here is published by the actor.
+        let (daemon, cfg, id) = daemon_with_session("pair-success-flow").await?;
+        let mut receiver = match daemon.subscribe(&id) {
+            Some(receiver) => receiver,
+            None => unreachable!("session must be subscribable"),
+        };
+        let start = daemon.pair_session(&Caller::Local, &id).await?;
+        assert!(start.pairing.is_some(), "pair flow presents a payload");
+        let mut successes = 0;
+        let collect = async {
+            loop {
+                match receiver.recv().await {
+                    Ok(event) => {
+                        if event.kind == EventKind::PairingSuccess {
+                            successes += 1;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), collect).await;
+        assert_eq!(successes, 1, "exactly one pairing_success event");
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_reconnect_without_pairing_emits_no_pairing_success() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pair-success-reconnect").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let mut receiver = match daemon.subscribe(&id) {
+            Some(receiver) => receiver,
+            None => unreachable!("session must be subscribable"),
+        };
+        while receiver.try_recv().is_ok() {}
+        let handle = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after session start")?;
+        // A reconnect of the live, already linked adapter: it reports
+        // online again without presenting any pairing payload, so no
+        // pairing_success may follow.
+        handle.inject_connection();
+        let mut successes = 0;
+        let collect = async {
+            loop {
+                match receiver.recv().await {
+                    Ok(event) => {
+                        if event.kind == EventKind::PairingSuccess {
+                            successes += 1;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), collect).await;
+        assert_eq!(successes, 0, "a plain reconnect emits no pairing_success");
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn session_pairing_attempt_failed_carries_fake_reason() -> TestResult {
         let (daemon, cfg, id) = daemon_with_session("pair-fail").await?;
         daemon.ensure_actor(&id)?;
