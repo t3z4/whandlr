@@ -4898,6 +4898,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_created_group_is_listed_without_any_messages() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-listing").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let member = jid(DM_JID)?;
+        let info = daemon
+            .group_create(&Caller::Local, &id, "Quiet Group", &[member], true)
+            .await?;
+        // No message was ever stored in the new group, yet membership
+        // alone must list it as a group and as a chat.
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            groups.iter().any(|group| group.jid == info.jid),
+            "created group missing from group_list: {groups:?}"
+        );
+        let named = groups
+            .iter()
+            .find(|group| group.jid == info.jid)
+            .expect("created group listed");
+        assert_eq!(named.name.as_deref(), Some("Quiet Group"));
+        let chats = daemon.list_chats(&Caller::Local, &id)?;
+        assert!(
+            chats.iter().any(|chat| chat.jid == info.jid),
+            "created group missing from chat list"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn session_fake_pairing_info_available() -> TestResult {
         let (daemon, cfg, id) = daemon_with_session("pairing").await?;
         let start = daemon.pair_session(&Caller::Local, &id).await?;
