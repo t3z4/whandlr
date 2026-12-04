@@ -2207,7 +2207,7 @@ mod tests {
         // The first JID group_create would allocate on a fresh adapter:
         // joining it first must not let a later create take it over.
         let joined = Jid::parse("120207000000000010@g.us").unwrap();
-        adapter.group_join(&joined).await.unwrap();
+        adapter.group_join(joined.as_str()).await.unwrap();
         let created = adapter.group_create("Project Test", &[]).await.unwrap();
         assert_ne!(created.jid, joined);
         let info = adapter.group_info(&joined).await.unwrap();
