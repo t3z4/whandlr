@@ -665,6 +665,69 @@ pub struct OwnInfo {
     pub phone: Option<String>,
 }
 
+/// The account owner as configured by the operator through the
+/// WHANDLR_OWNER_JID environment variable. The daemon never guesses an
+/// owner: an unset or blank value is NotConfigured, and a value that is
+/// not a valid user JID is Invalid. The raw invalid value is never
+/// stored, so it cannot leak into logs or API responses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnerConfig {
+    NotConfigured,
+    Configured(Jid),
+    Invalid,
+}
+
+impl OwnerConfig {
+    pub fn from_env_value(raw: Option<&str>) -> Self {
+        let Some(value) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Self::NotConfigured;
+        };
+        match Jid::parse(value) {
+            Ok(jid) if jid.kind() == JidKind::User => Self::Configured(jid),
+            _ => Self::Invalid,
+        }
+    }
+
+    pub fn status(&self) -> &'static str {
+        match self {
+            Self::NotConfigured => "not_configured",
+            Self::Configured(_) => "configured",
+            Self::Invalid => "invalid",
+        }
+    }
+
+    pub fn jid(&self) -> Option<&Jid> {
+        match self {
+            Self::Configured(jid) => Some(jid),
+            _ => None,
+        }
+    }
+
+    /// True when `jid` names the configured owner. Device suffixes on
+    /// either side are ignored, because the same account appears with
+    /// and without one depending on the surface.
+    pub fn is_owner(&self, jid: &Jid) -> bool {
+        match self.jid() {
+            Some(owner) => {
+                owner.kind() == jid.kind()
+                    && owner.user_part().split(':').next() == jid.user_part().split(':').next()
+                    && owner.as_str().split('@').nth(1) == jid.as_str().split('@').nth(1)
+            }
+            None => false,
+        }
+    }
+}
+
+impl Serialize for OwnerConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("status", self.status())?;
+        map.serialize_entry("jid", &self.jid())?;
+        map.end()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ContactInfo {
     pub jid: Jid,
@@ -1357,6 +1420,44 @@ mod tests {
         assert!(Jid::parse("120207|1@g.us").is_err());
         assert!(Jid::parse("nope@example.com").is_err());
         assert!(Jid::parse("no-at-sign").is_err());
+    }
+
+    #[test]
+    fn core_owner_config_from_env_value() {
+        assert_eq!(
+            OwnerConfig::from_env_value(None),
+            OwnerConfig::NotConfigured
+        );
+        assert_eq!(
+            OwnerConfig::from_env_value(Some("  ")),
+            OwnerConfig::NotConfigured
+        );
+        let configured = OwnerConfig::from_env_value(Some("15550100001@s.whatsapp.net"));
+        assert_eq!(configured.status(), "configured");
+        assert_eq!(
+            configured.jid().map(Jid::as_str),
+            Some("15550100001@s.whatsapp.net")
+        );
+        assert_eq!(
+            OwnerConfig::from_env_value(Some("not-a-jid")),
+            OwnerConfig::Invalid
+        );
+        assert_eq!(
+            OwnerConfig::from_env_value(Some("120207000000000001@g.us")),
+            OwnerConfig::Invalid,
+            "a group jid is not an owner"
+        );
+        let own = Jid::parse("15550100001:4@s.whatsapp.net").unwrap();
+        assert!(configured.is_owner(&own), "device suffix must not matter");
+        let other = Jid::parse("15550100002@s.whatsapp.net").unwrap();
+        assert!(!configured.is_owner(&other));
+        assert!(!OwnerConfig::NotConfigured.is_owner(&other));
+        let serialized = serde_json::to_value(&configured).unwrap();
+        assert_eq!(serialized["status"], "configured");
+        assert_eq!(serialized["jid"], "15550100001@s.whatsapp.net");
+        let serialized = serde_json::to_value(&OwnerConfig::Invalid).unwrap();
+        assert_eq!(serialized["status"], "invalid");
+        assert_eq!(serialized["jid"], serde_json::Value::Null);
     }
 
     #[test]

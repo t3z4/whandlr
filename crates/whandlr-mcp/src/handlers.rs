@@ -801,7 +801,7 @@ pub(crate) async fn call_tool(
             }
             "identity_get_own_info" => {
                 let account = args.account()?;
-                let mut info = to_value(daemon.own_info(caller, &account).await?);
+                let mut info = to_value(daemon.identity_context(caller, &account).await?);
                 wrap_party_text(&mut info, &nonce);
                 Ok(info)
             }
@@ -821,7 +821,11 @@ pub(crate) async fn call_tool(
             }
             "group_get_participants" => {
                 let (account, group) = args.account_group()?;
-                let participants = daemon.group_participants(caller, &account, &group).await?;
+                let participants = if args.bool_or("admins_only", false)? {
+                    daemon.group_admins(caller, &account, &group).await?
+                } else {
+                    daemon.group_participants(caller, &account, &group).await?
+                };
                 Ok(json!({ "participants": to_value(participants) }))
             }
             "group_get_invite_link" => {

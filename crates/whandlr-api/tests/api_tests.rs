@@ -22,9 +22,9 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use whandlr_api::router;
-use whandlr_core::{Jid, OperationId, SessionId};
+use whandlr_core::{Jid, OperationId, OwnerConfig, SessionId};
 use whandlr_policy::Caller;
-use whandlr_session::Daemon;
+use whandlr_session::{AdapterMode, Daemon, DaemonConfig};
 
 const CHAT: &str = "15550100002@s.whatsapp.net";
 
@@ -42,6 +42,22 @@ async fn fake_daemon(name: &str) -> Arc<Daemon> {
     match Daemon::new_fake(&dir).await {
         Ok(daemon) => daemon,
         Err(e) => panic!("fake daemon: {e}"),
+    }
+}
+
+async fn fake_daemon_with_owner(name: &str, owner: OwnerConfig) -> Arc<Daemon> {
+    let dir = temp_dir(name);
+    let daemon = Daemon::start(DaemonConfig {
+        media_root: dir.join("media"),
+        data_dir: dir,
+        max_sessions: 20,
+        adapter_mode: AdapterMode::Fake,
+        owner,
+    })
+    .await;
+    match daemon {
+        Ok(daemon) => daemon,
+        Err(e) => panic!("fake daemon with owner: {e}"),
     }
 }
 
@@ -506,6 +522,104 @@ async fn api_exp_identity_own_info() {
     .await;
     assert_eq!(status, StatusCode::OK, "identity: {body}");
     assert_eq!(body["ok"], json!(true));
+    assert_eq!(
+        body["data"]["configured_owner"],
+        json!({ "status": "not_configured", "jid": null }),
+        "identity without an owner configured: {body}"
+    );
+    assert_eq!(body["data"]["own_is_configured_owner"], json!(null));
+}
+
+#[tokio::test]
+async fn api_identity_reports_configured_owner() {
+    let daemon = fake_daemon_with_owner(
+        "identity-owner",
+        OwnerConfig::from_env_value(Some("15550100001@s.whatsapp.net")),
+    )
+    .await;
+    started_session(&daemon, "alpha").await;
+    let token = admin_token(&daemon).await;
+    let app = router(Arc::clone(&daemon));
+    let (status, body) = call(
+        app,
+        Method::GET,
+        "/v1/sessions/alpha/identity",
+        Some(&token),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "identity: {body}");
+    assert_eq!(
+        body["data"]["configured_owner"],
+        json!({ "status": "configured", "jid": "15550100001@s.whatsapp.net" }),
+        "identity with an owner configured: {body}"
+    );
+    assert_eq!(body["data"]["own_is_configured_owner"], json!(true));
+}
+
+#[tokio::test]
+async fn api_identity_reports_invalid_owner_without_the_raw_value() {
+    let daemon = fake_daemon_with_owner(
+        "identity-owner-invalid",
+        OwnerConfig::from_env_value(Some("bogus")),
+    )
+    .await;
+    started_session(&daemon, "alpha").await;
+    let token = admin_token(&daemon).await;
+    let app = router(Arc::clone(&daemon));
+    let (status, body) = call(
+        app,
+        Method::GET,
+        "/v1/sessions/alpha/identity",
+        Some(&token),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "identity: {body}");
+    assert_eq!(
+        body["data"]["configured_owner"],
+        json!({ "status": "invalid", "jid": null })
+    );
+    assert!(
+        !body.to_string().contains("bogus"),
+        "the invalid raw value must not be echoed: {body}"
+    );
+}
+
+#[tokio::test]
+async fn api_group_participants_admins_only_filter() {
+    let daemon = fake_daemon("group-admins-only").await;
+    started_session(&daemon, "alpha").await;
+    let token = admin_token(&daemon).await;
+    let app = router(Arc::clone(&daemon));
+    let (status, body) = call(
+        app.clone(),
+        Method::GET,
+        &format!("/v1/sessions/alpha/groups/{GROUP}/participants"),
+        Some(&token),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "participants: {body}");
+    assert_eq!(body["data"].as_array().map(Vec::len), Some(3));
+    let (status, body) = call(
+        app,
+        Method::GET,
+        &format!("/v1/sessions/alpha/groups/{GROUP}/participants?admins_only=true"),
+        Some(&token),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "admins only: {body}");
+    let admins = body["data"].as_array().expect("admins array");
+    assert_eq!(admins.len(), 1, "admins only: {body}");
+    assert_eq!(admins[0]["jid"], json!("15550100001@s.whatsapp.net"));
+    assert_eq!(admins[0]["is_admin"], json!(true));
+    assert_eq!(admins[0]["is_super_admin"], json!(true));
 }
 
 #[tokio::test]

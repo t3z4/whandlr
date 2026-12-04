@@ -23,10 +23,10 @@ use whandlr_core::{
     clamp_page_limit, effective_limit, now_unix, paginate_by_key, BusinessProfile, CatalogProduct,
     ChatSummary, Confirmation, ContactInfo, EventKind, GroupInfo, GroupParticipant, Jid, JidKind,
     LabelInfo, MediaDownload, MessageId, MessageKind, MessageTarget, NewsletterInfo,
-    NormalizedEvent, NormalizedMessage, OperationId, OwnInfo, Page, QuickReplyInfo, QuoteRef,
-    ReadGroup, RegisteredCheck, SendOutcome, SessionId, SessionState, WaError, MAX_MEDIA_BYTES,
-    MAX_PAGE_SIZE, MAX_TEXT_CHARS, PAGE_DEFAULT_CHATS, PAGE_DEFAULT_CONTACTS, PAGE_DEFAULT_GROUPS,
-    PAGE_DEFAULT_MESSAGES, PAGE_DEFAULT_SEARCH, PAGE_DEFAULT_SESSIONS,
+    NormalizedEvent, NormalizedMessage, OperationId, OwnInfo, OwnerConfig, Page, QuickReplyInfo,
+    QuoteRef, ReadGroup, RegisteredCheck, SendOutcome, SessionId, SessionState, WaError,
+    MAX_MEDIA_BYTES, MAX_PAGE_SIZE, MAX_TEXT_CHARS, PAGE_DEFAULT_CHATS, PAGE_DEFAULT_CONTACTS,
+    PAGE_DEFAULT_GROUPS, PAGE_DEFAULT_MESSAGES, PAGE_DEFAULT_SEARCH, PAGE_DEFAULT_SESSIONS,
 };
 
 pub use util::{CalcResult, DateTimeReport, UreqFetcher, WeatherFetcher, WeatherReport};
@@ -52,6 +52,7 @@ pub struct DaemonConfig {
     pub media_root: PathBuf,
     pub max_sessions: usize,
     pub adapter_mode: AdapterMode,
+    pub owner: OwnerConfig,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -289,6 +290,19 @@ pub struct DoctorCheck {
     pub name: String,
     pub ok: bool,
     pub detail: String,
+}
+
+/// The identity surface payload: the session own account info plus the
+/// configured owner. `own_is_configured_owner` is null unless an owner
+/// is configured, so callers never have to guess from a missing field.
+#[derive(Clone, Debug, Serialize)]
+pub struct IdentityContext {
+    pub jid: Jid,
+    pub lid: Option<Jid>,
+    pub name: Option<String>,
+    pub phone: Option<String>,
+    pub configured_owner: OwnerConfig,
+    pub own_is_configured_owner: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -622,6 +636,7 @@ impl Daemon {
             data_dir: data_dir.to_path_buf(),
             max_sessions: whandlr_core::DEFAULT_MAX_SESSIONS,
             adapter_mode: AdapterMode::Fake,
+            owner: OwnerConfig::NotConfigured,
         })
         .await
     }
@@ -3234,6 +3249,30 @@ impl Daemon {
             .await
     }
 
+    pub fn configured_owner(&self) -> &OwnerConfig {
+        &self.cfg.owner
+    }
+
+    pub async fn identity_context(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+    ) -> Result<IdentityContext, SessionError> {
+        let own = self.own_info(caller, id).await?;
+        let owner = self.cfg.owner.clone();
+        let own_is_configured_owner = owner.jid().map(|_| {
+            owner.is_owner(&own.jid) || own.lid.as_ref().is_some_and(|lid| owner.is_owner(lid))
+        });
+        Ok(IdentityContext {
+            jid: own.jid,
+            lid: own.lid,
+            name: own.name,
+            phone: own.phone,
+            configured_owner: owner,
+            own_is_configured_owner,
+        })
+    }
+
     pub async fn contact_check(
         &self,
         caller: &Caller,
@@ -3388,6 +3427,20 @@ impl Daemon {
         group: &Jid,
     ) -> Result<Vec<GroupParticipant>, SessionError> {
         Ok(self.group_info(caller, id, group).await?.participants)
+    }
+
+    pub async fn group_admins(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        group: &Jid,
+    ) -> Result<Vec<GroupParticipant>, SessionError> {
+        Ok(self
+            .group_participants(caller, id, group)
+            .await?
+            .into_iter()
+            .filter(|participant| participant.is_admin)
+            .collect())
     }
 
     pub fn group_list(
@@ -4739,6 +4792,7 @@ mod tests {
             data_dir: dir,
             max_sessions: 20,
             adapter_mode: AdapterMode::Fake,
+            owner: OwnerConfig::NotConfigured,
         }
     }
 
@@ -6534,6 +6588,57 @@ mod tests {
             .ok_or("the sent group message must be stored")?;
         assert_eq!(stored.sender_jid, own);
         assert!(stored.is_from_me);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_identity_context_reports_configured_owner() -> TestResult {
+        let mut cfg = test_cfg("identity-owner");
+        cfg.owner = OwnerConfig::from_env_value(Some("15550100001@s.whatsapp.net"));
+        let daemon = Daemon::start(cfg.clone()).await?;
+        let id = sid("alpha")?;
+        daemon.create_session(&Caller::Local, id.clone(), false)?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let context = daemon.identity_context(&Caller::Local, &id).await?;
+        assert_eq!(context.jid.as_str(), "15550100001@s.whatsapp.net");
+        assert_eq!(context.configured_owner.status(), "configured");
+        assert_eq!(context.own_is_configured_owner, Some(true));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_identity_context_without_owner_is_not_configured() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("identity-no-owner").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let context = daemon.identity_context(&Caller::Local, &id).await?;
+        assert_eq!(context.configured_owner.status(), "not_configured");
+        assert_eq!(context.configured_owner.jid(), None);
+        assert_eq!(context.own_is_configured_owner, None);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_group_admins_filters_participants() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-admins").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let group = jid(GROUP_JID)?;
+        let participants = daemon
+            .group_participants(&Caller::Local, &id, &group)
+            .await?;
+        assert_eq!(participants.len(), 3);
+        let admins = daemon.group_admins(&Caller::Local, &id, &group).await?;
+        assert_eq!(admins.len(), 1);
+        assert_eq!(admins[0].jid.as_str(), "15550100001@s.whatsapp.net");
+        assert!(admins[0].is_admin && admins[0].is_super_admin);
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())

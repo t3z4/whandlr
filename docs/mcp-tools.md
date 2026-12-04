@@ -98,7 +98,21 @@ exposed as MCP tools. Use the CLI for those.
 
 | Tool | Description | Class |
 |---|---|---|
-| `identity_get_own_info` | The identity of the account this session is logged in as: own JID and profile fields | read |
+| `identity_get_own_info` | The identity of the account this session is logged in as: own JID and profile fields, plus the configured owner and whether this account is that owner | read |
+
+The identity result also carries `configured_owner` and
+`own_is_configured_owner`. The configured owner is the account owner
+the operator set in the `WHANDLR_OWNER_JID` environment variable
+before starting the daemon, so an agent can tell whether a sender is
+the owner. `configured_owner.status` is `configured` (with the owner
+JID in `configured_owner.jid`), `not_configured` (the variable is
+unset or blank), or `invalid` (the value is not a valid user JID; the
+raw value is never echoed back). `own_is_configured_owner` says
+whether the session account itself is the configured owner, and is
+null when no owner is configured. The daemon never guesses an owner.
+The same fields are on the REST identity route
+(`GET /v1/sessions/{id}/identity`) and in the CLI
+(`whandlr session identity <id>`).
 
 ## Daemon
 
@@ -164,7 +178,7 @@ exposed as MCP tools. Use the CLI for those.
 |---|---|---|
 | `group_list` | List groups the session takes part in | read |
 | `group_get_info` | Group metadata: subject, description, participants | read |
-| `group_get_participants` | List group participants and admin flags | read |
+| `group_get_participants` | List group participants and admin flags; with `admins_only` set, only the admins | read |
 | `group_get_invite_link` | Current group invite link | read |
 | `group_create` | Create a group with initial participants | confirmed |
 | `group_add_participants` | Add participants to a group | write |
