@@ -1264,6 +1264,9 @@ impl Daemon {
         if !caller.can_access(id) {
             return Err(self.forbidden(caller, id, "session_logout", ""));
         }
+        if !matches!(caller, Caller::Admin | Caller::Local) {
+            return Err(self.forbidden(caller, id, "session_logout", ""));
+        }
         self.session_record(id)?;
         self.check_confirmation(
             caller,
@@ -8337,6 +8340,47 @@ mod tests {
             )
             .await;
         assert!(matches!(denied, Err(SessionError::Forbidden)));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_logout_requires_admin_or_local_caller() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("logout-gate").await?;
+        // logout_session requires an admin or local caller even with
+        // a correct typed confirmation: a session-scoped token must
+        // not log out its own session and destroy its WhatsApp
+        // identity.
+        let scoped = Caller::Session(id.clone());
+        let denied = daemon
+            .logout_session(
+                &scoped,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::Forbidden)),
+            "session caller must be refused logout: {denied:?}"
+        );
+        // The refused logout left the session in place.
+        assert_eq!(daemon.list_sessions(&Caller::Local)?.len(), 1);
+        // Admin and local callers still succeed.
+        daemon
+            .logout_session(
+                &Caller::Admin,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        daemon
+            .logout_session(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())

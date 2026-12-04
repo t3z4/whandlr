@@ -90,7 +90,9 @@ The REST surface uses the `x-whandlr-confirm` header for confirmations:
 | `session_remove` | Remove a session and its local data | confirmed |
 
 `session_logout` and `session_remove` are L4 destructive and run only
-after the double elicitation described above. The rest of the session
+after the double elicitation described above, and only for admin or
+local callers: a session-scoped token is refused for both, even for
+its own session. The rest of the session
 lifecycle (pairing, start, token management) is deliberately not
 exposed as MCP tools. Use the CLI for those.
 

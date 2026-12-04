@@ -134,7 +134,9 @@ Pairing is never an MCP tool, and token management is not one either;
 pairing stays on the daemon REST surface (admin token) and the local
 CLI, token management on the local CLI. Logout and remove are the exception:
 `session_logout` and `session_remove` are MCP tools, guarded by the L4
-double elicitation.
+double elicitation, and the daemon runs them only for admin or local
+callers: a session-scoped token is refused for both, even for its own
+session.
 
 One limit to know about elicitation: the daemon cannot verify that a
 human actually answered. It trusts the MCP client's answer, so the
