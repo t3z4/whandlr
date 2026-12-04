@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
++ remove a group from the group list after the account leaves it
++ stop listing a group after a group info fetch when the account is not a participant
+
 ## 0.5.0
 
 + add multi-session daemon with one actor per WhatsApp session
