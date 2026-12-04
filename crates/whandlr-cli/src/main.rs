@@ -29,7 +29,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use whandlr_core::{Confirmation, Jid, OperationId, SessionId};
 use whandlr_policy::Caller;
-use whandlr_session::{AdapterMode, Daemon, DaemonConfig};
+use whandlr_session::{AdapterMode, Daemon, DaemonConfig, PairingMethod};
 use whandlr_store::{hash_token, Store};
 
 mod menu;
@@ -2117,16 +2117,20 @@ impl PairBackend {
                 Ok((field_str(&data, &["qr"]), field_str(&data, &["code"])))
             }
             Self::Local(daemon) => {
+                // Use the same method-and-phone-aware start as the
+                // REST path: pair_session alone always runs QR
+                // pairing and would silently drop the phone number
+                // the wizard collected for the code method.
+                let method = if use_qr {
+                    PairingMethod::Qr
+                } else {
+                    PairingMethod::Code
+                };
                 let start = daemon
-                    .pair_session(&Caller::Local, sid)
+                    .start_pairing(&Caller::Local, sid, method, phone)
                     .await
                     .map_err(|e| CliError::general(format!("pairing session {sid} failed: {e}")))?;
-                match start.pairing {
-                    Some(info) => Ok((info.qr, info.code)),
-                    None => Err(CliError::general(format!(
-                        "pairing session {sid} returned no pairing payload for a local caller"
-                    ))),
-                }
+                Ok((start.qr, start.code))
             }
         }
     }
