@@ -183,18 +183,18 @@ The same fields are on the REST identity route
 | `group_get_participants` | List group participants and admin flags; with `admins_only` set, only the admins | read |
 | `group_get_invite_link` | Current group invite link | read |
 | `group_create` | Create a group with initial participants | confirmed |
-| `group_add_participants` | Add participants to a group | write |
+| `group_add_participants` | Add participants to a group | confirmed |
 | `group_remove_participants` | Remove participants from a group | confirmed |
-| `group_promote_participants` | Promote participants to admin | write |
-| `group_demote_participants` | Demote participants from admin | write |
+| `group_promote_participants` | Promote participants to admin | confirmed |
+| `group_demote_participants` | Demote participants from admin | confirmed |
 | `group_set_name` | Set the group subject (name) | write |
 | `group_set_description` | Set the group description | write |
 | `group_set_picture` | Set the group picture from a media file | confirmed |
-| `group_revoke_invite_link` | Revoke the invite link and issue a new one | write |
-| `group_join` | Join a group from an invite link or code | write |
+| `group_revoke_invite_link` | Revoke the invite link and issue a new one | confirmed |
+| `group_join` | Join a group from an invite link or code | confirmed |
 | `group_leave` | Leave a group | confirmed |
-| `group_set_announce` | Toggle announcement only mode (admins post) | write |
-| `group_set_locked` | Toggle whether only admins can edit group info | write |
+| `group_set_announce` | Toggle announcement only mode (admins post) | confirmed |
+| `group_set_locked` | Toggle whether only admins can edit group info | confirmed |
 
 ## Presence
 
