@@ -3,6 +3,7 @@
 ## Unreleased
 
 + fix missing message and chat lookups reporting SESSION_NOT_FOUND: they now return MESSAGE_NOT_FOUND and CHAT_NOT_FOUND, so a bad message or chat id is no longer indistinguishable from a bad session id
++ fix doctor warning about a top-level session.db that the current layout never creates; only the per-session databases are checked
 
 ## 0.5.0
 
