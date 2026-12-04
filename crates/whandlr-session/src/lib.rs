@@ -6186,6 +6186,7 @@ mod tests {
             cmd_tx,
             state,
             pairing,
+            pairing_live: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             join: Arc::new(Mutex::new(Some(join))),
         };
         actor::lock(&daemon.actors).insert(id.clone(), handle);
@@ -6248,6 +6249,7 @@ mod tests {
             cmd_tx,
             state,
             pairing,
+            pairing_live: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             join: Arc::new(Mutex::new(Some(join))),
         };
         actor::lock(&daemon.actors).insert(id.clone(), handle);
@@ -6307,6 +6309,7 @@ mod tests {
             cmd_tx,
             state,
             pairing,
+            pairing_live: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             join: Arc::new(Mutex::new(Some(join))),
         };
         actor::lock(&daemon.actors).insert(id.clone(), handle);
@@ -8342,6 +8345,7 @@ mod tests {
             cmd_tx,
             state,
             pairing,
+            pairing_live: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             join: Arc::new(Mutex::new(Some(join))),
         };
         actor::lock(&daemon.actors).insert(id.clone(), handle);
