@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-+ remove a group from the group list after the account leaves it
++ remove a group from the group list after the account leaves it, without deleting its stored message history
 + stop listing a group after a group info fetch when the account is not a participant
++ record member groups addressed by LID by matching participants on their phone number form
 
 ## 0.5.0
 
