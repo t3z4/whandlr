@@ -265,6 +265,15 @@ enum SessionCommand {
     Status { id: String },
     /// Show the session identity and the configured owner.
     Identity { id: String },
+    /// Show the trusted owner principal bound to a session at pairing time.
+    Owner { id: String },
+    /// Change the trusted owner principal (local only, L4: type the
+    /// new number back to confirm).
+    OwnerSet {
+        id: String,
+        /// The new trusted owner number, international format digits.
+        phone: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2455,6 +2464,10 @@ async fn complete_pairing(
     } else {
         println!("Name: {name}");
     }
+    // State the trusted owner plainly before the typed yes: saving
+    // this session binds the paired account itself as the trusted
+    // owner principal (see the security model in docs/auth-model.md).
+    println!("{}", wizard::trusted_owner_statement(&number));
     confirm_session_save(
         backend,
         sid,
@@ -2772,6 +2785,57 @@ async fn cmd_session_connect(cli: &Cli, rest: &Rest, id: &str) -> CliResult<()> 
     Ok(())
 }
 
+/// Change a session's trusted owner principal. Changing the owner
+/// is an L4 class, local-only operation: it runs in an in-process
+/// daemon as `Caller::Local` (the same shape as `whandlr pair`), so
+/// the daemon must be stopped, and the operator confirms by typing
+/// the new number back exactly. No token caller can do this over
+/// REST or MCP; the daemon gate refuses them.
+async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()> {
+    if wizard::wizard_rejects_json(cli.json) {
+        return Err(CliError::rejected(
+            "changing the trusted owner does not support --json; run it in an interactive terminal",
+        ));
+    }
+    wizard::ensure_interactive(std::io::stdin().is_terminal()).map_err(CliError::rejected)?;
+    let sid = parse_session(id)?;
+    let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
+    if !(7..=15).contains(&digits.len()) {
+        return Err(CliError::validation(
+            "the trusted owner number must be 7 to 15 digits in international format",
+        ));
+    }
+    let new_owner = Jid::parse(&format!("{digits}@s.whatsapp.net"))
+        .map_err(|e| CliError::validation(format!("invalid owner number: {e}")))?;
+    println!("Session: {sid}");
+    println!("New trusted owner: +{digits}");
+    let line = prompt_line("Type the new owner number to confirm: ")?;
+    if !wizard::confirm_type_name(&line, &digits) {
+        return Err(CliError::rejected(
+            "owner change cancelled: the typed number did not match",
+        ));
+    }
+    let daemon = Daemon::start(daemon_config(cli, Adapter::Upstream))
+        .await
+        .map_err(|e| {
+            CliError::rejected(format!(
+                "could not start an in-process daemon ({e}). If the main daemon is \
+                 already running it holds the session lock; stop it first, then \
+                 run this command again."
+            ))
+        })?;
+    let result = daemon.set_owner(
+        &Caller::Local,
+        &sid,
+        &new_owner,
+        &Confirmation::InteractiveLocal,
+    );
+    daemon.shutdown().await;
+    result.map_err(|e| CliError::general(format!("changing the trusted owner failed: {e}")))?;
+    println!("trusted owner for {sid} is now +{digits}");
+    Ok(())
+}
+
 async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResult<()> {
     match action {
         SessionCommand::Add { id, autostart } => {
@@ -2843,6 +2907,57 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
             print_value(cli, &value, render_generic);
             Ok(())
         }
+        SessionCommand::Owner { id } => {
+            let sid = parse_session(id)?;
+            if rest.health_ok().await {
+                let value = rest.get(&format!("/v1/sessions/{}", sid.as_str())).await?;
+                let data = data_of(&value);
+                let owner = field_str(&data, &["owner_jid"]);
+                if cli.json {
+                    let value = json!({
+                        "ok": true,
+                        "data": { "session": sid.as_str(), "owner_jid": owner },
+                    });
+                    print_value(cli, &value, render_generic);
+                } else {
+                    match owner {
+                        Some(owner) => println!("trusted owner for {sid}: {owner}"),
+                        None => println!(
+                            "trusted owner for {sid}: not bound yet (it is bound when pairing completes)"
+                        ),
+                    }
+                }
+                Ok(())
+            } else {
+                let store = open_store(cli)?;
+                let owner = store
+                    .owner_jid(&sid)
+                    .map_err(|e| CliError::general(format!("reading the owner failed: {e}")))?;
+                let lid = store
+                    .owner_lid(&sid)
+                    .map_err(|e| CliError::general(format!("reading the owner lid failed: {e}")))?;
+                if cli.json {
+                    let value = json!({
+                        "ok": true,
+                        "data": {
+                            "session": sid.as_str(),
+                            "owner_jid": owner.as_ref().map(|j| j.as_str()),
+                            "owner_lid": lid.as_ref().map(|j| j.as_str()),
+                        },
+                    });
+                    print_value(cli, &value, render_generic);
+                } else {
+                    match owner {
+                        Some(owner) => println!("trusted owner for {sid}: {owner}"),
+                        None => println!(
+                            "trusted owner for {sid}: not bound yet (it is bound when pairing completes)"
+                        ),
+                    }
+                }
+                Ok(())
+            }
+        }
+        SessionCommand::OwnerSet { id, phone } => cmd_session_owner_set(cli, id, phone).await,
         SessionCommand::Start { id } => {
             let sid = parse_session(id)?;
             rest.require_daemon().await?;
