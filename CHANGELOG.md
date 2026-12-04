@@ -17,6 +17,7 @@
 + add configured owner on the identity surface: set WHANDLR_OWNER_JID before starting the daemon and identity_get_own_info, the REST identity route, and whandlr session identity report it as configured, not_configured, or invalid
 + add admins_only filter to group participants on REST, MCP, and a new whandlr groups participants CLI command
 + add load-context agent Skill: load own identity and configured owner, group participants and admins, and recent history before replying
++ fix session logout accepting a session-scoped token for its own session: logout now requires an admin or local caller, like session remove
 
 ## 0.5.0
 
