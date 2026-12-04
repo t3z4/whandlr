@@ -4,10 +4,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use whandlr_core::{
     now_unix, BusinessProfile, CatalogProduct, ContactInfo, EventKind, EventSink, GroupInfo,
-    GroupJoinOutcome, GroupParticipant, Jid, LabelInfo, MediaDownload, MediaMeta, MessageId,
-    MessageKind, MessageTarget, NewsletterInfo, NormalizedEvent, NormalizedMessage, OwnInfo,
-    QuickReplyInfo, QuoteRef, ReadGroup, RegisteredCheck, SendOutcome, SessionState, StopReason,
-    WaError, WaPort,
+    GroupJoinOutcome, GroupParticipant, Jid, JidKind, LabelInfo, MediaDownload, MediaMeta,
+    MessageId, MessageKind, MessageTarget, NewsletterInfo, NormalizedEvent, NormalizedMessage,
+    OwnInfo, QuickReplyInfo, QuoteRef, ReadGroup, RegisteredCheck, SendOutcome, SessionState,
+    StopReason, WaError, WaPort,
 };
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::{
@@ -1968,19 +1968,7 @@ fn group_info_from_metadata(
     let participants = metadata
         .participants
         .iter()
-        .filter_map(|participant| {
-            let parsed = core_jid(&participant.jid.to_string()).or_else(|| {
-                participant
-                    .phone_number
-                    .as_ref()
-                    .and_then(|pn| core_jid(&pn.to_string()))
-            })?;
-            Some(GroupParticipant {
-                jid: parsed,
-                is_admin: participant.is_admin(),
-                is_super_admin: participant.is_super_admin(),
-            })
-        })
+        .filter_map(group_participant_from_upstream)
         .collect();
     GroupInfo {
         jid,
@@ -1988,6 +1976,38 @@ fn group_info_from_metadata(
         description: metadata.description.clone(),
         participants,
     }
+}
+
+/// Convert one upstream group participant to the core form.
+///
+/// In LID-addressed groups the participant JID is the `@lid` form,
+/// while the session's stored own JID is the PN form only, so a
+/// verbatim `@lid` JID can never match the own JID in the session
+/// membership check and the group would never be recorded. When a
+/// participant is LID-addressed and a phone number is available,
+/// surface the PN form as the participant JID instead, consistent
+/// with the PN-canonical thread model used elsewhere. Admin flags
+/// are carried over from the same upstream participant, so the
+/// canonicalized participant keeps its role. A PN-addressed
+/// participant is passed through unchanged.
+fn group_participant_from_upstream(
+    participant: &whatsapp_rust::GroupParticipant,
+) -> Option<GroupParticipant> {
+    let phone_number = participant
+        .phone_number
+        .as_ref()
+        .and_then(|pn| core_jid(&pn.to_string()));
+    let parsed = core_jid(&participant.jid.to_string()).or_else(|| phone_number.clone())?;
+    let jid = if parsed.kind() == JidKind::Lid {
+        phone_number.unwrap_or(parsed)
+    } else {
+        parsed
+    };
+    Some(GroupParticipant {
+        jid,
+        is_admin: participant.is_admin(),
+        is_super_admin: participant.is_super_admin(),
+    })
 }
 
 fn catalog_product_from(product: &whatsapp_rust::Product) -> CatalogProduct {
@@ -2285,5 +2305,42 @@ mod tests {
     #[test]
     fn participant_add_without_failures_is_ok() {
         assert!(participant_add_error(&[], false).is_none());
+    }
+
+    #[test]
+    fn lid_participant_with_phone_number_converts_to_pn_jid() {
+        let mut participant = whatsapp_rust::GroupParticipant::new(
+            "111222333444@lid".parse().expect("lid jid parses"),
+        );
+        participant.phone_number =
+            Some("15550100001@s.whatsapp.net".parse().expect("pn jid parses"));
+        participant.participant_type = whatsapp_rust::ParticipantType::Admin;
+        let converted = group_participant_from_upstream(&participant)
+            .expect("lid participant with a phone number converts");
+        assert_eq!(converted.jid.as_str(), "15550100001@s.whatsapp.net");
+        assert!(converted.is_admin, "admin flag must survive conversion");
+        assert!(!converted.is_super_admin);
+    }
+
+    #[test]
+    fn pn_participant_converts_unchanged() {
+        let participant = whatsapp_rust::GroupParticipant::new(
+            "15550100002@s.whatsapp.net".parse().expect("pn jid parses"),
+        );
+        let converted =
+            group_participant_from_upstream(&participant).expect("pn participant converts");
+        assert_eq!(converted.jid.as_str(), "15550100002@s.whatsapp.net");
+        assert!(!converted.is_admin);
+        assert!(!converted.is_super_admin);
+    }
+
+    #[test]
+    fn lid_participant_without_phone_number_stays_lid() {
+        let participant = whatsapp_rust::GroupParticipant::new(
+            "111222333444@lid".parse().expect("lid jid parses"),
+        );
+        let converted =
+            group_participant_from_upstream(&participant).expect("lid participant converts");
+        assert_eq!(converted.jid.as_str(), "111222333444@lid");
     }
 }
