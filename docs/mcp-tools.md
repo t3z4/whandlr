@@ -55,11 +55,12 @@ Every action also carries a sensitivity level:
 - **L0 read**: no state changes.
 - **L1 light write**: light writes, per-session opt-in.
 - **L2 send**: sends and comparable writes, confirmation required.
-- **L3 session sensitive**: interactive local CLI only, with a physical
-  step on the phone. The REST pair route is admin-only: it can start
-  pairing and read status, but it returns no pairing payload (no QR code
-  and no pairing code), so pairing can only be completed in the local
-  CLI. MCP has no pairing tools: there is no `session_get_qr`,
+- **L3 session sensitive**: a physical step on the phone. Pairing runs
+  in the daemon: the REST pair route is admin-only and returns the
+  pairing payload (the pairing code or the QR payload) to the admin
+  caller in the start response only, with status and wait routes that
+  never carry a payload. The local CLI wizard drives the same flow.
+  MCP has no pairing tools: there is no `session_get_qr`,
   `session_get_pair_code`, `session_create`, or `session_start` MCP tool.
 - **L4 destructive**: type-to-confirm in the CLI, or the highest-class
   elicitation with a second confirmation (double elicitation) in MCP.

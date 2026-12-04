@@ -89,6 +89,13 @@ impl WaPort for WaAdapter {
         }
     }
 
+    fn set_pair_phone(&mut self, phone: Option<String>) {
+        match self {
+            Self::Fake(adapter) => adapter.set_pair_phone(phone),
+            Self::Upstream(adapter) => adapter.set_pair_phone(phone),
+        }
+    }
+
     fn send_text<'a>(
         &'a mut self,
         chat: &'a Jid,

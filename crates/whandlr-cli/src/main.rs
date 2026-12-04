@@ -29,7 +29,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use whandlr_core::{Confirmation, Jid, OperationId, SessionId};
 use whandlr_policy::Caller;
-use whandlr_session::{AdapterMode, Daemon, DaemonConfig};
+use whandlr_session::{AdapterMode, Daemon, DaemonConfig, PairingMethod};
 use whandlr_store::{hash_token, Store};
 
 mod menu;
@@ -132,7 +132,7 @@ enum Command {
         #[command(subcommand)]
         action: DaemonCommand,
     },
-    /// Pair a session in-process (the daemon must not be running).
+    /// Pair a session in-process (for a running daemon use `session pair`).
     Pair {
         #[arg(long)]
         session: String,
@@ -1834,8 +1834,8 @@ async fn cmd_pair(cli: &Cli, session: &str, adapter: Adapter) -> CliResult<()> {
         .map_err(|e| {
             CliError::rejected(format!(
                 "could not start an in-process daemon ({e}). If the main daemon is already \
-             running it holds the session lock, and pairing through the running daemon \
-             is not supported in 0.5.0. Stop the daemon first, then run pair again."
+             running it holds the session lock; pair through it with \
+             `whandlr session pair <name>`, or stop it first and run pair again."
             ))
         })?;
     if daemon.session_status(&Caller::Local, &sid).is_err() {
@@ -1981,19 +1981,6 @@ fn set_session_db_private(cli: &Cli, sid: &SessionId) {
     let _ = (cli, sid);
 }
 
-/// Why pairing cannot run while the daemon is up: pairing payloads are
-/// local only by design, so the REST pair route can never hand the wizard
-/// a QR payload or a pairing code. Mirrors the guidance `cmd_pair` gives
-/// for its own daemon running case, with the concrete stop command.
-const PAIRING_DAEMON_RUNNING_MESSAGE: &str =
-    "pairing runs in-process, and pairing through the running daemon \
-     is not supported in 0.5.0 because pairing payloads are local only. \
-     Stop the daemon first with `whandlr daemon stop`, then run this command again.";
-
-fn daemon_running_pairing_error() -> CliError {
-    CliError::rejected(PAIRING_DAEMON_RUNNING_MESSAGE)
-}
-
 /// Whether the local daemon lock for `dir` is currently held. This is
 /// the same lock `Daemon::start` takes on `<data dir>/daemon.lock`:
 /// probing it with a non blocking exclusive lock succeeds only when no
@@ -2055,21 +2042,10 @@ fn local_daemon_running(dir: &std::path::Path) -> bool {
     daemon_lock_held(dir) || daemon_pid_alive(dir)
 }
 
-/// Fail fast, before anything is created, when the local daemon for
-/// this data dir is running: the pairing wizard must run in-process
-/// instead, and `Daemon::start` would refuse the lock anyway.
-fn ensure_daemon_not_running_for_pairing(dir: &std::path::Path) -> CliResult<()> {
-    if local_daemon_running(dir) {
-        Err(daemon_running_pairing_error())
-    } else {
-        Ok(())
-    }
-}
-
-/// Pairing backend for the wizard. Pairing always runs against an
-/// in-process daemon; the `Rest` variant is kept only as a defense in
-/// depth seam whose `pair` refuses with the daemon running guidance, and
-/// so the REST paths stay unit testable against a fake backend.
+/// Pairing backend for the wizard. With the daemon stopped the
+/// wizard pairs in-process (`Local`); with the daemon running it
+/// drives the daemon pairing endpoints (`Rest`), which return the
+/// pairing payload to admin token callers.
 #[derive(Clone)]
 #[allow(dead_code)]
 enum PairBackend {
@@ -2135,29 +2111,42 @@ impl PairBackend {
         }
     }
 
-    async fn pair(&self, sid: &SessionId) -> CliResult<(Option<String>, Option<String>)> {
+    async fn pair(
+        &self,
+        sid: &SessionId,
+        use_qr: bool,
+        phone: Option<&str>,
+    ) -> CliResult<(Option<String>, Option<String>)> {
         match self {
-            Self::Rest(_) => {
-                // Defense in depth: the wizard refuses a running daemon
-                // before it ever builds this backend, but if this path is
-                // reached anyway, fail with the same actionable guidance
-                // instead of a payload free `(None, None)` that surfaces
-                // later as a confusing adapter error. No REST pair call is
-                // made: the route cannot return a pairing payload.
-                let _ = sid;
-                Err(daemon_running_pairing_error())
+            Self::Rest(rest) => {
+                let value = rest
+                    .post(
+                        &format!("/v1/sessions/{}/pair", sid.as_str()),
+                        Some(json!({
+                            "method": if use_qr { "qr" } else { "code" },
+                            "phone": phone,
+                        })),
+                        false,
+                    )
+                    .await?;
+                let data = data_of(&value);
+                Ok((field_str(&data, &["qr"]), field_str(&data, &["code"])))
             }
             Self::Local(daemon) => {
+                // Use the same method-and-phone-aware start as the
+                // REST path: pair_session alone always runs QR
+                // pairing and would silently drop the phone number
+                // the wizard collected for the code method.
+                let method = if use_qr {
+                    PairingMethod::Qr
+                } else {
+                    PairingMethod::Code
+                };
                 let start = daemon
-                    .pair_session(&Caller::Local, sid)
+                    .start_pairing(&Caller::Local, sid, method, phone)
                     .await
                     .map_err(|e| CliError::general(format!("pairing session {sid} failed: {e}")))?;
-                match start.pairing {
-                    Some(info) => Ok((info.qr, info.code)),
-                    None => Err(CliError::general(format!(
-                        "pairing session {sid} returned no pairing payload for a local caller"
-                    ))),
-                }
+                Ok((start.qr, start.code))
             }
         }
     }
@@ -2562,6 +2551,17 @@ async fn pairing_wizard_inner(
             ));
         }
     };
+    let phone = if use_qr {
+        None
+    } else {
+        let line = prompt_line("Phone number (international format, digits only): ")?;
+        let trimmed = line.trim().to_owned();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    };
     if is_add {
         backend.create_strict(sid, autostart).await?;
         // From here on a Ctrl-C must not leave the created session
@@ -2576,7 +2576,7 @@ async fn pairing_wizard_inner(
             },
         );
     }
-    let pairing = backend.pair(sid).await;
+    let pairing = backend.pair(sid, use_qr, phone.as_deref()).await;
     let result = match pairing {
         Ok(pairing) => {
             complete_pairing(cli, backend, sid, is_add, use_qr, pairing, &mut input).await
@@ -2604,20 +2604,26 @@ async fn cmd_pairing_wizard(cli: &Cli, id: &str, autostart: bool, is_add: bool) 
     }
     wizard::ensure_interactive(std::io::stdin().is_terminal()).map_err(CliError::rejected)?;
     let sid = parse_session(id)?;
-    // Pairing payloads are local only, so a running daemon can never serve
-    // this wizard. Refuse before creating a session, starting pairing, or
-    // deleting anything, with the stop and re-run guidance. The check is
-    // local only (daemon lock and pid file for this data dir): an
-    // unrelated service answering on the API URL must not block pairing.
-    ensure_daemon_not_running_for_pairing(&data_dir(cli))?;
-    let backend = match Daemon::start(daemon_config(cli, Adapter::Upstream)).await {
-        Ok(daemon) => PairBackend::Local(daemon),
-        Err(e) => {
-            return Err(CliError::rejected(format!(
-                "could not start an in-process daemon ({e}). If the main daemon is \
-                 already running it holds the session lock; stop it first, then \
-                 run the wizard again."
-            )));
+    // With the daemon running, the wizard drives the daemon pairing
+    // endpoints over REST (the stored CLI token is an admin token).
+    // With it stopped, pairing runs in-process as before. The running
+    // check is local only (daemon lock and pid file for this data
+    // dir): an unrelated service answering on the API URL must not
+    // switch the wizard onto the REST path.
+    let backend = if local_daemon_running(&data_dir(cli)) {
+        let rest = Rest::new(cli)?;
+        rest.require_daemon().await?;
+        PairBackend::Rest(rest)
+    } else {
+        match Daemon::start(daemon_config(cli, Adapter::Upstream)).await {
+            Ok(daemon) => PairBackend::Local(daemon),
+            Err(e) => {
+                return Err(CliError::rejected(format!(
+                    "could not start an in-process daemon ({e}). If the main daemon is \
+                     already running it holds the session lock; stop it first, then \
+                     run the wizard again."
+                )));
+            }
         }
     };
     let cleanup_state = new_wizard_cleanup_state();
@@ -4078,6 +4084,7 @@ mod tests {
         session_state: Mutex<String>,
         state_script: Mutex<std::collections::VecDeque<String>>,
         last_create_body: Mutex<Option<Value>>,
+        last_pair_body: Mutex<Option<Value>>,
     }
 
     impl FakeRest {
@@ -4091,6 +4098,7 @@ mod tests {
                 session_state: Mutex::new(session_state.to_owned()),
                 state_script: Mutex::new(std::collections::VecDeque::new()),
                 last_create_body: Mutex::new(None),
+                last_pair_body: Mutex::new(None),
             }
         }
 
@@ -4157,11 +4165,24 @@ mod tests {
 
     async fn fake_pair_session(
         axum::extract::State(fake): axum::extract::State<Arc<FakeRest>>,
+        axum::Json(body): axum::Json<Value>,
     ) -> axum::Json<Value> {
         fake.pair_calls.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut last) = fake.last_pair_body.lock() {
+            *last = Some(body.clone());
+        }
+        let (qr, code) = if body.get("method").and_then(Value::as_str) == Some("code") {
+            (Value::Null, json!("FAKE1234"))
+        } else {
+            (json!("FAKE-QR-PAYLOAD"), Value::Null)
+        };
         axum::Json(json!({
             "ok": true,
-            "data": { "state": "pairing", "pairing": "started; complete it in the local CLI" },
+            "data": {
+                "session": "main", "method": body.get("method").cloned().unwrap_or(Value::Null),
+                "status": "pending", "code": code, "qr": qr,
+                "started_unix": 1, "expires_unix": 121,
+            },
         }))
     }
 
@@ -4580,7 +4601,7 @@ mod tests {
     }
 
     #[test]
-    fn wizard_fails_fast_when_the_local_daemon_lock_is_held() -> TestResult {
+    fn wizard_backend_choice_detects_a_held_local_daemon_lock() -> TestResult {
         use fs2::FileExt;
         let dir = guard_temp_dir("lock-held");
         // Hold daemon.lock exactly the way Daemon::start does.
@@ -4590,41 +4611,30 @@ mod tests {
             .write(true)
             .open(dir.join("daemon.lock"))?;
         lock_file.try_lock_exclusive()?;
-        let err = match ensure_daemon_not_running_for_pairing(&dir) {
-            Ok(()) => return Err("the wizard guard accepted a held daemon lock".into()),
-            Err(err) => err,
-        };
-        assert_eq!(err.code, EXIT_REJECTED);
-        assert!(err.message.contains("pairing runs in-process"));
-        assert!(err.message.contains("whandlr daemon stop"));
-        assert!(err.message.contains("run this command again"));
+        assert!(local_daemon_running(&dir));
         let _ = lock_file.unlock();
-        // Once the lock is released the guard passes again.
-        ensure_daemon_not_running_for_pairing(&dir)?;
+        // Once the lock is released the daemon no longer reads as running.
+        assert!(!local_daemon_running(&dir));
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 
     #[test]
-    fn wizard_guard_uses_local_state_not_the_api_url() -> TestResult {
-        // No lock file and no pid file: no local daemon, guard passes.
-        // The guard takes no URL at all, so a healthy unrelated service
-        // on the configured API URL cannot block pairing.
+    fn wizard_backend_choice_uses_local_state_not_the_api_url() -> TestResult {
+        // No lock file and no pid file: no local daemon. The check
+        // takes no URL at all, so a healthy unrelated service on the
+        // configured API URL cannot switch the wizard to REST.
         let dir = guard_temp_dir("no-daemon");
-        ensure_daemon_not_running_for_pairing(&dir)?;
+        assert!(!local_daemon_running(&dir));
         // An unlocked lock file is not a running daemon either.
         std::fs::write(dir.join("daemon.lock"), "")?;
-        ensure_daemon_not_running_for_pairing(&dir)?;
+        assert!(!local_daemon_running(&dir));
         // A stale pid file naming a dead process is not a daemon.
         std::fs::write(dir.join("daemon.pid"), "999999")?;
-        ensure_daemon_not_running_for_pairing(&dir)?;
+        assert!(!local_daemon_running(&dir));
         // A pid file naming a live process is a running daemon.
         std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
-        let err = match ensure_daemon_not_running_for_pairing(&dir) {
-            Ok(()) => return Err("the wizard guard accepted a live daemon pid".into()),
-            Err(err) => err,
-        };
-        assert_eq!(err.code, EXIT_REJECTED);
+        assert!(local_daemon_running(&dir));
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -4702,20 +4712,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rest_pair_backend_refuses_with_the_daemon_running_guidance() -> TestResult {
+    async fn rest_pair_backend_drives_the_daemon_pairing_endpoints() -> TestResult {
         let fake = Arc::new(FakeRest::new(None, "pairing"));
         let base = spawn_fake_rest(&fake).await?;
         let backend = PairBackend::Rest(rest_at(base));
         let sid = SessionId::new("main").map_err(bx)?;
-        let err = match backend.pair(&sid).await {
-            Ok(_) => return Err("the REST pair backend returned a pairing payload".into()),
-            Err(err) => err,
+        let (qr, code) = backend
+            .pair(&sid, false, Some("15550100001"))
+            .await
+            .map_err(bx)?;
+        assert_eq!(code.as_deref(), Some("FAKE1234"));
+        assert!(qr.is_none());
+        let (qr, code) = backend.pair(&sid, true, None).await.map_err(bx)?;
+        assert_eq!(qr.as_deref(), Some("FAKE-QR-PAYLOAD"));
+        assert!(code.is_none());
+        assert_eq!(fake.pair_calls.load(Ordering::SeqCst), 2);
+        let last = match fake.last_pair_body.lock() {
+            Ok(last) => last.clone(),
+            Err(_) => None,
         };
-        assert_eq!(err.code, EXIT_REJECTED);
-        assert_eq!(err.message, PAIRING_DAEMON_RUNNING_MESSAGE);
-        assert!(err.message.contains("whandlr daemon stop"));
-        // The refusal is local: no REST pair call was ever made.
-        assert_eq!(fake.pair_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            last.as_ref().and_then(|body| body.get("method")),
+            Some(&json!("qr"))
+        );
         Ok(())
     }
 

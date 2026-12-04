@@ -2,6 +2,13 @@
 //! success for a token that does not exist, and `doctor --json` must
 //! print exactly one JSON document on every path.
 
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
 use std::path::PathBuf;
 use std::process::{Command, Output};
 

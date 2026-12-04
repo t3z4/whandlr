@@ -705,6 +705,12 @@ pub trait WaPort: Send {
         &'a mut self,
         sink: EventSink,
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a;
+    /// Set the phone number the next connect asks the protocol to
+    /// mint a pairing code for (digits only, international format).
+    /// `None` clears it, leaving the QR flow as the only pairing
+    /// path. Adapters that cannot request a code for a number keep
+    /// the default no-op.
+    fn set_pair_phone(&mut self, _phone: Option<String>) {}
     fn shutdown<'a>(&'a mut self) -> impl Future<Output = Result<(), WaError>> + Send + 'a;
     fn send_text<'a>(
         &'a mut self,

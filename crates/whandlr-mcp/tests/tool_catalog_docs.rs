@@ -38,6 +38,33 @@ fn documented_tool_names() -> BTreeSet<String> {
 }
 
 #[test]
+fn catalog_has_no_pairing_tool() {
+    // Pairing is never an MCP tool: a pairing payload is a secret and
+    // linking a device needs the daemon REST surface with an admin
+    // token (or the local CLI), never an MCP caller.
+    for include_write in [false, true] {
+        for tool in whandlr_mcp::tool_definitions(include_write) {
+            let name = tool
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .expect("tool name");
+            assert!(
+                !name.contains("pair"),
+                "pairing must not be an MCP tool, found: {name}"
+            );
+            let description = tool
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .expect("tool description");
+            assert!(
+                !description.to_lowercase().contains("pairing code"),
+                "tool {name} must not describe handing out a pairing code"
+            );
+        }
+    }
+}
+
+#[test]
 fn tool_annotations_match_the_documented_classes() {
     for tool in whandlr_mcp::tool_definitions(true) {
         let name = tool

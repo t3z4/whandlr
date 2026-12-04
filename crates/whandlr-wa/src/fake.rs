@@ -277,6 +277,11 @@ pub struct FakeState {
     invite_counter: u64,
     quick_counter: u64,
     label_counter: u64,
+    pair_phone: Option<String>,
+    pairing_hold: bool,
+    pairing_pending: bool,
+    pairing_counter: u64,
+    pairing_failure: Option<String>,
 }
 
 fn lock_state(state: &Arc<Mutex<FakeState>>) -> MutexGuard<'_, FakeState> {
@@ -444,6 +449,66 @@ impl FakeHandle {
 
     pub fn set_logged_out(&self, logged_out: bool) {
         lock_state(&self.inner).logged_out = logged_out;
+    }
+
+    /// Hold the next connect in the pairing state: it emits fresh
+    /// pairing payloads but never links until `complete_pairing` or
+    /// `fail_pairing` is called. Each held connect mints new payloads,
+    /// so a restarted attempt never reuses the previous code.
+    pub fn hold_pairing(&self) {
+        let mut state = lock_state(&self.inner);
+        state.pairing_hold = true;
+        state.pairing_failure = None;
+    }
+
+    /// Complete a held pairing attempt: the account links and the
+    /// session comes online through the sink, as a real link would.
+    pub fn complete_pairing(&self) {
+        let (sink, session_id) = {
+            let mut state = lock_state(&self.inner);
+            state.pairing_hold = false;
+            state.pairing_pending = false;
+            (state.sink.clone(), state.session_id.clone())
+        };
+        if let Some(sink) = sink {
+            sink(NormalizedEvent::new(
+                session_id.clone(),
+                EventKind::PairingSuccess,
+                now_unix(),
+            ));
+            let mut event = NormalizedEvent::new(session_id, EventKind::Connection, now_unix());
+            event.state = Some(SessionState::Online);
+            sink(event);
+        }
+    }
+
+    /// Fail a held pairing attempt with `reason`, as an upstream
+    /// rejection would. The reason stays readable via
+    /// `pairing_failure` so the daemon can report it verbatim.
+    pub fn fail_pairing(&self, reason: &str) {
+        let (sink, session_id) = {
+            let mut state = lock_state(&self.inner);
+            state.pairing_hold = false;
+            state.pairing_pending = false;
+            state.pairing_failure = Some(reason.to_owned());
+            (state.sink.clone(), state.session_id.clone())
+        };
+        if let Some(sink) = sink {
+            let mut event = NormalizedEvent::new(session_id, EventKind::Connection, now_unix());
+            event.state = Some(SessionState::Backoff {
+                attempt: 1,
+                reason: whandlr_core::BackoffReason::Network,
+            });
+            sink(event);
+        }
+    }
+
+    pub fn pairing_failure(&self) -> Option<String> {
+        lock_state(&self.inner).pairing_failure.clone()
+    }
+
+    pub fn pair_phone(&self) -> Option<String> {
+        lock_state(&self.inner).pair_phone.clone()
     }
 
     /// Change the account JID `own_info` reports, simulating a
@@ -619,6 +684,11 @@ impl FakeWaAdapter {
             invite_counter: 1,
             quick_counter: 2,
             label_counter: 3,
+            pair_phone: None,
+            pairing_hold: false,
+            pairing_pending: false,
+            pairing_counter: 0,
+            pairing_failure: None,
         }));
         Self { cfg, inner }
     }
@@ -761,17 +831,35 @@ impl WaPort for FakeWaAdapter {
         async move {
             let now = now_unix();
             let session_id = self.cfg.session_id.clone();
-            {
+            let held = {
                 let mut state = lock_state(&self.inner);
                 state.connected = true;
                 state.sink = Some(Arc::clone(&sink));
-            }
+                if state.pairing_hold {
+                    state.pairing_counter += 1;
+                    state.pairing_pending = true;
+                    state.pairing_failure = None;
+                    Some(state.pairing_counter)
+                } else {
+                    None
+                }
+            };
+            let (qr_payload, code_payload) = match held {
+                Some(counter) => (
+                    format!("FAKE-QR-PAYLOAD-{counter}"),
+                    format!("{:08}", 12_340_000 + counter),
+                ),
+                None => ("FAKE-QR-PAYLOAD".to_owned(), "FAKE1234".to_owned()),
+            };
             let mut qr = NormalizedEvent::new(session_id.clone(), EventKind::PairingQr, now);
-            qr.text = Some("FAKE-QR-PAYLOAD".to_owned());
+            qr.text = Some(qr_payload);
             sink(qr);
             let mut code = NormalizedEvent::new(session_id.clone(), EventKind::PairingCode, now);
-            code.text = Some("FAKE1234".to_owned());
+            code.text = Some(code_payload);
             sink(code);
+            if held.is_some() {
+                return Ok(());
+            }
             for message in fixture_messages(now) {
                 sink(message_event(&session_id, message));
             }
@@ -781,6 +869,12 @@ impl WaPort for FakeWaAdapter {
             sink(connection);
             Ok(())
         }
+    }
+
+    fn set_pair_phone(&mut self, phone: Option<String>) {
+        // The fake mints its deterministic payloads either way; the
+        // number is only recorded so tests can observe the plumbing.
+        lock_state(&self.inner).pair_phone = phone;
     }
 
     fn shutdown<'a>(&'a mut self) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
@@ -2211,6 +2305,13 @@ impl WaPort for FakeWaAdapter {
         let state = lock_state(&self.inner);
         if state.logged_out {
             SessionState::LoggedOut
+        } else if state.pairing_pending {
+            SessionState::Pairing
+        } else if state.pairing_failure.is_some() {
+            SessionState::Backoff {
+                attempt: 1,
+                reason: whandlr_core::BackoffReason::Network,
+            }
         } else if state.connected {
             SessionState::Online
         } else {
@@ -2246,6 +2347,37 @@ mod tests {
             captured.lock().unwrap().push(event);
         });
         (sink, events)
+    }
+
+    #[tokio::test]
+    async fn fake_held_pairing_completes_and_fails_on_demand() {
+        let (mut adapter, handle) = WaAdapter::fake(test_config());
+        handle.hold_pairing();
+        let (sink, events) = collecting_sink();
+        adapter.connect(sink).await.unwrap();
+        assert_eq!(adapter.adapter_state(), SessionState::Pairing);
+        {
+            let events = events.lock().unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[1].text.as_deref(), Some("12340001"));
+        }
+        handle.complete_pairing();
+        assert_eq!(adapter.adapter_state(), SessionState::Online);
+        {
+            let events = events.lock().unwrap();
+            assert!(events.iter().any(|e| e.kind == EventKind::PairingSuccess));
+        }
+
+        let (mut adapter, handle) = WaAdapter::fake(test_config());
+        handle.hold_pairing();
+        let (sink, _events) = collecting_sink();
+        adapter.connect(sink).await.unwrap();
+        handle.fail_pairing("link rejected by phone");
+        assert_eq!(
+            handle.pairing_failure().as_deref(),
+            Some("link rejected by phone")
+        );
+        assert_ne!(adapter.adapter_state(), SessionState::Online);
     }
 
     #[tokio::test]
