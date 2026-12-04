@@ -2665,8 +2665,11 @@ async fn group_join_route(
 ) -> ApiResult<Response> {
     let caller = authenticate(&state, &headers)?;
     let id = parse_session(&id)?;
-    state.daemon.group_join(&caller, &id, &body.target).await?;
-    ok(json!({ "joined": true }))
+    let outcome = state.daemon.group_join(&caller, &id, &body.target).await?;
+    ok(json!({
+        "joined": !outcome.pending_approval,
+        "pending_approval": outcome.pending_approval
+    }))
 }
 
 async fn group_leave_route(

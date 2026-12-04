@@ -402,7 +402,7 @@ fn write_tool_definitions() -> Vec<Value> {
             json!({ "account_id": account_prop(), "group_jid": group_prop() }),
             &["account_id", "group_jid"], false, true),
         tool("group_join", "Join group",
-            "Join a group given either its group JID or a full invite link as the target. Write class: Light.",
+            "Join a group given either its group JID or a full invite link as the target. If the group requires admin approval, the result reports joined as false and pending_approval as true until an admin approves. Write class: Light.",
             json!({ "account_id": account_prop(), "target": str_prop("Group JID ending in @g.us, or a WhatsApp group invite link.") }),
             &["account_id", "target"], false, true),
         tool_destructive("group_leave", "Leave group",
