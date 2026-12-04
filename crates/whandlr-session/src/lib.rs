@@ -1478,9 +1478,7 @@ impl Daemon {
         self.session_record(id)?;
         if method == PairingMethod::Code {
             let phone = phone.ok_or_else(|| {
-                SessionError::Validation(
-                    "the code pairing method needs a phone number".to_owned(),
-                )
+                SessionError::Validation("the code pairing method needs a phone number".to_owned())
             })?;
             let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
             let shape_ok = phone
@@ -1616,8 +1614,7 @@ impl Daemon {
                 "timeout_secs must be between 1 and {PAIRING_WAIT_MAX_SECS}"
             )));
         }
-        let deadline =
-            std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
         loop {
             let view = self.pairing_status(caller, id)?;
             if view.status.is_terminal() || std::time::Instant::now() >= deadline {

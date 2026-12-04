@@ -455,8 +455,7 @@ impl FakeHandle {
                 EventKind::PairingSuccess,
                 now_unix(),
             ));
-            let mut event =
-                NormalizedEvent::new(session_id, EventKind::Connection, now_unix());
+            let mut event = NormalizedEvent::new(session_id, EventKind::Connection, now_unix());
             event.state = Some(SessionState::Online);
             sink(event);
         }
@@ -474,8 +473,7 @@ impl FakeHandle {
             (state.sink.clone(), state.session_id.clone())
         };
         if let Some(sink) = sink {
-            let mut event =
-                NormalizedEvent::new(session_id, EventKind::Connection, now_unix());
+            let mut event = NormalizedEvent::new(session_id, EventKind::Connection, now_unix());
             event.state = Some(SessionState::Backoff {
                 attempt: 1,
                 reason: whandlr_core::BackoffReason::Network,

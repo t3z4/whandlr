@@ -2114,10 +2114,7 @@ impl PairBackend {
                     )
                     .await?;
                 let data = data_of(&value);
-                Ok((
-                    field_str(&data, &["qr"]),
-                    field_str(&data, &["code"]),
-                ))
+                Ok((field_str(&data, &["qr"]), field_str(&data, &["code"])))
             }
             Self::Local(daemon) => {
                 let start = daemon

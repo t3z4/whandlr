@@ -1443,10 +1443,7 @@ async fn api_openapi_paths_match_router_routes() {
             "/v1/sessions/{id}/pair/status",
             ["get"].into_iter().collect(),
         ),
-        (
-            "/v1/sessions/{id}/pair/wait",
-            ["get"].into_iter().collect(),
-        ),
+        ("/v1/sessions/{id}/pair/wait", ["get"].into_iter().collect()),
         ("/v1/sessions/{id}/chats", ["get"].into_iter().collect()),
         ("/v1/sessions/{id}/messages", ["get"].into_iter().collect()),
         (
