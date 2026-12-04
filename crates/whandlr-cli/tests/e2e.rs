@@ -318,6 +318,102 @@ async fn e2e_daemon_pairing_by_phone_code_and_wait() -> TestResult {
     Ok(())
 }
 
+/// Agent simulation of the documented QR connect flow. An agent with
+/// only REST access starts a QR pairing attempt, receives the payload
+/// string, renders it into a QR image for the user (proven here by
+/// encoding the payload with a standard QR encoder, the same crate the
+/// CLI wizard renders with), blocks on the wait endpoint until the
+/// fake adapter, playing the phone, completes the link, then connects
+/// the session and confirms it reports online. The user side of this
+/// flow is a single scan on the phone; nothing here needs a terminal.
+#[tokio::test]
+async fn e2e_agent_qr_pairing_flow_renders_payload_and_links() -> TestResult {
+    let server = start_server().await?;
+    let session = "agent-qr";
+    let (status, body) = post_json(
+        &server,
+        "/v1/sessions",
+        json!({ "id": session, "autostart": false }),
+    )
+    .await?;
+    expect(
+        status.is_success(),
+        &format!("create session returned {status}: {body}"),
+    )?;
+    let (status, body) = post_json(
+        &server,
+        &format!("/v1/sessions/{session}/pair"),
+        json!({ "method": "qr" }),
+    )
+    .await?;
+    expect(
+        status.is_success(),
+        &format!("pair by qr returned {status}: {body}"),
+    )?;
+    let data = data_of(&body);
+    let payload = data
+        .get("qr")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    expect(
+        !payload.is_empty(),
+        "the qr start response must carry the QR payload string",
+    )?;
+    expect(
+        data.get("code").is_some_and(Value::is_null),
+        "the qr method must not also return a pairing code",
+    )?;
+    expect(
+        !payload.chars().any(char::is_whitespace),
+        "the QR payload must be one string without whitespace",
+    )?;
+    // The agent renders the payload into a QR image to show the user.
+    // The payload is a standard QR string, so a plain QR encoder must
+    // accept it and produce a renderable matrix.
+    let code = qrcode::QrCode::new(payload.as_bytes()).map_err(bx)?;
+    let rendered = code.render::<qrcode::render::unicode::Dense1x2>().build();
+    expect(
+        rendered.lines().count() > 10 && rendered.contains('█'),
+        "the QR payload must render into a QR image",
+    )?;
+    let waited = get_json(
+        &server,
+        &format!("/v1/sessions/{session}/pair/wait?timeout_secs=10"),
+    )
+    .await?;
+    expect(
+        data_of(&waited)
+            .get("status")
+            .is_some_and(|s| s == "linked"),
+        "the wait form must report linked once pairing completes",
+    )?;
+    let status_body = get_json(&server, &format!("/v1/sessions/{session}/pair/status")).await?;
+    expect(
+        !status_body.to_string().contains(&payload),
+        "pair status must never return the QR payload",
+    )?;
+    let (status, body) = post_json_confirm(
+        &server,
+        &format!("/v1/sessions/{session}/start"),
+        json!({}),
+        Some("true"),
+    )
+    .await?;
+    expect(
+        status.is_success(),
+        &format!("start returned {status}: {body}"),
+    )?;
+    for _ in 0..50 {
+        let session_body = get_json(&server, &format!("/v1/sessions/{session}")).await?;
+        if data_of(&session_body).to_string().contains("online") {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err("session did not come online after the QR pairing flow".into())
+}
+
 #[tokio::test]
 async fn e2e_health_sessions_pairing_unread_and_search() -> TestResult {
     let server = start_server().await?;
