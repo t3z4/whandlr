@@ -1795,7 +1795,7 @@ fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
             {
                 let _ = pid;
                 Err(CliError::general(
-                    "daemon stop is only supported on unix in 0.5.0; stop the daemon with Ctrl-C instead",
+                    "daemon stop is only supported on unix in 0.6.0; stop the daemon with Ctrl-C instead",
                 ))
             }
         }
