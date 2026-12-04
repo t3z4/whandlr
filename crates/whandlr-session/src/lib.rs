@@ -3068,18 +3068,6 @@ impl Daemon {
         self.call_unit(id, build).await
     }
 
-    async fn light_value<T>(
-        &self,
-        caller: &Caller,
-        id: &SessionId,
-        chat: &Jid,
-        build: impl FnOnce(oneshot::Sender<Result<T, WaError>>) -> Command,
-    ) -> Result<T, SessionError> {
-        self.check_write_only(caller, id, chat, WriteClass::Light, false)?;
-        self.ensure_ready(id)?;
-        self.call_value(id, build).await
-    }
-
     async fn ephemeral_unit(
         &self,
         caller: &Caller,
