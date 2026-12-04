@@ -3892,23 +3892,33 @@ impl Daemon {
         let chat_owned = chat.clone();
         let message_owned = message_id.clone();
         let text_owned = text.to_owned();
-        self.confirmed_send(
-            caller,
-            id,
-            op,
-            Some(chat),
-            chat,
-            confirmed,
-            "edit_message",
-            &hash,
-            |reply| Command::EditMessage {
-                chat: chat_owned,
-                message_id: message_owned,
-                text: text_owned,
-                reply,
-            },
-        )
-        .await
+        let receipt = self
+            .confirmed_send(
+                caller,
+                id,
+                op,
+                Some(chat),
+                chat,
+                confirmed,
+                "edit_message",
+                &hash,
+                |reply| Command::EditMessage {
+                    chat: chat_owned,
+                    message_id: message_owned,
+                    text: text_owned,
+                    reply,
+                },
+            )
+            .await?;
+        // Reflect the edit in the store: without this the stored
+        // message kept its pre-edit body forever and the id the edit
+        // returned fetched nothing. A replayed receipt re-applies the
+        // same edit, which is a no-op the second time.
+        let edit_id = receipt.message_id.as_ref().map(|raw| MessageId(raw.clone()));
+        if let Err(err) = self.store.apply_edit(id, chat, message_id, text, edit_id.as_ref()) {
+            tracing::warn!("persisting a message edit failed: {err}");
+        }
+        Ok(receipt)
     }
 
     #[allow(clippy::too_many_arguments)]
