@@ -409,6 +409,7 @@ pub fn initial_state_from_persisted(persisted: Option<&str>) -> SessionState {
 }
 
 impl SessionActor {
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         id: SessionId,
         mode: AdapterMode,
