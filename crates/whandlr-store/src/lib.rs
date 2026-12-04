@@ -297,21 +297,36 @@ fn canonical_chat_conn(conn: &Connection, session: &str, chat: &Jid) -> Jid {
 
 /// Move every stored row of a LID thread into its phone number
 /// thread: messages (rewriting the sender of direct messages the
-/// contact sent under the LID), full text rows, and the chat row.
-/// Rows that already exist in the phone number thread win; the LID
-/// copies of them are dropped.
+/// contact sent under the LID), full text rows, edit id aliases,
+/// and the chat row. Rows that already exist in the phone number
+/// thread win, except the read state of a duplicated message id,
+/// which is the union of both copies: a message read in either
+/// thread must not come back as unread after the merge. The whole
+/// move runs in one transaction, so a failure midway cannot leave
+/// a half merged pair of threads behind.
 fn merge_lid_thread(
     conn: &Connection,
     session: &str,
     lid: &str,
     pn: &str,
 ) -> Result<(), StoreError> {
-    conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE messages SET read_flag = MAX(read_flag, (\
+             SELECT dup.read_flag FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id)) \
+         WHERE session = ?1 AND chat_jid = ?3 \
+           AND EXISTS (SELECT 1 FROM messages AS dup \
+                       WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+                         AND dup.id = messages.id)",
+        params![session, lid, pn],
+    )?;
+    tx.execute(
         "UPDATE messages SET sender_jid = ?3 \
          WHERE session = ?1 AND chat_jid = ?2 AND sender_jid = ?2",
         params![session, lid, pn],
     )?;
-    conn.execute(
+    tx.execute(
         "INSERT OR IGNORE INTO messages \
          (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
           is_from_me, quoted_id, read_flag) \
@@ -320,22 +335,36 @@ fn merge_lid_thread(
          FROM messages WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid, pn],
     )?;
-    conn.execute(
+    tx.execute(
         "DELETE FROM messages WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid],
     )?;
-    conn.execute(
+    tx.execute(
         "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?2 \
          AND msg_id IN (SELECT msg_id FROM messages_fts \
                         WHERE session = ?1 AND chat_jid = ?3)",
         params![session, lid, pn],
     )?;
-    conn.execute(
+    tx.execute(
         "UPDATE messages_fts SET chat_jid = ?3 \
          WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid, pn],
     )?;
-    conn.execute(
+    // Edit id aliases are keyed by chat, and get_message resolves
+    // them under the canonical chat only, so the rows must follow
+    // the thread or edit ids stop resolving after the merge.
+    tx.execute(
+        "INSERT OR IGNORE INTO message_aliases \
+         (session, chat_jid, alias_id, canonical_id) \
+         SELECT session, ?3, alias_id, canonical_id \
+         FROM message_aliases WHERE session = ?1 AND chat_jid = ?2",
+        params![session, lid, pn],
+    )?;
+    tx.execute(
+        "DELETE FROM message_aliases WHERE session = ?1 AND chat_jid = ?2",
+        params![session, lid],
+    )?;
+    tx.execute(
         "INSERT INTO chats (session, jid, kind, name, last_ts, last_preview) \
          SELECT session, ?3, kind, name, last_ts, last_preview \
          FROM chats WHERE session = ?1 AND jid = ?2 \
@@ -347,10 +376,11 @@ fn merge_lid_thread(
                          THEN excluded.last_preview ELSE chats.last_preview END",
         params![session, lid, pn],
     )?;
-    conn.execute(
+    tx.execute(
         "DELETE FROM chats WHERE session = ?1 AND jid = ?2",
         params![session, lid],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -718,6 +748,39 @@ impl Store {
         canonical_chat_conn(&conn, session.as_str(), chat)
     }
 
+    /// Every stored sender form that can denote the same contact as
+    /// `sender`: the JID itself, its canonical form, and every LID
+    /// that maps to that canonical form. Direct messages store the
+    /// sender under the canonical (phone number) form once the
+    /// pairing is known, while group senders keep the form they
+    /// arrived in, so a sender filter given in either form must
+    /// consider both.
+    fn sender_match_forms(
+        &self,
+        session: &SessionId,
+        sender: &Jid,
+    ) -> Result<Vec<String>, StoreError> {
+        let canonical = self.canonical_chat(session, sender);
+        let mut forms: Vec<String> = vec![sender.as_str().to_owned()];
+        if canonical.as_str() != sender.as_str() {
+            forms.push(canonical.as_str().to_owned());
+        }
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT lid FROM lid_pn_map WHERE session = ?1 AND pn = ?2",
+        )?;
+        let rows = stmt.query_map(params![session.as_str(), canonical.as_str()], |row| {
+            row.get::<_, String>(0)
+        })?;
+        for row in rows {
+            let lid = row?;
+            if !forms.contains(&lid) {
+                forms.push(lid);
+            }
+        }
+        Ok(forms)
+    }
+
     /// Record the LID and phone number pairings a message carries,
     /// and merge the stored LID thread into the phone number thread
     /// for each pairing learned for the first time.
@@ -974,6 +1037,10 @@ impl Store {
         conn.execute("DELETE FROM chats WHERE session = ?1", params![id.as_str()])?;
         conn.execute(
             "DELETE FROM message_aliases WHERE session = ?1",
+            params![id.as_str()],
+        )?;
+        conn.execute(
+            "DELETE FROM lid_pn_map WHERE session = ?1",
             params![id.as_str()],
         )?;
         conn.execute(
@@ -1635,6 +1702,10 @@ impl Store {
     ) -> Result<Page<NormalizedMessage>, StoreError> {
         let resolved_chat = chat.map(|jid| self.canonical_chat(session, jid));
         let chat = resolved_chat.as_ref();
+        let sender_forms: Vec<String> = match sender {
+            Some(jid) => self.sender_match_forms(session, jid)?,
+            None => Vec::new(),
+        };
         let fts_query: String = query
             .split_whitespace()
             .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
@@ -1728,7 +1799,9 @@ impl Store {
         let mut matched: Vec<NormalizedMessage> = Vec::new();
         for chunk in candidates.chunks(SEARCH_PROBE_CHUNK) {
             let pairs = chunk.len();
-            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(1 + 2 * pairs + 7);
+            let sender_slots = sender_forms.len().max(1);
+            let mut values: Vec<rusqlite::types::Value> =
+                Vec::with_capacity(1 + 2 * pairs + 6 + sender_slots);
             values.push(rusqlite::types::Value::Text(session.as_str().to_owned()));
             for (chat_jid, msg_id) in chunk {
                 values.push(rusqlite::types::Value::Text(chat_jid.clone()));
@@ -1743,7 +1816,13 @@ impl Store {
                 None => rusqlite::types::Value::Null,
             };
             values.push(text_or_null(chat.map(|j| j.as_str())));
-            values.push(text_or_null(sender.map(|j| j.as_str())));
+            if sender_forms.is_empty() {
+                values.push(rusqlite::types::Value::Null);
+            } else {
+                for form in &sender_forms {
+                    values.push(rusqlite::types::Value::Text(form.clone()));
+                }
+            }
             values.push(int_or_null(after));
             values.push(int_or_null(before));
             values.push(int_or_null(cursor_ts));
@@ -1757,30 +1836,28 @@ impl Store {
                 placeholders.push_str(&format!("(?{}, ?{})", 2 + 2 * i, 3 + 2 * i));
             }
             let f = 2 + 2 * pairs;
+            let sender_first = f + 1;
+            let sender_placeholders = (0..sender_slots)
+                .map(|slot| format!("?{}", sender_first + slot))
+                .collect::<Vec<String>>()
+                .join(", ");
+            let after_idx = sender_first + sender_slots;
+            let before_idx = after_idx + 1;
+            let cursor_ts_idx = before_idx + 1;
+            let cursor_chat_idx = cursor_ts_idx + 1;
+            let cursor_id_idx = cursor_chat_idx + 1;
             let sql = format!(
                 "SELECT {MESSAGE_COLUMNS_PREFIXED} FROM messages m \
                  WHERE m.session = ?1 \
                  AND (m.chat_jid, m.id) IN (VALUES {placeholders}) \
                  AND (?{f} IS NULL OR m.chat_jid = ?{f}) \
-                 AND (?{} IS NULL OR m.sender_jid = ?{}) \
-                 AND (?{} IS NULL OR m.ts >= ?{}) \
-                 AND (?{} IS NULL OR m.ts <= ?{}) \
-                 AND (?{} IS NULL OR m.ts < ?{} \
-                      OR (m.ts = ?{} AND m.chat_jid > ?{}) \
-                      OR (m.ts = ?{} AND m.chat_jid = ?{} AND m.id > ?{}))",
-                f + 1,
-                f + 1,
-                f + 2,
-                f + 2,
-                f + 3,
-                f + 3,
-                f + 4,
-                f + 4,
-                f + 4,
-                f + 5,
-                f + 4,
-                f + 5,
-                f + 6,
+                 AND (?{sender_first} IS NULL OR m.sender_jid IN ({sender_placeholders})) \
+                 AND (?{after_idx} IS NULL OR m.ts >= ?{after_idx}) \
+                 AND (?{before_idx} IS NULL OR m.ts <= ?{before_idx}) \
+                 AND (?{cursor_ts_idx} IS NULL OR m.ts < ?{cursor_ts_idx} \
+                      OR (m.ts = ?{cursor_ts_idx} AND m.chat_jid > ?{cursor_chat_idx}) \
+                      OR (m.ts = ?{cursor_ts_idx} AND m.chat_jid = ?{cursor_chat_idx} \
+                          AND m.id > ?{cursor_id_idx}))"
             );
             let conn = self.lock();
             let mut stmt = conn.prepare(&sql)?;
