@@ -3678,8 +3678,10 @@ impl Daemon {
         })
         .await?;
         // A successful leave ends membership, so the recorded chat
-        // row that listed the group must go as well.
-        self.store.delete_chat(id, group)?;
+        // row that listed the group must go as well. Only the listing
+        // row goes: leaving a group does not delete its stored
+        // message history, unlike the separate chat_delete operation.
+        self.store.remove_chat_listing(id, group)?;
         Ok(())
     }
 
@@ -5030,6 +5032,69 @@ mod tests {
         assert!(
             !groups.iter().any(|group| group.jid == info.jid),
             "left group still in group_list: {groups:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_left_group_keeps_message_history() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-leave-history").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let member = prepare_writable(&daemon, &id).await?;
+        let info = daemon
+            .group_create(&Caller::Local, &id, "Leave History Group", &[member], true)
+            .await?;
+        daemon.set_allowlist(
+            &Caller::Local,
+            &id,
+            vec![
+                DM_JID.to_owned(),
+                GROUP_JID.to_owned(),
+                info.jid.as_str().to_owned(),
+            ],
+        )?;
+        daemon
+            .send_text(
+                &Caller::Local,
+                &id,
+                &OperationId::new_random(),
+                &info.jid,
+                "history must survive leaving",
+                true,
+            )
+            .await?;
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            groups.iter().any(|group| group.jid == info.jid),
+            "created group missing from group_list before leave: {groups:?}"
+        );
+        let messages = daemon.list_messages(&Caller::Local, &id, &info.jid, 10, None)?;
+        assert_eq!(
+            messages.len(),
+            1,
+            "sent message must be stored: {messages:?}"
+        );
+        daemon
+            .group_leave(
+                &Caller::Local,
+                &id,
+                &info.jid,
+                Confirmation::InteractiveLocal,
+            )
+            .await?;
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            !groups.iter().any(|group| group.jid == info.jid),
+            "left group still in group_list: {groups:?}"
+        );
+        let messages = daemon.list_messages(&Caller::Local, &id, &info.jid, 10, None)?;
+        assert_eq!(
+            messages.len(),
+            1,
+            "leaving a group must not delete its stored messages: {messages:?}"
         );
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
