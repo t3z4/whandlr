@@ -1264,6 +1264,9 @@ impl Daemon {
         if !caller.can_access(id) {
             return Err(self.forbidden(caller, id, "session_logout", ""));
         }
+        if !matches!(caller, Caller::Admin | Caller::Local) {
+            return Err(self.forbidden(caller, id, "session_logout", ""));
+        }
         self.session_record(id)?;
         self.check_confirmation(
             caller,
