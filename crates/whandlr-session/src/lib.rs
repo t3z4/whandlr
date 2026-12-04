@@ -5410,6 +5410,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pairing_replacement_never_reports_the_old_attempt_as_expired() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pair-replace-poll").await?;
+        daemon.ensure_actor(&id)?;
+        let handle = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after actor spawn")?;
+        handle.hold_pairing();
+        let first = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(first.view.status, PairingAttemptStatus::Pending);
+        assert_eq!(first.view.method, PairingMethod::Qr);
+        // Force the first attempt expired the way the documented flow
+        // observes it: a status read at its expiry instant settles it
+        // as Expired.
+        let expired = daemon.pairing_status_at(&Caller::Admin, &id, first.view.expires_unix)?;
+        assert_eq!(expired.status, PairingAttemptStatus::Expired);
+        assert_eq!(expired.generation, first.view.generation);
+        // Pairing timestamps are whole seconds, so wait until the
+        // clock moves past the first attempt's start second. A
+        // replacement stamped in the same second would share the old
+        // expiry instant and could not be told apart from the old
+        // attempt by a status read at that instant.
+        while now_unix() <= first.view.started_unix {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        // Drive the replacement start by hand instead of spawning
+        // it: the fake connect completes in a single scheduler pass,
+        // so a spawned starter can finish before a polling task is
+        // ever scheduled. Polling the future manually runs it up to
+        // the point where it waits for the actor, with the
+        // replacement placeholder already installed, and the future
+        // then stays in flight while the status polls below run.
+        // That is exactly the window a wait_pairing caller polling
+        // during the restart observes.
+        let caller = Caller::Admin;
+        let mut starter =
+            Box::pin(daemon.start_pairing(&caller, &id, PairingMethod::Code, Some("15550100001")));
+        let mut polled: Vec<PairingAttemptView> = Vec::new();
+        {
+            use std::future::Future as _;
+            use std::task::{Context, Poll};
+            let waker = std::task::Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            // Advance the starter until the placeholder it installs
+            // reads as Pending, the sign the replacement has begun
+            // (before that, the settled Expired view of the old
+            // attempt is the only view there is). The starter cannot
+            // complete under manual polling: its actor reply can
+            // only arrive once the test awaits it for real.
+            let mut begun = false;
+            for _ in 0..20 {
+                if let Ok(view) = daemon.pairing_status(&caller, &id) {
+                    if view.status == PairingAttemptStatus::Pending {
+                        begun = true;
+                        break;
+                    }
+                }
+                assert!(
+                    matches!(starter.as_mut().poll(&mut cx), Poll::Pending),
+                    "replacement start finished while being driven by hand, \
+                     so there was no in flight window to poll"
+                );
+            }
+            assert!(
+                begun,
+                "no poll ever saw the replacement in flight as pending"
+            );
+            // Poll the status while the replacement is still in
+            // flight: on the real clock, and at the old attempt's
+            // expiry instant, the read that used to flip the
+            // placeholder back to a terminal Expired for the old
+            // generation.
+            for _ in 0..5 {
+                polled.push(daemon.pairing_status(&caller, &id)?);
+                polled.push(daemon.pairing_status_at(&caller, &id, first.view.expires_unix)?);
+            }
+        }
+        let second = starter.await?;
+        assert_eq!(second.view.status, PairingAttemptStatus::Pending);
+        assert_eq!(second.view.method, PairingMethod::Code);
+        assert_ne!(second.view.generation, first.view.generation);
+        assert!(second.code.is_some());
+        // The polls must have observed the in flight replacement, not
+        // only the finished attempt, or the assertions below are
+        // vacuous.
+        assert!(
+            polled
+                .iter()
+                .any(|view| view.generation != second.view.generation),
+            "no poll observed the replacement while it was starting: {polled:?}"
+        );
+        for view in &polled {
+            assert!(
+                !(view.status.is_terminal() && view.generation == first.view.generation),
+                "poll during replacement reported a terminal status for the old \
+                 generation: {view:?}"
+            );
+            assert_ne!(
+                view.method,
+                PairingMethod::Qr,
+                "poll during replacement reported the old method: {view:?}"
+            );
+        }
+        let status = daemon.pairing_status_at(&Caller::Admin, &id, first.view.expires_unix)?;
+        assert_eq!(status.status, PairingAttemptStatus::Pending);
+        assert_eq!(status.generation, second.view.generation);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn session_pairing_starts_are_rate_limited() -> TestResult {
         let (daemon, cfg, id) = daemon_with_session("pair-rate").await?;
         for _ in 0..whandlr_policy::PAIRING_START_LIMIT_PER_MINUTE {
