@@ -5709,14 +5709,9 @@ mod tests {
         // pairing payload on it.
         let mut successes: Vec<NormalizedEvent> = Vec::new();
         let collect = async {
-            loop {
-                match receiver.recv().await {
-                    Ok(event) => {
-                        if event.kind == EventKind::PairingSuccess {
-                            successes.push(event);
-                        }
-                    }
-                    Err(_) => break,
+            while let Ok(event) = receiver.recv().await {
+                if event.kind == EventKind::PairingSuccess {
+                    successes.push(event);
                 }
             }
         };
@@ -5746,14 +5741,9 @@ mod tests {
         assert!(start.pairing.is_some(), "pair flow presents a payload");
         let mut successes = 0;
         let collect = async {
-            loop {
-                match receiver.recv().await {
-                    Ok(event) => {
-                        if event.kind == EventKind::PairingSuccess {
-                            successes += 1;
-                        }
-                    }
-                    Err(_) => break,
+            while let Ok(event) = receiver.recv().await {
+                if event.kind == EventKind::PairingSuccess {
+                    successes += 1;
                 }
             }
         };
@@ -5782,14 +5772,9 @@ mod tests {
         handle.inject_connection();
         let mut successes = 0;
         let collect = async {
-            loop {
-                match receiver.recv().await {
-                    Ok(event) => {
-                        if event.kind == EventKind::PairingSuccess {
-                            successes += 1;
-                        }
-                    }
-                    Err(_) => break,
+            while let Ok(event) = receiver.recv().await {
+                if event.kind == EventKind::PairingSuccess {
+                    successes += 1;
                 }
             }
         };
