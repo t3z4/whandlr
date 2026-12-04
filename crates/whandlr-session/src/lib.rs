@@ -35,7 +35,8 @@ use whandlr_policy::{
     sensitivity_of, validate_allowlist, Caller, Decision, Policy, Sensitivity, WriteClass,
 };
 use whandlr_store::{
-    hash_token, AuditEntry, ClaimOutcome, RegisterOutcome, Store, StoreError, UnreadGroup,
+    hash_token, AuditEntry, ClaimOutcome, OwnerBindOutcome, RegisterOutcome, Store, StoreError,
+    UnreadGroup,
 };
 use whandlr_wa::FakeHandle;
 
@@ -152,6 +153,10 @@ pub struct SessionView {
     pub id: SessionId,
     pub state: SessionState,
     pub own_jid: Option<Jid>,
+    /// The trusted owner principal bound at pairing time, in phone
+    /// number form. `None` until pairing completes (or for a session
+    /// paired before owner binding existed and not yet reconnected).
+    pub owner_jid: Option<Jid>,
     pub needs_repair: bool,
     pub unread_count: u32,
     pub writes_enabled: bool,
@@ -369,6 +374,29 @@ fn content_hash(key: &[u8; 32], text: &str) -> String {
     opad.extend_from_slice(&inner);
     let digest = Sha256::digest(&opad);
     digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The phone number (PN) form of a user JID: the bare digits before
+/// any device suffix, on the phone number domain. Returns `None` for
+/// non-user JIDs and for a user part with no digits. Owner binding
+/// always stores this form, so the principal compares equal no
+/// matter which device form the adapter reported.
+pub(crate) fn pn_form(jid: &Jid) -> Option<Jid> {
+    if jid.kind() != JidKind::User {
+        return None;
+    }
+    let digits: String = jid
+        .user_part()
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    Jid::parse(&format!("{digits}@s.whatsapp.net")).ok()
 }
 
 /// Canonical content hash for an idempotent operation payload. The
@@ -734,6 +762,43 @@ impl Daemon {
             started_unix: now_unix(),
         });
         tracing::info!("whandlr daemon started");
+        // Bind the trusted owner principal for sessions that were
+        // paired before owner binding existed: their own JID is
+        // already stored, so the bind can be completed here without
+        // waiting for a reconnect. Sessions paired from now on bind
+        // in the actor when pairing completes; the store bind is
+        // first-bind-wins, so the two paths never fight.
+        for record in daemon.store.list_sessions()? {
+            let Some(own) = &record.own_jid else {
+                continue;
+            };
+            let (pn, lid) = match own.kind() {
+                JidKind::User => (
+                    pn_form(own),
+                    daemon.store.lid_for_pn(&record.id, own).ok().flatten(),
+                ),
+                JidKind::Lid => (
+                    daemon.store.pn_for_lid(&record.id, own).ok().flatten(),
+                    Some(own.clone()),
+                ),
+                _ => (None, None),
+            };
+            if let Some(pn) = pn {
+                if let Ok(OwnerBindOutcome::NewlyBound) =
+                    daemon.store.bind_owner(&record.id, &pn, lid.as_ref())
+                {
+                    daemon.audit_target(
+                        &Caller::Local,
+                        &record.id,
+                        "owner_bind",
+                        &pn.masked(),
+                        &content_hash(&daemon.audit_key, "owner_bind"),
+                        "bound",
+                        None,
+                    );
+                }
+            }
+        }
         // Restore the persisted per-session allowlists into the
         // in-memory policies; set_allowlist writes them through to
         // the store, and a restart must bring them back.
@@ -819,6 +884,30 @@ impl Daemon {
         );
         self.store
             .save_token(&hash_token(&raw), stored_caller, stored_session)?;
+        // A successful mint is a credential event: audit it with the
+        // caller principal and the scope as the target. The raw token
+        // and its hash never enter the audit log.
+        let hash = content_hash(&self.audit_key, "token_create");
+        match stored_session {
+            Some(id) => {
+                self.audit_target(caller, id, "token_create", stored_caller, &hash, "done", None)
+            }
+            None => {
+                let entry = AuditEntry {
+                    id: 0,
+                    ts_unix: now_unix(),
+                    caller: caller.label(),
+                    session: String::new(),
+                    action: "token_create".to_owned(),
+                    target: stored_caller.to_owned(),
+                    content_hash: hash,
+                    decision: "allow".to_owned(),
+                    result: "done".to_owned(),
+                    operation_id: None,
+                };
+                let _ = self.store.append_audit(&entry);
+            }
+        }
         Ok(raw)
     }
 
@@ -850,6 +939,7 @@ impl Daemon {
             id: record.id.clone(),
             state,
             own_jid: record.own_jid.clone(),
+            owner_jid: self.store.owner_jid(id).unwrap_or(None),
             needs_repair: state == SessionState::LoggedOut,
             unread_count: self.store.unread_count(id)?,
             writes_enabled: record.writes_enabled,
@@ -1124,6 +1214,7 @@ impl Daemon {
                 self.hub_sender(id),
                 Arc::clone(&self.fake_handles),
                 Arc::clone(&self.seq_high_water),
+                self.audit_key,
             );
             actors.insert(id.clone(), handle);
         }
@@ -3091,9 +3182,13 @@ impl Daemon {
         let stored = serde_json::to_string(&validated)
             .map_err(|e| SessionError::Validation(format!("storing the allowlist: {e}")))?;
         self.store.set_meta(id, "allowlist", &stored)?;
-        let mut policies = lock(&self.policies);
-        let policy = policies.entry(id.clone()).or_default();
-        policy.set_allowlist(id, validated);
+        {
+            let mut policies = lock(&self.policies);
+            let policy = policies.entry(id.clone()).or_default();
+            policy.set_allowlist(id, validated);
+        }
+        let hash = content_hash(&self.audit_key, "set_allowlist");
+        self.audit_target(caller, id, "set_allowlist", "", &hash, "done", None);
         Ok(())
     }
 
@@ -3115,7 +3210,81 @@ impl Daemon {
             return Err(self.forbidden(caller, id, "set_writes_enabled", ""));
         }
         self.session_record(id)?;
-        Ok(self.store.set_writes_enabled(id, enabled)?)
+        self.store.set_writes_enabled(id, enabled)?;
+        let hash = content_hash(
+            &self.audit_key,
+            if enabled {
+                "set_writes_enabled:true"
+            } else {
+                "set_writes_enabled:false"
+            },
+        );
+        self.audit_target(caller, id, "set_writes_enabled", "", &hash, "done", None);
+        Ok(())
+    }
+
+    /// The trusted owner principal bound to this session at pairing
+    /// time, in phone number form, with its LID form alongside.
+    pub fn owner_principal(
+        &self,
+        id: &SessionId,
+    ) -> Result<(Option<Jid>, Option<Jid>), SessionError> {
+        self.session_record(id)?;
+        Ok((self.store.owner_jid(id)?, self.store.owner_lid(id)?))
+    }
+
+    /// True when `jid` names this session's bound owner principal,
+    /// in either its phone number or its LID form. Device suffixes
+    /// are ignored, matching `OwnerConfig::is_owner`.
+    pub fn owner_matches(&self, id: &SessionId, jid: &Jid) -> bool {
+        let (owner, lid) = match self.owner_principal(id) {
+            Ok(pair) => pair,
+            Err(_) => return false,
+        };
+        let same = |a: &Jid, b: &Jid| {
+            a.kind() == b.kind()
+                && a.user_part().split(':').next() == b.user_part().split(':').next()
+                && a.as_str().split('@').nth(1) == b.as_str().split('@').nth(1)
+        };
+        owner.as_ref().is_some_and(|owner| same(owner, jid))
+            || lid.as_ref().is_some_and(|lid| same(lid, jid))
+    }
+
+    /// Change the trusted owner principal of a session. This is an
+    /// L4 class, local-only operation: only a `Local` caller may
+    /// change the owner, and only with an L4 confirmation (the local
+    /// interactive step, or the new owner's exact JID typed back).
+    /// Token callers are refused and the refusal is audited, so a
+    /// leaked token can never re-point approvals at another number.
+    pub fn set_owner(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        new_owner: &Jid,
+        confirmation: &Confirmation,
+    ) -> Result<(), SessionError> {
+        if !matches!(caller, Caller::Local) {
+            return Err(self.forbidden(caller, id, "owner_change", &new_owner.masked()));
+        }
+        self.session_record(id)?;
+        let pn = pn_form(new_owner).ok_or_else(|| {
+            SessionError::Validation(
+                "the trusted owner must be a phone number (user) JID".to_owned(),
+            )
+        })?;
+        self.check_confirmation(
+            caller,
+            id,
+            "owner_change",
+            confirmation,
+            pn.as_str(),
+            &pn.masked(),
+        )?;
+        let lid = self.store.lid_for_pn(id, &pn)?;
+        self.store.set_owner(id, &pn, lid.as_ref())?;
+        let hash = content_hash(&self.audit_key, "owner_change");
+        self.audit_target(caller, id, "owner_change", &pn.masked(), &hash, "done", None);
+        Ok(())
     }
 }
 
@@ -5905,6 +6074,139 @@ mod tests {
         };
         assert_eq!(pairing.qr.as_deref(), Some("FAKE-QR-PAYLOAD"));
         assert_eq!(pairing.code.as_deref(), Some("FAKE1234"));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pairing_completion_binds_the_owner_to_the_paired_account() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-bind").await?;
+        // Before the session comes online no owner is bound.
+        let (owner, _lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, None);
+        daemon.start_session(&Caller::Local, &id).await?;
+        // The fake adapter account JID (FAKE_OWN_JID in whandlr-wa):
+        // the default trusted owner is the paired account itself, in
+        // phone number form.
+        let paired = jid("15550100001@s.whatsapp.net")?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(paired.clone()));
+        assert_eq!(lid, None, "the fake adapter reports no lid");
+        let view = daemon.session_status(&Caller::Local, &id)?;
+        assert_eq!(view.owner_jid, Some(paired.clone()));
+        assert!(daemon.owner_matches(&id, &paired));
+        // The bind is audited with the principal and the result.
+        let rows = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        let bind_row = rows
+            .iter()
+            .find(|row| row.action == "owner_bind")
+            .ok_or("an owner_bind audit row must exist")?;
+        assert_eq!(bind_row.caller, "local");
+        assert_eq!(bind_row.decision, "allow");
+        assert_eq!(bind_row.result, "bound");
+        assert!(
+            !bind_row.target.contains("15550100001"),
+            "the audit target must be masked, got {}",
+            bind_row.target
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_change_is_local_only_l4_and_audited() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-change").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let next = jid("15550100009@s.whatsapp.net")?;
+        // A token caller can never change the owner, whatever
+        // confirmation it presents; the refusal is audited.
+        for caller in [Caller::Admin, Caller::Session(id.clone())] {
+            let refused = daemon.set_owner(
+                &caller,
+                &id,
+                &next,
+                &Confirmation::TypedExact(next.as_str().to_owned()),
+            );
+            assert!(
+                matches!(refused, Err(SessionError::Forbidden)),
+                "a non-local owner change must be refused: {refused:?}"
+            );
+        }
+        let (owner, _) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(jid("15550100001@s.whatsapp.net")?));
+        // A local caller still needs the L4 confirmation: a wrong
+        // typed value is refused and the owner does not move.
+        let refused = daemon.set_owner(
+            &Caller::Local,
+            &id,
+            &next,
+            &Confirmation::TypedExact("15550100001@s.whatsapp.net".to_owned()),
+        );
+        assert!(matches!(refused, Err(SessionError::ConfirmationRequired)));
+        // A non-user JID is a validation error, not a principal.
+        let refused = daemon.set_owner(
+            &Caller::Local,
+            &id,
+            &jid(GROUP_JID)?,
+            &Confirmation::InteractiveLocal,
+        );
+        assert!(matches!(refused, Err(SessionError::Validation(_))));
+        // The local interactive step changes the owner.
+        daemon.set_owner(&Caller::Local, &id, &next, &Confirmation::InteractiveLocal)?;
+        let (owner, _) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(next.clone()));
+        assert!(daemon.owner_matches(&id, &next));
+        // A reconnect does not move the changed owner back to the
+        // paired account: the bind is first-bind-wins.
+        daemon.stop_session(&Caller::Local, &id).await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let (owner, _) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(next));
+        // The change and the non-local refusals are all audited.
+        let rows = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        assert!(
+            rows.iter().any(|row| row.action == "owner_change"
+                && row.decision == "allow"
+                && row.result == "done"
+                && row.caller == "local"),
+            "the owner change must write an allow audit row: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.action == "owner_change" && row.decision == "deny"),
+            "the non-local owner change refusals must be audited: {rows:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn policy_and_token_successes_are_audited() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("policy-audit").await?;
+        daemon.set_allowlist(&Caller::Local, &id, vec![DM_JID.to_owned()])?;
+        daemon.set_writes_enabled(&Caller::Local, &id, true)?;
+        let _raw = daemon.create_token(&Caller::Local, "session", Some(&id))?;
+        let _admin = daemon.create_token(&Caller::Local, "admin", None)?;
+        let rows = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        for action in ["set_allowlist", "set_writes_enabled", "token_create"] {
+            assert!(
+                rows.iter().any(|row| row.action == action
+                    && row.decision == "allow"
+                    && row.result == "done"
+                    && row.caller == "local"),
+                "a successful {action} must write an audit row: {rows:?}"
+            );
+        }
+        // The admin mint lands in the unscoped audit view too.
+        let all = daemon.audit_list(&Caller::Local, None, 100)?;
+        assert_eq!(
+            all.iter().filter(|row| row.action == "token_create").count(),
+            2,
+            "both token mints must be audited: {all:?}"
+        );
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())

@@ -10,12 +10,12 @@ use fs2::FileExt;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use whandlr_core::{
     now_unix, BackoffReason, BusinessProfile, CatalogProduct, ContactInfo, EventKind, EventSink,
-    GroupInfo, GroupJoinOutcome, Jid, LabelInfo, MediaDownload, MessageId, MessageKind,
+    GroupInfo, GroupJoinOutcome, Jid, JidKind, LabelInfo, MediaDownload, MessageId, MessageKind,
     MessageTarget, NewsletterInfo, NormalizedEvent, NormalizedMessage, OwnInfo, QuickReplyInfo,
     QuoteRef, ReadGroup, RegisteredCheck, SendOutcome, Seq, SessionId, SessionState, StopReason,
     WaError, WaPort,
 };
-use whandlr_store::Store;
+use whandlr_store::{AuditEntry, OwnerBindOutcome, Store};
 use whandlr_wa::{AdapterConfig, FakeHandle, WaAdapter};
 
 use crate::{AdapterMode, PairingInfo};
@@ -377,6 +377,9 @@ pub struct SessionActor {
     seq: u64,
     seq_high_water: Arc<Mutex<HashMap<SessionId, u64>>>,
     attempt: u32,
+    /// Daemon audit key, used for the content hash of the owner bind
+    /// audit row this actor writes when pairing completes.
+    audit_key: [u8; 32],
     event_tx: mpsc::Sender<NormalizedEvent>,
     event_rx: mpsc::Receiver<NormalizedEvent>,
     cmd_rx: mpsc::Receiver<Command>,
@@ -414,6 +417,7 @@ impl SessionActor {
         hub: broadcast::Sender<NormalizedEvent>,
         fake_handles: Arc<Mutex<HashMap<SessionId, FakeHandle>>>,
         seq_high_water: Arc<Mutex<HashMap<SessionId, u64>>>,
+        audit_key: [u8; 32],
     ) -> ActorHandle {
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (event_tx, event_rx) = mpsc::channel(256);
@@ -449,6 +453,7 @@ impl SessionActor {
             seq,
             seq_high_water,
             attempt: 0,
+            audit_key,
             event_tx,
             event_rx,
             cmd_rx,
@@ -742,6 +747,64 @@ impl SessionActor {
                 let _ = self
                     .store
                     .set_session_state(&self.id, self.state.name(), Some(&info.jid));
+            }
+            self.bind_owner_at_link(&info);
+        }
+    }
+
+    /// Bind the trusted owner principal for this session from the
+    /// paired account identity. Pairing completion is observed here,
+    /// in the actor, for every flow (the local wizard pairs through
+    /// an in-process daemon, the daemon pairing flow through this
+    /// same actor), so this is the one place the bind has to happen.
+    /// The default owner is the paired account itself, in phone
+    /// number form, with its LID recorded alongside in the D4 map.
+    /// The store bind is first-bind-wins, so reconnects and re-pairs
+    /// never move an already bound owner on their own. A fresh bind
+    /// writes an audit row carrying the local principal, the masked
+    /// owner target, and the result.
+    fn bind_owner_at_link(&self, info: &OwnInfo) {
+        let (pn, lid) = match info.jid.kind() {
+            JidKind::User => (crate::pn_form(&info.jid), info.lid.clone()),
+            JidKind::Lid => (
+                self.store.pn_for_lid(&self.id, &info.jid).ok().flatten(),
+                Some(info.jid.clone()),
+            ),
+            _ => (None, info.lid.clone()),
+        };
+        let Some(pn) = pn else {
+            // Without a phone number form there is no principal to
+            // bind yet; a later identity refresh that learns the
+            // pairing through the lid map retries the bind.
+            return;
+        };
+        match self.store.bind_owner(&self.id, &pn, lid.as_ref()) {
+            Ok(OwnerBindOutcome::NewlyBound) => {
+                let entry = AuditEntry {
+                    id: 0,
+                    ts_unix: now_unix(),
+                    caller: "local".to_owned(),
+                    session: self.id.as_str().to_owned(),
+                    action: "owner_bind".to_owned(),
+                    target: pn.masked(),
+                    content_hash: crate::content_hash(&self.audit_key, "owner_bind"),
+                    decision: "allow".to_owned(),
+                    result: "bound".to_owned(),
+                    operation_id: None,
+                };
+                if let Err(err) = self.store.append_audit(&entry) {
+                    tracing::warn!(
+                        session = %self.id,
+                        "writing the owner bind audit entry failed: {err}"
+                    );
+                }
+            }
+            Ok(OwnerBindOutcome::AlreadyBound) => {}
+            Err(err) => {
+                tracing::warn!(
+                    session = %self.id,
+                    "binding the owner principal failed: {err}"
+                );
             }
         }
     }
@@ -1615,6 +1678,7 @@ mod tests {
             seq: 0,
             seq_high_water: Arc::new(Mutex::new(HashMap::new())),
             attempt: 0,
+            audit_key: [0; 32],
             event_tx,
             event_rx,
             cmd_rx,
