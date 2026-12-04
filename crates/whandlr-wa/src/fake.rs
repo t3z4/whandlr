@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use whandlr_core::{
     now_unix, BusinessProfile, CatalogProduct, ContactInfo, EventKind, EventSink, GroupInfo,
     GroupParticipant, Jid, JidKind, LabelInfo, MediaDownload, MessageId, MessageKind,
-    MessageTarget, NewsletterInfo, NormalizedEvent, NormalizedMessage, OwnInfo, QuickReplyInfo,
-    QuoteRef, ReadGroup, RegisteredCheck, SendOutcome, SessionId, SessionState, WaError, WaPort,
+    MessageTarget, NewsletterInfo, NormalizedEvent, NormalizedMessage, OwnInfo, PresenceInfo,
+    PresenceKind, QuickReplyInfo, QuoteRef, ReadGroup, ReceiptInfo, ReceiptKind, RegisteredCheck,
+    SecurityInfo, SendOutcome, SessionId, SessionState, WaError, WaPort,
 };
 
 use crate::AdapterConfig;
@@ -440,6 +441,94 @@ impl FakeHandle {
             let mut event =
                 NormalizedEvent::new(state.session_id.clone(), EventKind::Connection, now_unix());
             event.state = Some(SessionState::Online);
+            (state.sink.clone(), event)
+        };
+        if let Some(sink) = sink {
+            sink(event);
+        }
+    }
+
+    /// Emit a receipt event through the sink, as the live adapter
+    /// does when a receipt stanza arrives.
+    pub fn inject_receipt(
+        &self,
+        chat: &Jid,
+        sender: &Jid,
+        message_ids: Vec<MessageId>,
+        kind: ReceiptKind,
+    ) {
+        let (sink, event) = {
+            let state = lock_state(&self.inner);
+            let mut event =
+                NormalizedEvent::new(state.session_id.clone(), EventKind::Receipt, now_unix());
+            event.receipt = Some(ReceiptInfo {
+                chat_jid: chat.clone(),
+                sender_jid: sender.clone(),
+                message_ids,
+                kind,
+                raw_kind: None,
+                offline: false,
+            });
+            (state.sink.clone(), event)
+        };
+        if let Some(sink) = sink {
+            sink(event);
+        }
+    }
+
+    /// Emit a global presence event through the sink, as the live
+    /// adapter does when a contact's availability changes.
+    pub fn inject_presence(&self, sender: &Jid, kind: PresenceKind, last_seen_unix: Option<i64>) {
+        let (sink, event) = {
+            let state = lock_state(&self.inner);
+            let mut event =
+                NormalizedEvent::new(state.session_id.clone(), EventKind::Presence, now_unix());
+            event.presence = Some(PresenceInfo {
+                chat_jid: None,
+                sender_jid: sender.clone(),
+                kind,
+                last_seen_unix,
+            });
+            (state.sink.clone(), event)
+        };
+        if let Some(sink) = sink {
+            sink(event);
+        }
+    }
+
+    /// Emit a chat presence event through the sink, as the live
+    /// adapter does when a participant starts or stops an activity
+    /// (typing, recording) inside a chat.
+    pub fn inject_chat_presence(&self, chat: &Jid, sender: &Jid, kind: PresenceKind) {
+        let (sink, event) = {
+            let state = lock_state(&self.inner);
+            let mut event =
+                NormalizedEvent::new(state.session_id.clone(), EventKind::Presence, now_unix());
+            event.presence = Some(PresenceInfo {
+                chat_jid: Some(chat.clone()),
+                sender_jid: sender.clone(),
+                kind,
+                last_seen_unix: None,
+            });
+            (state.sink.clone(), event)
+        };
+        if let Some(sink) = sink {
+            sink(event);
+        }
+    }
+
+    /// Emit a security event through the sink, as the live adapter
+    /// does when a contact's identity key changes.
+    pub fn inject_identity_change(&self, user: &Jid, lid: Option<&Jid>, implicit: bool) {
+        let (sink, event) = {
+            let state = lock_state(&self.inner);
+            let mut event =
+                NormalizedEvent::new(state.session_id.clone(), EventKind::Security, now_unix());
+            event.security = Some(SecurityInfo {
+                user_jid: user.clone(),
+                lid_jid: lid.cloned(),
+                implicit,
+            });
             (state.sink.clone(), event)
         };
         if let Some(sink) = sink {
