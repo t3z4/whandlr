@@ -58,6 +58,10 @@ pub struct DaemonConfig {
 pub enum SessionError {
     #[error("session not found")]
     NotFound,
+    #[error("message not found")]
+    MessageNotFound,
+    #[error("chat not found")]
+    ChatNotFound,
     #[error("session is not ready in state {state:?}")]
     NotReady { state: SessionState },
     #[error("session is logged out and needs human re-pairing")]
@@ -100,6 +104,8 @@ impl SessionError {
     fn pair(&self) -> (&'static str, u16) {
         match self {
             Self::NotFound => ("SESSION_NOT_FOUND", 404),
+            Self::MessageNotFound => ("MESSAGE_NOT_FOUND", 404),
+            Self::ChatNotFound => ("CHAT_NOT_FOUND", 404),
             Self::NotReady { .. } => ("SESSION_NOT_READY", 409),
             Self::LoggedOut => ("SESSION_LOGGED_OUT", 409),
             Self::NotInAllowlist => ("NOT_IN_ALLOWLIST", 403),
@@ -2355,8 +2361,9 @@ impl Daemon {
     }
 
     /// Resolve the protocol target of a stored message. A message that is
-    /// not in the store is an explicit NotFound: guessing from_me or the
-    /// group participant would address the wrong message on the wire.
+    /// not in the store is an explicit MessageNotFound: guessing from_me
+    /// or the group participant would address the wrong message on the
+    /// wire.
     fn resolve_target(
         &self,
         id: &SessionId,
@@ -2366,14 +2373,14 @@ impl Daemon {
         let stored = self
             .store
             .get_message(id, chat, message_id)?
-            .ok_or(SessionError::NotFound)?;
+            .ok_or(SessionError::MessageNotFound)?;
         Ok(MessageTarget::from_message(&stored, chat))
     }
 
     /// Group the ids a mark read will cover by their stored sender. With
     /// no explicit ids the store unread set is used; an explicit id that
-    /// is not stored is NotFound, and own messages are never grouped
-    /// because read receipts only address incoming messages.
+    /// is not stored is MessageNotFound, and own messages are never
+    /// grouped because read receipts only address incoming messages.
     fn group_read_ids(
         &self,
         id: &SessionId,
@@ -2390,7 +2397,7 @@ impl Daemon {
             let stored = self
                 .store
                 .get_message(id, chat, message_id)?
-                .ok_or(SessionError::NotFound)?;
+                .ok_or(SessionError::MessageNotFound)?;
             if stored.is_from_me {
                 continue;
             }
@@ -3052,7 +3059,7 @@ impl Daemon {
             }
             match page.next_cursor {
                 Some(next) => cursor = Some(next),
-                None => return Err(SessionError::NotFound),
+                None => return Err(SessionError::ChatNotFound),
             }
         }
     }
@@ -3067,7 +3074,7 @@ impl Daemon {
         self.check_read_and_rate(caller, id)?;
         self.store
             .get_message(id, chat, message_id)?
-            .ok_or(SessionError::NotFound)
+            .ok_or(SessionError::MessageNotFound)
     }
 
     // ---- Light writes --------------------------------------------------
@@ -6167,7 +6174,7 @@ mod tests {
                 "ok",
             )
             .await;
-        assert!(matches!(missing, Err(SessionError::NotFound)));
+        assert!(matches!(missing, Err(SessionError::MessageNotFound)));
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
@@ -6196,7 +6203,7 @@ mod tests {
         let missing = daemon
             .mark_read(&Caller::Local, &id, &group, &[MessageId("NOPE".to_owned())])
             .await;
-        assert!(matches!(missing, Err(SessionError::NotFound)));
+        assert!(matches!(missing, Err(SessionError::MessageNotFound)));
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
@@ -7327,6 +7334,44 @@ mod tests {
         let dm = jid(DM_JID)?;
         let denied = daemon.group_info(&Caller::Local, &id, &dm).await;
         assert!(matches!(denied, Err(SessionError::Validation(_))));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_message_and_chat_report_their_own_not_found_codes() -> TestResult {
+        let cfg = test_cfg("entity-not-found");
+        let daemon = Daemon::start(cfg.clone()).await?;
+        let alpha = sid("alpha")?;
+        daemon.create_session(&Caller::Local, alpha.clone(), false)?;
+        let chat = jid("15550109999@s.whatsapp.net")?;
+        // The session exists; the entities under it do not. Each miss
+        // must name the entity that is actually missing, so an API
+        // caller can tell a bad message or chat id apart from a bad
+        // session id.
+        let message = daemon.message_get(
+            &Caller::Local,
+            &alpha,
+            &chat,
+            &MessageId("NOPE-1".to_owned()),
+        );
+        assert!(
+            matches!(message, Err(SessionError::MessageNotFound)),
+            "missing message: {message:?}"
+        );
+        if let Err(err) = &message {
+            assert_eq!(err.code(), "MESSAGE_NOT_FOUND");
+            assert_eq!(err.http_status(), 404);
+        }
+        let chat_lookup = daemon.chat_get(&Caller::Local, &alpha, &chat);
+        assert!(
+            matches!(chat_lookup, Err(SessionError::ChatNotFound)),
+            "missing chat: {chat_lookup:?}"
+        );
+        if let Err(err) = &chat_lookup {
+            assert_eq!(err.code(), "CHAT_NOT_FOUND");
+        }
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())

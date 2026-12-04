@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
++ fix missing message and chat lookups reporting SESSION_NOT_FOUND: they now return MESSAGE_NOT_FOUND and CHAT_NOT_FOUND, so a bad message or chat id is no longer indistinguishable from a bad session id
+
 ## 0.5.0
 
 + add multi-session daemon with one actor per WhatsApp session
