@@ -16,8 +16,9 @@
 //!   assets (`SHA256SUMS` and the artifact). Used by tests and mirrors;
 //!   when set, the GitHub API is not contacted.
 
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -26,6 +27,21 @@ use crate::{Cli, CliError, CliResult};
 
 const DEFAULT_REPO: &str = "t3z4/whandlr";
 const SUMS_NAME: &str = "SHA256SUMS";
+
+/// Download size caps. Current release tarballs are a few MiB and
+/// `SHA256SUMS` is a few KiB, so these leave generous headroom while
+/// keeping a hostile or broken mirror from exhausting memory or disk:
+/// 1 MiB for the small text responses, 64 MiB for the compressed
+/// artifact, and 256 MiB for the decompressed archive and binary.
+const MAX_SUMS_BYTES: u64 = 1024 * 1024;
+const MAX_RELEASE_JSON_BYTES: u64 = 1024 * 1024;
+const MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Overall HTTP deadline for one request; large enough for a 64 MiB
+/// artifact on a slow link, small enough that a stalled mirror fails.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(300);
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A typed update failure. Every variant is reported to the user as is;
 /// none of them mutate the installed binary.
@@ -45,6 +61,11 @@ pub(crate) enum UpdateError {
     ChecksumMismatch { expected: String, actual: String },
     /// A local filesystem failure.
     Io(String),
+    /// A prerelease version was offered as an update target. A
+    /// prerelease never replaces a stable install.
+    PrereleaseTarget(String),
+    /// A response or decompressed payload exceeded its size cap.
+    TooLarge { what: String, limit: u64 },
 }
 
 impl std::fmt::Display for UpdateError {
@@ -63,6 +84,14 @@ impl std::fmt::Display for UpdateError {
                 "checksum mismatch: expected {expected}, got {actual}; the current binary was not changed"
             ),
             Self::Io(what) => write!(f, "local error: {what}"),
+            Self::PrereleaseTarget(version) => write!(
+                f,
+                "version {version} is a prerelease and is never an update target; the current binary was not changed"
+            ),
+            Self::TooLarge { what, limit } => write!(
+                f,
+                "{what} exceeds the size limit of {limit} bytes; the current binary was not changed"
+            ),
         }
     }
 }
@@ -77,16 +106,25 @@ impl From<UpdateError> for CliError {
     }
 }
 
+/// A parsed version: the numeric core plus whether the raw string
+/// carried a prerelease or build suffix (`-rc.1`, `+build`). The
+/// suffix is kept, not stripped, so callers can refuse prereleases
+/// as update targets instead of silently treating them as stable.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ParsedVersion {
+    pub parts: Vec<u64>,
+    pub prerelease: bool,
+}
+
 /// Parse a version like `0.6.0` or `v0.6.0` into numeric components.
-/// A pre-release or build suffix (`-rc.1`, `+build`) is ignored, the
-/// same way a plain tag comparison would treat the numeric core.
-pub(crate) fn parse_version(raw: &str) -> UpdateResult<Vec<u64>> {
+pub(crate) fn parse_version(raw: &str) -> UpdateResult<ParsedVersion> {
     let trimmed = raw.trim();
     let core = trimmed.strip_prefix('v').unwrap_or(trimmed);
-    let core = core
-        .split(['-', '+'])
-        .next()
-        .ok_or_else(|| UpdateError::BadVersion(raw.to_owned()))?;
+    let split_at = core.find(['-', '+']);
+    let (core, prerelease) = match split_at {
+        Some(idx) => (core.get(..idx).unwrap_or(""), true),
+        None => (core, false),
+    };
     if core.is_empty() {
         return Err(UpdateError::BadVersion(raw.to_owned()));
     }
@@ -97,13 +135,19 @@ pub(crate) fn parse_version(raw: &str) -> UpdateResult<Vec<u64>> {
             .map_err(|_| UpdateError::BadVersion(raw.to_owned()))?;
         parts.push(value);
     }
-    Ok(parts)
+    Ok(ParsedVersion { parts, prerelease })
 }
 
-/// True when `latest` is strictly newer than `current`.
+/// True when `latest` is strictly newer than `current`. A prerelease
+/// `latest` is an error, never an update target, however large its
+/// numeric core is.
 pub(crate) fn is_newer(current: &str, latest: &str) -> UpdateResult<bool> {
-    let current_parts = parse_version(current)?;
-    let latest_parts = parse_version(latest)?;
+    let current_parts = parse_version(current)?.parts;
+    let latest_parsed = parse_version(latest)?;
+    if latest_parsed.prerelease {
+        return Err(UpdateError::PrereleaseTarget(latest.to_owned()));
+    }
+    let latest_parts = latest_parsed.parts;
     let len = current_parts.len().max(latest_parts.len());
     for idx in 0..len {
         let c = current_parts.get(idx).copied().unwrap_or(0);
@@ -185,8 +229,11 @@ pub(crate) fn version_from_artifact(name: &str, arch: &str) -> UpdateResult<Stri
         .and_then(|rest| rest.strip_suffix(&suffix))
         .ok_or_else(|| UpdateError::BadReleaseData(format!("artifact name {name}")))?;
     let version = middle.strip_prefix('v').unwrap_or(middle).to_owned();
-    // Validate now so a malformed name fails before any download.
-    parse_version(&version)?;
+    // Validate now so a malformed name fails before any download, and
+    // refuse a prerelease artifact outright: it is never a target.
+    if parse_version(&version)?.prerelease {
+        return Err(UpdateError::PrereleaseTarget(version));
+    }
     Ok(version)
 }
 
@@ -224,11 +271,24 @@ pub(crate) fn verify_checksum(sums: &str, artifact: &str, bytes: &[u8]) -> Updat
 /// without a leading `./`). Archive members are never written to disk
 /// here, so a hostile archive cannot escape through paths.
 pub(crate) fn extract_binary(archive: &[u8]) -> UpdateResult<Vec<u8>> {
-    let mut decoder = flate2::read::GzDecoder::new(archive);
+    extract_binary_with_limit(archive, MAX_BINARY_BYTES)
+}
+
+/// [`extract_binary`] with an explicit decompressed size cap, so a
+/// gzip bomb is rejected instead of being inflated in full.
+fn extract_binary_with_limit(archive: &[u8], limit: u64) -> UpdateResult<Vec<u8>> {
+    let decoder = flate2::read::GzDecoder::new(archive);
     let mut tar_bytes = Vec::new();
     decoder
+        .take(limit.saturating_add(1))
         .read_to_end(&mut tar_bytes)
         .map_err(|e| UpdateError::BadReleaseData(format!("gzip archive: {e}")))?;
+    if tar_bytes.len() as u64 > limit {
+        return Err(UpdateError::TooLarge {
+            what: "the decompressed archive".to_owned(),
+            limit,
+        });
+    }
     let mut offset: usize = 0;
     while offset + 512 <= tar_bytes.len() {
         let header = tar_bytes
@@ -285,25 +345,77 @@ fn tar_size(field: &[u8]) -> UpdateResult<usize> {
         .map_err(|_| UpdateError::BadReleaseData("tar size field".to_owned()))
 }
 
+/// Open `path` as a brand new file. `create_new` fails instead of
+/// following a symlink or truncating an existing file, so a planted
+/// symlink at `path` can never redirect the write into a victim file.
+fn open_new_file(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+/// An unpredictable sibling temp path for `replace_binary`: process
+/// id, wall clock nanoseconds, and a process local counter, so no
+/// attacker can pre-plant the name.
+fn temp_path(dir: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(
+        ".whandlr-update-{}-{nanos}-{count}",
+        std::process::id()
+    ))
+}
+
 /// Replace `target` with `new_binary` by writing a sibling temp file,
 /// marking it executable, and renaming it over the target. The rename
 /// is on the same filesystem, so it is atomic and the old binary stays
-/// intact until the new one is fully written.
+/// intact until the new one is fully written. The temp name is
+/// unpredictable and created with `create_new`, and every failure
+/// path after the temp file exists removes it again.
 pub(crate) fn replace_binary(target: &Path, new_binary: &[u8]) -> UpdateResult<()> {
     let dir = target
         .parent()
         .ok_or_else(|| UpdateError::Io(format!("no parent directory for {}", target.display())))?;
-    let tmp = dir.join(format!(".whandlr-update-{}", std::process::id()));
-    std::fs::write(&tmp, new_binary)
-        .map_err(|e| UpdateError::Io(format!("writing {}: {e}", tmp.display())))?;
-    let outcome = set_executable(&tmp).and_then(|()| {
-        std::fs::rename(&tmp, target)
-            .map_err(|e| UpdateError::Io(format!("replacing {}: {e}", target.display())))
-    });
-    if outcome.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    for _attempt in 0..16 {
+        let tmp = temp_path(dir);
+        let mut file = match open_new_file(&tmp) {
+            Ok(file) => file,
+            // The name was taken or pre-planted: never write through
+            // it, just try again under a fresh unpredictable name.
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(UpdateError::Io(format!(
+                    "creating {}: {err}",
+                    tmp.display()
+                )));
+            }
+        };
+        let written = file
+            .write_all(new_binary)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| UpdateError::Io(format!("writing {}: {e}", tmp.display())));
+        drop(file);
+        let outcome = written.and_then(|()| {
+            set_executable(&tmp).and_then(|()| {
+                std::fs::rename(&tmp, target)
+                    .map_err(|e| UpdateError::Io(format!("replacing {}: {e}", target.display())))
+            })
+        });
+        if outcome.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        return outcome;
     }
-    outcome
+    Err(UpdateError::Io(format!(
+        "could not allocate a unique temp file in {}",
+        dir.display()
+    )))
 }
 
 #[cfg(unix)]
@@ -322,6 +434,10 @@ fn set_executable(_path: &Path) -> UpdateResult<()> {
 struct ReleaseInfo {
     tag_name: String,
     #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
     assets: Vec<ReleaseAsset>,
 }
 
@@ -337,16 +453,68 @@ struct ResolvedRelease {
     artifact: String,
     artifact_url: String,
     sums_url: String,
+    /// The `SHA256SUMS` text when resolution already fetched it (the
+    /// download base path), so `cmd_update` does not fetch it twice.
+    sums_text: Option<String>,
 }
 
 fn http_client() -> UpdateResult<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent(concat!("whandlr/", env!("CARGO_PKG_VERSION")))
+        .timeout(HTTP_TIMEOUT)
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .build()
         .map_err(|e| UpdateError::Network(format!("building the HTTP client: {e}")))
 }
 
-async fn get_bytes(client: &reqwest::Client, url: &str) -> UpdateResult<Vec<u8>> {
+/// Append `chunk` to `buf`, failing with a typed error once the
+/// combined size would pass `limit`.
+fn push_capped(buf: &mut Vec<u8>, chunk: &[u8], limit: u64, what: &str) -> UpdateResult<()> {
+    let total = (buf.len() as u64).saturating_add(chunk.len() as u64);
+    if total > limit {
+        return Err(UpdateError::TooLarge {
+            what: what.to_owned(),
+            limit,
+        });
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
+/// Read a response body chunk by chunk, enforcing `limit` both from
+/// the declared content length and from the bytes actually received.
+async fn read_body(
+    mut response: reqwest::Response,
+    url: &str,
+    limit: u64,
+) -> UpdateResult<Vec<u8>> {
+    if let Some(declared) = response.content_length() {
+        if declared > limit {
+            return Err(UpdateError::TooLarge {
+                what: format!("the response from {url}"),
+                limit,
+            });
+        }
+    }
+    let mut body = Vec::new();
+    loop {
+        let chunk = response
+            .chunk()
+            .await
+            .map_err(|e| UpdateError::Network(format!("reading {url}: {e}")))?;
+        let Some(chunk) = chunk else {
+            return Ok(body);
+        };
+        push_capped(
+            &mut body,
+            &chunk,
+            limit,
+            &format!("the response from {url}"),
+        )?;
+    }
+}
+
+async fn get_bytes(client: &reqwest::Client, url: &str, limit: u64) -> UpdateResult<Vec<u8>> {
     let response = client
         .get(url)
         .send()
@@ -356,15 +524,11 @@ async fn get_bytes(client: &reqwest::Client, url: &str) -> UpdateResult<Vec<u8>>
     if !status.is_success() {
         return Err(UpdateError::Network(format!("GET {url}: HTTP {status}")));
     }
-    response
-        .bytes()
-        .await
-        .map(|bytes| bytes.to_vec())
-        .map_err(|e| UpdateError::Network(format!("reading {url}: {e}")))
+    read_body(response, url, limit).await
 }
 
-async fn get_text(client: &reqwest::Client, url: &str) -> UpdateResult<String> {
-    let bytes = get_bytes(client, url).await?;
+async fn get_text(client: &reqwest::Client, url: &str, limit: u64) -> UpdateResult<String> {
+    let bytes = get_bytes(client, url, limit).await?;
     String::from_utf8(bytes)
         .map_err(|_| UpdateError::BadReleaseData(format!("{url} is not UTF-8 text")))
 }
@@ -382,7 +546,7 @@ async fn resolve_latest(
     if let Some(base) = download_base {
         let base = base.trim_end_matches('/');
         let sums_url = format!("{base}/{SUMS_NAME}");
-        let sums = get_text(client, &sums_url).await?;
+        let sums = get_text(client, &sums_url, MAX_SUMS_BYTES).await?;
         let artifact = select_artifact_from_sums(&sums, os, arch)?;
         let version = version_from_artifact(&artifact, arch)?;
         return Ok(ResolvedRelease {
@@ -390,6 +554,10 @@ async fn resolve_latest(
             version,
             artifact,
             sums_url,
+            // Fetched once here and passed through, so the sums that
+            // named the artifact are the exact sums the artifact is
+            // verified against (no second fetch, no TOCTOU window).
+            sums_text: Some(sums),
         });
     }
     let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
@@ -405,17 +573,28 @@ async fn resolve_latest(
             "GET {api_url}: HTTP {status}"
         )));
     }
-    let release: ReleaseInfo = response
-        .json()
-        .await
+    let body = read_body(response, &api_url, MAX_RELEASE_JSON_BYTES).await?;
+    let release: ReleaseInfo = serde_json::from_slice(&body)
         .map_err(|e| UpdateError::BadReleaseData(format!("release JSON: {e}")))?;
+    // /releases/latest already skips drafts and prereleases, but do
+    // not rely on that alone: refuse both here as well.
+    if release.draft {
+        return Err(UpdateError::BadReleaseData(
+            "the latest release is a draft".to_owned(),
+        ));
+    }
+    if release.prerelease {
+        return Err(UpdateError::PrereleaseTarget(release.tag_name.clone()));
+    }
     let artifact = artifact_name(&release.tag_name, os, arch)?;
     let version = release
         .tag_name
         .strip_prefix('v')
         .unwrap_or(&release.tag_name)
         .to_owned();
-    parse_version(&version)?;
+    if parse_version(&version)?.prerelease {
+        return Err(UpdateError::PrereleaseTarget(version));
+    }
     let find_url = |name: &str| {
         release
             .assets
@@ -429,14 +608,43 @@ async fn resolve_latest(
         artifact_url: find_url(&artifact)?,
         sums_url: find_url(SUMS_NAME)?,
         artifact,
+        sums_text: None,
     })
+}
+
+/// The `--json` report for a finished update check, in the standard
+/// CLI envelope (`{"ok":true,"data":{...}}`) every other command
+/// uses. Field meanings are stable: `previous` is the version that
+/// was installed when the command started, `current` is the version
+/// installed when it finished, `latest` is the newest stable version
+/// the release source offered, and `updated` says whether the binary
+/// was replaced. `path` is present only after a successful replace.
+fn update_report_json(
+    previous: &str,
+    current: &str,
+    latest: &str,
+    updated: bool,
+    path: Option<&Path>,
+) -> serde_json::Value {
+    let mut data = serde_json::json!({
+        "previous": previous,
+        "current": current,
+        "latest": latest,
+        "updated": updated,
+    });
+    if let (Some(path), Some(object)) = (path, data.as_object_mut()) {
+        object.insert(
+            "path".to_owned(),
+            serde_json::Value::String(path.display().to_string()),
+        );
+    }
+    serde_json::json!({ "ok": true, "data": data })
 }
 
 /// Run `whandlr update`: check, download, verify, replace.
 pub(crate) async fn cmd_update(cli: &Cli) -> CliResult<()> {
     let current = whandlr_core::VERSION;
-    let repo =
-        std::env::var("WHANDLR_REPO").unwrap_or_else(|_| DEFAULT_REPO.to_owned());
+    let repo = std::env::var("WHANDLR_REPO").unwrap_or_else(|_| DEFAULT_REPO.to_owned());
     let download_base = std::env::var("WHANDLR_DOWNLOAD_BASE").ok();
     let client = http_client()?;
     let release = resolve_latest(
@@ -452,11 +660,7 @@ pub(crate) async fn cmd_update(cli: &Cli) -> CliResult<()> {
         if cli.json {
             println!(
                 "{}",
-                serde_json::json!({
-                    "current": current,
-                    "latest": release.version,
-                    "updated": false,
-                })
+                update_report_json(current, current, &release.version, false, None)
             );
         } else {
             println!("whandlr {current} is already the latest version.");
@@ -464,8 +668,11 @@ pub(crate) async fn cmd_update(cli: &Cli) -> CliResult<()> {
         return Ok(());
     }
 
-    let sums = get_text(&client, &release.sums_url).await?;
-    let artifact_bytes = get_bytes(&client, &release.artifact_url).await?;
+    let sums = match release.sums_text {
+        Some(sums) => sums,
+        None => get_text(&client, &release.sums_url, MAX_SUMS_BYTES).await?,
+    };
+    let artifact_bytes = get_bytes(&client, &release.artifact_url, MAX_ARTIFACT_BYTES).await?;
     // Fail closed: nothing below runs unless the checksum matches.
     verify_checksum(&sums, &release.artifact, &artifact_bytes)?;
     let new_binary = extract_binary(&artifact_bytes)?;
@@ -477,13 +684,13 @@ pub(crate) async fn cmd_update(cli: &Cli) -> CliResult<()> {
     if cli.json {
         println!(
             "{}",
-            serde_json::json!({
-                "current": release.version,
-                "previous": current,
-                "latest": release.version,
-                "updated": true,
-                "path": target.display().to_string(),
-            })
+            update_report_json(
+                current,
+                &release.version,
+                &release.version,
+                true,
+                Some(&target),
+            )
         );
     } else {
         println!("updated whandlr {current} -> {}", release.version);
@@ -496,8 +703,9 @@ pub(crate) async fn cmd_update(cli: &Cli) -> CliResult<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        artifact_name, extract_binary, is_newer, parse_sums, replace_binary,
-        select_artifact_from_sums, sha256_hex, verify_checksum, version_from_artifact,
+        artifact_name, extract_binary, extract_binary_with_limit, is_newer, open_new_file,
+        parse_sums, push_capped, replace_binary, select_artifact_from_sums, sha256_hex,
+        update_report_json, verify_checksum, version_from_artifact,
     };
     use std::io::Write as _;
 
@@ -573,7 +781,10 @@ cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  whandlr-v0.6.0
     #[test]
     fn checksum_verification_accepts_a_matching_entry() {
         let bytes = b"fake artifact bytes";
-        let sums = format!("{}  whandlr-v0.6.0-linux-x86_64.tar.gz\n", sha256_hex(bytes));
+        let sums = format!(
+            "{}  whandlr-v0.6.0-linux-x86_64.tar.gz\n",
+            sha256_hex(bytes)
+        );
         assert_eq!(
             verify_checksum(&sums, "whandlr-v0.6.0-linux-x86_64.tar.gz", bytes),
             Ok(())
@@ -634,6 +845,130 @@ cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  whandlr-v0.6.0
         assert_eq!(extract_binary(&archive), Ok(b"new binary bytes".to_vec()));
         assert!(extract_binary(b"not gzip data").is_err());
         assert!(extract_binary(&build_archive(b"")).is_ok());
+    }
+
+    #[test]
+    fn prerelease_is_never_an_update_target() {
+        // Regression: parse_version used to strip the suffix, so a
+        // mirror serving 99.0.0-rc.1 replaced a stable 0.5.0 install.
+        assert!(is_newer("0.5.0", "99.0.0-rc.1").is_err());
+        assert!(is_newer("0.5.0", "0.6.0+build.5").is_err());
+        assert_eq!(is_newer("0.5.0", "0.6.0"), Ok(true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_binary_does_not_write_through_a_planted_symlink() {
+        // Critic PoC: a symlink planted at the old predictable temp
+        // path (.whandlr-update-<pid>) made the write land in the
+        // victim file and left the target as a symlink to it.
+        let dir =
+            std::env::temp_dir().join(format!("whandlr-update-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let target = dir.join("whandlr");
+        let victim = dir.join("victim");
+        assert!(std::fs::write(&target, b"old").is_ok());
+        assert!(std::fs::write(&victim, b"victim").is_ok());
+        let planted = dir.join(format!(".whandlr-update-{}", std::process::id()));
+        assert!(std::os::unix::fs::symlink(&victim, &planted).is_ok());
+        assert_eq!(replace_binary(&target, b"new"), Ok(()));
+        assert_eq!(std::fs::read(&victim).ok(), Some(b"victim".to_vec()));
+        assert_eq!(std::fs::read(&target).ok(), Some(b"new".to_vec()));
+        assert!(std::fs::symlink_metadata(&target)
+            .map(|meta| !meta.file_type().is_symlink())
+            .unwrap_or(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_new_file_refuses_a_planted_symlink() {
+        let dir =
+            std::env::temp_dir().join(format!("whandlr-update-opennew-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let victim = dir.join("victim");
+        assert!(std::fs::write(&victim, b"victim").is_ok());
+        let planted = dir.join("temp");
+        assert!(std::os::unix::fs::symlink(&victim, &planted).is_ok());
+        assert!(open_new_file(&planted).is_err());
+        assert_eq!(std::fs::read(&victim).ok(), Some(b"victim".to_vec()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_binary_failure_leaves_no_temp_files() {
+        let dir =
+            std::env::temp_dir().join(format!("whandlr-update-cleanup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        // A directory as the target makes the rename fail after the
+        // temp file was written; the temp file must be cleaned up.
+        let target = dir.join("whandlr");
+        assert!(std::fs::create_dir_all(&target).is_ok());
+        assert!(replace_binary(&target, b"new").is_err());
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.starts_with(".whandlr-update-"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(leftovers, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prerelease_artifact_names_are_rejected() {
+        assert!(matches!(
+            version_from_artifact("whandlr-v99.0.0-rc.1-linux-x86_64.tar.gz", "x86_64"),
+            Err(super::UpdateError::PrereleaseTarget(_))
+        ));
+    }
+
+    #[test]
+    fn capped_pushes_stop_at_the_limit() {
+        let mut buf = Vec::new();
+        assert_eq!(push_capped(&mut buf, b"abcd", 4, "test"), Ok(()));
+        assert!(matches!(
+            push_capped(&mut buf, b"e", 4, "test"),
+            Err(super::UpdateError::TooLarge { limit: 4, .. })
+        ));
+        assert_eq!(buf, b"abcd".to_vec());
+    }
+
+    #[test]
+    fn extraction_enforces_the_decompressed_limit() {
+        let archive = build_archive(b"some binary bytes");
+        assert!(extract_binary_with_limit(&archive, 16).is_err());
+        assert_eq!(
+            extract_binary_with_limit(&archive, 1024 * 1024),
+            Ok(b"some binary bytes".to_vec())
+        );
+    }
+
+    #[test]
+    fn update_report_uses_the_standard_envelope() {
+        let field = |report: &serde_json::Value, name: &str| {
+            report
+                .get("data")
+                .and_then(|data| data.get(name))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null)
+        };
+        let report = update_report_json("0.5.0", "0.6.0", "0.6.0", true, None);
+        assert_eq!(report.get("ok"), Some(&serde_json::json!(true)));
+        assert_eq!(field(&report, "previous"), serde_json::json!("0.5.0"));
+        assert_eq!(field(&report, "current"), serde_json::json!("0.6.0"));
+        assert_eq!(field(&report, "latest"), serde_json::json!("0.6.0"));
+        assert_eq!(field(&report, "updated"), serde_json::json!(true));
+        let latest = update_report_json("0.6.0", "0.6.0", "0.6.0", false, None);
+        assert_eq!(field(&latest, "previous"), serde_json::json!("0.6.0"));
+        assert_eq!(field(&latest, "current"), serde_json::json!("0.6.0"));
+        assert_eq!(field(&latest, "updated"), serde_json::json!(false));
     }
 
     #[test]
