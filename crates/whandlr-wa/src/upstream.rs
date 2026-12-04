@@ -9,12 +9,12 @@ use whandlr_core::{
     PresenceKind, QuickReplyInfo, QuoteRef, ReadGroup, ReceiptInfo, ReceiptKind, RegisteredCheck,
     SecurityInfo, SendOutcome, SessionState, StopReason, WaError, WaPort,
 };
+use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::types::events::{Event as WaEvent, EventKind as WaEventKind};
 use whatsapp_rust::wacore::types::presence::{
     ChatActivity as WaChatActivity, PresenceStatus as WaPresenceStatus,
     ReceiptType as WaReceiptType,
 };
-use whatsapp_rust::prelude::*;
 use whatsapp_rust::{
     BusinessProfileUpdate, CatalogOptions, EditRequest, GroupCreateOptions, GroupDescription,
     GroupParticipantOptions, GroupSubject, PinDuration, PreviousDescription, ProfilePictureRequest,
@@ -520,8 +520,7 @@ impl WaPort for UpstreamAdapter {
                         let sink = Arc::clone(&stream_sink);
                         let session_id = stream_session.clone();
                         async move {
-                            if let Some(normalized) = normalize_stream_event(&session_id, &event)
-                            {
+                            if let Some(normalized) = normalize_stream_event(&session_id, &event) {
                                 sink(normalized);
                             }
                         }

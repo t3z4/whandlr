@@ -25,9 +25,9 @@ use whandlr_core::{
     LabelInfo, MediaDownload, MessageId, MessageKind, MessageTarget, NewsletterInfo,
     NormalizedEvent, NormalizedMessage, OperationId, OwnInfo, Page, PresenceKind, QuickReplyInfo,
     QuoteRef, ReadGroup, ReceiptKind, RegisteredCheck, SendOutcome, SessionId, SessionState,
-    WaError, MAX_MEDIA_BYTES,
-    MAX_PAGE_SIZE, MAX_TEXT_CHARS, PAGE_DEFAULT_CHATS, PAGE_DEFAULT_CONTACTS, PAGE_DEFAULT_GROUPS,
-    PAGE_DEFAULT_MESSAGES, PAGE_DEFAULT_SEARCH, PAGE_DEFAULT_SESSIONS,
+    WaError, MAX_MEDIA_BYTES, MAX_PAGE_SIZE, MAX_TEXT_CHARS, PAGE_DEFAULT_CHATS,
+    PAGE_DEFAULT_CONTACTS, PAGE_DEFAULT_GROUPS, PAGE_DEFAULT_MESSAGES, PAGE_DEFAULT_SEARCH,
+    PAGE_DEFAULT_SESSIONS,
 };
 
 pub use util::{CalcResult, DateTimeReport, UreqFetcher, WeatherFetcher, WeatherReport};
@@ -5249,10 +5249,7 @@ mod tests {
         let message = found.expect("own send must reach event subscribers");
         assert!(message.is_from_me);
         assert_eq!(message.body.as_deref(), Some("own event probe"));
-        assert_eq!(
-            message.id.0,
-            receipt.message_id.expect("send receipt id")
-        );
+        assert_eq!(message.id.0, receipt.message_id.expect("send receipt id"));
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
