@@ -30,7 +30,7 @@ irm https://raw.githubusercontent.com/t3z4/whandlr/main/install.ps1 | iex
 
 Open a new terminal so the PATH change takes effect, then run `whandlr --version`. Prefer a manual install? Download an archive from [Releases](https://github.com/t3z4/whandlr/releases) and verify it against the `SHA256SUMS` file from the same release.
 
-The 0.5.0 release ships Linux builds (x86_64 and aarch64) only. The macOS and Windows installers are ready, but this release has no macOS or Windows builds yet, so on those platforms the installer stops with a clear error instead of installing anything.
+The 0.6.0 release ships Linux builds (x86_64 and aarch64) only. The macOS and Windows installers are ready, but this release has no macOS or Windows builds yet, so on those platforms the installer stops with a clear error instead of installing anything.
 
 ### Update
 

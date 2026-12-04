@@ -913,8 +913,11 @@ pub(crate) async fn call_tool(
             "group_join" => {
                 let account = args.account()?;
                 let target = args.str_required("target")?;
-                daemon.group_join(caller, &account, &target).await?;
-                Ok(ok_flag("joined"))
+                let outcome = daemon.group_join(caller, &account, &target).await?;
+                Ok(json!({
+                    "joined": !outcome.pending_approval,
+                    "pending_approval": outcome.pending_approval
+                }))
             }
             "group_leave" => {
                 let (account, group) = args.account_group()?;

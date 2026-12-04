@@ -11,7 +11,7 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 
-pub const VERSION: &str = "0.5.0";
+pub const VERSION: &str = "0.6.0";
 pub const DEFAULT_MAX_SESSIONS: usize = 20;
 pub const DEFAULT_PAGE_SIZE: usize = 50;
 pub const MAX_PAGE_SIZE: usize = 500;
@@ -828,7 +828,7 @@ pub trait WaPort: Send {
     fn own_info<'a>(&'a mut self) -> impl Future<Output = Result<OwnInfo, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "own_info is not wired in the live adapter in 0.5.0".to_owned(),
+                "own_info is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -838,7 +838,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<RegisteredCheck, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "contact_check is not wired in the live adapter in 0.5.0".to_owned(),
+                "contact_check is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -848,7 +848,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<ContactInfo, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "contact_info is not wired in the live adapter in 0.5.0".to_owned(),
+                "contact_info is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -858,7 +858,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<Option<String>, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "contact_about is not wired in the live adapter in 0.5.0".to_owned(),
+                "contact_about is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -868,7 +868,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<Option<String>, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "contact_picture is not wired in the live adapter in 0.5.0".to_owned(),
+                "contact_picture is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -878,7 +878,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<Vec<Jid>, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "contact_devices is not wired in the live adapter in 0.5.0".to_owned(),
+                "contact_devices is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -889,7 +889,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "chat_archive is not wired in the live adapter in 0.5.0".to_owned(),
+                "chat_archive is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -900,7 +900,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "chat_pin_chat is not wired in the live adapter in 0.5.0".to_owned(),
+                "chat_pin_chat is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -912,7 +912,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "chat_mute is not wired in the live adapter in 0.5.0".to_owned(),
+                "chat_mute is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -923,7 +923,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "chat_lock is not wired in the live adapter in 0.5.0".to_owned(),
+                "chat_lock is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -933,7 +933,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "chat_delete is not wired in the live adapter in 0.5.0".to_owned(),
+                "chat_delete is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -943,7 +943,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "chat_clear is not wired in the live adapter in 0.5.0".to_owned(),
+                "chat_clear is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -954,7 +954,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "chat_set_ephemeral is not wired in the live adapter in 0.5.0".to_owned(),
+                "chat_set_ephemeral is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -965,7 +965,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "chat_set_read_state is not wired in the live adapter in 0.5.0".to_owned(),
+                "chat_set_read_state is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -978,7 +978,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<SendOutcome, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "send_location is not wired in the live adapter in 0.5.0".to_owned(),
+                "send_location is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -990,7 +990,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<SendOutcome, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "send_contact_card is not wired in the live adapter in 0.5.0".to_owned(),
+                "send_contact_card is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1002,7 +1002,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<SendOutcome, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "edit_message is not wired in the live adapter in 0.5.0".to_owned(),
+                "edit_message is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1013,7 +1013,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "revoke_message is not wired in the live adapter in 0.5.0".to_owned(),
+                "revoke_message is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1027,7 +1027,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "pin_message is not wired in the live adapter in 0.5.0".to_owned(),
+                "pin_message is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1039,7 +1039,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<SendOutcome, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "forward_message is not wired in the live adapter in 0.5.0".to_owned(),
+                "forward_message is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1052,7 +1052,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "star_message is not wired in the live adapter in 0.5.0".to_owned(),
+                "star_message is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1063,7 +1063,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<MediaDownload, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "download_media is not wired in the live adapter in 0.5.0".to_owned(),
+                "download_media is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1074,7 +1074,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<GroupInfo, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_create is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_create is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1085,7 +1085,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_add_participants is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_add_participants is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1096,7 +1096,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_remove_participants is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_remove_participants is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1108,7 +1108,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_set_admin is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_set_admin is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1119,7 +1119,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_set_subject is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_set_subject is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1130,7 +1130,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_set_description is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_set_description is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1141,7 +1141,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_set_picture is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_set_picture is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1152,7 +1152,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<String, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_invite_link is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_invite_link is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1162,7 +1162,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<GroupJoinOutcome, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_join is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_join is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1172,7 +1172,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_leave is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_leave is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1183,7 +1183,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_set_announce is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_set_announce is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1194,7 +1194,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_set_locked is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_set_locked is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1204,7 +1204,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "presence_set is not wired in the live adapter in 0.5.0".to_owned(),
+                "presence_set is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1214,7 +1214,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "presence_subscribe is not wired in the live adapter in 0.5.0".to_owned(),
+                "presence_subscribe is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1225,7 +1225,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "send_recording is not wired in the live adapter in 0.5.0".to_owned(),
+                "send_recording is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1239,7 +1239,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "business_update_profile is not wired in the live adapter in 0.5.0".to_owned(),
+                "business_update_profile is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1250,7 +1250,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<CatalogProduct, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "catalog_product is not wired in the live adapter in 0.5.0".to_owned(),
+                "catalog_product is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1262,7 +1262,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<QuickReplyInfo, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "quick_reply_save is not wired in the live adapter in 0.5.0".to_owned(),
+                "quick_reply_save is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1272,7 +1272,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "quick_reply_delete is not wired in the live adapter in 0.5.0".to_owned(),
+                "quick_reply_delete is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1284,7 +1284,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<LabelInfo, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "label_save is not wired in the live adapter in 0.5.0".to_owned(),
+                "label_save is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1294,7 +1294,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "label_delete is not wired in the live adapter in 0.5.0".to_owned(),
+                "label_delete is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1306,7 +1306,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "label_assign is not wired in the live adapter in 0.5.0".to_owned(),
+                "label_assign is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1316,7 +1316,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<SendOutcome, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "status_post_text is not wired in the live adapter in 0.5.0".to_owned(),
+                "status_post_text is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1327,7 +1327,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<SendOutcome, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "status_post_media is not wired in the live adapter in 0.5.0".to_owned(),
+                "status_post_media is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1336,7 +1336,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<Vec<NewsletterInfo>, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "newsletter_list is not wired in the live adapter in 0.5.0".to_owned(),
+                "newsletter_list is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1346,7 +1346,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<NewsletterInfo, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "newsletter_info is not wired in the live adapter in 0.5.0".to_owned(),
+                "newsletter_info is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1356,7 +1356,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "newsletter_subscribe is not wired in the live adapter in 0.5.0".to_owned(),
+                "newsletter_subscribe is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1366,7 +1366,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "newsletter_unsubscribe is not wired in the live adapter in 0.5.0".to_owned(),
+                "newsletter_unsubscribe is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
