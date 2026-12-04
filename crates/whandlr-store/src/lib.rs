@@ -1185,6 +1185,8 @@ impl Store {
         new_body: &str,
         edit_id: Option<&MessageId>,
     ) -> Result<bool, StoreError> {
+        let resolved = self.canonical_chat(session, chat);
+        let chat = &resolved;
         let conn = self.lock();
         let canonical = resolve_alias(&conn, session, chat, original_id)?;
         let target = canonical.as_ref().unwrap_or(original_id);
@@ -4512,6 +4514,63 @@ mod tests {
         if let Some(fetched) = fetched {
             assert_eq!(fetched.id.0, "in1");
             assert_eq!(fetched.body.as_deref(), Some("hello edited"));
+        }
+    }
+
+    #[test]
+    fn apply_edit_via_the_lid_lands_on_the_merged_thread() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+
+        store
+            .upsert_message(
+                &session,
+                &msg("in1", &lid, &lid, 100, Some("hello one"), false),
+            )
+            .unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 200, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+
+        // Control: editing via the pn works.
+        let via_pn = store
+            .apply_edit(
+                &session,
+                &pn,
+                &MessageId("in1".to_owned()),
+                "edited via pn",
+                None,
+            )
+            .unwrap();
+        assert!(via_pn, "control: apply_edit via pn must land");
+
+        // An edit addressed through the lid the caller may still
+        // hold must land on the merged message, and its edit id
+        // alias must be recorded under the pn chat.
+        let edit_id = MessageId("edit-after-merge".to_owned());
+        let via_lid = store
+            .apply_edit(
+                &session,
+                &lid,
+                &MessageId("in1".to_owned()),
+                "edited via lid",
+                Some(&edit_id),
+            )
+            .unwrap();
+        assert!(
+            via_lid,
+            "apply_edit via lid after merge must land on the merged message"
+        );
+        let fetched = store.get_message(&session, &pn, &edit_id).unwrap();
+        assert!(
+            fetched.is_some(),
+            "edit id recorded via lid must resolve under pn"
+        );
+        if let Some(fetched) = fetched {
+            assert_eq!(fetched.body.as_deref(), Some("edited via lid"));
         }
     }
 }
