@@ -1913,6 +1913,22 @@ fn prompt_line(prompt: &str) -> CliResult<String> {
     Ok(line)
 }
 
+/// `prompt_line` against an explicit line source instead of the
+/// process stdin. Multi prompt flows (the pairing wizard) read every
+/// answer through one shared reader, and tests script the answers
+/// through a cursor instead of a terminal.
+fn prompt_line_from(input: &mut impl std::io::BufRead, prompt: &str) -> CliResult<String> {
+    print!("{prompt}");
+    std::io::stdout()
+        .flush()
+        .map_err(|e| CliError::general(format!("writing the prompt failed: {e}")))?;
+    let mut line = String::new();
+    input
+        .read_line(&mut line)
+        .map_err(|e| CliError::general(format!("reading input failed: {e}")))?;
+    Ok(line)
+}
+
 /// L4 gate: `--yes`, or typing the exact session name in a terminal.
 /// Anything else is a rejection (exit 4), never a silent destructive run.
 fn require_type_name_confirmation(yes: bool, name: &str, label: &str) -> CliResult<()> {
@@ -2285,6 +2301,7 @@ async fn complete_pairing(
     is_add: bool,
     use_qr: bool,
     pairing: (Option<String>, Option<String>),
+    input: &mut impl std::io::BufRead,
 ) -> CliResult<()> {
     let (qr, code) = pairing;
     if use_qr {
@@ -2350,7 +2367,7 @@ async fn complete_pairing(
     } else {
         println!("Name: {name}");
     }
-    let answer = prompt_line("Type yes to save this session: ")?;
+    let answer = prompt_line_from(input, "Type yes to save this session: ")?;
     if !wizard::confirm_typed_yes(&answer) {
         return Err(CliError::rejected(if is_add {
             "session not confirmed, nothing was saved"
@@ -2434,6 +2451,9 @@ async fn pairing_wizard_inner(
     is_add: bool,
     cleanup_state: &WizardCleanupState,
 ) -> CliResult<()> {
+    // Every wizard answer is read through this one reader, so no
+    // prompt can swallow a line a later prompt was meant to read.
+    let mut input = StdinLineReader::stdin();
     println!("Step 1 of 3: session name");
     if is_add {
         if backend.exists(sid).await {
@@ -2447,7 +2467,7 @@ async fn pairing_wizard_inner(
     }
     println!("Step 2 of 3: link a device");
     println!("1) Pairing code  2) QR code");
-    let choice = prompt_line("Choose pairing method [1/2]: ")?;
+    let choice = prompt_line_from(&mut input, "Choose pairing method [1/2]: ")?;
     let use_qr = match choice.trim() {
         "1" => false,
         "2" => true,
@@ -2473,7 +2493,9 @@ async fn pairing_wizard_inner(
     }
     let pairing = backend.pair(sid).await;
     let result = match pairing {
-        Ok(pairing) => complete_pairing(cli, backend, sid, is_add, use_qr, pairing).await,
+        Ok(pairing) => {
+            complete_pairing(cli, backend, sid, is_add, use_qr, pairing, &mut input).await
+        }
         Err(err) => Err(err),
     };
     if result.is_err() {
@@ -3970,6 +3992,7 @@ mod tests {
         strict_seen: AtomicBool,
         existing_id: Option<String>,
         session_state: Mutex<String>,
+        state_script: Mutex<std::collections::VecDeque<String>>,
         last_create_body: Mutex<Option<Value>>,
     }
 
@@ -3982,7 +4005,16 @@ mod tests {
                 strict_seen: AtomicBool::new(false),
                 existing_id: existing_id.map(ToOwned::to_owned),
                 session_state: Mutex::new(session_state.to_owned()),
+                state_script: Mutex::new(std::collections::VecDeque::new()),
                 last_create_body: Mutex::new(None),
+            }
+        }
+
+        /// Queue the states the next session GETs report, in order.
+        /// Once the script runs out, GETs fall back to `session_state`.
+        fn script_states(&self, states: &[&str]) {
+            if let Ok(mut script) = self.state_script.lock() {
+                script.extend(states.iter().map(|state| (*state).to_owned()));
             }
         }
     }
@@ -4025,9 +4057,16 @@ mod tests {
         axum::extract::Path(id): axum::extract::Path<String>,
     ) -> axum::Json<Value> {
         fake.session_gets.fetch_add(1, Ordering::SeqCst);
-        let state = match fake.session_state.lock() {
-            Ok(state) => state.clone(),
-            Err(_) => "pairing".to_owned(),
+        let scripted = match fake.state_script.lock() {
+            Ok(mut script) => script.pop_front(),
+            Err(_) => None,
+        };
+        let state = match scripted {
+            Some(state) => state,
+            None => match fake.session_state.lock() {
+                Ok(state) => state.clone(),
+                Err(_) => "pairing".to_owned(),
+            },
         };
         axum::Json(json!({ "ok": true, "data": { "id": id, "state": state } }))
     }
@@ -4652,6 +4691,137 @@ mod tests {
         .await;
         assert!(matches!(outcome, WaitOutcome::TimedOut));
         assert!(pairing_fake.session_gets.load(Ordering::SeqCst) > 1);
+        Ok(())
+    }
+
+    /// Drive `complete_pairing` against the fake REST backend with
+    /// scripted terminal input and return its result untouched. The
+    /// fake reports the session online, so every run reaches the
+    /// step 3 save confirmation with the link already complete,
+    /// exactly like a real pairing whose phone side linked fine.
+    async fn complete_pairing_result(
+        fake: &Arc<FakeRest>,
+        tag: &str,
+        input: &[u8],
+    ) -> Result<(), CliError> {
+        let base = spawn_fake_rest(fake)
+            .await
+            .map_err(|e| CliError::general(e.to_string()))?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(|e| CliError::general(e.to_string()))?;
+        let cli = Cli {
+            json: false,
+            data_dir: Some(guard_temp_dir(tag)),
+            api_url: None,
+            token: None,
+            command: None,
+        };
+        let mut input = std::io::Cursor::new(input.to_vec());
+        complete_pairing(
+            &cli,
+            &backend,
+            &sid,
+            true,
+            false,
+            (None, Some("FAKE1234".to_owned())),
+            &mut input,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn wizard_save_accepts_a_plain_yes() -> TestResult {
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        complete_pairing_result(&fake, "wizard-save-plain", b"yes\n")
+            .await
+            .map_err(bx)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_save_reprompts_after_a_stray_empty_line() -> TestResult {
+        // Regression test for the owner report of 5 Dec 2026: the
+        // wizard reached step 3 with the account linked, the typed
+        // confirmation did not land as the first line the wizard read
+        // (a stray empty line ahead of it), and the one-shot read
+        // aborted with "session not confirmed", discarding a session
+        // whose device had linked successfully.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        complete_pairing_result(&fake, "wizard-save-stray", b"\nyes\n")
+            .await
+            .map_err(bx)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_save_eof_error_names_what_happened() -> TestResult {
+        // The driving harness closed the input before any answer
+        // arrived. The error must say the input ended, not the bare
+        // "session not confirmed" that left the user with no idea
+        // what the wizard actually read.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        let err = match complete_pairing_result(&fake, "wizard-save-eof", b"").await {
+            Ok(()) => return Err("end of input saved the session".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert!(
+            err.message.contains("input ended"),
+            "the error must name the end of input: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("nothing was saved"),
+            "the error must keep the not saved consequence: {}",
+            err.message
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_save_attempts_error_shows_the_last_answer() -> TestResult {
+        // Bounded attempts, then an error that shows what was read
+        // last, so a mistyped answer is debuggable from the message
+        // alone.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        let err = match complete_pairing_result(&fake, "wizard-save-attempts", b"no\nnope\nnah\n")
+            .await
+        {
+            Ok(()) => return Err("three wrong answers saved the session".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert!(
+            err.message.contains("after 3 attempts"),
+            "the error must name the bounded attempts: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("\"nah\""),
+            "the error must show the last answer read: {}",
+            err.message
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_save_rechecks_the_state_after_the_yes() -> TestResult {
+        // The session state flaps right after the confirmation (a
+        // reconnect reads "connecting" for a moment). The save must
+        // poll the state again after the yes instead of trusting the
+        // one read from before the prompt: the scripted GETs are the
+        // online wait, the identity fallback read, then two
+        // "connecting" reads and back to "online" for the recheck.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        fake.script_states(&["online", "online", "connecting", "connecting", "online"]);
+        complete_pairing_result(&fake, "wizard-save-recheck", b"yes\n")
+            .await
+            .map_err(bx)?;
+        assert!(
+            fake.session_gets.load(Ordering::SeqCst) >= 5,
+            "the save must poll the state again after the yes, saw {} session GETs",
+            fake.session_gets.load(Ordering::SeqCst)
+        );
         Ok(())
     }
 
