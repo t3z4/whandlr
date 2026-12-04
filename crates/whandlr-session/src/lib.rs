@@ -1216,7 +1216,11 @@ impl Daemon {
             return Err(self.forbidden(caller, id, "session_stop", ""));
         }
         self.session_record(id)?;
-        self.stop_actor(id, false).await
+        let result = self.stop_actor(id, false).await;
+        if result.is_ok() {
+            self.fail_pending_pairing_attempt(id, "session stopped during pairing");
+        }
+        result
     }
 
     pub async fn logout_session(
@@ -1254,6 +1258,12 @@ impl Daemon {
             None => self.fallback_state(id) == SessionState::Created,
         };
         let result = self.stop_actor(id, true).await;
+        if result.is_ok() {
+            self.fail_pending_pairing_attempt(
+                id,
+                "session is logged out and needs human re-pairing",
+            );
+        }
         // A logout from Created is a plain stop at the actor, so the
         // stored state follows the actor outcome.
         if was_created {
@@ -1517,10 +1527,30 @@ impl Daemon {
         // pending attempt also restarts the actor connect, which is
         // what makes the old code stop working upstream.
         let _guard = self.lifecycle.lock().await;
-        let restart = match lock(&self.pairing_attempts).remove(id) {
+        let previous = lock(&self.pairing_attempts).remove(id);
+        // Restart when a previous attempt is being replaced, and also
+        // when an unpaired connect is already in flight without an
+        // attempt (a plain session start): a plain Pair command
+        // returns at once while Connecting, so the phone would never
+        // reach the in-flight connect.
+        let restart = match &previous {
             Some(previous) => previous.status != PairingAttemptStatus::Linked,
-            None => false,
+            None => matches!(
+                self.session_view(id)?.state,
+                SessionState::Connecting | SessionState::Backoff { .. } | SessionState::Pairing
+            ),
         };
+        if let Some(mut previous) = previous {
+            // Keep payload-free metadata for the previous attempt
+            // while the replacement starts, so status and wait
+            // callers keep seeing a pending attempt instead of a
+            // spurious missing one. The new attempt overwrites it
+            // below; a failed start marks it failed instead.
+            previous.payload = PairingInfo::default();
+            previous.status = PairingAttemptStatus::Pending;
+            previous.failure_reason = None;
+            lock(&self.pairing_attempts).insert(id.clone(), previous);
+        }
         if let Some(handle) = self.actor_handle(id) {
             *lock(&handle.pairing) = PairingInfo::default();
         }
@@ -1533,9 +1563,16 @@ impl Daemon {
         } else {
             None
         };
-        let start = self
+        let start = match self
             .pair_session_locked_mode(caller, id, restart, pair_phone)
-            .await?;
+            .await
+        {
+            Ok(start) => start,
+            Err(err) => {
+                self.fail_pending_pairing_attempt(id, "pairing start failed");
+                return Err(err);
+            }
+        };
         let now = now_unix();
         let (code, qr) = match (method, &start.pairing) {
             (PairingMethod::Code, Some(info)) => (info.code.clone(), None),
@@ -1570,6 +1607,21 @@ impl Daemon {
         let view = attempt_view(id, &attempt);
         lock(&self.pairing_attempts).insert(id.clone(), attempt);
         Ok(PairingAttemptStart { view, code, qr })
+    }
+
+    /// Settle a still pending pairing attempt as failed, with its
+    /// payload cleared. Used when the session leaves the pairing
+    /// flow (stop, logout, a failed replacement start) so the
+    /// reported attempt result never depends on when a status poll
+    /// happens to run. Terminal attempts are left untouched.
+    fn fail_pending_pairing_attempt(&self, id: &SessionId, reason: &str) {
+        if let Some(attempt) = lock(&self.pairing_attempts).get_mut(id) {
+            if attempt.status == PairingAttemptStatus::Pending {
+                attempt.status = PairingAttemptStatus::Failed;
+                attempt.failure_reason = Some(reason.to_owned());
+                attempt.payload = PairingInfo::default();
+            }
+        }
     }
 
     pub fn pairing_status(

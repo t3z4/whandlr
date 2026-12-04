@@ -808,6 +808,13 @@ impl SessionActor {
                 // stops working at once.
                 self.shutdown_adapter().await;
                 *lock(&self.pairing_shared) = PairingInfo::default();
+                if self.state == SessionState::LoggedOut {
+                    // The only legal exit from LoggedOut is into
+                    // Pairing; a direct move to Connecting is rejected
+                    // by the state machine, so take the same step the
+                    // Pair command takes before connecting.
+                    self.set_state(SessionState::Pairing);
+                }
                 let result = self.try_connect().await;
                 let _ = reply.send(result);
                 false
