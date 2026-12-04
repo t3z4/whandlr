@@ -4363,12 +4363,13 @@ mod tests {
                 &msg("in1", &contact_lid, &contact_lid, 100, Some("hi"), false),
             )
             .unwrap();
-        // An outgoing reply in that thread: the sender is the account,
-        // so sender_alt is the account's own LID. Pairing the chat
-        // (the contact's LID) with it would merge the contact's
-        // thread into the account's own number thread.
-        let mut out = msg("out1", &contact_lid, &own_pn, 200, Some("reply"), true);
-        out.sender_alt = Some(own_lid.clone());
+        // An outgoing reply in that thread, sent under the account's
+        // LID form: sender_alt is then the account's own phone
+        // number. Pairing the chat (the contact's LID) with it would
+        // merge the contact's thread into the account's own number
+        // thread.
+        let mut out = msg("out1", &contact_lid, &own_lid, 200, Some("reply"), true);
+        out.sender_alt = Some(own_pn.clone());
         store.upsert_message(&session, &out).unwrap();
 
         let lid_history = store
