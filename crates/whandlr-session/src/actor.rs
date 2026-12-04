@@ -520,6 +520,8 @@ impl SessionActor {
             media: None,
             is_from_me: true,
             quoted_id: quote.map(|quote| quote.message_id.clone()),
+            sender_alt: None,
+            recipient_alt: None,
         };
         let mut event = NormalizedEvent::new(
             self.id.clone(),
