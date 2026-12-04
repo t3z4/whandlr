@@ -2,6 +2,10 @@
 
 ## Unreleased
 
++ fix session logout accepting a session-scoped token for its own session: logout now requires an admin or local caller, like session remove
+
+## 0.6.0
+
 + add daemon driven pairing: an admin token can start a pairing attempt over REST by phone number (returns the 8 digit pairing code) or by QR (returns the QR payload), with status and long poll wait routes; attempts expire after 120 seconds, a new attempt replaces the previous code, and starts are rate limited per session
 + change `whandlr session add` to drive the daemon pairing endpoints when the daemon is running, keeping the in-process wizard when it is stopped
 + remove a group from the group list after the account leaves it, without deleting its stored message history
@@ -17,7 +21,7 @@
 + add configured owner on the identity surface: set WHANDLR_OWNER_JID before starting the daemon and identity_get_own_info, the REST identity route, and whandlr session identity report it as configured, not_configured, or invalid
 + add admins_only filter to group participants on REST, MCP, and a new whandlr groups participants CLI command
 + add load-context agent Skill: load own identity and configured owner, group participants and admins, and recent history before replying
-+ fix session logout accepting a session-scoped token for its own session: logout now requires an admin or local caller, like session remove
++ add screenshots of the terminal interface to the README
 
 ## 0.5.0
 

@@ -21,12 +21,13 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, oneshot};
 use whandlr_core::{
     clamp_page_limit, effective_limit, now_unix, paginate_by_key, BusinessProfile, CatalogProduct,
-    ChatSummary, Confirmation, ContactInfo, EventKind, GroupInfo, GroupParticipant, Jid, JidKind,
-    LabelInfo, MediaDownload, MessageId, MessageKind, MessageTarget, NewsletterInfo,
-    NormalizedEvent, NormalizedMessage, OperationId, OwnInfo, OwnerConfig, Page, QuickReplyInfo,
-    QuoteRef, ReadGroup, RegisteredCheck, SendOutcome, SessionId, SessionState, WaError,
-    MAX_MEDIA_BYTES, MAX_PAGE_SIZE, MAX_TEXT_CHARS, PAGE_DEFAULT_CHATS, PAGE_DEFAULT_CONTACTS,
-    PAGE_DEFAULT_GROUPS, PAGE_DEFAULT_MESSAGES, PAGE_DEFAULT_SEARCH, PAGE_DEFAULT_SESSIONS,
+    ChatSummary, Confirmation, ContactInfo, EventKind, GroupInfo, GroupJoinOutcome,
+    GroupParticipant, Jid, JidKind, LabelInfo, MediaDownload, MessageId, MessageKind,
+    MessageTarget, NewsletterInfo, NormalizedEvent, NormalizedMessage, OperationId, OwnInfo,
+    OwnerConfig, Page, QuickReplyInfo, QuoteRef, ReadGroup, RegisteredCheck, SendOutcome,
+    SessionId, SessionState, WaError, MAX_MEDIA_BYTES, MAX_PAGE_SIZE, MAX_TEXT_CHARS,
+    PAGE_DEFAULT_CHATS, PAGE_DEFAULT_CONTACTS, PAGE_DEFAULT_GROUPS, PAGE_DEFAULT_MESSAGES,
+    PAGE_DEFAULT_SEARCH, PAGE_DEFAULT_SESSIONS,
 };
 
 pub use util::{CalcResult, DateTimeReport, UreqFetcher, WeatherFetcher, WeatherReport};
@@ -241,6 +242,26 @@ struct PairingAttempt {
     /// stored status for a starting attempt instead of deriving a
     /// terminal state from the previous connection state.
     starting: bool,
+}
+
+/// Settles a replacement placeholder if the start that published it
+/// is cancelled before it can finish or fail on its own: without
+/// this, a dropped start future (a client disconnect mid-start)
+/// would leave the attempt pending in its starting state forever,
+/// and status reads skip derivation for a starting attempt.
+struct PairingStartGuard<'a> {
+    daemon: &'a Daemon,
+    id: &'a SessionId,
+    armed: bool,
+}
+
+impl Drop for PairingStartGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.daemon
+                .fail_pending_pairing_attempt(self.id, "pairing start failed");
+        }
+    }
 }
 
 /// Status of a pairing attempt, safe to hand to any caller that may
@@ -1592,6 +1613,17 @@ impl Daemon {
             previous.starting = true;
             lock(&self.pairing_attempts).insert(id.clone(), previous);
         }
+        // From here the placeholder is published: if this future is
+        // cancelled before the finished attempt replaces it, the
+        // guard settles the placeholder as failed instead of leaving
+        // it starting forever.
+        let mut start_guard = PairingStartGuard {
+            daemon: self,
+            id,
+            armed: lock(&self.pairing_attempts)
+                .get(id)
+                .is_some_and(|attempt| attempt.starting),
+        };
         if let Some(handle) = self.actor_handle(id) {
             *lock(&handle.pairing) = PairingInfo::default();
         }
@@ -1643,6 +1675,7 @@ impl Daemon {
         };
         let view = attempt_view(id, &attempt);
         lock(&self.pairing_attempts).insert(id.clone(), attempt);
+        start_guard.armed = false;
         Ok(PairingAttemptStart { view, code, qr })
     }
 
@@ -3827,7 +3860,7 @@ impl Daemon {
         id: &SessionId,
         target: &str,
         confirmed: bool,
-    ) -> Result<(), SessionError> {
+    ) -> Result<GroupJoinOutcome, SessionError> {
         if target.trim().is_empty() {
             return Err(SessionError::Validation(
                 "group join target must not be empty".to_owned(),
@@ -3869,7 +3902,7 @@ impl Daemon {
             "done",
             None,
         );
-        Ok(())
+        Ok(outcome)
     }
 
     pub async fn presence_set(

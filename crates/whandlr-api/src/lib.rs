@@ -2670,11 +2670,14 @@ async fn group_join_route(
     let caller = authenticate(&state, &headers)?;
     let id = parse_session(&id)?;
     let confirmed = confirmed_flag(&headers);
-    state
+    let outcome = state
         .daemon
         .group_join(&caller, &id, &body.target, confirmed)
         .await?;
-    ok(json!({ "joined": true }))
+    ok(json!({
+        "joined": !outcome.pending_approval,
+        "pending_approval": outcome.pending_approval
+    }))
 }
 
 async fn group_leave_route(

@@ -928,8 +928,11 @@ pub(crate) async fn call_tool(
                 let confirmed = elicit_action(shared, session.as_ref(), account.as_str(),
                     "join a group", &target,
                     "This account joins the group and its number becomes visible to the other members.").await?;
-                daemon.group_join(caller, &account, &target, confirmed).await?;
-                Ok(ok_flag("joined"))
+                let outcome = daemon.group_join(caller, &account, &target, confirmed).await?;
+                Ok(json!({
+                    "joined": !outcome.pending_approval,
+                    "pending_approval": outcome.pending_approval
+                }))
             }
             "group_leave" => {
                 let (account, group) = args.account_group()?;
