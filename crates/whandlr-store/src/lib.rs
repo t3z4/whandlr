@@ -2416,8 +2416,7 @@ impl Store {
     /// from the D4 `lid_pn_map` table.
     pub fn pn_for_lid(&self, session: &SessionId, lid: &Jid) -> Result<Option<Jid>, StoreError> {
         let conn = self.lock();
-        let mut stmt =
-            conn.prepare("SELECT pn FROM lid_pn_map WHERE session = ?1 AND lid = ?2")?;
+        let mut stmt = conn.prepare("SELECT pn FROM lid_pn_map WHERE session = ?1 AND lid = ?2")?;
         let mut rows = stmt.query_map(params![session.as_str(), lid.as_str()], |row| {
             row.get::<_, String>(0)
         })?;
@@ -2431,8 +2430,7 @@ impl Store {
     /// from the D4 `lid_pn_map` table.
     pub fn lid_for_pn(&self, session: &SessionId, pn: &Jid) -> Result<Option<Jid>, StoreError> {
         let conn = self.lock();
-        let mut stmt =
-            conn.prepare("SELECT lid FROM lid_pn_map WHERE session = ?1 AND pn = ?2")?;
+        let mut stmt = conn.prepare("SELECT lid FROM lid_pn_map WHERE session = ?1 AND pn = ?2")?;
         let mut rows = stmt.query_map(params![session.as_str(), pn.as_str()], |row| {
             row.get::<_, String>(0)
         })?;

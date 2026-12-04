@@ -889,9 +889,15 @@ impl Daemon {
         // and its hash never enter the audit log.
         let hash = content_hash(&self.audit_key, "token_create");
         match stored_session {
-            Some(id) => {
-                self.audit_target(caller, id, "token_create", stored_caller, &hash, "done", None)
-            }
+            Some(id) => self.audit_target(
+                caller,
+                id,
+                "token_create",
+                stored_caller,
+                &hash,
+                "done",
+                None,
+            ),
             None => {
                 let entry = AuditEntry {
                     id: 0,
@@ -3283,7 +3289,15 @@ impl Daemon {
         let lid = self.store.lid_for_pn(id, &pn)?;
         self.store.set_owner(id, &pn, lid.as_ref())?;
         let hash = content_hash(&self.audit_key, "owner_change");
-        self.audit_target(caller, id, "owner_change", &pn.masked(), &hash, "done", None);
+        self.audit_target(
+            caller,
+            id,
+            "owner_change",
+            &pn.masked(),
+            &hash,
+            "done",
+            None,
+        );
         Ok(())
     }
 }
@@ -6203,7 +6217,9 @@ mod tests {
         // The admin mint lands in the unscoped audit view too.
         let all = daemon.audit_list(&Caller::Local, None, 100)?;
         assert_eq!(
-            all.iter().filter(|row| row.action == "token_create").count(),
+            all.iter()
+                .filter(|row| row.action == "token_create")
+                .count(),
             2,
             "both token mints must be audited: {all:?}"
         );
