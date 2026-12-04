@@ -6198,6 +6198,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn owner_change_survives_a_reconnect_bind_with_the_paired_lid() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-change-rebind").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let paired = jid("15550100001@s.whatsapp.net")?;
+        let paired_lid = jid("27170734866654@lid")?;
+        let next = jid("15550100009@s.whatsapp.net")?;
+        daemon.set_owner(&Caller::Local, &id, &next, &Confirmation::InteractiveLocal)?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(next.clone()));
+        assert_eq!(lid, None);
+        // A reconnect or restart binds again from the paired account,
+        // and an adapter that reports a LID supplies it this time.
+        // That bind must not refill the previous owner's LID.
+        daemon
+            .store()
+            .bind_owner(&id, &paired, Some(&paired_lid))?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(next.clone()));
+        assert_eq!(lid, None, "the previous owner's lid must stay cleared");
+        assert!(daemon.owner_matches(&id, &next));
+        assert!(!daemon.owner_matches(&id, &paired));
+        assert!(!daemon.owner_matches(&id, &paired_lid));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn policy_and_token_successes_are_audited() -> TestResult {
         let (daemon, cfg, id) = daemon_with_session("policy-audit").await?;
         daemon.set_allowlist(&Caller::Local, &id, vec![DM_JID.to_owned()])?;

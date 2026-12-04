@@ -2478,11 +2478,12 @@ impl Store {
 
     /// Bind the trusted owner principal at pairing time. The first
     /// bind wins: when an owner is already bound this only fills in a
-    /// missing LID and records the LID/PN pairing, it never replaces
-    /// the bound owner (changing the owner is a separate, gated
-    /// operation, see `set_owner`). The check and the write run under
-    /// one store lock, so two concurrent completions cannot both
-    /// report a fresh bind.
+    /// missing LID when the bind's PN is the bound owner itself, and
+    /// records the LID/PN pairing; it never replaces the bound owner
+    /// and never refills a LID for a different PN (changing the owner
+    /// is a separate, gated operation, see `set_owner`). The check
+    /// and the write run under one store lock, so two concurrent
+    /// completions cannot both report a fresh bind.
     pub fn bind_owner(
         &self,
         session: &SessionId,
@@ -2507,13 +2508,21 @@ impl Store {
                 None => None,
             }
         };
-        if existing.is_some() {
-            if let Some(lid) = lid {
-                conn.execute(
-                    "INSERT OR IGNORE INTO session_meta (session, key, value) \
-                     VALUES (?1, 'owner_lid', ?2)",
-                    params![session.as_str(), lid.as_str()],
-                )?;
+        if let Some(existing_pn) = existing {
+            // Fill a missing LID only when this bind is for the bound
+            // owner itself. A bind carrying a different PN (for
+            // example the paired account after a local owner change
+            // moved the principal elsewhere) must not refill the
+            // cleared LID, or the previous owner would match again
+            // through the LID half of the principal.
+            if existing_pn == pn.as_str() {
+                if let Some(lid) = lid {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO session_meta (session, key, value) \
+                         VALUES (?1, 'owner_lid', ?2)",
+                        params![session.as_str(), lid.as_str()],
+                    )?;
+                }
             }
             return Ok(OwnerBindOutcome::AlreadyBound);
         }
@@ -4717,11 +4726,19 @@ mod tests {
             OwnerBindOutcome::NewlyBound
         );
         assert_eq!(store.owner_lid(&session).unwrap(), None);
-        // A second completion (a reconnect, or a re-pair to another
-        // account) never replaces the bound owner; it only fills the
-        // LID recorded alongside the original bind.
+        // A second completion for a different PN never replaces the
+        // bound owner and must not fill its LID either: that LID
+        // belongs to the other account, not to the bound owner.
         assert_eq!(
             store.bind_owner(&session, &other, Some(&lid)).unwrap(),
+            OwnerBindOutcome::AlreadyBound
+        );
+        assert_eq!(store.owner_jid(&session).unwrap(), Some(pn.clone()));
+        assert_eq!(store.owner_lid(&session).unwrap(), None);
+        // A second completion for the bound owner itself does fill
+        // the LID recorded alongside the original bind.
+        assert_eq!(
+            store.bind_owner(&session, &pn, Some(&lid)).unwrap(),
             OwnerBindOutcome::AlreadyBound
         );
         assert_eq!(store.owner_jid(&session).unwrap(), Some(pn));
@@ -4752,6 +4769,36 @@ mod tests {
             OwnerBindOutcome::AlreadyBound
         );
         assert_eq!(store.owner_jid(&session).unwrap(), Some(next));
+    }
+
+    #[test]
+    fn bind_owner_after_owner_change_does_not_refill_previous_owner_lid() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let next = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+
+        // Pair owner A with its LID, then the local L4 owner change
+        // moves the principal to B and clears the LID.
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        store.set_owner(&session, &next, None).unwrap();
+        assert_eq!(store.owner_lid(&session).unwrap(), None);
+        // A reconnect or restart now calls bind_owner again with the
+        // paired account A and A's LID. That call must not refill
+        // owner_lid: the LID half of the owner change would silently
+        // be undone and A would match as owner again.
+        assert_eq!(
+            store.bind_owner(&session, &pn, Some(&lid)).unwrap(),
+            OwnerBindOutcome::AlreadyBound
+        );
+        assert_eq!(store.owner_jid(&session).unwrap(), Some(next));
+        assert_eq!(
+            store.owner_lid(&session).unwrap(),
+            None,
+            "a bind from the previous owner must not refill owner_lid"
+        );
     }
 
     #[test]
