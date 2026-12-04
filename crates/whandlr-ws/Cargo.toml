@@ -1,0 +1,27 @@
+[package]
+name = "whandlr-ws"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "WebSocket event stream for whandlr: authenticated subscriptions to normalized session events."
+
+[lints]
+workspace = true
+
+[dependencies]
+whandlr-core = { path = "../whandlr-core" }
+whandlr-session = { path = "../whandlr-session" }
+whandlr-policy = { path = "../whandlr-policy" }
+axum = { version = "0.8", features = ["ws"] }
+tokio = { workspace = true }
+sha2 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+futures-util = "0.3"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tokio-tungstenite = "0.24"
+futures-util = "0.3"

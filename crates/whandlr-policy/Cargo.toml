@@ -1,0 +1,15 @@
+[package]
+name = "whandlr-policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Caller scope, write allowlist, confirmation, and rate limit policy for whandlr."
+
+[lints]
+workspace = true
+
+[dependencies]
+whandlr-core = { path = "../whandlr-core" }
+serde = { workspace = true }
+thiserror = { workspace = true }

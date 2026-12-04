@@ -1,0 +1,110 @@
+# whandlr setup protocol for agents
+
+# Set up whandlr on this machine
+
+You are setting up whandlr, a WhatsApp backend for AI agents. Follow the steps in order. Do not skip a step, and run each step's check before moving on. Setup is read-only: do not send any WhatsApp message during setup.
+
+## 1. Install the binary
+
+First check whether whandlr is already installed: run `whandlr --version`.
+
+- If it prints a version, this run is an update, not a fresh install. Re-run the installer for this machine's OS (below): it replaces the binary in place and keeps the data directory, so existing sessions and tokens survive. Verify the new version with `whandlr --version`. If a daemon is running, restart it so it runs the new binary (`whandlr daemon stop`, then start it as in step 3), and bring the existing session back online with `whandlr session connect <name>` if it is not online already. Do not pair an existing session again. Then continue at step 5.
+- If the command is not found, install fresh:
+
+Linux or macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/t3z4/whandlr/main/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/t3z4/whandlr/main/install.ps1 | iex
+```
+
+The 0.5.0 release ships Linux builds (x86_64 and aarch64) only. On macOS or Windows the installer stops with a clear error because this release has no build for that platform yet; report that instead of working around it.
+
+Check: open a new terminal if needed, then run `whandlr --version`. It must print a version (0.5.0 or newer). If the command is not found, fix the PATH first; do not continue without it.
+
+## 2. Pair a WhatsApp account (needs the human, daemon stopped)
+
+Pairing runs in-process in the local CLI and cannot run while the daemon is up: the daemon holds the session lock, and pairing payloads never leave the local terminal. Make sure the daemon is stopped for this step (`whandlr daemon stop` if one is running). If you start the daemon first by mistake, pairing refuses with exactly that guidance.
+
+Ask the user for a session name (for example `main`), then run this in an interactive terminal the user can see and type in. The wizard does not run without a real terminal and does not support `--json`:
+
+```sh
+whandlr session add <name>
+```
+
+The wizard asks the user to choose a link method: `1` for a pairing code or `2` for a QR code rendered in the terminal. The user completes the link on their phone (for the code: WhatsApp, Settings, Linked devices, Link a device, Link with phone number instead). The wizard waits up to 120 seconds for the link, shows the account it linked, and finally asks the user to type `yes` to save the session. Stay with the user through all of it; do not invent a session or skip this.
+
+Check: the wizard ends with `Session saved: <name>`.
+
+## 3. Start the daemon
+
+Run `whandlr daemon serve` in the background. It binds to 127.0.0.1:9741 only.
+
+Check: `curl http://127.0.0.1:9741/v1/health` answers with `"ok": true`.
+
+## 4. Create the CLI token and bring the session online
+
+```sh
+whandlr token create --scope admin --save-cli
+```
+
+This stores the token the local CLI uses. Then connect the paired session: the daemon only auto-starts sessions created with `--autostart`, so a freshly paired session sits stopped until it is connected once:
+
+```sh
+whandlr session connect <name>
+```
+
+Check: `whandlr session list --json` lists the session with state `online`.
+
+## 5. Register the MCP server in your own config
+
+Create a dedicated token for MCP:
+
+```sh
+whandlr token create --scope admin --json
+```
+
+Add this server to your harness MCP config, replacing `<token>` with the value from the command above:
+
+```json
+{
+  "mcpServers": {
+    "whandlr": {
+      "url": "http://127.0.0.1:9741/mcp",
+      "headers": {
+        "Authorization": "Bearer <token>"
+      }
+    }
+  }
+}
+```
+
+Restart yourself or reload your config if your harness needs it.
+
+Check: the `whandlr` MCP server connects and lists its tools (plain names such as `session_list` and `message_list_unread`, no prefix).
+
+## 6. Install the skills, then learn them
+
+```sh
+npx skills add t3z4/whandlr --all
+```
+
+Check: the skills CLI reports these skills installed: `check-inbox`, `draft-reply`, `daily-summary`, `search-messages`.
+
+Then read all four skills before you finish: open the `SKILL.md` of each installed skill (`check-inbox`, `draft-reply`, `daily-summary`, `search-messages`, wherever your harness installed them) and learn what each one does and when to use it. Setup is not complete until you have read them.
+
+## 7. Verify and report
+
+```sh
+whandlr doctor
+whandlr session list --json
+```
+
+Then make one read-only MCP call (for example `message_list_unread` on the paired session) to prove the full path works.
+
+Report back to the user, briefly: the installed version, the session name, the daemon address, how many MCP tools you can see, the doctor result, which skills were installed and read, and anything that failed with its exact error message. If a step failed, stop there and report it instead of working around it silently.

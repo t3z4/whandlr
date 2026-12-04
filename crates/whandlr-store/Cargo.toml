@@ -1,0 +1,21 @@
+[package]
+name = "whandlr-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "SQLite persistence for whandlr sessions, messages, tokens, operations, and audit log."
+
+[lints]
+workspace = true
+
+[dependencies]
+whandlr-core = { path = "../whandlr-core" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+sha2 = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }

@@ -1,0 +1,142 @@
+# Using whandlr with AI agents
+
+This page is the setup reference for connecting an AI agent harness to
+whandlr: the MCP connection, the bundled skills, and what to check when
+something does not connect.
+
+## Prerequisites
+
+- whandlr installed (see the Install section of the README) and at least
+  one account paired.
+- The daemon running. Start it with:
+
+  ```sh
+  whandlr daemon serve
+  ```
+
+  The daemon binds to `127.0.0.1:9741` by default and serves MCP, REST,
+  and WebSocket from that one address. On a non-loopback (LAN) bind the
+  same surfaces are served over HTTPS with a self-signed certificate
+  instead of plaintext HTTP; see LAN mode below.
+- The paired session online in the daemon. The daemon only auto-starts
+  sessions created with `--autostart`; for any other session, run
+  `whandlr session connect <name>` once after the daemon starts.
+  Stored reads work either way, but a stopped session does not sync
+  new messages and live calls against it fail.
+- A bearer token for the client. Create one with:
+
+  ```sh
+  whandlr token create --scope admin --json
+  ```
+
+## Connect over MCP (HTTP only)
+
+The daemon serves MCP over HTTP only. Clients send requests to
+`POST http://127.0.0.1:9741/mcp` with an
+`Authorization: Bearer <token>` header.
+
+There is no stdio mode in 0.5.0. The daemon is the MCP server; do not
+configure your harness to launch a whandlr command as a stdio server. A
+stdio shim is a roadmap item, not a feature of this release.
+
+Generic MCP config, using the server name `whandlr`:
+
+```json
+{
+  "mcpServers": {
+    "whandlr": {
+      "url": "http://127.0.0.1:9741/mcp",
+      "headers": {
+        "Authorization": "Bearer <token>"
+      }
+    }
+  }
+}
+```
+
+Replace `<token>` with a real token, then restart the harness. On a
+successful connect the server lists 86 tools. Tool names have no prefix:
+they are registered exactly as `message_send_text`, `chat_list`,
+`group_get_info`, and so on. The full catalog, grouped by category with
+read, write, and confirmed classes, is in
+[mcp-tools.md](mcp-tools.md).
+
+## LAN mode (HTTPS)
+
+When the daemon binds to a non-loopback address, MCP, REST, and
+WebSocket are served over HTTPS with a self-signed certificate, never
+plaintext HTTP. The daemon creates the certificate on first LAN start
+and reuses it from `<data-dir>/tls/cert.pem` and
+`<data-dir>/tls/key.pem`; it is not a public CA certificate. At
+startup the daemon prints the certificate SHA-256 fingerprint, and
+the interactive menu header shows it as well.
+
+To connect a harness from another machine on the LAN:
+
+- Use the `https://<host>:9741/mcp` URL form in the MCP config.
+- Trust the daemon certificate: import `<data-dir>/tls/cert.pem` as a
+  trusted root on the client machine, or check with
+  `curl --cacert <data-dir>/tls/cert.pem https://<host>:9741/v1/health`
+  before relying on it.
+- Only use LAN mode on a trusted network, and keep the bearer token
+  secret as usual.
+
+## Confirmations for write tools
+
+Read tools run freely. Write tools are gated by the daemon, not by the
+prompt: the session must have writes opted in, the recipient must be on
+the session allowlist, and the sensitive classes ask a human first. L2
+(send class) tools such as sending a message run only after the user
+confirms through MCP elicitation; without confirmation the daemon
+refuses. L4 (destructive class) tools need the highest-class elicitation
+with a second confirmation.
+Pairing is never an MCP tool, and token management is not one either;
+they stay on the local CLI. Logout and remove are the exception:
+`session_logout` and `session_remove` are MCP tools, guarded by the L4
+double elicitation.
+
+One limit to know about elicitation: the daemon cannot verify that a
+human actually answered. It trusts the MCP client's answer, so the
+confirmation only protects you when your client or harness really
+shows the prompt to a person. A client that answers its own
+elicitations automatically (some autonomous agents do) approves
+writes and destructive actions with no human involved. The controls
+that hold regardless of the client are the bearer token scopes, the
+per-session write opt-in and allowlist, the send rate limits, and
+the audit log.
+
+## Install the skills
+
+The bundled skills follow the agentskills.io standard and install with
+the vercel-labs skills CLI. This installs all whandlr skills to all
+detected harnesses (OpenCode, Hermes, OpenBot, Claude Code, and other
+harnesses that read the agentskills standard):
+
+```sh
+npx skills add t3z4/whandlr --all
+```
+
+To install one skill only, name it after the `@`:
+
+```sh
+npx skills add t3z4/whandlr@check-inbox
+```
+
+The bundled skills are `check-inbox`, `draft-reply`,
+`daily-summary`, and `search-messages`.
+
+## Troubleshooting
+
+- Daemon not running: tool calls fail to connect to `127.0.0.1:9741`.
+  Start the daemon with `whandlr daemon serve`, then run
+  `whandlr doctor` and check that the health checks pass.
+- 401 responses: the token is missing, wrong, or revoked. Create a fresh
+  token with `whandlr token create --scope admin --json`, put it in the
+  `Authorization: Bearer <token>` header exactly as issued, and restart
+  the harness so it reloads the config.
+- MCP disabled in settings: the daemon is up and REST works, but the
+  `/mcp` endpoint does not answer. Enable the MCP surface in the daemon
+  settings, restart the daemon, and reconnect the harness.
+- Server connects but no tools appear: confirm the config uses the
+  server name `whandlr`, the URL `http://127.0.0.1:9741/mcp`, and a valid
+  token, then restart the harness.

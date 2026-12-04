@@ -1,0 +1,7334 @@
+//! Session daemon for whandlr: supervises one actor per session, enforces
+//! policy on every read and write, and keeps writes idempotent per
+//! operation id.
+
+#![cfg_attr(
+    test,
+    allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)
+)]
+
+mod actor;
+pub mod util;
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::{broadcast, oneshot};
+use whandlr_core::{
+    clamp_page_limit, effective_limit, now_unix, paginate_by_key, BusinessProfile, CatalogProduct,
+    ChatSummary, Confirmation, ContactInfo, EventKind, GroupInfo, GroupParticipant, Jid, JidKind,
+    LabelInfo, MediaDownload, MessageId, MessageKind, MessageTarget, NewsletterInfo,
+    NormalizedEvent, NormalizedMessage, OperationId, OwnInfo, Page, QuickReplyInfo, QuoteRef,
+    ReadGroup, RegisteredCheck, SendOutcome, SessionId, SessionState, WaError, MAX_MEDIA_BYTES,
+    MAX_PAGE_SIZE, MAX_TEXT_CHARS, PAGE_DEFAULT_CHATS, PAGE_DEFAULT_CONTACTS, PAGE_DEFAULT_GROUPS,
+    PAGE_DEFAULT_MESSAGES, PAGE_DEFAULT_SEARCH, PAGE_DEFAULT_SESSIONS,
+};
+
+pub use util::{CalcResult, DateTimeReport, UreqFetcher, WeatherFetcher, WeatherReport};
+use whandlr_policy::{
+    sensitivity_of, validate_allowlist, Caller, Decision, Policy, Sensitivity, WriteClass,
+};
+use whandlr_store::{
+    hash_token, AuditEntry, ClaimOutcome, RegisterOutcome, Store, StoreError, UnreadGroup,
+};
+use whandlr_wa::FakeHandle;
+
+use actor::{lock, ActorHandle, Command};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdapterMode {
+    Upstream,
+    Fake,
+}
+
+#[derive(Clone, Debug)]
+pub struct DaemonConfig {
+    pub data_dir: PathBuf,
+    pub media_root: PathBuf,
+    pub max_sessions: usize,
+    pub adapter_mode: AdapterMode,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    #[error("session not found")]
+    NotFound,
+    #[error("session is not ready in state {state:?}")]
+    NotReady { state: SessionState },
+    #[error("session is logged out and needs human re-pairing")]
+    LoggedOut,
+    #[error("chat is not in the allowlist for this session")]
+    NotInAllowlist,
+    #[error("writes are disabled for this session")]
+    WriteDisabled,
+    #[error("this write needs explicit confirmation first")]
+    ConfirmationRequired,
+    #[error("rate limit reached for this session")]
+    RateLimited,
+    #[error("an operation with this id is already in progress")]
+    OperationInProgress,
+    #[error("the result of the operation is uncertain: {0}")]
+    ResultUncertain(String),
+    #[error("locked: {0}")]
+    Locked(String),
+    #[error("session limit reached")]
+    LimitReached,
+    #[error("validation error: {0}")]
+    Validation(String),
+    #[error("timed out waiting for the session actor")]
+    Timeout,
+    #[error("session already exists")]
+    AlreadyExists,
+    #[error("session needs repair by re-pairing")]
+    NeedsRepair,
+    #[error("caller may not access this session")]
+    Forbidden,
+    #[error("util error: {0}")]
+    Util(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Wa(#[from] WaError),
+}
+
+impl SessionError {
+    fn pair(&self) -> (&'static str, u16) {
+        match self {
+            Self::NotFound => ("SESSION_NOT_FOUND", 404),
+            Self::NotReady { .. } => ("SESSION_NOT_READY", 409),
+            Self::LoggedOut => ("SESSION_LOGGED_OUT", 409),
+            Self::NotInAllowlist => ("NOT_IN_ALLOWLIST", 403),
+            Self::WriteDisabled => ("WRITE_DISABLED", 403),
+            Self::ConfirmationRequired => ("CONFIRMATION_REQUIRED", 428),
+            Self::RateLimited => ("RATE_LIMITED", 429),
+            Self::OperationInProgress => ("OPERATION_IN_PROGRESS", 409),
+            Self::ResultUncertain(_) => ("RESULT_UNCERTAIN", 502),
+            Self::Locked(_) => ("SESSION_LOCKED", 423),
+            Self::LimitReached => ("SESSION_LIMIT_REACHED", 409),
+            Self::Validation(_) => ("VALIDATION_ERROR", 400),
+            Self::Timeout => ("TIMEOUT", 504),
+            Self::AlreadyExists => ("SESSION_EXISTS", 409),
+            Self::NeedsRepair => ("SESSION_NEEDS_REPAIR", 409),
+            Self::Forbidden => ("FORBIDDEN", 403),
+            Self::Util(_) => ("UTIL_ERROR", 502),
+            Self::Store(StoreError::TooBroad(_)) => ("VALIDATION_ERROR", 400),
+            Self::Store(_) => ("STORE_ERROR", 500),
+            Self::Wa(err) => match err {
+                WaError::LoggedOut => ("SESSION_LOGGED_OUT", 409),
+                WaError::TemporaryBan { .. } => ("SESSION_NOT_READY", 409),
+                WaError::Validation(_) => ("VALIDATION_ERROR", 400),
+                _ => ("UPSTREAM_ERROR", 502),
+            },
+        }
+    }
+
+    pub fn code(&self) -> &'static str {
+        self.pair().0
+    }
+
+    pub fn http_status(&self) -> u16 {
+        self.pair().1
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SessionView {
+    pub id: SessionId,
+    pub state: SessionState,
+    pub own_jid: Option<Jid>,
+    pub needs_repair: bool,
+    pub unread_count: u32,
+    pub writes_enabled: bool,
+    pub autostart: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SendReceipt {
+    pub operation_id: String,
+    pub status: String,
+    pub message_id: Option<String>,
+    pub chat_jid: String,
+    pub timestamp_unix: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct PairingInfo {
+    pub qr: Option<String>,
+    pub code: Option<String>,
+}
+
+/// Result of starting a pairing flow. The pairing payload is only
+/// handed to local callers; token callers start the flow but never see
+/// the QR code or pairing code.
+#[derive(Clone, Debug, Serialize)]
+pub struct PairingStart {
+    pub state: SessionState,
+    pub pairing: Option<PairingInfo>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DaemonStatus {
+    pub version: String,
+    pub uptime_secs: u64,
+    pub sessions: usize,
+    pub started_unix: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DoctorCheck {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SessionHealth {
+    pub session: SessionView,
+    pub adapter_state: String,
+    pub stored_messages: usize,
+    pub stored_chats: usize,
+}
+
+fn state_from_name(name: &str) -> SessionState {
+    match name {
+        "pairing" => SessionState::Pairing,
+        "connecting" => SessionState::Connecting,
+        "online" => SessionState::Online,
+        "backoff" => SessionState::Backoff {
+            attempt: 1,
+            reason: whandlr_core::BackoffReason::Network,
+        },
+        "logged_out" => SessionState::LoggedOut,
+        "stopped" => SessionState::Stopped {
+            reason: whandlr_core::StopReason::User,
+        },
+        _ => SessionState::Created,
+    }
+}
+
+/// HMAC-SHA256 (hex) of `text` under the daemon's audit key. The
+/// audit log and the idempotency table store this keyed hash instead
+/// of the message content; because the key never leaves the data
+/// dir, a reader of the audit log alone cannot confirm guessed
+/// contents offline the way a plain SHA-256 would allow.
+fn content_hash(key: &[u8; 32], text: &str) -> String {
+    let mut ipad = Vec::with_capacity(64);
+    let mut opad = Vec::with_capacity(64);
+    for i in 0..64 {
+        let byte = key.get(i).copied().unwrap_or(0);
+        ipad.push(byte ^ 0x36);
+        opad.push(byte ^ 0x5c);
+    }
+    ipad.extend_from_slice(text.as_bytes());
+    let inner = Sha256::digest(&ipad);
+    opad.extend_from_slice(&inner);
+    let digest = Sha256::digest(&opad);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Canonical content hash for an idempotent operation payload. The
+/// action and every field are encoded as `{len}:{value}` (byte length)
+/// and concatenated in order, so field boundaries are unambiguous:
+/// unlike a plain `|` joined string, a field value containing the
+/// separator can never shift the boundary and collide with a
+/// different payload.
+fn operation_hash(key: &[u8; 32], action: &str, fields: &[&str]) -> String {
+    let mut encoded = String::new();
+    for field in std::iter::once(action).chain(fields.iter().copied()) {
+        encoded.push_str(&field.len().to_string());
+        encoded.push(':');
+        encoded.push_str(field);
+    }
+    content_hash(key, &encoded)
+}
+
+/// Load the daemon's audit key from `<data-dir>/audit.key`, creating
+/// it (mode 0600) on first start. The key keys every content hash
+/// the daemon stores, so hashes stay stable across restarts of the
+/// same data dir while remaining unforgeable from the outside.
+/// Reads the audit key file without ever blocking on or following
+/// a plant, mirroring the guarded reads in the CLI: the metadata
+/// check refuses links and non-regular files up front, the open
+/// carries O_NOFOLLOW plus O_NONBLOCK so a FIFO swapped in after
+/// the check fails instead of blocking, and the opened handle is
+/// verified to be a regular file before any byte is read. A missing
+/// file stays an ordinary NotFound error so the caller keeps its
+/// create path.
+#[cfg(unix)]
+fn read_audit_key_guarded(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.nlink() > 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the path is a link or not a regular file",
+        ));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut file = options.open(path)?;
+    let handle_meta = file.metadata()?;
+    if !handle_meta.is_file() || handle_meta.nlink() > 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the opened file is not a regular file",
+        ));
+    }
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)?;
+    Ok(raw)
+}
+
+/// Open a lock file (daemon.lock, session.lock) with the guarded
+/// discipline the CLI writer uses: an existing plant that is a
+/// symlink, a non-regular file, or a hardlink is refused from the
+/// path metadata before any open, the open itself carries
+/// O_NOFOLLOW plus O_NONBLOCK so a FIFO swapped in after the check
+/// fails instead of blocking the opener forever, and the opened
+/// handle is verified regular with exactly one link before the
+/// caller may flock it or set permissions on it. A missing file is
+/// created by the open, exactly as the plain open did before.
+#[cfg(unix)]
+pub(crate) fn open_lock_file_guarded(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.nlink() > 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the path is a link or not a regular file",
+            ));
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    let handle_meta = file.metadata()?;
+    if !handle_meta.is_file() || handle_meta.nlink() > 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the opened file is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn open_lock_file_guarded(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+}
+
+/// Probe data dir writability for the doctor check without ever
+/// writing through a plant: a probe path that already exists as a
+/// symlink, a non-regular file, or a hardlink is refused up front
+/// and left untouched, the probe bytes go through an exclusively
+/// created handle verified regular with one link, and the cleanup
+/// removes the path only when it still names the exact inode that
+/// was just written. A leftover regular probe file from a crashed
+/// doctor run is cleared and retried once, matching the old
+/// overwrite behaviour for the daemon's own file.
+#[cfg(unix)]
+fn doctor_probe_writable(dir: &Path) -> bool {
+    use std::io::Write as _;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let probe = dir.join(".doctor-probe");
+    if let Ok(meta) = std::fs::symlink_metadata(&probe) {
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.nlink() > 1 {
+            return false;
+        }
+        // A regular single-link leftover: clear it so the exclusive
+        // create below can proceed; a plant swapped in afterwards
+        // fails the create or the handle check instead of being
+        // written through.
+        let _ = std::fs::remove_file(&probe);
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    options.mode(0o600);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut file = match options.open(&probe) {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    let handle_meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(_) => return false,
+    };
+    if !handle_meta.is_file() || handle_meta.nlink() > 1 {
+        return false;
+    }
+    if file.write_all(b"ok").is_err() {
+        return false;
+    }
+    drop(file);
+    if let Ok(meta) = std::fs::symlink_metadata(&probe) {
+        if meta.is_file() && meta.nlink() == 1 && meta.ino() == handle_meta.ino() {
+            let _ = std::fs::remove_file(&probe);
+        }
+    }
+    true
+}
+
+#[cfg(not(unix))]
+fn doctor_probe_writable(dir: &Path) -> bool {
+    let probe = dir.join(".doctor-probe");
+    match std::fs::write(&probe, b"ok") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn read_audit_key_guarded(path: &Path) -> std::io::Result<String> {
+    std::fs::read_to_string(path)
+}
+
+fn load_or_create_audit_key(dir: &Path) -> Result<[u8; 32], SessionError> {
+    let path = dir.join("audit.key");
+    match read_audit_key_guarded(&path) {
+        Ok(raw) => {
+            let parsed: Option<Vec<u8>> = raw
+                .trim()
+                .as_bytes()
+                .chunks(2)
+                .map(|pair| {
+                    std::str::from_utf8(pair)
+                        .ok()
+                        .and_then(|text| u8::from_str_radix(text, 16).ok())
+                })
+                .collect();
+            match parsed {
+                Some(bytes) => <[u8; 32]>::try_from(bytes.as_slice())
+                    .map_err(|_| SessionError::Locked("audit key file is malformed".to_owned())),
+                None => Err(SessionError::Locked(
+                    "audit key file is malformed".to_owned(),
+                )),
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut raw_key = uuid::Uuid::new_v4().as_bytes().to_vec();
+            raw_key.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+            let key = <[u8; 32]>::try_from(raw_key.as_slice())
+                .map_err(|_| SessionError::Locked("audit key generation failed".to_owned()))?;
+            let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options
+                .open(&path)
+                .map_err(|e| SessionError::Locked(format!("writing the audit key: {e}")))?;
+            use std::io::Write;
+            file.write_all(hex.as_bytes())
+                .map_err(|e| SessionError::Locked(format!("writing the audit key: {e}")))?;
+            Ok(key)
+        }
+        Err(err) => Err(SessionError::Locked(format!(
+            "reading the audit key: {err}"
+        ))),
+    }
+}
+
+fn kind_from_extension(path: &Path) -> MessageKind {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase());
+    match ext.as_deref() {
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp") => MessageKind::Image,
+        Some("mp4" | "mov") => MessageKind::Video,
+        Some("ogg" | "mp3" | "m4a" | "wav") => MessageKind::Audio,
+        _ => MessageKind::Document,
+    }
+}
+
+fn clamp_limit(limit: usize) -> usize {
+    clamp_page_limit(limit, whandlr_core::DEFAULT_PAGE_SIZE)
+}
+
+fn clamp_per_chat_limit(limit: usize) -> usize {
+    clamp_page_limit(limit, whandlr_core::DEFAULT_PER_CHAT_LIMIT)
+}
+
+pub struct Daemon {
+    cfg: DaemonConfig,
+    store: Arc<Store>,
+    policies: Mutex<HashMap<SessionId, Policy>>,
+    actors: Mutex<HashMap<SessionId, ActorHandle>>,
+    /// Serializes the session lifecycle: start, pair, stop, logout,
+    /// remove, and shutdown. stop_actor vacates the actors map before
+    /// it finishes joining the actor task, so without this lock a
+    /// concurrent start or pair for the same session could observe
+    /// the empty map mid-stop, respawn a fresh actor, and have its
+    /// session directory and store rows deleted underneath it by an
+    /// in-flight remove, leaving an orphaned live actor behind. One
+    /// daemon-wide lock is enough: lifecycle operations are rare and
+    /// human paced, and a single lock cannot deadlock by lock
+    /// ordering. The public entry points acquire it and delegate to
+    /// `*_locked` helpers that assume it is held; nothing under the
+    /// lock calls a public entry point, because a tokio Mutex is not
+    /// re-entrant.
+    lifecycle: tokio::sync::Mutex<()>,
+    /// Serializes the synchronous registry mutation segments that the
+    /// async lifecycle lock cannot cover: session creation is a
+    /// synchronous entry point (register row, create directory, create
+    /// hub entry), while removal deletes the same directory, row, and
+    /// map entries from inside its lifecycle-locked body. Holding this
+    /// plain mutex across both segments makes create and remove
+    /// atomic against each other, so neither can leave an orphaned
+    /// directory or hub entry behind. Lock order is always lifecycle
+    /// first, then registry; no path takes them in the other order,
+    /// and the registry lock is never held across an await.
+    registry_lock: Mutex<()>,
+    hub: Mutex<HashMap<SessionId, broadcast::Sender<NormalizedEvent>>>,
+    fake_handles: Arc<Mutex<HashMap<SessionId, FakeHandle>>>,
+    seq_high_water: Arc<Mutex<HashMap<SessionId, u64>>>,
+    daemon_lock_file: std::fs::File,
+    /// Key for the content hashes stored in the audit log and the
+    /// idempotency table; loaded from (or created in) the data dir
+    /// at startup, never exposed over any API.
+    audit_key: [u8; 32],
+    weather_fetcher: Arc<dyn WeatherFetcher>,
+    weather_cache: Mutex<util::WeatherCache>,
+    started_instant: Instant,
+    started_unix: i64,
+}
+
+impl Daemon {
+    pub async fn new_fake(data_dir: &Path) -> Result<Arc<Self>, SessionError> {
+        Self::start(DaemonConfig {
+            media_root: data_dir.join("media"),
+            data_dir: data_dir.to_path_buf(),
+            max_sessions: whandlr_core::DEFAULT_MAX_SESSIONS,
+            adapter_mode: AdapterMode::Fake,
+        })
+        .await
+    }
+
+    pub async fn start(cfg: DaemonConfig) -> Result<Arc<Self>, SessionError> {
+        Self::start_with_fetcher(cfg, Arc::new(UreqFetcher)).await
+    }
+
+    pub async fn start_with_fetcher(
+        cfg: DaemonConfig,
+        fetcher: Arc<dyn WeatherFetcher>,
+    ) -> Result<Arc<Self>, SessionError> {
+        std::fs::create_dir_all(&cfg.data_dir)
+            .map_err(|e| SessionError::Locked(format!("daemon data dir: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&cfg.data_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let lock_path = cfg.data_dir.join("daemon.lock");
+        let lock_file = open_lock_file_guarded(&lock_path)
+            .map_err(|e| SessionError::Locked(format!("daemon lock file: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = lock_file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        lock_file
+            .try_lock_exclusive()
+            .map_err(|_| SessionError::Locked("daemon".to_owned()))?;
+        let store = Arc::new(Store::open(&cfg.data_dir.join("whandlr.db"))?);
+        let audit_key = load_or_create_audit_key(&cfg.data_dir)?;
+        // No actor can be running yet at daemon start: the daemon
+        // lock above guarantees a single daemon, and actors are only
+        // spawned by this process after this point. A persisted
+        // transient state is therefore always stale, left behind by
+        // a previous process that died without a clean stop (for
+        // example a SIGKILL or power loss), so rewrite it to created
+        // before anything reads it or autostart runs. The terminal
+        // states logged_out and stopped are preserved as-is.
+        for record in store.list_sessions()? {
+            if matches!(
+                record.state.as_str(),
+                "online" | "connecting" | "pairing" | "backoff"
+            ) {
+                store.set_session_state(&record.id, "created", None)?;
+            }
+        }
+        // Operations a previous daemon process left in progress may or
+        // may not have been delivered; mark them uncertain so their
+        // operation ids can never be replayed as fresh sends.
+        if let Err(err) = store.sweep_in_progress_to_uncertain() {
+            tracing::error!(
+                "sweeping leftover in-progress operations to uncertain failed: {err}; starting anyway, stale operations may still read as in progress"
+            );
+        }
+        let daemon = Arc::new(Self {
+            cfg,
+            store,
+            policies: Mutex::new(HashMap::new()),
+            actors: Mutex::new(HashMap::new()),
+            lifecycle: tokio::sync::Mutex::new(()),
+            registry_lock: Mutex::new(()),
+            hub: Mutex::new(HashMap::new()),
+            fake_handles: Arc::new(Mutex::new(HashMap::new())),
+            seq_high_water: Arc::new(Mutex::new(HashMap::new())),
+            daemon_lock_file: lock_file,
+            audit_key,
+            weather_fetcher: fetcher,
+            weather_cache: Mutex::new(util::WeatherCache::default()),
+            started_instant: Instant::now(),
+            started_unix: now_unix(),
+        });
+        tracing::info!("whandlr daemon started");
+        // Restore the persisted per-session allowlists into the
+        // in-memory policies; set_allowlist writes them through to
+        // the store, and a restart must bring them back.
+        for record in daemon.store.list_sessions()? {
+            if let Some(raw) = daemon.store.get_meta(&record.id, "allowlist")? {
+                if let Ok(entries) = serde_json::from_str::<Vec<String>>(&raw) {
+                    let mut policies = lock(&daemon.policies);
+                    let policy = policies.entry(record.id.clone()).or_default();
+                    policy.set_allowlist(&record.id, entries);
+                }
+            }
+        }
+        let autostart: Vec<SessionId> = daemon
+            .store
+            .list_sessions()?
+            .into_iter()
+            .filter(|record| record.autostart)
+            .map(|record| record.id)
+            .collect();
+        for id in autostart {
+            let _ = daemon.start_session(&Caller::Local, &id).await;
+        }
+        Ok(daemon)
+    }
+
+    pub fn store(&self) -> Arc<Store> {
+        Arc::clone(&self.store)
+    }
+
+    fn session_dir(&self, id: &SessionId) -> PathBuf {
+        self.cfg.data_dir.join("sessions").join(id.as_str())
+    }
+
+    pub fn fake_handle(&self, id: &SessionId) -> Option<FakeHandle> {
+        lock(&self.fake_handles).get(id).cloned()
+    }
+
+    pub fn authenticate(&self, raw: &str) -> Option<Caller> {
+        let record = self.store.find_token(&hash_token(raw)).ok()??;
+        match record.caller.as_str() {
+            "admin" => Some(Caller::Admin),
+            "session" => record.session.map(Caller::Session),
+            _ => None,
+        }
+    }
+
+    pub fn create_token(
+        &self,
+        caller: &Caller,
+        scope: &str,
+        session: Option<&SessionId>,
+    ) -> Result<String, SessionError> {
+        if !matches!(caller, Caller::Admin | Caller::Local) {
+            // A session scoped denial is audited on the scoped
+            // session; with no scoped session, a session caller is
+            // audited on its own session.
+            if let Some(id) = session {
+                return Err(self.forbidden(caller, id, "token_create", ""));
+            }
+            if let Caller::Session(own) = caller {
+                return Err(self.forbidden(caller, own, "token_create", ""));
+            }
+            return Err(SessionError::Forbidden);
+        }
+        let (stored_caller, stored_session) = match scope {
+            "admin" => ("admin", None),
+            "session" => {
+                let id = session.ok_or_else(|| {
+                    SessionError::Validation("session scope needs a session id".to_owned())
+                })?;
+                ("session", Some(id))
+            }
+            other => {
+                return Err(SessionError::Validation(format!(
+                    "unknown token scope: {other}"
+                )))
+            }
+        };
+        let raw = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        self.store
+            .save_token(&hash_token(&raw), stored_caller, stored_session)?;
+        Ok(raw)
+    }
+
+    fn session_record(&self, id: &SessionId) -> Result<whandlr_store::SessionRecord, SessionError> {
+        self.store.session(id)?.ok_or(SessionError::NotFound)
+    }
+
+    /// Whether a session record exists for `id`. A plain store
+    /// lookup with no audit writes and no other side effects, for
+    /// outer layers that must only record a denial when the target
+    /// session actually exists.
+    pub fn session_exists(&self, id: &SessionId) -> bool {
+        matches!(self.store.session(id), Ok(Some(_)))
+    }
+
+    fn session_view(&self, id: &SessionId) -> Result<SessionView, SessionError> {
+        let record = self.session_record(id)?;
+        let state = match lock(&self.actors).get(id) {
+            Some(handle) => *lock(&handle.state),
+            // With no live actor, a persisted transient state can
+            // never be trusted: map it the same way a respawned actor
+            // maps it, so only logged_out and stopped survive and
+            // everything else reads as Created. A stale row written
+            // after daemon start can therefore never present as
+            // Online without a live actor behind it.
+            None => actor::initial_state_from_persisted(Some(&record.state)),
+        };
+        Ok(SessionView {
+            id: record.id.clone(),
+            state,
+            own_jid: record.own_jid.clone(),
+            needs_repair: state == SessionState::LoggedOut,
+            unread_count: self.store.unread_count(id)?,
+            writes_enabled: record.writes_enabled,
+            autostart: record.autostart,
+        })
+    }
+
+    fn ensure_session_dir(&self, id: &SessionId) -> Result<PathBuf, SessionError> {
+        let dir = self.session_dir(id);
+        // A session dir planted as a symlink would move every state
+        // file in it (the session database, the fake adapter state)
+        // outside the sessions tree, where remove_session cannot
+        // reach what was written. create_dir_all reports success on
+        // an existing link, so the refusal has to come first.
+        if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+            if meta.file_type().is_symlink() {
+                return Err(SessionError::Validation(format!(
+                    "session dir {} is a symlink; refusing to use it",
+                    dir.display()
+                )));
+            }
+        }
+        // The sessions directory itself is held to the same rule: a
+        // link there would move every session outside the data dir,
+        // and the mode tightening below would land on the link
+        // target's directory instead.
+        if let Some(parent) = dir.parent() {
+            if let Ok(meta) = std::fs::symlink_metadata(parent) {
+                if meta.file_type().is_symlink() {
+                    return Err(SessionError::Validation(format!(
+                        "sessions dir {} is a symlink; refusing to use it",
+                        parent.display()
+                    )));
+                }
+            }
+        }
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| SessionError::Validation(format!("session dir: {e}")))?;
+        // Re-verify after the create, before the mode tightening
+        // below lands on whatever the path now names.
+        for candidate in std::iter::once(dir.as_path()).chain(dir.parent()) {
+            if let Ok(meta) = std::fs::symlink_metadata(candidate) {
+                if meta.file_type().is_symlink() {
+                    return Err(SessionError::Validation(format!(
+                        "session dir {} is a symlink; refusing to use it",
+                        candidate.display()
+                    )));
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            // create_dir_all also creates the shared sessions parent
+            // with default permissions; tighten it to the same mode so
+            // the runtime tree is uniformly private.
+            if let Some(parent) = dir.parent() {
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        Ok(dir)
+    }
+
+    pub fn create_session(
+        &self,
+        caller: &Caller,
+        id: SessionId,
+        autostart: bool,
+    ) -> Result<SessionView, SessionError> {
+        if !matches!(caller, Caller::Admin | Caller::Local) {
+            return Err(self.forbidden(caller, &id, "session_create", ""));
+        }
+        let _registry = lock(&self.registry_lock);
+        // The directory is ensured before the row is registered: a
+        // refusal here (a symlinked session dir) must not leave a
+        // registered session behind with no directory, while a stray
+        // directory with no row is inert and reused by a later create.
+        self.ensure_session_dir(&id)?;
+        // The cap check and the insert are one locked store
+        // operation: an existing id is idempotent even at the cap
+        // (no new row is inserted for it), while a new id past the
+        // cap is refused atomically, with no race window between a
+        // separate count check and the insert.
+        match self
+            .store
+            .register_session_with_limit(&id, autostart, self.cfg.max_sessions)?
+        {
+            RegisterOutcome::Inserted | RegisterOutcome::AlreadyExists => {}
+            RegisterOutcome::LimitReached => return Err(SessionError::LimitReached),
+        }
+        self.hub_sender(&id);
+        self.session_view(&id)
+    }
+
+    /// Strict session creation for interactive flows such as the setup
+    /// wizard: registering an id that already exists is an error
+    /// (SESSION_EXISTS) instead of an idempotent success.
+    pub fn create_session_strict(
+        &self,
+        caller: &Caller,
+        id: SessionId,
+        autostart: bool,
+    ) -> Result<SessionView, SessionError> {
+        if !matches!(caller, Caller::Admin | Caller::Local) {
+            return Err(self.forbidden(caller, &id, "session_create", ""));
+        }
+        let _registry = lock(&self.registry_lock);
+        // The directory is ensured before the row is registered, for
+        // the same reason as in create_session: a refusal must not
+        // leave a ghost row behind.
+        self.ensure_session_dir(&id)?;
+        // The existence check, the cap check, and the insert are one
+        // locked store operation, so two racing strict creates yield
+        // exactly one success: a racing create of the same id maps to
+        // AlreadyExists, and racing creates of different ids at the
+        // cap cannot both pass a separate count check and land past
+        // the limit.
+        match self
+            .store
+            .register_session_with_limit(&id, autostart, self.cfg.max_sessions)?
+        {
+            RegisterOutcome::Inserted => {}
+            RegisterOutcome::AlreadyExists => return Err(SessionError::AlreadyExists),
+            RegisterOutcome::LimitReached => return Err(SessionError::LimitReached),
+        }
+        self.hub_sender(&id);
+        self.session_view(&id)
+    }
+
+    /// Validate the confirmation supplied for a destructive action.
+    /// The action name is mapped through the policy sensitivity table:
+    /// only L4 actions reach the checks below. InteractiveLocal is a
+    /// physical terminal step and is accepted only from local callers;
+    /// ElicitedDouble attests that the calling layer already performed
+    /// its two elicitations for a token caller; TypedExact must equal
+    /// the target identifier exactly.
+    fn validate_confirmation(
+        &self,
+        caller: &Caller,
+        action: &str,
+        confirmation: &Confirmation,
+        target: &str,
+    ) -> Result<(), SessionError> {
+        if sensitivity_of(action) != Sensitivity::L4Destructive {
+            return Ok(());
+        }
+        match confirmation {
+            Confirmation::InteractiveLocal => {
+                if matches!(caller, Caller::Local) {
+                    Ok(())
+                } else {
+                    Err(SessionError::ConfirmationRequired)
+                }
+            }
+            Confirmation::ElicitedDouble => Ok(()),
+            Confirmation::TypedExact(typed) => {
+                if typed == target {
+                    Ok(())
+                } else {
+                    Err(SessionError::ConfirmationRequired)
+                }
+            }
+        }
+    }
+
+    /// `validate_confirmation` plus a deny audit row for a rejected
+    /// L4 confirmation. `audit_target` is the already masked (or
+    /// session local) target string stored in the audit log. The
+    /// original error is returned unchanged.
+    #[allow(clippy::too_many_arguments)]
+    fn check_confirmation(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        action: &str,
+        confirmation: &Confirmation,
+        target: &str,
+        audit_target: &str,
+    ) -> Result<(), SessionError> {
+        match self.validate_confirmation(caller, action, confirmation, target) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.audit_deny(caller, id, action, audit_target, err.code());
+                Err(err)
+            }
+        }
+    }
+
+    fn hub_sender(&self, id: &SessionId) -> broadcast::Sender<NormalizedEvent> {
+        let mut hub = lock(&self.hub);
+        hub.entry(id.clone())
+            .or_insert_with(|| broadcast::channel(256).0)
+            .clone()
+    }
+
+    pub fn subscribe(&self, id: &SessionId) -> Option<broadcast::Receiver<NormalizedEvent>> {
+        self.store.session(id).ok()?.as_ref()?;
+        Some(self.hub_sender(id).subscribe())
+    }
+
+    fn actor_handle(&self, id: &SessionId) -> Option<ActorHandle> {
+        lock(&self.actors).get(id).cloned()
+    }
+
+    fn fallback_state(&self, id: &SessionId) -> SessionState {
+        match self.store.session(id) {
+            Ok(Some(record)) => state_from_name(&record.state),
+            _ => SessionState::Created,
+        }
+    }
+
+    async fn send_command<T>(
+        &self,
+        id: &SessionId,
+        build: impl FnOnce(oneshot::Sender<T>) -> Command,
+    ) -> Result<T, SessionError> {
+        let handle = self
+            .actor_handle(id)
+            .ok_or_else(|| SessionError::NotReady {
+                state: self.fallback_state(id),
+            })?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let exchange = async {
+            handle
+                .cmd_tx
+                .send(build(reply_tx))
+                .await
+                .map_err(|_| SessionError::NotReady {
+                    state: self.fallback_state(id),
+                })?;
+            reply_rx.await.map_err(|_| SessionError::NotReady {
+                state: self.fallback_state(id),
+            })
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(30), exchange).await {
+            Ok(result) => result,
+            Err(_) => Err(SessionError::Timeout),
+        }
+    }
+
+    fn ensure_ready(&self, id: &SessionId) -> Result<(), SessionError> {
+        match self.actor_handle(id) {
+            None => Err(SessionError::NotReady {
+                state: self.fallback_state(id),
+            }),
+            Some(handle) => {
+                let state = *lock(&handle.state);
+                match state {
+                    SessionState::Online => Ok(()),
+                    SessionState::LoggedOut => Err(SessionError::LoggedOut),
+                    other => Err(SessionError::NotReady { state: other }),
+                }
+            }
+        }
+    }
+
+    /// Spawn the session actor when none is running yet. Holds the
+    /// actors lock across the existence check, the spawn, and the
+    /// insert so two racing callers cannot spawn two actors for the
+    /// same session. Callers must hold the lifecycle lock: this
+    /// helper never acquires it itself.
+    fn ensure_actor(&self, id: &SessionId) -> Result<(), SessionError> {
+        let mut actors = lock(&self.actors);
+        if !actors.contains_key(id) {
+            let session_dir = self.ensure_session_dir(id)?;
+            let handle = actor::SessionActor::spawn(
+                id.clone(),
+                self.cfg.adapter_mode,
+                session_dir,
+                Arc::clone(&self.store),
+                self.hub_sender(id),
+                Arc::clone(&self.fake_handles),
+                Arc::clone(&self.seq_high_water),
+            );
+            actors.insert(id.clone(), handle);
+        }
+        Ok(())
+    }
+
+    /// Send a lifecycle command (Start or Pair) to a spawned actor,
+    /// dropping a dead handle so a later call can retry.
+    async fn lifecycle_command(&self, id: &SessionId, pair: bool) -> Result<(), SessionError> {
+        let sent = if pair {
+            self.send_command(id, |reply| Command::Pair { reply }).await
+        } else {
+            self.send_command(id, |reply| Command::Start { reply })
+                .await
+        };
+        let result = match sent {
+            Ok(result) => result.map_err(SessionError::from),
+            Err(err) => {
+                // The actor died before answering, for example because
+                // another process holds the per session file lock.
+                // Drop the dead handle so a later start can retry.
+                let dead = match self.actor_handle(id) {
+                    Some(handle) => handle.is_finished(),
+                    None => false,
+                };
+                if dead {
+                    lock(&self.actors).remove(id);
+                    lock(&self.fake_handles).remove(id);
+                }
+                Err(err)
+            }
+        };
+        if let Err(SessionError::Wa(WaError::LoggedOut)) = &result {
+            // Surface the dedicated logged out variant: the session view
+            // flags this state as needs_repair for re-pairing.
+            return Err(SessionError::LoggedOut);
+        }
+        result
+    }
+
+    pub async fn start_session(&self, caller: &Caller, id: &SessionId) -> Result<(), SessionError> {
+        let _guard = self.lifecycle.lock().await;
+        self.start_session_locked(caller, id).await
+    }
+
+    /// Body of `start_session`; the caller must hold the lifecycle
+    /// lock. The existence check runs under the lock, so a start that
+    /// waited behind a remove of the same session observes the
+    /// session as gone instead of respawning its actor.
+    async fn start_session_locked(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+    ) -> Result<(), SessionError> {
+        if !caller.can_access(id) {
+            return Err(self.forbidden(caller, id, "session_start", ""));
+        }
+        self.session_record(id)?;
+        self.ensure_actor(id)?;
+        self.lifecycle_command(id, false).await
+    }
+
+    /// Stop and join one actor. Callers must hold the lifecycle
+    /// lock: this helper removes the handle from the actors map
+    /// before the join completes, and only the lifecycle lock keeps
+    /// a concurrent spawn from slipping into that window.
+    async fn stop_actor(&self, id: &SessionId, logout: bool) -> Result<(), SessionError> {
+        let handle = match self.actor_handle(id) {
+            Some(handle) => handle,
+            None => return Ok(()),
+        };
+        let result = if logout {
+            self.send_command(id, |reply| Command::Logout { reply })
+                .await
+        } else {
+            self.send_command(id, |reply| Command::Stop { reply }).await
+        };
+        lock(&self.actors).remove(id);
+        lock(&self.fake_handles).remove(id);
+        // Wait briefly for the actor task to wind down; abort it when
+        // it does not finish in time so its session lock is released.
+        let join = lock(&handle.join).take();
+        if let Some(mut join) = join {
+            if tokio::time::timeout(std::time::Duration::from_secs(5), &mut join)
+                .await
+                .is_err()
+            {
+                join.abort();
+                // Await the aborted task to completion with a short
+                // grace period, so the actor has actually released its
+                // session lock by the time stop returns.
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut join).await;
+            }
+        }
+        match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(SessionError::from(err)),
+            Err(_) => Ok(()),
+        }
+    }
+
+    pub async fn stop_session(&self, caller: &Caller, id: &SessionId) -> Result<(), SessionError> {
+        let _guard = self.lifecycle.lock().await;
+        self.stop_session_locked(caller, id).await
+    }
+
+    /// Body of `stop_session`; the caller must hold the lifecycle
+    /// lock. Stop takes the lock for the same reason remove does: it
+    /// drives stop_actor, whose map removal and join must not
+    /// interleave with a concurrent spawn for the same session.
+    async fn stop_session_locked(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+    ) -> Result<(), SessionError> {
+        if !caller.can_access(id) {
+            return Err(self.forbidden(caller, id, "session_stop", ""));
+        }
+        self.session_record(id)?;
+        self.stop_actor(id, false).await
+    }
+
+    pub async fn logout_session(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        confirmation: Confirmation,
+    ) -> Result<(), SessionError> {
+        let _guard = self.lifecycle.lock().await;
+        self.logout_session_locked(caller, id, confirmation).await
+    }
+
+    /// Body of `logout_session`; the caller must hold the lifecycle
+    /// lock (it drives stop_actor, like stop and remove).
+    async fn logout_session_locked(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        confirmation: Confirmation,
+    ) -> Result<(), SessionError> {
+        if !caller.can_access(id) {
+            return Err(self.forbidden(caller, id, "session_logout", ""));
+        }
+        self.session_record(id)?;
+        self.check_confirmation(
+            caller,
+            id,
+            "session_logout",
+            &confirmation,
+            id.as_str(),
+            id.as_str(),
+        )?;
+        let was_created = match self.actor_handle(id) {
+            Some(handle) => *lock(&handle.state) == SessionState::Created,
+            None => self.fallback_state(id) == SessionState::Created,
+        };
+        let result = self.stop_actor(id, true).await;
+        // A logout from Created is a plain stop at the actor, so the
+        // stored state follows the actor outcome.
+        if was_created {
+            let _ = self.store.set_session_state(id, "stopped", None);
+        } else {
+            let _ = self.store.set_session_state(id, "logged_out", None);
+        }
+        result
+    }
+
+    pub async fn remove_session(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        confirmation: Confirmation,
+    ) -> Result<(), SessionError> {
+        let _guard = self.lifecycle.lock().await;
+        self.remove_session_locked(caller, id, confirmation).await
+    }
+
+    /// Body of `remove_session`; the caller must hold the lifecycle
+    /// lock for the whole stop, directory deletion, and store
+    /// deletion sequence, so no start or pair can respawn the actor
+    /// (or recreate the session directory) in between.
+    async fn remove_session_locked(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        confirmation: Confirmation,
+    ) -> Result<(), SessionError> {
+        if !matches!(caller, Caller::Admin | Caller::Local) {
+            return Err(self.forbidden(caller, id, "session_remove", ""));
+        }
+        self.session_record(id)?;
+        self.check_confirmation(
+            caller,
+            id,
+            "session_remove",
+            &confirmation,
+            id.as_str(),
+            id.as_str(),
+        )?;
+        let _ = self.stop_actor(id, false).await;
+        // The registry lock covers the synchronous deletion segment
+        // below (directory, store rows, map entries) against a
+        // concurrent create of the same id; see the field comment.
+        let _registry = lock(&self.registry_lock);
+        // Delete the session directory first: it holds the upstream
+        // credentials, which must not remain on disk after removal.
+        // Removing it before any store rows are touched means a
+        // directory failure aborts the removal while the session
+        // still fully exists, so the removal stays retryable instead
+        // of erroring on a session that is already gone and leaving
+        // the credential directory behind.
+        // A session dir that was swapped for a symlink is unlinked
+        // itself, never followed: remove_dir_all would leave the
+        // link target's contents in place either way, and stating
+        // the rule keeps removal from ever recursing through a link.
+        let session_dir = self.session_dir(id);
+        let removal = match std::fs::symlink_metadata(&session_dir) {
+            Ok(meta) if meta.file_type().is_symlink() => std::fs::remove_file(&session_dir),
+            _ => std::fs::remove_dir_all(&session_dir),
+        };
+        match removal {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(SessionError::Validation(format!(
+                    "session dir removal: {err}"
+                )))
+            }
+        }
+        self.store.remove_session(id)?;
+        lock(&self.policies).remove(id);
+        lock(&self.hub).remove(id);
+        lock(&self.fake_handles).remove(id);
+        // Keep the high-water map bounded by live sessions. The store
+        // row holding the persisted seq is deleted above as well, so a
+        // re-created session with the same id restarts its sequence
+        // from the store value when its actor next spawns.
+        lock(&self.seq_high_water).remove(id);
+        Ok(())
+    }
+
+    pub async fn pair_session(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+    ) -> Result<PairingStart, SessionError> {
+        let _guard = self.lifecycle.lock().await;
+        self.pair_session_locked(caller, id).await
+    }
+
+    /// Body of `pair_session`; the caller must hold the lifecycle
+    /// lock, including across the pairing poll loop below, so a
+    /// remove cannot delete the session while pairing is in flight
+    /// (and a pair cannot respawn an actor a remove is deleting).
+    async fn pair_session_locked(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+    ) -> Result<PairingStart, SessionError> {
+        // Starting a pairing flow needs a local or admin caller; the
+        // pairing payload itself is only ever returned to local callers.
+        if !matches!(caller, Caller::Admin | Caller::Local) {
+            return Err(self.forbidden(caller, id, "session_pair", ""));
+        }
+        self.check_read(caller, id)?;
+        // An online session is already paired: pairing is a no-op
+        // success for every caller class, with no payload, instead of
+        // polling a pairing slot that can only hold a stale QR or code.
+        if self.session_view(id)?.state == SessionState::Online {
+            return Ok(PairingStart {
+                state: SessionState::Online,
+                pairing: None,
+            });
+        }
+        // Pairing goes through Command::Pair, not Start: Start refuses
+        // a logged out session, while Pair is the legal re-pair path
+        // out of LoggedOut.
+        self.ensure_actor(id)?;
+        self.lifecycle_command(id, true).await?;
+        if !matches!(caller, Caller::Local) {
+            return Ok(PairingStart {
+                state: self.session_view(id)?.state,
+                pairing: None,
+            });
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // The first moment the poll loop observes the session Online
+        // with an empty pairing slot. The no-payload return below
+        // requires the state to stay Online with an empty slot
+        // continuously for a grace window from this moment.
+        let mut online_since: Option<std::time::Instant> = None;
+        // The first moment the poll loop observes the pairing slot
+        // only partially filled. The actor fills the qr and code
+        // halves from two separate events, so a poll can observe one
+        // half milliseconds before the other lands; returning the
+        // partial payload at that point makes the caller fail on the
+        // missing half. A partial slot is therefore only returned
+        // once it has stayed partial for the settle window below.
+        let mut partial_since: Option<std::time::Instant> = None;
+        loop {
+            if let Some(handle) = self.actor_handle(id) {
+                // The pairing slot is checked first in every
+                // iteration: a fully populated slot returns its
+                // payload immediately. The actor clears the slot on a
+                // genuine transition into Online, so a payload left
+                // over from a completed flow is never served. The
+                // slot can still be empty while the state already
+                // reads Online, though: the actor sets the shared
+                // state synchronously during connect, before the
+                // queued pairing events are drained into the slot, so
+                // the grace window below covers events that are
+                // still queued at that point.
+                let pairing = lock(&handle.pairing).clone();
+                if pairing.qr.is_some() && pairing.code.is_some() {
+                    return Ok(PairingStart {
+                        state: self.session_view(id)?.state,
+                        pairing: Some(pairing),
+                    });
+                }
+                if pairing.qr.is_some() || pairing.code.is_some() {
+                    // Partially filled: keep polling for the other
+                    // half for a bounded settle window, on the same
+                    // 500 ms scale as the Online grace below. An
+                    // adapter that only ever provides one half still
+                    // returns that half once the window elapses,
+                    // instead of spinning until the pairing deadline.
+                    let since = *partial_since.get_or_insert_with(std::time::Instant::now);
+                    if since.elapsed() >= std::time::Duration::from_millis(500) {
+                        return Ok(PairingStart {
+                            state: self.session_view(id)?.state,
+                            pairing: Some(pairing),
+                        });
+                    }
+                } else {
+                    partial_since = None;
+                }
+                // A session that reconnects with stored credentials
+                // never produces a pairing event: it goes straight
+                // to Online. That is the same no-op success the entry
+                // check above returns, not a timeout. It is only
+                // returned once the state has been Online with an
+                // empty slot continuously for the grace window, so a
+                // payload whose events are still queued when the
+                // state first reads Online is not lost.
+                if pairing.qr.is_none()
+                    && pairing.code.is_none()
+                    && *lock(&handle.state) == SessionState::Online
+                {
+                    let since = *online_since.get_or_insert_with(std::time::Instant::now);
+                    if since.elapsed() >= std::time::Duration::from_millis(500) {
+                        return Ok(PairingStart {
+                            state: SessionState::Online,
+                            pairing: None,
+                        });
+                    }
+                } else {
+                    online_since = None;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(SessionError::NotReady {
+                    state: self.fallback_state(id),
+                });
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        // Hold the lifecycle lock for the whole sweep, calling the
+        // stop helper directly (never a public entry point), so a
+        // concurrent start cannot respawn an actor mid-shutdown.
+        let _guard = self.lifecycle.lock().await;
+        let ids: Vec<SessionId> = lock(&self.actors).keys().cloned().collect();
+        for id in ids {
+            let _ = self.stop_actor(&id, false).await;
+        }
+        let _ = self.daemon_lock_file.unlock();
+        tracing::info!("whandlr daemon stopped");
+    }
+}
+
+impl Daemon {
+    fn check_read(&self, caller: &Caller, id: &SessionId) -> Result<(), SessionError> {
+        self.session_record(id)?;
+        let decision = {
+            let mut policies = lock(&self.policies);
+            let policy = policies.entry(id.clone()).or_default();
+            policy.check_read(caller, id)
+        };
+        match decision {
+            Decision::Allow => Ok(()),
+            Decision::Deny { code, .. } => {
+                // A foreign session probing this id still gets the
+                // plain NotFound below; the denial is only recorded.
+                self.audit_deny(caller, id, "read", "", code);
+                Err(SessionError::NotFound)
+            }
+            Decision::NeedsConfirmation => Err(SessionError::ConfirmationRequired),
+        }
+    }
+
+    fn check_read_and_rate(&self, caller: &Caller, id: &SessionId) -> Result<(), SessionError> {
+        self.check_read(caller, id)?;
+        let mut policies = lock(&self.policies);
+        let policy = policies.entry(id.clone()).or_default();
+        if policy.allow_rate(id, false, now_unix()) {
+            Ok(())
+        } else {
+            let err = SessionError::RateLimited;
+            self.audit_deny(caller, id, "read", "", err.code());
+            Err(err)
+        }
+    }
+
+    fn map_write_decision(decision: Decision) -> Result<(), SessionError> {
+        match decision {
+            Decision::Allow => Ok(()),
+            Decision::NeedsConfirmation => Err(SessionError::ConfirmationRequired),
+            Decision::Deny { code, .. } => match code {
+                "SESSION_NOT_FOUND" => Err(SessionError::NotFound),
+                "WRITE_DISABLED" => Err(SessionError::WriteDisabled),
+                "NOT_IN_ALLOWLIST" => Err(SessionError::NotInAllowlist),
+                _ => Err(SessionError::Forbidden),
+            },
+        }
+    }
+
+    fn check_write_only(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        chat: &Jid,
+        class: WriteClass,
+        confirmed: bool,
+    ) -> Result<(), SessionError> {
+        let record = self.session_record(id)?;
+        let result = {
+            let mut policies = lock(&self.policies);
+            let policy = policies.entry(id.clone()).or_default();
+            Self::map_write_decision(policy.check_write(
+                caller,
+                id,
+                record.writes_enabled,
+                chat,
+                class,
+                confirmed,
+            ))
+        };
+        if let Err(err) = &result {
+            self.audit_deny_chat(caller, id, "write", chat, err.code());
+        }
+        result
+    }
+
+    fn check_write_and_rate(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        chat: &Jid,
+        class: WriteClass,
+        confirmed: bool,
+    ) -> Result<(), SessionError> {
+        let record = self.session_record(id)?;
+        let mut policies = lock(&self.policies);
+        let policy = policies.entry(id.clone()).or_default();
+        let result = Self::map_write_decision(policy.check_write(
+            caller,
+            id,
+            record.writes_enabled,
+            chat,
+            class,
+            confirmed,
+        ));
+        if let Err(err) = &result {
+            // The denial is recorded exactly once, here at the
+            // gate, and the original error is returned unchanged.
+            // Writing the audit row only touches the store lock,
+            // never the policies lock held here.
+            self.audit_deny_chat(caller, id, "write", chat, err.code());
+            return result;
+        }
+        if policy.allow_rate(id, true, now_unix()) {
+            Ok(())
+        } else {
+            let err = SessionError::RateLimited;
+            self.audit_deny_chat(caller, id, "write", chat, err.code());
+            Err(err)
+        }
+    }
+
+    /// Stored receipt replay for an idempotent write, without any policy
+    /// checks. Returns the receipt when this operation already completed.
+    /// The presented content hash is bound to the operation: a stored
+    /// row whose hash differs is a payload mismatch, never a replay.
+    fn replay_receipt(
+        &self,
+        id: &SessionId,
+        op: &OperationId,
+        content_hash: &str,
+    ) -> Result<Option<SendReceipt>, SessionError> {
+        if let Some((status, result_json, stored_hash)) = self.store.operation_with_hash(op, id)? {
+            if !stored_hash.is_empty() && stored_hash != content_hash {
+                return Err(SessionError::Validation(
+                    "operation id was already used with a different payload".to_owned(),
+                ));
+            }
+            if stored_hash.is_empty() && matches!(status.as_str(), "sent" | "done") {
+                // A legacy row with no bound payload cannot be verified
+                // against the presented payload, mirroring the store
+                // claim rule for empty hashes.
+                return Err(SessionError::ResultUncertain(
+                    "a previous attempt with this operation id has an unverifiable payload"
+                        .to_owned(),
+                ));
+            }
+            match status.as_str() {
+                "sent" => {
+                    let receipt: SendReceipt =
+                        serde_json::from_str(&result_json).map_err(|_| {
+                            SessionError::ResultUncertain("stored receipt is unreadable".to_owned())
+                        })?;
+                    return Ok(Some(receipt));
+                }
+                "in_progress" => return Err(SessionError::OperationInProgress),
+                "uncertain" => {
+                    return Err(SessionError::ResultUncertain(
+                        "a previous attempt with this operation id has an uncertain result"
+                            .to_owned(),
+                    ))
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    /// Atomically claim an operation id for a send, binding the payload
+    /// hash to it. Returns the stored receipt when the operation already
+    /// completed with the same payload; the caller proceeds with the
+    /// send only when this returns None.
+    fn claim_send_operation(
+        &self,
+        id: &SessionId,
+        op: &OperationId,
+        content_hash: &str,
+    ) -> Result<Option<SendReceipt>, SessionError> {
+        match self.store.claim_operation(op, id, content_hash)? {
+            ClaimOutcome::Claimed => Ok(None),
+            ClaimOutcome::AlreadySent(result_json) => {
+                let receipt: SendReceipt = serde_json::from_str(&result_json).map_err(|_| {
+                    SessionError::ResultUncertain("stored receipt is unreadable".to_owned())
+                })?;
+                Ok(Some(receipt))
+            }
+            ClaimOutcome::InProgress => Err(SessionError::OperationInProgress),
+            ClaimOutcome::Uncertain => Err(SessionError::ResultUncertain(
+                "a previous attempt with this operation id has an uncertain result".to_owned(),
+            )),
+            ClaimOutcome::PayloadMismatch => Err(SessionError::Validation(
+                "operation id was already used with a different payload".to_owned(),
+            )),
+            ClaimOutcome::Failed => {
+                // A cleanly failed attempt may be retried under the same
+                // operation id; retake the claim for this attempt.
+                if self.store.reset_operation_in_progress(op, id)? {
+                    Ok(None)
+                } else {
+                    Err(SessionError::OperationInProgress)
+                }
+            }
+        }
+    }
+
+    /// Release a claimed operation after a pre-send failure (policy,
+    /// readiness, or validation) so the operation id can be retried.
+    fn fail_claimed_operation(&self, id: &SessionId, op: &OperationId) {
+        let _ = self.store.save_operation(op, id, "failed", "{}");
+    }
+
+    /// Record a claimed operation as uncertain after the actor channel
+    /// itself failed: the command may or may not have reached the
+    /// adapter, so the send must never be replayed as a fresh attempt.
+    #[allow(clippy::too_many_arguments)]
+    fn uncertain_claimed_operation(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        op: &OperationId,
+        action: &str,
+        chat: &Jid,
+        hash: &str,
+    ) {
+        let _ = self.store.save_operation(op, id, "uncertain", "{}");
+        self.audit(caller, id, action, chat, hash, "failed", Some(op));
+    }
+
+    /// Write gate for operations that have no target chat (presence,
+    /// quick replies, labels, status posts): scope, writes enabled,
+    /// confirmation for the Confirmed class, and the write rate limit.
+    fn check_global_write(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        class: WriteClass,
+        confirmed: bool,
+    ) -> Result<(), SessionError> {
+        let record = self.session_record(id)?;
+        if !caller.can_access(id) {
+            return Err(self.disguised(caller, id, "write", ""));
+        }
+        if !record.writes_enabled {
+            self.audit_deny(caller, id, "write", "", SessionError::WriteDisabled.code());
+            return Err(SessionError::WriteDisabled);
+        }
+        if class == WriteClass::Confirmed && !confirmed {
+            self.audit_deny(
+                caller,
+                id,
+                "write",
+                "",
+                SessionError::ConfirmationRequired.code(),
+            );
+            return Err(SessionError::ConfirmationRequired);
+        }
+        let mut policies = lock(&self.policies);
+        let policy = policies.entry(id.clone()).or_default();
+        if policy.allow_rate(id, true, now_unix()) {
+            Ok(())
+        } else {
+            let err = SessionError::RateLimited;
+            self.audit_deny(caller, id, "write", "", err.code());
+            Err(err)
+        }
+    }
+
+    /// Validate a caller supplied media path the same way `send_media`
+    /// does: relative to the media root, no parent traversal, and the
+    /// canonical path must stay inside the canonical media root.
+    fn validate_media_path(&self, path: &str) -> Result<PathBuf, SessionError> {
+        let relative = Path::new(path);
+        if path.contains("://")
+            || relative.is_absolute()
+            || relative
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(SessionError::Validation(
+                "media path must be relative to the media root".to_owned(),
+            ));
+        }
+        // The media root itself must not be a symlink at use time:
+        // one swapped in after startup would otherwise be adopted
+        // by the canonicalization below and silently relocate the
+        // tree outside the data dir. Every directory on the way
+        // down to the file is held to the same rule.
+        let mut chain = self.cfg.media_root.clone();
+        let mut chain_dirs = vec![chain.clone()];
+        if let Some(parent) = relative.parent() {
+            for component in parent.components() {
+                if let Component::Normal(name) = component {
+                    chain.push(name);
+                    chain_dirs.push(chain.clone());
+                }
+            }
+        }
+        for dir_path in &chain_dirs {
+            if let Ok(meta) = std::fs::symlink_metadata(dir_path) {
+                if meta.file_type().is_symlink() {
+                    return Err(SessionError::Validation(format!(
+                        "media root {} is a symlink; refusing to use it",
+                        dir_path.display()
+                    )));
+                }
+            }
+        }
+        let media_root = std::fs::canonicalize(&self.cfg.media_root)
+            .map_err(|e| SessionError::Validation(format!("media root is not accessible: {e}")))?;
+        let canonical = std::fs::canonicalize(self.cfg.media_root.join(relative))
+            .map_err(|e| SessionError::Validation(format!("media file not found: {e}")))?;
+        if !canonical.starts_with(&media_root) {
+            return Err(SessionError::Validation(
+                "media path escapes the media root".to_owned(),
+            ));
+        }
+        // Only a regular file may be sent: a directory, FIFO, or
+        // device has no meaningful metadata size, so the size check
+        // in send_media cannot bound what a read would consume.
+        let metadata = std::fs::metadata(&canonical)
+            .map_err(|e| SessionError::Validation(format!("media file not found: {e}")))?;
+        if !metadata.is_file() {
+            return Err(SessionError::Validation(
+                "media path is not a regular file".to_owned(),
+            ));
+        }
+        Ok(canonical)
+    }
+
+    async fn call_value<T>(
+        &self,
+        id: &SessionId,
+        build: impl FnOnce(oneshot::Sender<Result<T, WaError>>) -> Command,
+    ) -> Result<T, SessionError> {
+        let result = self.send_command(id, build).await?;
+        result.map_err(SessionError::from)
+    }
+
+    async fn call_unit(
+        &self,
+        id: &SessionId,
+        build: impl FnOnce(oneshot::Sender<Result<(), WaError>>) -> Command,
+    ) -> Result<(), SessionError> {
+        self.call_value(id, build).await
+    }
+
+    /// Scope, atomic claim, policy, and rate for an idempotent write.
+    /// The claim comes first: it binds the payload hash to the operation
+    /// id and replays the stored receipt for a completed operation
+    /// before any policy work. Returns the stored receipt when this
+    /// operation already completed. When a later check fails, the claim
+    /// is released as failed so the operation id can be retried.
+    #[allow(clippy::too_many_arguments)]
+    fn write_precheck(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        op: &OperationId,
+        chat: &Jid,
+        class: WriteClass,
+        confirmed: bool,
+        content_hash: &str,
+    ) -> Result<Option<SendReceipt>, SessionError> {
+        self.session_record(id)?;
+        if !caller.can_access(id) {
+            return Err(self.disguised_chat(caller, id, "write", chat));
+        }
+        if let Some(receipt) = self.claim_send_operation(id, op, content_hash)? {
+            return Ok(Some(receipt));
+        }
+        if let Err(err) = self.check_write_and_rate(caller, id, chat, class, confirmed) {
+            self.fail_claimed_operation(id, op);
+            return Err(err);
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn audit(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        action: &str,
+        chat: &Jid,
+        hash: &str,
+        result: &str,
+        op: Option<&OperationId>,
+    ) {
+        self.audit_target(caller, id, action, &chat.masked(), hash, result, op);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn audit_target(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        action: &str,
+        target: &str,
+        hash: &str,
+        result: &str,
+        op: Option<&OperationId>,
+    ) {
+        let entry = AuditEntry {
+            id: 0,
+            ts_unix: now_unix(),
+            caller: caller.label(),
+            session: id.as_str().to_owned(),
+            action: action.to_owned(),
+            target: target.to_owned(),
+            content_hash: hash.to_owned(),
+            decision: "allow".to_owned(),
+            result: result.to_owned(),
+            operation_id: op.map(|o| o.0.clone()),
+        };
+        let _ = self.store.append_audit(&entry);
+    }
+
+    /// Record a denial for a caller that an outer layer (for
+    /// example a REST or MCP pre-gate) rejected before the daemon
+    /// was called, so the denial still lands in the audit log
+    /// exactly once. `result` is the denial error code the outer
+    /// layer returned to the caller. The target is empty because
+    /// these pre-gate denials have no chat target. Like
+    /// `audit_deny`, a failure to write the row is only logged and
+    /// never changes the caller's error.
+    pub fn record_denial_coded(&self, caller: &Caller, id: &SessionId, action: &str, result: &str) {
+        self.audit_deny(caller, id, action, "", result);
+    }
+
+    /// Record a Forbidden denial: the `record_denial_coded` form
+    /// with the Forbidden code, for pre-gates whose denial is a
+    /// plain Forbidden.
+    pub fn record_denial(&self, caller: &Caller, id: &SessionId, action: &str) {
+        self.record_denial_coded(caller, id, action, SessionError::Forbidden.code());
+    }
+
+    /// Record a policy denial in the audit log, next to the allow
+    /// rows written by `audit_target`. The gate helpers pass the
+    /// generic action "write" (or "read" for a read probe) because
+    /// they are the shared choke point and do not know the caller's
+    /// operation name; L4 confirmation denials pass their real
+    /// action from the call site. `target` must already be masked
+    /// when it names a chat. There is no content and no operation
+    /// for a denied call, so the hash stays empty and the operation
+    /// id stays `None`; `result` carries the denial error code. A
+    /// failure to write the row is only logged: it must never
+    /// replace the original denial error returned to the caller.
+    fn audit_deny(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        action: &str,
+        target: &str,
+        result: &str,
+    ) {
+        let entry = AuditEntry {
+            id: 0,
+            ts_unix: now_unix(),
+            caller: caller.label(),
+            session: id.as_str().to_owned(),
+            action: action.to_owned(),
+            target: target.to_owned(),
+            content_hash: String::new(),
+            decision: "deny".to_owned(),
+            result: result.to_owned(),
+            operation_id: None,
+        };
+        if let Err(err) = self.store.append_audit(&entry) {
+            tracing::warn!("writing a deny audit entry failed: {err}");
+        }
+    }
+
+    fn audit_deny_chat(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        action: &str,
+        chat: &Jid,
+        result: &str,
+    ) {
+        self.audit_deny(caller, id, action, &chat.masked(), result);
+    }
+
+    /// Record a scope denial at a `can_access` pre-check and return
+    /// the plain Forbidden error for it. Pre-checks that run before
+    /// any other gate use this helper so a foreign caller leaves
+    /// exactly one deny row, matching the rows the gates write, and
+    /// a caller that passes the pre-check writes nothing. `target`
+    /// must already be masked when it names a chat; pass an empty
+    /// target when the operation has no chat.
+    fn forbidden(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        action: &str,
+        target: &str,
+    ) -> SessionError {
+        self.audit_deny(caller, id, action, target, SessionError::Forbidden.code());
+        SessionError::Forbidden
+    }
+
+    /// Disguised form of `forbidden` for write paths that run after
+    /// an existence check: a caller that cannot access the target
+    /// session is presented as if the session did not exist, so the
+    /// response cannot be used to probe which sessions exist.
+    fn disguised(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        action: &str,
+        target: &str,
+    ) -> SessionError {
+        self.audit_deny(caller, id, action, target, SessionError::NotFound.code());
+        SessionError::NotFound
+    }
+
+    /// Chat target form of `disguised`: the chat is masked here.
+    fn disguised_chat(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        action: &str,
+        chat: &Jid,
+    ) -> SessionError {
+        self.audit_deny_chat(caller, id, action, chat, SessionError::NotFound.code());
+        SessionError::NotFound
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_failed(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        op: &OperationId,
+        action: &str,
+        chat: &Jid,
+        hash: &str,
+        err: &WaError,
+    ) {
+        if matches!(err, WaError::Upstream(_)) {
+            let _ = self.store.save_operation(op, id, "uncertain", "{}");
+        } else {
+            let _ = self.store.save_operation(op, id, "failed", "{}");
+        }
+        self.audit(caller, id, action, chat, hash, "failed", Some(op));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_succeeded(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        op: &OperationId,
+        action: &str,
+        chat: &Jid,
+        hash: &str,
+        outcome: &whandlr_core::SendOutcome,
+    ) -> Result<SendReceipt, SessionError> {
+        let receipt = SendReceipt {
+            operation_id: op.0.clone(),
+            status: "sent".to_owned(),
+            message_id: Some(outcome.message_id.0.clone()),
+            chat_jid: chat.as_str().to_owned(),
+            timestamp_unix: outcome.timestamp_unix,
+        };
+        let json =
+            serde_json::to_string(&receipt).map_err(|e| SessionError::Validation(e.to_string()))?;
+        self.store.save_operation(op, id, "sent", &json)?;
+        self.audit(caller, id, action, chat, hash, "sent", Some(op));
+        Ok(receipt)
+    }
+
+    pub fn list_sessions(&self, caller: &Caller) -> Result<Vec<SessionView>, SessionError> {
+        Ok(self
+            .list_sessions_page(caller, Some(MAX_PAGE_SIZE as i64), None)?
+            .items)
+    }
+
+    /// Sessions are ordered by session id ascending. See
+    /// docs/pagination.md for the shared limit and cursor rules.
+    pub fn list_sessions_page(
+        &self,
+        caller: &Caller,
+        limit: Option<i64>,
+        cursor: Option<&str>,
+    ) -> Result<Page<SessionView>, SessionError> {
+        let limit = effective_limit(limit, PAGE_DEFAULT_SESSIONS);
+        let mut views = Vec::new();
+        for record in self.store.list_sessions()? {
+            if !caller.can_access(&record.id) {
+                continue;
+            }
+            if let Ok(view) = self.session_view(&record.id) {
+                views.push(view);
+            }
+        }
+        views.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+        Ok(paginate_by_key(views, limit, cursor, |view| {
+            view.id.as_str().to_owned()
+        }))
+    }
+
+    pub fn session_status(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+    ) -> Result<SessionView, SessionError> {
+        self.check_read_and_rate(caller, id)?;
+        self.session_view(id)
+    }
+
+    pub fn list_chats(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        limit: usize,
+        only_unread: bool,
+        query: Option<&str>,
+    ) -> Result<Vec<ChatSummary>, SessionError> {
+        Ok(self
+            .list_chats_page(caller, id, Some(limit as i64), None, only_unread, query)?
+            .items)
+    }
+
+    /// Chats are ordered by last activity descending, chat JID ascending
+    /// on ties. See docs/pagination.md.
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_chats_page(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        limit: Option<i64>,
+        cursor: Option<&str>,
+        only_unread: bool,
+        query: Option<&str>,
+    ) -> Result<Page<ChatSummary>, SessionError> {
+        self.check_read_and_rate(caller, id)?;
+        Ok(self.store.list_chats_page(
+            id,
+            effective_limit(limit, PAGE_DEFAULT_CHATS),
+            only_unread,
+            query,
+            cursor,
+        )?)
+    }
+
+    pub fn list_messages(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        chat: &Jid,
+        limit: usize,
+        before_id: Option<&str>,
+    ) -> Result<Vec<NormalizedMessage>, SessionError> {
+        Ok(self
+            .list_messages_page(caller, id, chat, Some(limit as i64), before_id)?
+            .items)
+    }
+
+    /// Messages are ordered by timestamp descending, message id ascending
+    /// on ties. The cursor is the last message id of the previous page.
+    /// See docs/pagination.md.
+    pub fn list_messages_page(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        chat: &Jid,
+        limit: Option<i64>,
+        cursor: Option<&str>,
+    ) -> Result<Page<NormalizedMessage>, SessionError> {
+        self.check_read_and_rate(caller, id)?;
+        Ok(self.store.list_messages_page(
+            id,
+            chat,
+            effective_limit(limit, PAGE_DEFAULT_MESSAGES),
+            cursor,
+        )?)
+    }
+
+    pub fn unread(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        limit: usize,
+        per_chat: usize,
+    ) -> Result<Vec<UnreadGroup>, SessionError> {
+        self.check_read_and_rate(caller, id)?;
+        Ok(self
+            .store
+            .unread(id, clamp_limit(limit), clamp_per_chat_limit(per_chat))?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        query: &str,
+        chat: Option<&Jid>,
+        sender: Option<&Jid>,
+        after: Option<i64>,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<NormalizedMessage>, SessionError> {
+        self.check_read_and_rate(caller, id)?;
+        Ok(self
+            .search_page(
+                caller,
+                id,
+                query,
+                chat,
+                sender,
+                after,
+                before,
+                Some(limit as i64),
+                None,
+            )?
+            .items)
+    }
+
+    /// Search results follow the message order: timestamp descending,
+    /// message id ascending on ties. See docs/pagination.md.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_page(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        query: &str,
+        chat: Option<&Jid>,
+        sender: Option<&Jid>,
+        after: Option<i64>,
+        before: Option<i64>,
+        limit: Option<i64>,
+        cursor: Option<&str>,
+    ) -> Result<Page<NormalizedMessage>, SessionError> {
+        self.check_read_and_rate(caller, id)?;
+        Ok(self.store.search_page(
+            id,
+            query,
+            chat,
+            sender,
+            after,
+            before,
+            effective_limit(limit, PAGE_DEFAULT_SEARCH),
+            cursor,
+        )?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_text(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        op: &OperationId,
+        chat: &Jid,
+        text: &str,
+        confirmed: bool,
+    ) -> Result<SendReceipt, SessionError> {
+        let hash = operation_hash(&self.audit_key, "send_text", &[chat.as_str(), text]);
+        self.send_text_claimed(caller, id, op, chat, text, confirmed, &hash, None)
+            .await
+    }
+
+    /// Body of `send_text` with a caller supplied operation hash, so
+    /// wrappers such as `send_reply` can bind their own fuller payload
+    /// (action, chat, quoted id, text) to the operation id while the
+    /// actual send stays identical.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_text_claimed(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        op: &OperationId,
+        chat: &Jid,
+        text: &str,
+        confirmed: bool,
+        hash: &str,
+        quote: Option<QuoteRef>,
+    ) -> Result<SendReceipt, SessionError> {
+        if text.is_empty() || text.chars().count() > MAX_TEXT_CHARS {
+            return Err(SessionError::Validation(
+                "text is empty or too long".to_owned(),
+            ));
+        }
+        if let Some(receipt) =
+            self.write_precheck(caller, id, op, chat, WriteClass::Confirmed, confirmed, hash)?
+        {
+            return Ok(receipt);
+        }
+        if let Err(err) = self.ensure_ready(id) {
+            self.fail_claimed_operation(id, op);
+            return Err(err);
+        }
+        let text_owned = text.to_owned();
+        let chat_owned = chat.clone();
+        let quote_owned = quote.clone();
+        let result = match self
+            .send_command(id, |reply| Command::SendText {
+                chat: chat_owned,
+                text: text_owned,
+                quote: quote_owned,
+                reply,
+            })
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                self.uncertain_claimed_operation(caller, id, op, "send_text", chat, hash);
+                return Err(err);
+            }
+        };
+        match result {
+            Ok(outcome) => {
+                let receipt =
+                    self.write_succeeded(caller, id, op, "send_text", chat, hash, &outcome)?;
+                self.store_sent_text(id, chat, text, &outcome, quote.as_ref());
+                Ok(receipt)
+            }
+            Err(err) => {
+                self.write_failed(caller, id, op, "send_text", chat, hash, &err);
+                Err(SessionError::from(err))
+            }
+        }
+    }
+
+    /// Persist a successfully sent text as an own message in the
+    /// store, carrying the quoted message id for replies. A store
+    /// failure here is only logged: the send already happened and
+    /// its receipt is the result the caller sees.
+    fn store_sent_text(
+        &self,
+        id: &SessionId,
+        chat: &Jid,
+        text: &str,
+        outcome: &SendOutcome,
+        quote: Option<&QuoteRef>,
+    ) {
+        // Without a known own JID there is no truthful sender for
+        // the record: never store the chat as the sender of an own
+        // message. The send receipt still records the operation.
+        let sender = match self
+            .session_record(id)
+            .ok()
+            .and_then(|record| record.own_jid)
+        {
+            Some(own_jid) => own_jid,
+            None => {
+                tracing::warn!("skipping the stored record of a sent message: own jid unknown");
+                return;
+            }
+        };
+        let message = NormalizedMessage {
+            id: outcome.message_id.clone(),
+            chat_jid: chat.clone(),
+            sender_jid: sender,
+            timestamp_unix: outcome.timestamp_unix,
+            kind: MessageKind::Text,
+            body: Some(text.to_owned()),
+            media: None,
+            is_from_me: true,
+            quoted_id: quote.map(|quote| quote.message_id.clone()),
+        };
+        if let Err(err) = self.store.upsert_message(id, &message) {
+            tracing::warn!("persisting a sent message failed: {err}");
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_media(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        op: &OperationId,
+        chat: &Jid,
+        path: &str,
+        kind: Option<MessageKind>,
+        caption: Option<&str>,
+        confirmed: bool,
+    ) -> Result<SendReceipt, SessionError> {
+        self.session_record(id)?;
+        if !caller.can_access(id) {
+            return Err(self.disguised_chat(caller, id, "write", chat));
+        }
+        // Claim and replay come before any validation of the media file
+        // itself, so a completed operation replays its receipt even when
+        // the file has since been removed.
+        let effective_kind = kind.unwrap_or_else(|| kind_from_extension(Path::new(path)));
+        let kind_field = format!("{effective_kind:?}");
+        let hash = operation_hash(
+            &self.audit_key,
+            "send_media",
+            &[
+                chat.as_str(),
+                path,
+                caption.unwrap_or(""),
+                kind_field.as_str(),
+            ],
+        );
+        if let Some(receipt) = self.claim_send_operation(id, op, &hash)? {
+            return Ok(receipt);
+        }
+        let claimed = |this: &Self, err: SessionError| -> SessionError {
+            this.fail_claimed_operation(id, op);
+            err
+        };
+        let canonical = match self.validate_media_path(path) {
+            Ok(canonical) => canonical,
+            Err(err) => return Err(claimed(self, err)),
+        };
+        match std::fs::metadata(&canonical) {
+            Ok(metadata) if metadata.len() > MAX_MEDIA_BYTES => {
+                return Err(claimed(
+                    self,
+                    SessionError::Validation(format!(
+                        "media file exceeds the {} byte limit",
+                        MAX_MEDIA_BYTES
+                    )),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                return Err(claimed(
+                    self,
+                    SessionError::Validation(format!("media file not found: {err}")),
+                ));
+            }
+        }
+        let kind = kind.unwrap_or_else(|| kind_from_extension(&canonical));
+        if let Err(err) =
+            self.check_write_and_rate(caller, id, chat, WriteClass::Confirmed, confirmed)
+        {
+            return Err(claimed(self, err));
+        }
+        if let Err(err) = self.ensure_ready(id) {
+            return Err(claimed(self, err));
+        }
+        let chat_owned = chat.clone();
+        let caption_owned = caption.map(|c| c.to_owned());
+        let result = match self
+            .send_command(id, |reply| Command::SendMedia {
+                chat: chat_owned,
+                path: canonical,
+                kind,
+                caption: caption_owned,
+                reply,
+            })
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                self.uncertain_claimed_operation(caller, id, op, "send_media", chat, &hash);
+                return Err(err);
+            }
+        };
+        match result {
+            Ok(outcome) => {
+                self.write_succeeded(caller, id, op, "send_media", chat, &hash, &outcome)
+            }
+            Err(err) => {
+                self.write_failed(caller, id, op, "send_media", chat, &hash, &err);
+                Err(SessionError::from(err))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_reply(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        op: &OperationId,
+        chat: &Jid,
+        quoted_id: &MessageId,
+        text: &str,
+        confirmed: bool,
+    ) -> Result<SendReceipt, SessionError> {
+        self.session_record(id)?;
+        if !caller.can_access(id) {
+            return Err(self.disguised_chat(caller, id, "write", chat));
+        }
+        // Replay comes before the quoted message check, so a completed
+        // operation replays its receipt even when the quoted message is
+        // no longer in the store.
+        let hash = operation_hash(
+            &self.audit_key,
+            "send_reply",
+            &[chat.as_str(), quoted_id.0.as_str(), text],
+        );
+        if let Some(receipt) = self.replay_receipt(id, op, &hash)? {
+            return Ok(receipt);
+        }
+        let quoted = self
+            .store
+            .get_message(id, chat, quoted_id)?
+            .ok_or_else(|| {
+                SessionError::Validation("quoted message not found in this chat".to_owned())
+            })?;
+        let quote = QuoteRef {
+            message_id: quoted_id.clone(),
+            sender: quoted.sender_jid.clone(),
+            text: quoted.body.clone(),
+        };
+        self.send_text_claimed(caller, id, op, chat, text, confirmed, &hash, Some(quote))
+            .await
+    }
+
+    /// Resolve the protocol target of a stored message. A message that is
+    /// not in the store is an explicit NotFound: guessing from_me or the
+    /// group participant would address the wrong message on the wire.
+    fn resolve_target(
+        &self,
+        id: &SessionId,
+        chat: &Jid,
+        message_id: &MessageId,
+    ) -> Result<MessageTarget, SessionError> {
+        let stored = self
+            .store
+            .get_message(id, chat, message_id)?
+            .ok_or(SessionError::NotFound)?;
+        Ok(MessageTarget::from_message(&stored, chat))
+    }
+
+    /// Group the ids a mark read will cover by their stored sender. With
+    /// no explicit ids the store unread set is used; an explicit id that
+    /// is not stored is NotFound, and own messages are never grouped
+    /// because read receipts only address incoming messages.
+    fn group_read_ids(
+        &self,
+        id: &SessionId,
+        chat: &Jid,
+        ids: &[MessageId],
+    ) -> Result<Vec<ReadGroup>, SessionError> {
+        let effective: Vec<MessageId> = if ids.is_empty() {
+            self.store.mark_read_preview(id, chat)?
+        } else {
+            ids.to_vec()
+        };
+        let mut groups: Vec<ReadGroup> = Vec::new();
+        for message_id in &effective {
+            let stored = self
+                .store
+                .get_message(id, chat, message_id)?
+                .ok_or(SessionError::NotFound)?;
+            if stored.is_from_me {
+                continue;
+            }
+            let sender = if chat.is_group() || chat.kind() == JidKind::Broadcast {
+                Some(stored.sender_jid.clone())
+            } else {
+                None
+            };
+            match groups.iter_mut().find(|group| group.sender == sender) {
+                Some(group) => group.ids.push(message_id.clone()),
+                None => groups.push(ReadGroup {
+                    sender,
+                    ids: vec![message_id.clone()],
+                }),
+            }
+        }
+        Ok(groups)
+    }
+
+    pub async fn send_reaction(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        chat: &Jid,
+        message_id: &MessageId,
+        emoji: &str,
+    ) -> Result<(), SessionError> {
+        self.check_write_and_rate(caller, id, chat, WriteClass::Light, false)?;
+        self.ensure_ready(id)?;
+        let target = self.resolve_target(id, chat, message_id)?;
+        let chat_owned = chat.clone();
+        let message_owned = message_id.clone();
+        let emoji_owned = emoji.to_owned();
+        let result = self
+            .send_command(id, |reply| Command::SendReaction {
+                chat: chat_owned,
+                message_id: message_owned,
+                target,
+                emoji: emoji_owned,
+                reply,
+            })
+            .await?;
+        result.map_err(SessionError::from)
+    }
+
+    pub async fn mark_read(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        chat: &Jid,
+        ids: &[MessageId],
+    ) -> Result<Vec<MessageId>, SessionError> {
+        self.check_write_only(caller, id, chat, WriteClass::Light, false)?;
+        self.ensure_ready(id)?;
+        let groups = self.group_read_ids(id, chat, ids)?;
+        let chat_owned = chat.clone();
+        let result = self
+            .send_command(id, |reply| Command::MarkRead {
+                chat: chat_owned,
+                groups,
+                reply,
+            })
+            .await?;
+        result.map_err(SessionError::from)?;
+        Ok(self.store.mark_read(id, chat, ids)?)
+    }
+
+    pub async fn send_typing(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        chat: &Jid,
+        composing: bool,
+    ) -> Result<(), SessionError> {
+        self.check_write_only(caller, id, chat, WriteClass::Ephemeral, false)?;
+        let chat_owned = chat.clone();
+        let result = self
+            .send_command(id, |reply| Command::Typing {
+                chat: chat_owned,
+                composing,
+                reply,
+            })
+            .await?;
+        result.map_err(SessionError::from)
+    }
+
+    pub async fn business_catalog(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        business: &Jid,
+    ) -> Result<Vec<CatalogProduct>, SessionError> {
+        self.check_read_and_rate(caller, id)?;
+        self.ensure_ready(id)?;
+        let business_owned = business.clone();
+        let result = self
+            .send_command(id, |reply| Command::Catalog {
+                business: business_owned,
+                reply,
+            })
+            .await?;
+        result.map_err(SessionError::from)
+    }
+
+    pub async fn business_profile(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        business: &Jid,
+    ) -> Result<BusinessProfile, SessionError> {
+        self.check_read_and_rate(caller, id)?;
+        self.ensure_ready(id)?;
+        let business_owned = business.clone();
+        let result = self
+            .send_command(id, |reply| Command::Profile {
+                business: business_owned,
+                reply,
+            })
+            .await?;
+        result.map_err(SessionError::from)
+    }
+
+    pub async fn labels(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+    ) -> Result<Vec<LabelInfo>, SessionError> {
+        self.check_read_and_rate(caller, id)?;
+        self.ensure_ready(id)?;
+        let result = self
+            .send_command(id, |reply| Command::Labels { reply })
+            .await?;
+        result.map_err(SessionError::from)
+    }
+
+    pub async fn quick_replies(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+    ) -> Result<Vec<QuickReplyInfo>, SessionError> {
+        self.check_read_and_rate(caller, id)?;
+        self.ensure_ready(id)?;
+        let result = self
+            .send_command(id, |reply| Command::QuickReplies { reply })
+            .await?;
+        result.map_err(SessionError::from)
+    }
+
+    pub async fn group_info(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        group: &Jid,
+    ) -> Result<GroupInfo, SessionError> {
+        self.check_read_and_rate(caller, id)?;
+        if group.kind() != JidKind::Group {
+            return Err(SessionError::Validation(
+                "group_info needs a group jid".to_owned(),
+            ));
+        }
+        self.ensure_ready(id)?;
+        let group_owned = group.clone();
+        let result = self
+            .send_command(id, |reply| Command::GroupInfo {
+                group: group_owned,
+                reply,
+            })
+            .await?;
+        result.map_err(SessionError::from)
+    }
+
+    pub fn audit_list(
+        &self,
+        caller: &Caller,
+        session: Option<&SessionId>,
+        limit: usize,
+    ) -> Result<Vec<AuditEntry>, SessionError> {
+        let scoped: Option<SessionId> = match caller {
+            Caller::Session(own) => {
+                if let Some(requested) = session {
+                    if requested != own {
+                        return Err(self.forbidden(caller, requested, "audit_list", ""));
+                    }
+                }
+                Some(own.clone())
+            }
+            Caller::Admin | Caller::Local => session.cloned(),
+        };
+        Ok(self.store.list_audit(scoped.as_ref(), clamp_limit(limit))?)
+    }
+
+    pub fn set_allowlist(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        entries: Vec<String>,
+    ) -> Result<(), SessionError> {
+        if !matches!(caller, Caller::Admin | Caller::Local) {
+            return Err(self.forbidden(caller, id, "set_allowlist", ""));
+        }
+        self.session_record(id)?;
+        let validated =
+            validate_allowlist(&entries).map_err(|e| SessionError::Validation(e.to_string()))?;
+        // Persist before the in-memory update: the allowlist is
+        // durable session policy, like writes_enabled. Keeping it
+        // only in memory meant a daemon restart silently dropped it
+        // while writes stayed enabled, refusing every send.
+        let stored = serde_json::to_string(&validated)
+            .map_err(|e| SessionError::Validation(format!("storing the allowlist: {e}")))?;
+        self.store.set_meta(id, "allowlist", &stored)?;
+        let mut policies = lock(&self.policies);
+        let policy = policies.entry(id.clone()).or_default();
+        policy.set_allowlist(id, validated);
+        Ok(())
+    }
+
+    pub fn allowlist(&self, id: &SessionId) -> Vec<String> {
+        let mut policies = lock(&self.policies);
+        match policies.get_mut(id) {
+            Some(policy) => policy.allowlist(id),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn set_writes_enabled(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        enabled: bool,
+    ) -> Result<(), SessionError> {
+        if !matches!(caller, Caller::Admin | Caller::Local) {
+            return Err(self.forbidden(caller, id, "set_writes_enabled", ""));
+        }
+        self.session_record(id)?;
+        Ok(self.store.set_writes_enabled(id, enabled)?)
+    }
+}
+
+impl Daemon {
+    async fn read_value<T>(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        build: impl FnOnce(oneshot::Sender<Result<T, WaError>>) -> Command,
+    ) -> Result<T, SessionError> {
+        self.check_read_and_rate(caller, id)?;
+        self.ensure_ready(id)?;
+        self.call_value(id, build).await
+    }
+
+    async fn light_unit(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        chat: &Jid,
+        build: impl FnOnce(oneshot::Sender<Result<(), WaError>>) -> Command,
+    ) -> Result<(), SessionError> {
+        self.check_write_only(caller, id, chat, WriteClass::Light, false)?;
+        self.ensure_ready(id)?;
+        self.call_unit(id, build).await
+    }
+
+    async fn light_value<T>(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        chat: &Jid,
+        build: impl FnOnce(oneshot::Sender<Result<T, WaError>>) -> Command,
+    ) -> Result<T, SessionError> {
+        self.check_write_only(caller, id, chat, WriteClass::Light, false)?;
+        self.ensure_ready(id)?;
+        self.call_value(id, build).await
+    }
+
+    async fn ephemeral_unit(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        chat: &Jid,
+        build: impl FnOnce(oneshot::Sender<Result<(), WaError>>) -> Command,
+    ) -> Result<(), SessionError> {
+        self.check_write_only(caller, id, chat, WriteClass::Ephemeral, false)?;
+        self.ensure_ready(id)?;
+        self.call_unit(id, build).await
+    }
+
+    async fn global_light_unit(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        build: impl FnOnce(oneshot::Sender<Result<(), WaError>>) -> Command,
+    ) -> Result<(), SessionError> {
+        self.check_global_write(caller, id, WriteClass::Light, false)?;
+        self.ensure_ready(id)?;
+        self.call_unit(id, build).await
+    }
+
+    async fn global_light_value<T>(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        build: impl FnOnce(oneshot::Sender<Result<T, WaError>>) -> Command,
+    ) -> Result<T, SessionError> {
+        self.check_global_write(caller, id, WriteClass::Light, false)?;
+        self.ensure_ready(id)?;
+        self.call_value(id, build).await
+    }
+
+    async fn confirmed_unit(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        chat: &Jid,
+        confirmed: bool,
+        action: &str,
+        build: impl FnOnce(oneshot::Sender<Result<(), WaError>>) -> Command,
+    ) -> Result<(), SessionError> {
+        self.check_write_only(caller, id, chat, WriteClass::Confirmed, confirmed)?;
+        self.ensure_ready(id)?;
+        let hash = content_hash(&self.audit_key, action);
+        self.call_unit(id, build).await?;
+        self.audit(caller, id, action, chat, &hash, "done", None);
+        Ok(())
+    }
+
+    async fn global_confirmed_unit(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        target: &str,
+        confirmed: bool,
+        action: &str,
+        build: impl FnOnce(oneshot::Sender<Result<(), WaError>>) -> Command,
+    ) -> Result<(), SessionError> {
+        self.check_global_write(caller, id, WriteClass::Confirmed, confirmed)?;
+        self.ensure_ready(id)?;
+        let hash = content_hash(&self.audit_key, action);
+        self.call_unit(id, build).await?;
+        self.audit_target(caller, id, action, target, &hash, "done", None);
+        Ok(())
+    }
+
+    /// Shared body for the confirmed, idempotent sends: replay, policy and
+    /// rate for the policy chat (or the global gate when there is no chat),
+    /// readiness, the actor call, then receipt storage and audit.
+    #[allow(clippy::too_many_arguments)]
+    async fn confirmed_send(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        op: &OperationId,
+        policy_chat: Option<&Jid>,
+        receipt_chat: &Jid,
+        confirmed: bool,
+        action: &str,
+        hash: &str,
+        build: impl FnOnce(oneshot::Sender<Result<SendOutcome, WaError>>) -> Command,
+    ) -> Result<SendReceipt, SessionError> {
+        self.session_record(id)?;
+        if !caller.can_access(id) {
+            return Err(self.disguised_chat(caller, id, action, receipt_chat));
+        }
+        if let Some(receipt) = self.claim_send_operation(id, op, hash)? {
+            return Ok(receipt);
+        }
+        self.confirmed_send_claimed(
+            caller,
+            id,
+            op,
+            policy_chat,
+            receipt_chat,
+            confirmed,
+            action,
+            hash,
+            build,
+        )
+        .await
+    }
+
+    /// Body of `confirmed_send` for an operation the caller has
+    /// already claimed with `claim_send_operation`: policy and rate,
+    /// readiness, the actor call, then receipt storage and audit.
+    /// Callers that must validate something (for example a media
+    /// file) after the claim but before the send use this entry
+    /// point, releasing the claim themselves when that validation
+    /// fails.
+    #[allow(clippy::too_many_arguments)]
+    async fn confirmed_send_claimed(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        op: &OperationId,
+        policy_chat: Option<&Jid>,
+        receipt_chat: &Jid,
+        confirmed: bool,
+        action: &str,
+        hash: &str,
+        build: impl FnOnce(oneshot::Sender<Result<SendOutcome, WaError>>) -> Command,
+    ) -> Result<SendReceipt, SessionError> {
+        let policy_result = match policy_chat {
+            Some(chat) => {
+                self.check_write_and_rate(caller, id, chat, WriteClass::Confirmed, confirmed)
+            }
+            None => self.check_global_write(caller, id, WriteClass::Confirmed, confirmed),
+        };
+        if let Err(err) = policy_result {
+            self.fail_claimed_operation(id, op);
+            return Err(err);
+        }
+        if let Err(err) = self.ensure_ready(id) {
+            self.fail_claimed_operation(id, op);
+            return Err(err);
+        }
+        let result = match self.send_command(id, build).await {
+            Ok(result) => result,
+            Err(err) => {
+                self.uncertain_claimed_operation(caller, id, op, action, receipt_chat, hash);
+                return Err(err);
+            }
+        };
+        match result {
+            Ok(outcome) => {
+                self.write_succeeded(caller, id, op, action, receipt_chat, hash, &outcome)
+            }
+            Err(err) => {
+                self.write_failed(caller, id, op, action, receipt_chat, hash, &err);
+                Err(SessionError::from(err))
+            }
+        }
+    }
+
+    fn status_chat() -> Result<Jid, SessionError> {
+        Jid::parse("status@broadcast")
+            .map_err(|e| SessionError::Validation(format!("status chat: {e}")))
+    }
+
+    // ---- Reads -------------------------------------------------------
+
+    pub async fn own_info(&self, caller: &Caller, id: &SessionId) -> Result<OwnInfo, SessionError> {
+        self.read_value(caller, id, |reply| Command::OwnInfo { reply })
+            .await
+    }
+
+    pub async fn contact_check(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        phone: &str,
+    ) -> Result<RegisteredCheck, SessionError> {
+        if phone.trim().is_empty() {
+            return Err(SessionError::Validation(
+                "phone must not be empty".to_owned(),
+            ));
+        }
+        let phone_owned = phone.to_owned();
+        self.read_value(caller, id, |reply| Command::ContactCheck {
+            phone: phone_owned,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn contact_info(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        jid: &Jid,
+    ) -> Result<ContactInfo, SessionError> {
+        let jid_owned = jid.clone();
+        self.read_value(caller, id, |reply| Command::ContactInfo {
+            jid: jid_owned,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn contact_about(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        jid: &Jid,
+    ) -> Result<Option<String>, SessionError> {
+        let jid_owned = jid.clone();
+        self.read_value(caller, id, |reply| Command::ContactAbout {
+            jid: jid_owned,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn contact_picture(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        jid: &Jid,
+    ) -> Result<Option<String>, SessionError> {
+        let jid_owned = jid.clone();
+        self.read_value(caller, id, |reply| Command::ContactPicture {
+            jid: jid_owned,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn contact_devices(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        jid: &Jid,
+    ) -> Result<Vec<Jid>, SessionError> {
+        let jid_owned = jid.clone();
+        self.read_value(caller, id, |reply| Command::ContactDevices {
+            jid: jid_owned,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn download_media(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        chat: &Jid,
+        message_id: &MessageId,
+    ) -> Result<MediaDownload, SessionError> {
+        let chat_owned = chat.clone();
+        let message_owned = message_id.clone();
+        self.read_value(caller, id, |reply| Command::DownloadMedia {
+            chat: chat_owned,
+            message_id: message_owned,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn catalog_product(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        business: &Jid,
+        product_id: &str,
+    ) -> Result<CatalogProduct, SessionError> {
+        let business_owned = business.clone();
+        let product_owned = product_id.to_owned();
+        self.read_value(caller, id, |reply| Command::CatalogProduct {
+            business: business_owned,
+            product_id: product_owned,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn newsletter_list(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+    ) -> Result<Vec<NewsletterInfo>, SessionError> {
+        self.read_value(caller, id, |reply| Command::NewsletterList { reply })
+            .await
+    }
+
+    pub async fn newsletter_info(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        jid: &Jid,
+    ) -> Result<NewsletterInfo, SessionError> {
+        let jid_owned = jid.clone();
+        self.read_value(caller, id, |reply| Command::NewsletterInfo {
+            jid: jid_owned,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn group_invite_link(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        group: &Jid,
+    ) -> Result<String, SessionError> {
+        let group_owned = group.clone();
+        self.read_value(caller, id, |reply| Command::GroupInviteLink {
+            group: group_owned,
+            revoke: false,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn group_participants(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        group: &Jid,
+    ) -> Result<Vec<GroupParticipant>, SessionError> {
+        Ok(self.group_info(caller, id, group).await?.participants)
+    }
+
+    pub fn group_list(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+    ) -> Result<Vec<ChatSummary>, SessionError> {
+        Ok(self
+            .group_list_page(caller, id, Some(MAX_PAGE_SIZE as i64), None)?
+            .items)
+    }
+
+    /// Groups are ordered by group JID ascending. See docs/pagination.md.
+    pub fn group_list_page(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        limit: Option<i64>,
+        cursor: Option<&str>,
+    ) -> Result<Page<ChatSummary>, SessionError> {
+        self.check_read_and_rate(caller, id)?;
+        let limit = effective_limit(limit, PAGE_DEFAULT_GROUPS);
+        Ok(self
+            .store
+            .list_chats_by_jid_page(id, Some(true), None, limit, cursor)?)
+    }
+
+    /// Contacts are the direct chats a session knows, optionally filtered
+    /// by a name or JID query, ordered by JID ascending. See
+    /// docs/pagination.md.
+    pub fn contact_search_page(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        query: Option<&str>,
+        limit: Option<i64>,
+        cursor: Option<&str>,
+    ) -> Result<Page<ChatSummary>, SessionError> {
+        self.check_read_and_rate(caller, id)?;
+        let limit = effective_limit(limit, PAGE_DEFAULT_CONTACTS);
+        Ok(self
+            .store
+            .list_chats_by_jid_page(id, Some(false), query, limit, cursor)?)
+    }
+
+    pub fn chat_get(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        jid: &Jid,
+    ) -> Result<ChatSummary, SessionError> {
+        self.check_read_and_rate(caller, id)?;
+        // Page through every stored chat with the store cursor instead
+        // of scanning only the first page.
+        let mut cursor: Option<String> = None;
+        loop {
+            let page =
+                self.store
+                    .list_chats_page(id, MAX_PAGE_SIZE, false, None, cursor.as_deref())?;
+            if let Some(found) = page.items.into_iter().find(|chat| &chat.jid == jid) {
+                return Ok(found);
+            }
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => return Err(SessionError::NotFound),
+            }
+        }
+    }
+
+    pub fn message_get(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        chat: &Jid,
+        message_id: &MessageId,
+    ) -> Result<NormalizedMessage, SessionError> {
+        self.check_read_and_rate(caller, id)?;
+        self.store
+            .get_message(id, chat, message_id)?
+            .ok_or(SessionError::NotFound)
+    }
+
+    // ---- Light writes --------------------------------------------------
+
+    pub async fn chat_archive(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        jid: &Jid,
+        archived: bool,
+    ) -> Result<(), SessionError> {
+        let jid_owned = jid.clone();
+        self.light_unit(caller, id, jid, |reply| Command::ChatArchive {
+            jid: jid_owned,
+            archived,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn chat_pin(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        jid: &Jid,
+        pinned: bool,
+    ) -> Result<(), SessionError> {
+        let jid_owned = jid.clone();
+        self.light_unit(caller, id, jid, |reply| Command::ChatPin {
+            jid: jid_owned,
+            pinned,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn chat_mute(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        jid: &Jid,
+        muted: bool,
+        until_ms: Option<i64>,
+    ) -> Result<(), SessionError> {
+        let jid_owned = jid.clone();
+        self.light_unit(caller, id, jid, |reply| Command::ChatMute {
+            jid: jid_owned,
+            muted,
+            until_ms,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn chat_lock(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        jid: &Jid,
+        locked: bool,
+    ) -> Result<(), SessionError> {
+        let jid_owned = jid.clone();
+        self.light_unit(caller, id, jid, |reply| Command::ChatLock {
+            jid: jid_owned,
+            locked,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn chat_set_ephemeral(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        jid: &Jid,
+        seconds: u32,
+    ) -> Result<(), SessionError> {
+        let jid_owned = jid.clone();
+        self.light_unit(caller, id, jid, |reply| Command::ChatSetEphemeral {
+            jid: jid_owned,
+            seconds,
+            reply,
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn pin_message(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        chat: &Jid,
+        message_id: &MessageId,
+        pinned: bool,
+        duration_days: Option<u32>,
+    ) -> Result<(), SessionError> {
+        self.check_write_only(caller, id, chat, WriteClass::Light, false)?;
+        self.ensure_ready(id)?;
+        let target = self.resolve_target(id, chat, message_id)?;
+        let chat_owned = chat.clone();
+        let message_owned = message_id.clone();
+        self.light_unit(caller, id, chat, |reply| Command::PinMessage {
+            chat: chat_owned,
+            message_id: message_owned,
+            target,
+            pinned,
+            duration_days,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn star_message(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        chat: &Jid,
+        message_id: &MessageId,
+        starred: bool,
+    ) -> Result<(), SessionError> {
+        self.check_write_only(caller, id, chat, WriteClass::Light, false)?;
+        self.ensure_ready(id)?;
+        let target = self.resolve_target(id, chat, message_id)?;
+        let chat_owned = chat.clone();
+        let message_owned = message_id.clone();
+        self.light_unit(caller, id, chat, |reply| Command::StarMessage {
+            chat: chat_owned,
+            message_id: message_owned,
+            target,
+            starred,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn group_add_participants(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        group: &Jid,
+        participants: &[Jid],
+    ) -> Result<(), SessionError> {
+        let group_owned = group.clone();
+        let participants_owned = participants.to_vec();
+        self.light_unit(caller, id, group, |reply| Command::GroupAddParticipants {
+            group: group_owned,
+            participants: participants_owned,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn group_set_admin(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        group: &Jid,
+        participants: &[Jid],
+        admin: bool,
+    ) -> Result<(), SessionError> {
+        let group_owned = group.clone();
+        let participants_owned = participants.to_vec();
+        self.light_unit(caller, id, group, |reply| Command::GroupSetAdmin {
+            group: group_owned,
+            participants: participants_owned,
+            admin,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn group_set_subject(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        group: &Jid,
+        subject: &str,
+    ) -> Result<(), SessionError> {
+        if subject.trim().is_empty() {
+            return Err(SessionError::Validation(
+                "group subject must not be empty".to_owned(),
+            ));
+        }
+        let group_owned = group.clone();
+        let subject_owned = subject.to_owned();
+        self.light_unit(caller, id, group, |reply| Command::GroupSetSubject {
+            group: group_owned,
+            subject: subject_owned,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn group_set_description(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        group: &Jid,
+        description: &str,
+    ) -> Result<(), SessionError> {
+        let group_owned = group.clone();
+        let description_owned = description.to_owned();
+        self.light_unit(caller, id, group, |reply| Command::GroupSetDescription {
+            group: group_owned,
+            description: description_owned,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn group_set_announce(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        group: &Jid,
+        announce: bool,
+    ) -> Result<(), SessionError> {
+        let group_owned = group.clone();
+        self.light_unit(caller, id, group, |reply| Command::GroupSetAnnounce {
+            group: group_owned,
+            announce,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn group_set_locked(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        group: &Jid,
+        locked: bool,
+    ) -> Result<(), SessionError> {
+        let group_owned = group.clone();
+        self.light_unit(caller, id, group, |reply| Command::GroupSetLocked {
+            group: group_owned,
+            locked,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn group_revoke_invite_link(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        group: &Jid,
+    ) -> Result<String, SessionError> {
+        let group_owned = group.clone();
+        self.light_value(caller, id, group, |reply| Command::GroupInviteLink {
+            group: group_owned,
+            revoke: true,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn group_join(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        target: &str,
+    ) -> Result<(), SessionError> {
+        if target.trim().is_empty() {
+            return Err(SessionError::Validation(
+                "group join target must not be empty".to_owned(),
+            ));
+        }
+        match Jid::parse(target) {
+            Ok(parsed) => {
+                self.check_write_only(caller, id, &parsed, WriteClass::Light, false)?;
+            }
+            Err(_) => {
+                self.check_global_write(caller, id, WriteClass::Light, false)?;
+            }
+        }
+        self.ensure_ready(id)?;
+        let target_owned = target.to_owned();
+        self.call_value(id, |reply| Command::GroupJoin {
+            target: target_owned,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn presence_set(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        available: bool,
+    ) -> Result<(), SessionError> {
+        self.global_light_unit(caller, id, |reply| Command::PresenceSet {
+            available,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn quick_reply_save(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        reply_id: Option<&str>,
+        shortcut: &str,
+        text: &str,
+    ) -> Result<QuickReplyInfo, SessionError> {
+        if shortcut.trim().is_empty() || text.is_empty() {
+            return Err(SessionError::Validation(
+                "quick reply shortcut and text must not be empty".to_owned(),
+            ));
+        }
+        let id_owned = reply_id.map(|value| value.to_owned());
+        let shortcut_owned = shortcut.to_owned();
+        let text_owned = text.to_owned();
+        self.global_light_value(caller, id, |reply| Command::QuickReplySave {
+            id: id_owned,
+            shortcut: shortcut_owned,
+            text: text_owned,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn label_save(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        label_id: Option<&str>,
+        name: &str,
+        color: Option<i64>,
+    ) -> Result<LabelInfo, SessionError> {
+        if name.trim().is_empty() {
+            return Err(SessionError::Validation(
+                "label name must not be empty".to_owned(),
+            ));
+        }
+        let id_owned = label_id.map(|value| value.to_owned());
+        let name_owned = name.to_owned();
+        self.global_light_value(caller, id, |reply| Command::LabelSave {
+            id: id_owned,
+            name: name_owned,
+            color,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn label_assign(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        label_id: &str,
+        chat: &Jid,
+        assigned: bool,
+    ) -> Result<(), SessionError> {
+        let label_owned = label_id.to_owned();
+        let chat_owned = chat.clone();
+        self.light_unit(caller, id, chat, |reply| Command::LabelAssign {
+            label_id: label_owned,
+            chat: chat_owned,
+            assigned,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn newsletter_subscribe(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        jid: &Jid,
+    ) -> Result<(), SessionError> {
+        let jid_owned = jid.clone();
+        self.light_unit(caller, id, jid, |reply| Command::NewsletterSubscribe {
+            jid: jid_owned,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn newsletter_unsubscribe(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        jid: &Jid,
+    ) -> Result<(), SessionError> {
+        let jid_owned = jid.clone();
+        self.light_unit(caller, id, jid, |reply| Command::NewsletterUnsubscribe {
+            jid: jid_owned,
+            reply,
+        })
+        .await
+    }
+
+    // ---- Ephemeral writes ----------------------------------------------
+
+    pub async fn presence_subscribe(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        jid: &Jid,
+    ) -> Result<(), SessionError> {
+        let jid_owned = jid.clone();
+        self.ephemeral_unit(caller, id, jid, |reply| Command::PresenceSubscribe {
+            jid: jid_owned,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn send_recording(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        jid: &Jid,
+        recording: bool,
+    ) -> Result<(), SessionError> {
+        let jid_owned = jid.clone();
+        self.ephemeral_unit(caller, id, jid, |reply| Command::SendRecording {
+            jid: jid_owned,
+            recording,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn chat_mark_unread(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        jid: &Jid,
+    ) -> Result<usize, SessionError> {
+        self.check_write_only(caller, id, jid, WriteClass::Light, false)?;
+        self.ensure_ready(id)?;
+        let jid_owned = jid.clone();
+        self.call_unit(id, |reply| Command::ChatSetReadState {
+            jid: jid_owned,
+            read: false,
+            reply,
+        })
+        .await?;
+        Ok(self.store.mark_chat_unread(id, jid)?)
+    }
+
+    // ---- Confirmed writes ------------------------------------------------
+
+    pub async fn chat_delete(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        jid: &Jid,
+        confirmation: Confirmation,
+    ) -> Result<(), SessionError> {
+        self.session_record(id)?;
+        if !caller.can_access(id) {
+            return Err(self.disguised_chat(caller, id, "write", jid));
+        }
+        self.check_confirmation(
+            caller,
+            id,
+            "chat_delete",
+            &confirmation,
+            jid.as_str(),
+            &jid.masked(),
+        )?;
+        let jid_owned = jid.clone();
+        self.confirmed_unit(caller, id, jid, true, "chat_delete", |reply| {
+            Command::ChatDelete {
+                jid: jid_owned,
+                reply,
+            }
+        })
+        .await?;
+        self.store.delete_chat(id, jid)?;
+        Ok(())
+    }
+
+    pub async fn chat_clear(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        jid: &Jid,
+        confirmation: Confirmation,
+    ) -> Result<usize, SessionError> {
+        self.session_record(id)?;
+        if !caller.can_access(id) {
+            return Err(self.disguised_chat(caller, id, "write", jid));
+        }
+        self.check_confirmation(
+            caller,
+            id,
+            "chat_clear",
+            &confirmation,
+            jid.as_str(),
+            &jid.masked(),
+        )?;
+        let jid_owned = jid.clone();
+        self.confirmed_unit(caller, id, jid, true, "chat_clear", |reply| {
+            Command::ChatClear {
+                jid: jid_owned,
+                reply,
+            }
+        })
+        .await?;
+        Ok(self.store.clear_chat(id, jid)?)
+    }
+
+    pub async fn group_remove_participants(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        group: &Jid,
+        participants: &[Jid],
+        confirmation: Confirmation,
+    ) -> Result<(), SessionError> {
+        self.session_record(id)?;
+        if !caller.can_access(id) {
+            return Err(self.disguised_chat(caller, id, "write", group));
+        }
+        self.check_confirmation(
+            caller,
+            id,
+            "group_remove_participants",
+            &confirmation,
+            group.as_str(),
+            &group.masked(),
+        )?;
+        let group_owned = group.clone();
+        let participants_owned = participants.to_vec();
+        self.confirmed_unit(
+            caller,
+            id,
+            group,
+            true,
+            "group_remove_participants",
+            |reply| Command::GroupRemoveParticipants {
+                group: group_owned,
+                participants: participants_owned,
+                reply,
+            },
+        )
+        .await
+    }
+
+    pub async fn group_leave(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        group: &Jid,
+        confirmation: Confirmation,
+    ) -> Result<(), SessionError> {
+        self.session_record(id)?;
+        if !caller.can_access(id) {
+            return Err(self.disguised_chat(caller, id, "write", group));
+        }
+        self.check_confirmation(
+            caller,
+            id,
+            "group_leave",
+            &confirmation,
+            group.as_str(),
+            &group.masked(),
+        )?;
+        let group_owned = group.clone();
+        self.confirmed_unit(caller, id, group, true, "group_leave", |reply| {
+            Command::GroupLeave {
+                group: group_owned,
+                reply,
+            }
+        })
+        .await
+    }
+
+    pub async fn group_set_picture(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        group: &Jid,
+        path: &str,
+        confirmed: bool,
+    ) -> Result<(), SessionError> {
+        self.session_record(id)?;
+        if !caller.can_access(id) {
+            return Err(self.disguised_chat(caller, id, "write", group));
+        }
+        let canonical = self.validate_media_path(path)?;
+        let group_owned = group.clone();
+        self.confirmed_unit(caller, id, group, confirmed, "group_set_picture", |reply| {
+            Command::GroupSetPicture {
+                group: group_owned,
+                path: canonical,
+                reply,
+            }
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn business_update_profile(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        business: &Jid,
+        name: Option<String>,
+        description: Option<String>,
+        email: Option<String>,
+        websites: Vec<String>,
+        confirmed: bool,
+    ) -> Result<(), SessionError> {
+        let business_owned = business.clone();
+        self.confirmed_unit(
+            caller,
+            id,
+            business,
+            confirmed,
+            "business_update_profile",
+            |reply| Command::BusinessUpdateProfile {
+                jid: business_owned,
+                name,
+                description,
+                email,
+                websites,
+                reply,
+            },
+        )
+        .await
+    }
+
+    pub async fn quick_reply_delete(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        reply_id: &str,
+        confirmed: bool,
+    ) -> Result<(), SessionError> {
+        let id_owned = reply_id.to_owned();
+        self.global_confirmed_unit(
+            caller,
+            id,
+            reply_id,
+            confirmed,
+            "quick_reply_delete",
+            |reply| Command::QuickReplyDelete {
+                id: id_owned,
+                reply,
+            },
+        )
+        .await
+    }
+
+    pub async fn label_delete(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        label_id: &str,
+        confirmed: bool,
+    ) -> Result<(), SessionError> {
+        let id_owned = label_id.to_owned();
+        self.global_confirmed_unit(caller, id, label_id, confirmed, "label_delete", |reply| {
+            Command::LabelDelete {
+                id: id_owned,
+                reply,
+            }
+        })
+        .await
+    }
+
+    pub async fn group_create(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        subject: &str,
+        participants: &[Jid],
+        confirmed: bool,
+    ) -> Result<GroupInfo, SessionError> {
+        if subject.trim().is_empty() {
+            return Err(SessionError::Validation(
+                "group subject must not be empty".to_owned(),
+            ));
+        }
+        self.check_global_write(caller, id, WriteClass::Confirmed, confirmed)?;
+        self.ensure_ready(id)?;
+        let subject_owned = subject.to_owned();
+        let participants_owned = participants.to_vec();
+        let info = self
+            .call_value(id, |reply| Command::GroupCreate {
+                subject: subject_owned,
+                participants: participants_owned,
+                reply,
+            })
+            .await?;
+        let hash = content_hash(&self.audit_key, "group_create");
+        self.audit_target(
+            caller,
+            id,
+            "group_create",
+            &info.jid.masked(),
+            &hash,
+            "done",
+            None,
+        );
+        Ok(info)
+    }
+
+    // ---- Confirmed sends -------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_location(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        op: &OperationId,
+        chat: &Jid,
+        lat: f64,
+        lon: f64,
+        name: Option<&str>,
+        confirmed: bool,
+    ) -> Result<SendReceipt, SessionError> {
+        if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+            return Err(SessionError::Validation(
+                "latitude or longitude out of range".to_owned(),
+            ));
+        }
+        let lat_field = lat.to_string();
+        let lon_field = lon.to_string();
+        let hash = operation_hash(
+            &self.audit_key,
+            "send_location",
+            &[
+                chat.as_str(),
+                lat_field.as_str(),
+                lon_field.as_str(),
+                name.unwrap_or(""),
+            ],
+        );
+        let chat_owned = chat.clone();
+        let name_owned = name.map(|value| value.to_owned());
+        self.confirmed_send(
+            caller,
+            id,
+            op,
+            Some(chat),
+            chat,
+            confirmed,
+            "send_location",
+            &hash,
+            |reply| Command::SendLocation {
+                chat: chat_owned,
+                lat,
+                lon,
+                name: name_owned,
+                reply,
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_contact_card(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        op: &OperationId,
+        chat: &Jid,
+        display_name: &str,
+        phone: &str,
+        confirmed: bool,
+    ) -> Result<SendReceipt, SessionError> {
+        if display_name.trim().is_empty() || phone.trim().is_empty() {
+            return Err(SessionError::Validation(
+                "contact card name and phone must not be empty".to_owned(),
+            ));
+        }
+        let hash = operation_hash(
+            &self.audit_key,
+            "send_contact_card",
+            &[chat.as_str(), display_name, phone],
+        );
+        let chat_owned = chat.clone();
+        let name_owned = display_name.to_owned();
+        let phone_owned = phone.to_owned();
+        self.confirmed_send(
+            caller,
+            id,
+            op,
+            Some(chat),
+            chat,
+            confirmed,
+            "send_contact_card",
+            &hash,
+            |reply| Command::SendContactCard {
+                chat: chat_owned,
+                name: name_owned,
+                phone: phone_owned,
+                reply,
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn edit_message(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        op: &OperationId,
+        chat: &Jid,
+        message_id: &MessageId,
+        text: &str,
+        confirmed: bool,
+    ) -> Result<SendReceipt, SessionError> {
+        if text.is_empty() || text.chars().count() > MAX_TEXT_CHARS {
+            return Err(SessionError::Validation(
+                "text is empty or too long".to_owned(),
+            ));
+        }
+        let hash = operation_hash(
+            &self.audit_key,
+            "edit_message",
+            &[chat.as_str(), message_id.0.as_str(), text],
+        );
+        let chat_owned = chat.clone();
+        let message_owned = message_id.clone();
+        let text_owned = text.to_owned();
+        self.confirmed_send(
+            caller,
+            id,
+            op,
+            Some(chat),
+            chat,
+            confirmed,
+            "edit_message",
+            &hash,
+            |reply| Command::EditMessage {
+                chat: chat_owned,
+                message_id: message_owned,
+                text: text_owned,
+                reply,
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn forward_message(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        op: &OperationId,
+        from_chat: &Jid,
+        message_id: &MessageId,
+        to_chat: &Jid,
+        confirmed: bool,
+    ) -> Result<SendReceipt, SessionError> {
+        let hash = operation_hash(
+            &self.audit_key,
+            "forward_message",
+            &[from_chat.as_str(), to_chat.as_str(), message_id.0.as_str()],
+        );
+        let from_owned = from_chat.clone();
+        let message_owned = message_id.clone();
+        let to_owned = to_chat.clone();
+        self.confirmed_send(
+            caller,
+            id,
+            op,
+            Some(to_chat),
+            to_chat,
+            confirmed,
+            "forward_message",
+            &hash,
+            |reply| Command::ForwardMessage {
+                from_chat: from_owned,
+                message_id: message_owned,
+                to_chat: to_owned,
+                reply,
+            },
+        )
+        .await
+    }
+
+    pub async fn status_post_text(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        op: &OperationId,
+        text: &str,
+        confirmed: bool,
+    ) -> Result<SendReceipt, SessionError> {
+        if text.is_empty() || text.chars().count() > MAX_TEXT_CHARS {
+            return Err(SessionError::Validation(
+                "text is empty or too long".to_owned(),
+            ));
+        }
+        let status = Self::status_chat()?;
+        let hash = operation_hash(
+            &self.audit_key,
+            "status_post_text",
+            &[status.as_str(), text],
+        );
+        let text_owned = text.to_owned();
+        self.confirmed_send(
+            caller,
+            id,
+            op,
+            None,
+            &status,
+            confirmed,
+            "status_post_text",
+            &hash,
+            |reply| Command::StatusPostText {
+                text: text_owned,
+                reply,
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn status_post_media(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        op: &OperationId,
+        path: &str,
+        caption: Option<&str>,
+        confirmed: bool,
+    ) -> Result<SendReceipt, SessionError> {
+        self.session_record(id)?;
+        if !caller.can_access(id) {
+            return Err(self.disguised(caller, id, "write", ""));
+        }
+        // Claim and replay come before any validation of the media
+        // file itself, matching send_media: a completed operation
+        // replays its stored receipt even when the file has since
+        // been removed.
+        let status = Self::status_chat()?;
+        let hash = operation_hash(
+            &self.audit_key,
+            "status_post_media",
+            &[status.as_str(), path, caption.unwrap_or("")],
+        );
+        if let Some(receipt) = self.claim_send_operation(id, op, &hash)? {
+            return Ok(receipt);
+        }
+        let claimed = |this: &Self, err: SessionError| -> SessionError {
+            this.fail_claimed_operation(id, op);
+            err
+        };
+        let canonical = match self.validate_media_path(path) {
+            Ok(canonical) => canonical,
+            Err(err) => return Err(claimed(self, err)),
+        };
+        match std::fs::metadata(&canonical) {
+            Ok(metadata) if metadata.len() > MAX_MEDIA_BYTES => {
+                return Err(claimed(
+                    self,
+                    SessionError::Validation(format!(
+                        "media file exceeds the {} byte limit",
+                        MAX_MEDIA_BYTES
+                    )),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                return Err(claimed(
+                    self,
+                    SessionError::Validation(format!("media file not found: {err}")),
+                ));
+            }
+        }
+        let caption_owned = caption.map(|value| value.to_owned());
+        self.confirmed_send_claimed(
+            caller,
+            id,
+            op,
+            None,
+            &status,
+            confirmed,
+            "status_post_media",
+            &hash,
+            |reply| Command::StatusPostMedia {
+                path: canonical,
+                caption: caption_owned,
+                reply,
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn revoke_message(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        op: &OperationId,
+        chat: &Jid,
+        message_id: &MessageId,
+        confirmation: Confirmation,
+    ) -> Result<(), SessionError> {
+        self.session_record(id)?;
+        if !caller.can_access(id) {
+            return Err(self.disguised_chat(caller, id, "write", chat));
+        }
+        self.check_confirmation(
+            caller,
+            id,
+            "message_revoke",
+            &confirmation,
+            chat.as_str(),
+            &chat.masked(),
+        )?;
+        let hash = operation_hash(
+            &self.audit_key,
+            "revoke_message",
+            &[chat.as_str(), message_id.0.as_str()],
+        );
+        match self.store.claim_operation(op, id, &hash)? {
+            ClaimOutcome::Claimed => {}
+            ClaimOutcome::AlreadySent(_) => return Ok(()),
+            ClaimOutcome::InProgress => return Err(SessionError::OperationInProgress),
+            ClaimOutcome::Uncertain => {
+                return Err(SessionError::ResultUncertain(
+                    "a previous attempt with this operation id has an uncertain result".to_owned(),
+                ))
+            }
+            ClaimOutcome::PayloadMismatch => {
+                return Err(SessionError::Validation(
+                    "operation id was already used with a different payload".to_owned(),
+                ))
+            }
+            ClaimOutcome::Failed => {
+                if !self.store.reset_operation_in_progress(op, id)? {
+                    return Err(SessionError::OperationInProgress);
+                }
+            }
+        }
+        if let Err(err) = self.check_write_and_rate(caller, id, chat, WriteClass::Confirmed, true) {
+            self.fail_claimed_operation(id, op);
+            return Err(err);
+        }
+        if let Err(err) = self.ensure_ready(id) {
+            self.fail_claimed_operation(id, op);
+            return Err(err);
+        }
+        let chat_owned = chat.clone();
+        let message_owned = message_id.clone();
+        let result = match self
+            .send_command(id, |reply| Command::RevokeMessage {
+                chat: chat_owned,
+                message_id: message_owned,
+                reply,
+            })
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                self.uncertain_claimed_operation(caller, id, op, "revoke_message", chat, &hash);
+                return Err(err);
+            }
+        };
+        match result {
+            Ok(()) => {
+                self.store
+                    .save_operation(op, id, "sent", "{\"revoked\":true}")?;
+                self.audit(caller, id, "revoke_message", chat, &hash, "sent", Some(op));
+                Ok(())
+            }
+            Err(err) => {
+                self.write_failed(caller, id, op, "revoke_message", chat, &hash, &err);
+                Err(SessionError::from(err))
+            }
+        }
+    }
+
+    // ---- Wait for new messages ------------------------------------------
+
+    pub async fn wait_new_message(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        chat: Option<&Jid>,
+        timeout_secs: u64,
+    ) -> Result<Option<NormalizedMessage>, SessionError> {
+        self.check_read(caller, id)?;
+        if timeout_secs == 0 || timeout_secs > 300 {
+            return Err(SessionError::Validation(
+                "timeout_secs must be between 1 and 300".to_owned(),
+            ));
+        }
+        let mut receiver = self.subscribe(id).ok_or_else(|| SessionError::NotReady {
+            state: self.fallback_state(id),
+        })?;
+        let wait = async {
+            loop {
+                match receiver.recv().await {
+                    Ok(event) => {
+                        if event.kind != EventKind::MessageNew {
+                            continue;
+                        }
+                        if let Some(message) = event.message {
+                            let matches = match chat {
+                                Some(want) => &message.chat_jid == want,
+                                None => true,
+                            };
+                            if matches {
+                                return Some(message);
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), wait).await {
+            Ok(found) => Ok(found),
+            Err(_) => Ok(None),
+        }
+    }
+
+    // ---- Daemon status, doctor, session health ---------------------------
+
+    pub fn daemon_status(&self, caller: &Caller) -> Result<DaemonStatus, SessionError> {
+        // The count is scoped to the caller, like list_sessions_page:
+        // a session caller must not learn how many foreign sessions
+        // exist by watching the total change.
+        let sessions = self
+            .store
+            .list_sessions()?
+            .iter()
+            .filter(|record| caller.can_access(&record.id))
+            .count();
+        Ok(DaemonStatus {
+            version: whandlr_core::VERSION.to_owned(),
+            uptime_secs: self.started_instant.elapsed().as_secs(),
+            sessions,
+            started_unix: self.started_unix,
+        })
+    }
+
+    pub fn daemon_doctor(&self, caller: &Caller) -> Result<Vec<DoctorCheck>, SessionError> {
+        if !matches!(caller, Caller::Admin | Caller::Local) {
+            // A session caller is scoped to its own session, so its
+            // denial is audited on that session through `forbidden`,
+            // matching the other admin gates. This also covers MCP
+            // and direct daemon callers: the REST doctor route
+            // records its own pre-gate denial and never reaches this
+            // call on failure, so the row is written exactly once.
+            // A caller class with no session key stays a plain
+            // Forbidden with no row.
+            if let Caller::Session(own) = caller {
+                return Err(self.forbidden(caller, own, "daemon_doctor", ""));
+            }
+            return Err(SessionError::Forbidden);
+        }
+        let mut checks = Vec::new();
+        let writable = doctor_probe_writable(&self.cfg.data_dir);
+        checks.push(DoctorCheck {
+            name: "data_dir_writable".to_owned(),
+            ok: writable,
+            detail: format!("probe file under {}", self.cfg.data_dir.display()),
+        });
+        let records = self.store.list_sessions()?;
+        let mut total_chats: usize = 0;
+        let mut store_ok = true;
+        for record in &records {
+            match self.store.count_chats(&record.id) {
+                Ok(count) => total_chats += count,
+                Err(_) => store_ok = false,
+            }
+        }
+        checks.push(DoctorCheck {
+            name: "store_open".to_owned(),
+            ok: store_ok,
+            detail: format!("{total_chats} chats across {} sessions", records.len()),
+        });
+        checks.push(DoctorCheck {
+            name: "daemon_lock".to_owned(),
+            ok: true,
+            detail: "daemon lock held by this process".to_owned(),
+        });
+        let summary = records
+            .iter()
+            .map(|record| format!("{}={}", record.id.as_str(), record.state))
+            .collect::<Vec<String>>()
+            .join(", ");
+        checks.push(DoctorCheck {
+            name: "sessions_state".to_owned(),
+            ok: true,
+            detail: if summary.is_empty() {
+                "no sessions".to_owned()
+            } else {
+                summary
+            },
+        });
+        Ok(checks)
+    }
+
+    pub fn session_health(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+    ) -> Result<SessionHealth, SessionError> {
+        self.check_read(caller, id)?;
+        let view = self.session_view(id)?;
+        Ok(SessionHealth {
+            adapter_state: view.state.name().to_owned(),
+            stored_messages: self.store.count_messages(id)?,
+            stored_chats: self.store.count_chats(id)?,
+            session: view,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const DM_JID: &str = "15550100002@s.whatsapp.net";
+    const GROUP_JID: &str = "120207000000000001@g.us";
+    const GROUP_SENDER_JID: &str = "15550100003@s.whatsapp.net";
+
+    fn test_cfg(tag: &str) -> DaemonConfig {
+        let dir = std::env::temp_dir().join(format!(
+            "whandlr-session-{tag}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        DaemonConfig {
+            media_root: dir.join("media"),
+            data_dir: dir,
+            max_sessions: 20,
+            adapter_mode: AdapterMode::Fake,
+        }
+    }
+
+    fn sid(raw: &str) -> Result<SessionId, Box<dyn std::error::Error>> {
+        Ok(SessionId::new(raw)?)
+    }
+
+    fn audit_key_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "whandlr-audit-key-{tag}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn audit_key_regular_file_loads_exactly() {
+        let dir = audit_key_dir("regular");
+        let hex: String = [7u8; 32].iter().map(|b| format!("{b:02x}")).collect();
+        std::fs::write(dir.join("audit.key"), &hex).unwrap();
+        let key = load_or_create_audit_key(&dir).unwrap();
+        assert_eq!(key, [7u8; 32]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_key_missing_file_is_created_and_reloaded() {
+        let dir = audit_key_dir("create");
+        let key = load_or_create_audit_key(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("audit.key"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let reloaded = load_or_create_audit_key(&dir).unwrap();
+        assert_eq!(key, reloaded);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_key_symlink_is_refused() {
+        let dir = audit_key_dir("symlink");
+        let foreign = dir.join("foreign.key");
+        std::fs::write(&foreign, "aa".repeat(32)).unwrap();
+        std::os::unix::fs::symlink(&foreign, dir.join("audit.key")).unwrap();
+        let result = load_or_create_audit_key(&dir);
+        assert!(
+            result.is_err(),
+            "a symlinked audit key must be refused, not adopted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_key_fifo_is_refused_without_blocking() {
+        let dir = audit_key_dir("fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(dir.join("audit.key"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let result = load_or_create_audit_key(&dir);
+        assert!(result.is_err(), "a FIFO audit key must be refused promptly");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_key_hardlink_is_refused() {
+        let dir = audit_key_dir("hardlink");
+        let foreign = dir.join("foreign.key");
+        std::fs::write(&foreign, "ab".repeat(32)).unwrap();
+        std::fs::hard_link(&foreign, dir.join("audit.key")).unwrap();
+        let result = load_or_create_audit_key(&dir);
+        assert!(
+            result.is_err(),
+            "a hardlinked audit key must be refused, not adopted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Run `f` on a helper thread and return its result, or `None`
+    /// when it does not finish within the bound. A planted FIFO makes
+    /// the unguarded lock opens block forever, so the refusal tests
+    /// must observe the attempt from another thread instead of
+    /// blocking the test itself.
+    #[cfg(unix)]
+    fn run_bounded<T, F>(f: F) -> Option<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(20)).ok()
+    }
+
+    #[cfg(unix)]
+    fn start_daemon_bounded(cfg: DaemonConfig) -> Option<Result<Arc<Daemon>, SessionError>> {
+        run_bounded(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(Daemon::start(cfg))
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_lock_fifo_is_refused_without_blocking() {
+        let cfg = test_cfg("lock-fifo");
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(cfg.data_dir.join("daemon.lock"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let outcome = start_daemon_bounded(cfg.clone());
+        assert!(
+            matches!(outcome, Some(Err(_))),
+            "a FIFO daemon.lock must refuse the start promptly"
+        );
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_lock_symlink_is_refused_and_victim_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let cfg = test_cfg("lock-symlink");
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let victim = cfg.data_dir.join("victim");
+        std::fs::write(&victim, "LOCKVICTIM").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&victim, cfg.data_dir.join("daemon.lock")).unwrap();
+        let outcome = start_daemon_bounded(cfg.clone());
+        assert!(
+            matches!(outcome, Some(Err(_))),
+            "a symlinked daemon.lock must refuse the start"
+        );
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "LOCKVICTIM");
+        let mode = std::fs::metadata(&victim).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644, "the victim mode must not change");
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_lock_hardlink_is_refused_and_victim_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let cfg = test_cfg("lock-hardlink");
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let victim = cfg.data_dir.join("victim");
+        std::fs::write(&victim, "LOCKVICTIM").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::hard_link(&victim, cfg.data_dir.join("daemon.lock")).unwrap();
+        let outcome = start_daemon_bounded(cfg.clone());
+        assert!(
+            matches!(outcome, Some(Err(_))),
+            "a hardlinked daemon.lock must refuse the start"
+        );
+        let mode = std::fs::metadata(&victim).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644, "the victim mode must not change");
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_lock_fifo_is_refused_without_blocking() {
+        let cfg = test_cfg("session-lock-fifo");
+        let data_dir = cfg.data_dir.clone();
+        let outcome = run_bounded(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let daemon = Daemon::start(cfg.clone()).await.unwrap();
+                let id = SessionId::new("s1").unwrap();
+                daemon
+                    .create_session(&Caller::Local, id.clone(), false)
+                    .unwrap();
+                let dir = cfg.data_dir.join("sessions").join("s1");
+                std::fs::create_dir_all(&dir).unwrap();
+                let status = std::process::Command::new("mkfifo")
+                    .arg(dir.join("session.lock"))
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+                let started = daemon.start_session(&Caller::Local, &id).await;
+                daemon.shutdown().await;
+                started
+            })
+        });
+        assert!(
+            matches!(outcome, Some(Err(_))),
+            "a FIFO session.lock must fail the start promptly, got {outcome:?}"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_lock_symlink_does_not_lock_a_victim() {
+        let cfg = test_cfg("session-lock-symlink");
+        let data_dir = cfg.data_dir.clone();
+        let outcome = run_bounded(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let daemon = Daemon::start(cfg.clone()).await.unwrap();
+                let id = SessionId::new("s1").unwrap();
+                daemon
+                    .create_session(&Caller::Local, id.clone(), false)
+                    .unwrap();
+                let dir = cfg.data_dir.join("sessions").join("s1");
+                std::fs::create_dir_all(&dir).unwrap();
+                let victim = cfg.data_dir.join("victim");
+                std::fs::write(&victim, "LOCKVICTIM").unwrap();
+                std::os::unix::fs::symlink(&victim, dir.join("session.lock")).unwrap();
+                let started = daemon.start_session(&Caller::Local, &id).await;
+                // While the actor would be running, an exclusive lock
+                // on the victim must still be available: the actor
+                // must never hold its session lock on a foreign inode.
+                let victim_file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&victim)
+                    .unwrap();
+                let victim_free = victim_file.try_lock_exclusive().is_ok();
+                if victim_free {
+                    let _ = victim_file.unlock();
+                }
+                daemon.shutdown().await;
+                (started, victim_free)
+            })
+        });
+        assert!(
+            matches!(outcome, Some((Err(_), true))),
+            "a symlinked session.lock must fail the start promptly and leave the victim unlocked"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn doctor_probe_symlink_does_not_touch_the_victim() -> TestResult {
+        let cfg = test_cfg("doctor-symlink");
+        let daemon = Daemon::start(cfg.clone()).await?;
+        let victim = cfg.data_dir.join("victim");
+        std::fs::write(&victim, "VICTIM-DOCTOR")?;
+        std::os::unix::fs::symlink(&victim, cfg.data_dir.join(".doctor-probe"))?;
+        let checks = daemon.daemon_doctor(&Caller::Local)?;
+        assert_eq!(std::fs::read_to_string(&victim)?, "VICTIM-DOCTOR");
+        assert!(
+            std::fs::symlink_metadata(cfg.data_dir.join(".doctor-probe"))
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false),
+            "the planted probe link must be left in place"
+        );
+        let writable = checks
+            .iter()
+            .find(|check| check.name == "data_dir_writable")
+            .map(|check| check.ok);
+        assert_eq!(
+            writable,
+            Some(false),
+            "a planted probe path must report not writable"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn doctor_probe_hardlink_does_not_touch_the_victim() -> TestResult {
+        let cfg = test_cfg("doctor-hardlink");
+        let daemon = Daemon::start(cfg.clone()).await?;
+        let victim = cfg.data_dir.join("victim");
+        std::fs::write(&victim, "VICTIM-DOCTOR")?;
+        std::fs::hard_link(&victim, cfg.data_dir.join(".doctor-probe"))?;
+        let checks = daemon.daemon_doctor(&Caller::Local)?;
+        assert_eq!(std::fs::read_to_string(&victim)?, "VICTIM-DOCTOR");
+        assert!(
+            cfg.data_dir.join(".doctor-probe").exists(),
+            "the planted probe hardlink must be left in place"
+        );
+        let writable = checks
+            .iter()
+            .find(|check| check.name == "data_dir_writable")
+            .map(|check| check.ok);
+        assert_eq!(
+            writable,
+            Some(false),
+            "a planted probe path must report not writable"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn wa_validation_maps_to_validation_error_400() {
+        let err = SessionError::Wa(WaError::Validation("bad input".to_owned()));
+        assert_eq!(err.code(), "VALIDATION_ERROR");
+        assert_eq!(err.http_status(), 400);
+        let upstream = SessionError::Wa(WaError::Upstream("boom".to_owned()));
+        assert_eq!(upstream.code(), "UPSTREAM_ERROR");
+        assert_eq!(upstream.http_status(), 502);
+    }
+
+    fn jid(raw: &str) -> Result<Jid, Box<dyn std::error::Error>> {
+        Ok(Jid::parse(raw)?)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_session_refuses_a_symlinked_session_dir(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = test_cfg("symlink-dir");
+        let daemon = Daemon::start(cfg.clone()).await?;
+        let id = sid("victim")?;
+        let outside = cfg.data_dir.join("outside");
+        std::fs::create_dir_all(&outside)?;
+        let sessions = cfg.data_dir.join("sessions");
+        std::fs::create_dir_all(&sessions)?;
+        std::os::unix::fs::symlink(&outside, sessions.join(id.as_str()))?;
+        let result = daemon.create_session(&Caller::Local, id.clone(), false);
+        assert!(result.is_err(), "a symlinked session dir must be refused");
+        assert_eq!(
+            std::fs::read_dir(&outside)?.count(),
+            0,
+            "nothing may be written through the session dir link"
+        );
+        // The refusal must not leave a ghost row behind: the id
+        // stays unknown, and once the link is removed the same
+        // create succeeds instead of reporting the id as existing.
+        assert!(
+            !daemon.session_exists(&id),
+            "a refused create must not register the session"
+        );
+        std::fs::remove_file(sessions.join(id.as_str()))?;
+        daemon.create_session(&Caller::Local, id.clone(), false)?;
+        assert!(daemon.session_exists(&id));
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_session_refuses_a_symlinked_sessions_root(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = test_cfg("symlink-root");
+        let outside = cfg.data_dir.join("outside-sessions");
+        std::fs::create_dir_all(&outside)?;
+        std::os::unix::fs::symlink(&outside, cfg.data_dir.join("sessions"))?;
+        let daemon = Daemon::start(cfg.clone()).await?;
+        let id = sid("rootlink")?;
+        let result = daemon.create_session(&Caller::Local, id.clone(), false);
+        assert!(result.is_err(), "a symlinked sessions root must be refused");
+        assert!(
+            !daemon.session_exists(&id),
+            "a refused create must not register the session"
+        );
+        assert_eq!(
+            std::fs::read_dir(&outside)?.count(),
+            0,
+            "nothing may be written through the sessions root link"
+        );
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    async fn daemon_with_session(
+        tag: &str,
+    ) -> Result<(Arc<Daemon>, DaemonConfig, SessionId), Box<dyn std::error::Error>> {
+        let cfg = test_cfg(tag);
+        let daemon = Daemon::start(cfg.clone()).await?;
+        let id = sid("alpha")?;
+        daemon.create_session(&Caller::Local, id.clone(), false)?;
+        Ok((daemon, cfg, id))
+    }
+
+    async fn wait_unread(
+        daemon: &Daemon,
+        id: &SessionId,
+        want: u32,
+    ) -> Result<u32, Box<dyn std::error::Error>> {
+        let mut last = 0;
+        for _ in 0..100 {
+            last = daemon.session_status(&Caller::Local, id)?.unread_count;
+            if last == want {
+                return Ok(last);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        Ok(last)
+    }
+
+    async fn prepare_writable(
+        daemon: &Daemon,
+        id: &SessionId,
+    ) -> Result<Jid, Box<dyn std::error::Error>> {
+        let dm = jid(DM_JID)?;
+        daemon.set_allowlist(
+            &Caller::Local,
+            id,
+            vec![DM_JID.to_owned(), GROUP_JID.to_owned()],
+        )?;
+        daemon.set_writes_enabled(&Caller::Local, id, true)?;
+        Ok(dm)
+    }
+
+    #[tokio::test]
+    async fn session_daemon_start_and_create_session() -> TestResult {
+        let cfg = test_cfg("create");
+        let daemon = Daemon::start(cfg.clone()).await?;
+        let id = sid("alpha")?;
+        let view = daemon.create_session(&Caller::Local, id.clone(), true)?;
+        assert_eq!(view.id, id);
+        assert!(view.autostart);
+        assert!(!view.writes_enabled);
+        let listed = daemon.list_sessions(&Caller::Local)?;
+        assert_eq!(listed.len(), 1);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    fn seed_message(
+        daemon: &Daemon,
+        session: &SessionId,
+        id: &str,
+        chat: &Jid,
+        sender: &Jid,
+        ts: i64,
+    ) -> TestResult {
+        daemon.store().upsert_message(
+            session,
+            &NormalizedMessage {
+                id: MessageId(id.to_owned()),
+                chat_jid: chat.clone(),
+                sender_jid: sender.clone(),
+                timestamp_unix: ts,
+                kind: MessageKind::Text,
+                body: Some(format!("seeded {id}")),
+                media: None,
+                is_from_me: false,
+                quoted_id: None,
+            },
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pagination_chats_messages_and_clamp() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pagination").await?;
+        let sender = jid(DM_JID)?;
+        // Five chats with distinct last activity, newest first expected.
+        let chat_raws = [
+            "6281500000001@s.whatsapp.net",
+            "6281500000002@s.whatsapp.net",
+            "6281500000003@s.whatsapp.net",
+            "6281500000004@s.whatsapp.net",
+            "6281500000005@s.whatsapp.net",
+        ];
+        for (index, raw) in chat_raws.iter().enumerate() {
+            let chat = jid(raw)?;
+            seed_message(
+                &daemon,
+                &id,
+                &format!("seed-{index}"),
+                &chat,
+                &sender,
+                500 - (index as i64) * 100,
+            )?;
+        }
+        let mut seen: Vec<String> = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = daemon.list_chats_page(
+                &Caller::Local,
+                &id,
+                Some(2),
+                cursor.as_deref(),
+                false,
+                None,
+            )?;
+            for chat in &page.items {
+                seen.push(chat.jid.as_str().to_owned());
+            }
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(seen.len(), 5, "every chat exactly once: {seen:?}");
+        assert_eq!(seen.first().map(String::as_str), Some(chat_raws[0]));
+        assert_eq!(seen.last().map(String::as_str), Some(chat_raws[4]));
+        // A limit above the maximum is clamped, never an error.
+        let clamped = daemon.list_chats_page(&Caller::Local, &id, Some(9999), None, false, None)?;
+        assert_eq!(clamped.items.len(), 5);
+        assert_eq!(clamped.next_cursor, None);
+        // Limit zero falls back to the surface default.
+        let defaulted = daemon.list_chats_page(&Caller::Local, &id, Some(0), None, false, None)?;
+        assert_eq!(defaulted.items.len(), 5);
+        // Messages in the first chat page through in documented order.
+        let first_chat = jid(chat_raws[0])?;
+        for n in 0..6 {
+            seed_message(
+                &daemon,
+                &id,
+                &format!("extra-{n}"),
+                &first_chat,
+                &sender,
+                600 + i64::from(n),
+            )?;
+        }
+        let mut ids: Vec<String> = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = daemon.list_messages_page(
+                &Caller::Local,
+                &id,
+                &first_chat,
+                Some(3),
+                cursor.as_deref(),
+            )?;
+            for message in &page.items {
+                ids.push(message.id.0.clone());
+            }
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(
+            ids,
+            vec!["extra-5", "extra-4", "extra-3", "extra-2", "extra-1", "extra-0", "seed-0"],
+            "timestamp descending, every message exactly once"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pagination_sessions_groups_contacts() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pagination-surfaces").await?;
+        let beta = sid("beta")?;
+        let gamma = sid("gamma")?;
+        daemon.create_session(&Caller::Local, beta, false)?;
+        daemon.create_session(&Caller::Local, gamma, false)?;
+        let first = daemon.list_sessions_page(&Caller::Local, Some(2), None)?;
+        let first_ids: Vec<String> = first
+            .items
+            .iter()
+            .map(|view| view.id.as_str().to_owned())
+            .collect();
+        assert_eq!(first_ids, vec!["alpha", "beta"], "session id ascending");
+        let second =
+            daemon.list_sessions_page(&Caller::Local, Some(2), first.next_cursor.as_deref())?;
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(second.next_cursor, None);
+        // Groups and contacts derive from stored chats.
+        let sender = jid(DM_JID)?;
+        let group = jid(GROUP_JID)?;
+        seed_message(&daemon, &id, "g-1", &group, &sender, 700)?;
+        let dm = jid(DM_JID)?;
+        seed_message(&daemon, &id, "c-1", &dm, &sender, 800)?;
+        let groups = daemon.group_list_page(&Caller::Local, &id, Some(10), None)?;
+        assert_eq!(groups.items.len(), 1);
+        assert_eq!(groups.items[0].jid.as_str(), GROUP_JID);
+        assert_eq!(groups.next_cursor, None);
+        let contacts = daemon.contact_search_page(&Caller::Local, &id, None, Some(10), None)?;
+        assert_eq!(contacts.items.len(), 1);
+        assert_eq!(contacts.items[0].jid.as_str(), DM_JID);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_fake_pairing_info_available() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pairing").await?;
+        let start = daemon.pair_session(&Caller::Local, &id).await?;
+        let pairing = match start.pairing {
+            Some(pairing) => pairing,
+            None => unreachable!("local callers receive the pairing payload"),
+        };
+        assert_eq!(pairing.qr.as_deref(), Some("FAKE-QR-PAYLOAD"));
+        assert_eq!(pairing.code.as_deref(), Some("FAKE1234"));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pair_on_online_returns_promptly_without_pairing() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("paironline").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let view = daemon.session_status(&Caller::Local, &id)?;
+        assert_eq!(view.state, SessionState::Online);
+        // A local pair call on an online session must not poll the
+        // pairing slot for the full pairing deadline or hand back a
+        // stale payload: it is a prompt no-op success with no pairing.
+        let start = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            daemon.pair_session(&Caller::Local, &id),
+        )
+        .await
+        .map_err(|_| "pair_session on an online session timed out")??;
+        assert_eq!(start.state, SessionState::Online);
+        assert!(start.pairing.is_none());
+        // Admin callers get the same no-op success.
+        let admin = daemon.pair_session(&Caller::Admin, &id).await?;
+        assert_eq!(admin.state, SessionState::Online);
+        assert!(admin.pairing.is_none());
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pair_reaches_online_without_pairing_payload() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pair-online-nopayload").await?;
+        // There is no WaPort injection seam: the actor owns the
+        // concrete WaAdapter selected by AdapterMode, and the fake
+        // adapter always emits pairing events before Online. The
+        // smallest seam that reproduces an already registered upstream
+        // session reconnecting with stored credentials is a stub actor
+        // handle whose Pair handler moves straight to Online and never
+        // fills the pairing slot, which is exactly the state sequence
+        // the daemon poll loop observes in that flow.
+        let state = Arc::new(Mutex::new(SessionState::Created));
+        let pairing = Arc::new(Mutex::new(PairingInfo::default()));
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<actor::Command>(64);
+        let stub_state = Arc::clone(&state);
+        let join = tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    actor::Command::Pair { reply } => {
+                        *actor::lock(&stub_state) = SessionState::Online;
+                        let _ = reply.send(Ok(()));
+                    }
+                    actor::Command::Stop { reply } => {
+                        let _ = reply.send(Ok(()));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let handle = actor::ActorHandle {
+            cmd_tx,
+            state,
+            pairing,
+            join: Arc::new(Mutex::new(Some(join))),
+        };
+        actor::lock(&daemon.actors).insert(id.clone(), handle);
+        // Well under the 10 second pairing deadline: on the old poll
+        // loop, which only watched the pairing slot, this call spun
+        // until the deadline and returned NotReady even though the
+        // session was Online.
+        let start = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            daemon.pair_session(&Caller::Local, &id),
+        )
+        .await
+        .map_err(|_| "pair_session did not return promptly for a session that went online without a pairing payload")??;
+        assert_eq!(start.state, SessionState::Online);
+        assert!(start.pairing.is_none());
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pair_returns_payload_that_lands_after_online_state() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pair-payload-after-online").await?;
+        // Mirror the fake adapter race: the Pair handler sets the
+        // shared state to Online synchronously, like try_connect does,
+        // while the pairing payload only reaches the slot a short
+        // moment later, like the queued fake pairing events do. The
+        // delay is far below the poll loop grace window, so the
+        // payload must still be returned rather than lost to an
+        // immediate Online with no pairing return.
+        let state = Arc::new(Mutex::new(SessionState::Created));
+        let pairing = Arc::new(Mutex::new(PairingInfo::default()));
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<actor::Command>(64);
+        let stub_state = Arc::clone(&state);
+        let stub_pairing = Arc::clone(&pairing);
+        let join = tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    actor::Command::Pair { reply } => {
+                        *actor::lock(&stub_state) = SessionState::Online;
+                        let delayed_pairing = Arc::clone(&stub_pairing);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            *actor::lock(&delayed_pairing) = PairingInfo {
+                                qr: Some("FAKE-QR-PAYLOAD".to_owned()),
+                                code: Some("FAKE1234".to_owned()),
+                            };
+                        });
+                        let _ = reply.send(Ok(()));
+                    }
+                    actor::Command::Stop { reply } => {
+                        let _ = reply.send(Ok(()));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let handle = actor::ActorHandle {
+            cmd_tx,
+            state,
+            pairing,
+            join: Arc::new(Mutex::new(Some(join))),
+        };
+        actor::lock(&daemon.actors).insert(id.clone(), handle);
+        let start = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            daemon.pair_session(&Caller::Local, &id),
+        )
+        .await
+        .map_err(|_| {
+            "pair_session timed out waiting for a payload that lands after the online state"
+        })??;
+        let pairing = match start.pairing {
+            Some(pairing) => pairing,
+            None => unreachable!("local callers receive the pairing payload"),
+        };
+        assert_eq!(pairing.qr.as_deref(), Some("FAKE-QR-PAYLOAD"));
+        assert_eq!(pairing.code.as_deref(), Some("FAKE1234"));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pair_returns_both_halves_when_code_lands_after_qr() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pair-partial-settle").await?;
+        // The actor fills the qr and code halves from two separate
+        // events: this stub fills qr synchronously in its Pair
+        // handler and lands code about 200 ms later, well inside the
+        // 500 ms settle window. On the old poll loop, which returned
+        // as soon as either half was present, pair_session returned
+        // the qr alone and the caller failed on the missing code.
+        let state = Arc::new(Mutex::new(SessionState::Created));
+        let pairing = Arc::new(Mutex::new(PairingInfo::default()));
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<actor::Command>(64);
+        let stub_pairing = Arc::clone(&pairing);
+        let join = tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    actor::Command::Pair { reply } => {
+                        actor::lock(&stub_pairing).qr = Some("FAKE-QR-PAYLOAD".to_owned());
+                        let delayed_pairing = Arc::clone(&stub_pairing);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            actor::lock(&delayed_pairing).code = Some("FAKE1234".to_owned());
+                        });
+                        let _ = reply.send(Ok(()));
+                    }
+                    actor::Command::Stop { reply } => {
+                        let _ = reply.send(Ok(()));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let handle = actor::ActorHandle {
+            cmd_tx,
+            state,
+            pairing,
+            join: Arc::new(Mutex::new(Some(join))),
+        };
+        actor::lock(&daemon.actors).insert(id.clone(), handle);
+        let start = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            daemon.pair_session(&Caller::Local, &id),
+        )
+        .await
+        .map_err(|_| "pair_session timed out waiting for the delayed pairing code")??;
+        let pairing = match start.pairing {
+            Some(pairing) => pairing,
+            None => unreachable!("local callers receive the pairing payload"),
+        };
+        assert_eq!(pairing.qr.as_deref(), Some("FAKE-QR-PAYLOAD"));
+        assert_eq!(pairing.code.as_deref(), Some("FAKE1234"));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pairing_payload_never_reaches_hub_subscribers() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pairleak").await?;
+        let mut receiver = match daemon.subscribe(&id) {
+            Some(receiver) => receiver,
+            None => unreachable!("session must be subscribable"),
+        };
+        let start = daemon.pair_session(&Caller::Local, &id).await?;
+        let pairing = match start.pairing {
+            Some(pairing) => pairing,
+            None => unreachable!("local callers receive the pairing payload"),
+        };
+        assert_eq!(pairing.qr.as_deref(), Some("FAKE-QR-PAYLOAD"));
+        assert_eq!(pairing.code.as_deref(), Some("FAKE1234"));
+        // Drain everything the hub published during the pairing flow.
+        let mut saw_pairing_kind = false;
+        while let Ok(event) = receiver.try_recv() {
+            if matches!(event.kind, EventKind::PairingQr | EventKind::PairingCode) {
+                saw_pairing_kind = true;
+            }
+            let text = event.text.unwrap_or_default();
+            assert!(!text.contains("FAKE-QR-PAYLOAD"), "qr leaked: {text}");
+            assert!(!text.contains("FAKE1234"), "code leaked: {text}");
+        }
+        assert!(saw_pairing_kind, "pairing events still reach the hub");
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_logged_out_can_repair_but_not_start() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("repair").await?;
+        daemon.store().set_session_state(&id, "logged_out", None)?;
+        let view = daemon.session_status(&Caller::Local, &id)?;
+        assert_eq!(view.state, SessionState::LoggedOut);
+        assert!(view.needs_repair);
+        // Start still refuses a logged out session, and spawning the
+        // actor must not reset the restored state to Created.
+        let started = daemon.start_session(&Caller::Local, &id).await;
+        assert!(
+            matches!(started, Err(SessionError::LoggedOut)),
+            "{started:?}"
+        );
+        let view = daemon.session_status(&Caller::Local, &id)?;
+        assert_eq!(view.state, SessionState::LoggedOut);
+        assert!(view.needs_repair);
+        // Pair is the legal way out: it reaches the pairing flow and a
+        // local caller receives the payload.
+        let start = daemon.pair_session(&Caller::Local, &id).await?;
+        let pairing = match start.pairing {
+            Some(pairing) => pairing,
+            None => unreachable!("local callers receive the pairing payload"),
+        };
+        assert!(
+            pairing.qr.as_deref() == Some("FAKE-QR-PAYLOAD")
+                || pairing.code.as_deref() == Some("FAKE1234"),
+            "pairing payload present: {pairing:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_persisted_online_is_reconciled_at_daemon_start() -> TestResult {
+        let cfg = test_cfg("phantom-online");
+        let first = Daemon::start(cfg.clone()).await?;
+        let id = sid("alpha")?;
+        first.create_session(&Caller::Local, id.clone(), false)?;
+        // Simulate a previous daemon that died while the session was
+        // online (SIGKILL or power loss leaves no clean stop behind).
+        first.store().set_session_state(&id, "online", None)?;
+        first.shutdown().await;
+        // A fresh daemon on the same data dir holds no actor for the
+        // session, so the persisted online state is a phantom: the
+        // view must report Created, not Online.
+        let daemon = Daemon::start(cfg.clone()).await?;
+        let view = daemon.session_status(&Caller::Local, &id)?;
+        assert_eq!(
+            view.state,
+            SessionState::Created,
+            "phantom online reconciled"
+        );
+        match daemon.store().session(&id)? {
+            Some(record) => assert_eq!(record.state, "created", "stored state rewritten"),
+            None => unreachable!("session must still exist"),
+        }
+        // pair_session must not take the phantom online no-op path
+        // either: it proceeds to spawn an actor, and with the fake
+        // adapter it returns a pairing payload.
+        let start = daemon.pair_session(&Caller::Local, &id).await?;
+        let pairing = match start.pairing {
+            Some(pairing) => pairing,
+            None => unreachable!("pairing proceeds instead of the phantom no-op"),
+        };
+        assert_eq!(pairing.qr.as_deref(), Some("FAKE-QR-PAYLOAD"));
+        assert_eq!(pairing.code.as_deref(), Some("FAKE1234"));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_unread_from_fake_fixtures() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("unread").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let total = wait_unread(&daemon, &id, 3).await?;
+        assert_eq!(total, 3);
+        let groups = daemon.unread(&Caller::Local, &id, 10, 10)?;
+        let counted: usize = groups.iter().map(|g| g.messages.len()).sum();
+        assert_eq!(counted, 3);
+        assert_eq!(groups.len(), 2);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_send_text_requires_confirmation_then_succeeds_and_replay_is_idempotent(
+    ) -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("send").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = prepare_writable(&daemon, &id).await?;
+        let op = OperationId::new_random();
+        let denied = daemon
+            .send_text(&Caller::Local, &id, &op, &dm, "hello there", false)
+            .await;
+        assert!(matches!(denied, Err(SessionError::ConfirmationRequired)));
+        if let Err(err) = &denied {
+            assert_eq!(err.code(), "CONFIRMATION_REQUIRED");
+            assert_eq!(err.http_status(), 428);
+        }
+        let receipt = daemon
+            .send_text(&Caller::Local, &id, &op, &dm, "hello there", true)
+            .await?;
+        assert_eq!(receipt.status, "sent");
+        assert_eq!(receipt.message_id.as_deref(), Some("FAKE-OUT-1"));
+        assert_eq!(receipt.chat_jid, DM_JID);
+        let replay = daemon
+            .send_text(&Caller::Local, &id, &op, &dm, "hello there", true)
+            .await?;
+        assert_eq!(replay.message_id, receipt.message_id);
+        assert_eq!(replay.operation_id, receipt.operation_id);
+        match daemon.fake_handle(&id) {
+            Some(handle) => assert_eq!(handle.sent_log().len(), 1),
+            None => unreachable!("fake handle missing"),
+        }
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_send_reply_carries_quote_to_adapter_and_store() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("send-reply-quote").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = prepare_writable(&daemon, &id).await?;
+        let quoted = MessageId("FAKE-M1".to_owned());
+        let receipt = daemon
+            .send_reply(
+                &Caller::Local,
+                &id,
+                &OperationId::new_random(),
+                &dm,
+                &quoted,
+                "reply text",
+                true,
+            )
+            .await?;
+        assert_eq!(receipt.status, "sent");
+        let handle = daemon.fake_handle(&id).expect("fake handle");
+        assert!(
+            handle
+                .action_log()
+                .iter()
+                .any(|entry| entry.contains("quote=FAKE-M1")),
+            "the fake action log must carry the quoted id: {:?}",
+            handle.action_log()
+        );
+        let sent_id = MessageId(
+            receipt
+                .message_id
+                .clone()
+                .ok_or("the receipt must carry a message id")?,
+        );
+        let stored = daemon
+            .store()
+            .get_message(&id, &dm, &sent_id)?
+            .ok_or("the sent reply must be stored")?;
+        assert_eq!(stored.quoted_id, Some(quoted));
+        assert_eq!(stored.body.as_deref(), Some("reply text"));
+        assert!(stored.is_from_me);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_sent_text_is_stored_under_the_own_jid() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("sent-own-jid").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        // The fake adapter account JID (FAKE_OWN_JID in whandlr-wa).
+        let own = jid("15550100001@s.whatsapp.net")?;
+        let view = daemon.session_status(&Caller::Local, &id)?;
+        assert_eq!(view.own_jid, Some(own.clone()));
+        let dm = prepare_writable(&daemon, &id).await?;
+        let receipt = daemon
+            .send_text(
+                &Caller::Local,
+                &id,
+                &OperationId::new_random(),
+                &dm,
+                "hello own",
+                true,
+            )
+            .await?;
+        let sent_id = MessageId(
+            receipt
+                .message_id
+                .clone()
+                .ok_or("the receipt must carry a message id")?,
+        );
+        let stored = daemon
+            .store()
+            .get_message(&id, &dm, &sent_id)?
+            .ok_or("the sent message must be stored")?;
+        assert_eq!(stored.sender_jid, own);
+        assert!(stored.is_from_me);
+        // A group send is stored under the own JID too, never the
+        // group JID.
+        let group = jid(GROUP_JID)?;
+        let receipt = daemon
+            .send_text(
+                &Caller::Local,
+                &id,
+                &OperationId::new_random(),
+                &group,
+                "hello group",
+                true,
+            )
+            .await?;
+        let sent_id = MessageId(
+            receipt
+                .message_id
+                .clone()
+                .ok_or("the receipt must carry a message id")?,
+        );
+        let stored = daemon
+            .store()
+            .get_message(&id, &group, &sent_id)?
+            .ok_or("the sent group message must be stored")?;
+        assert_eq!(stored.sender_jid, own);
+        assert!(stored.is_from_me);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_own_jid_follows_adapter_identity_change() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("own-jid-change").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        // The fake adapter account JID (FAKE_OWN_JID in whandlr-wa).
+        let first = jid("15550100001@s.whatsapp.net")?;
+        let view = daemon.session_status(&Caller::Local, &id)?;
+        assert_eq!(view.own_jid, Some(first));
+        // A re-pair to a different account changes the JID the
+        // adapter reports. The connection event that follows must
+        // overwrite the stored JID, not keep the previous account.
+        let second = jid("15550100099@s.whatsapp.net")?;
+        let handle = daemon.fake_handle(&id).expect("fake handle");
+        handle.set_own_jid(&second);
+        handle.inject_connection();
+        let mut seen = None;
+        for _ in 0..100 {
+            seen = daemon.session_status(&Caller::Local, &id)?.own_jid;
+            if seen.as_ref() == Some(&second) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(seen, Some(second.clone()));
+        // Sent messages are now stored under the new account JID.
+        let dm = prepare_writable(&daemon, &id).await?;
+        let receipt = daemon
+            .send_text(
+                &Caller::Local,
+                &id,
+                &OperationId::new_random(),
+                &dm,
+                "hello new account",
+                true,
+            )
+            .await?;
+        let sent_id = MessageId(
+            receipt
+                .message_id
+                .clone()
+                .ok_or("the receipt must carry a message id")?,
+        );
+        let stored = daemon
+            .store()
+            .get_message(&id, &dm, &sent_id)?
+            .ok_or("the sent message must be stored")?;
+        assert_eq!(stored.sender_jid, second);
+        assert!(stored.is_from_me);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_identity_change_reaches_business_profile_and_groups() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("own-jid-follows-fake").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let first = jid("15550100001@s.whatsapp.net")?;
+        let second = jid("15550100099@s.whatsapp.net")?;
+        let handle = daemon.fake_handle(&id).expect("fake handle");
+        handle.set_own_jid(&second);
+        handle.inject_connection();
+        let mut seen = None;
+        for _ in 0..100 {
+            seen = daemon.session_status(&Caller::Local, &id)?.own_jid;
+            if seen.as_ref() == Some(&second) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(seen, Some(second.clone()));
+
+        // With the target omitted upstream, the daemon is called
+        // with the stored own JID, which is now the second account:
+        // updating its business profile must succeed against the fake.
+        daemon.set_allowlist(&Caller::Local, &id, vec![second.as_str().to_owned()])?;
+        daemon.set_writes_enabled(&Caller::Local, &id, true)?;
+        daemon
+            .business_update_profile(
+                &Caller::Local,
+                &id,
+                &second,
+                None,
+                Some("new account description".to_owned()),
+                None,
+                Vec::new(),
+                true,
+            )
+            .await?;
+
+        // The fixture group now reports the new account as its
+        // super admin, and the old account is no longer a member.
+        let group = jid(GROUP_JID)?;
+        let info = daemon.group_info(&Caller::Local, &id, &group).await?;
+        let own_entry = info
+            .participants
+            .iter()
+            .find(|participant| participant.jid == second)
+            .ok_or("the new own jid must be a fixture group participant")?;
+        assert!(own_entry.is_admin);
+        assert!(own_entry.is_super_admin);
+        assert!(
+            !info
+                .participants
+                .iter()
+                .any(|participant| participant.jid == first),
+            "the old own jid must not stay in the fixture group: {info:?}"
+        );
+
+        // A group created after the change enrols the new account
+        // as its owner and super admin.
+        let created = daemon
+            .group_create(&Caller::Local, &id, "New Account Group", &[], true)
+            .await?;
+        assert_eq!(created.participants.len(), 1);
+        assert_eq!(created.participants[0].jid, second);
+        assert!(created.participants[0].is_admin);
+        assert!(created.participants[0].is_super_admin);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_seq_stays_monotonic_across_respawn_with_rewound_store() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("seqhw").await?;
+        let mut receiver = match daemon.subscribe(&id) {
+            Some(receiver) => receiver,
+            None => unreachable!("session must be subscribable"),
+        };
+        let drain = |receiver: &mut tokio::sync::broadcast::Receiver<NormalizedEvent>| {
+            let mut seqs = Vec::new();
+            while let Ok(event) = receiver.try_recv() {
+                seqs.push(event.seq.0);
+            }
+            seqs
+        };
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        // Give the actor a moment to publish the remaining events.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let first_run = drain(&mut receiver);
+        assert!(!first_run.is_empty());
+        let first_max = first_run.iter().max().copied().unwrap_or(0);
+        assert!(first_max > 0);
+        daemon.stop_session(&Caller::Local, &id).await?;
+        // Simulate a lost or rewound persisted seq.
+        daemon.store().set_last_seq(&id, 0)?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let second_run = drain(&mut receiver);
+        assert!(!second_run.is_empty());
+        assert!(
+            second_run.iter().all(|seq| *seq > first_max),
+            "second run {second_run:?} must continue past {first_max}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_operation_hash_binds_action_chat_and_payload() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("hashbind").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = prepare_writable(&daemon, &id).await?;
+        let group = jid(GROUP_JID)?;
+        let is_mismatch = |result: &Result<SendReceipt, SessionError>| {
+            matches!(
+                result,
+                Err(SessionError::Validation(message))
+                    if message.contains("different payload")
+            )
+        };
+        // Same op id and same text, but a different chat: mismatch,
+        // not a replay of the first send.
+        let op = OperationId::new_random();
+        let first = daemon
+            .send_text(&Caller::Local, &id, &op, &dm, "same words", true)
+            .await?;
+        assert_eq!(first.status, "sent");
+        let other_chat = daemon
+            .send_text(&Caller::Local, &id, &op, &group, "same words", true)
+            .await;
+        assert!(is_mismatch(&other_chat), "different chat: {other_chat:?}");
+        // Identical repeat still replays.
+        let replay = daemon
+            .send_text(&Caller::Local, &id, &op, &dm, "same words", true)
+            .await?;
+        assert_eq!(replay.message_id, first.message_id);
+        // A send op id reused for a revoke is a different operation.
+        let revoked = daemon
+            .revoke_message(
+                &Caller::Local,
+                &id,
+                &op,
+                &dm,
+                &MessageId("FAKE-OUT-1".to_owned()),
+                Confirmation::InteractiveLocal,
+            )
+            .await;
+        assert!(
+            matches!(
+                &revoked,
+                Err(SessionError::Validation(message))
+                    if message.contains("different payload")
+            ),
+            "send op reused for revoke: {revoked:?}"
+        );
+        // Forward: same op id to a different destination mismatches.
+        let fwd_op = OperationId::new_random();
+        let fwd_first = daemon
+            .forward_message(
+                &Caller::Local,
+                &id,
+                &fwd_op,
+                &dm,
+                &MessageId("seed-1".to_owned()),
+                &group,
+                true,
+            )
+            .await?;
+        assert_eq!(fwd_first.status, "sent");
+        let fwd_other = daemon
+            .forward_message(
+                &Caller::Local,
+                &id,
+                &fwd_op,
+                &dm,
+                &MessageId("seed-1".to_owned()),
+                &dm,
+                true,
+            )
+            .await;
+        assert!(is_mismatch(&fwd_other), "forward dest: {fwd_other:?}");
+        let fwd_replay = daemon
+            .forward_message(
+                &Caller::Local,
+                &id,
+                &fwd_op,
+                &dm,
+                &MessageId("seed-1".to_owned()),
+                &group,
+                true,
+            )
+            .await?;
+        assert_eq!(fwd_replay.message_id, fwd_first.message_id);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_operation_hash_separator_in_field_does_not_collide() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("hashsep").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = prepare_writable(&daemon, &id).await?;
+        // Under the old `|` joined encoding these two payloads hash
+        // identically: name "a|b" with phone "c" and name "a" with
+        // phone "b|c" both flatten to the same string. The canonical
+        // length-prefixed encoding must keep them distinct, so the
+        // second call is a payload mismatch, not a replay.
+        let op = OperationId::new_random();
+        let first = daemon
+            .send_contact_card(&Caller::Local, &id, &op, &dm, "a|b", "c", true)
+            .await?;
+        assert_eq!(first.status, "sent");
+        let second = daemon
+            .send_contact_card(&Caller::Local, &id, &op, &dm, "a", "b|c", true)
+            .await;
+        assert!(
+            matches!(
+                &second,
+                Err(SessionError::Validation(message))
+                    if message.contains("different payload")
+            ),
+            "colliding payload must mismatch: {second:?}"
+        );
+        // Only the first payload was actually sent.
+        match daemon.fake_handle(&id) {
+            Some(handle) => assert_eq!(handle.sent_log().len(), 1),
+            None => unreachable!("fake handle missing"),
+        }
+        // The identical first payload still replays its receipt.
+        let replay = daemon
+            .send_contact_card(&Caller::Local, &id, &op, &dm, "a|b", "c", true)
+            .await?;
+        assert_eq!(replay.message_id, first.message_id);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_send_to_non_allowlisted_is_denied() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("allowlist").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        daemon.set_allowlist(&Caller::Local, &id, vec![DM_JID.to_owned()])?;
+        daemon.set_writes_enabled(&Caller::Local, &id, true)?;
+        let group = jid(GROUP_JID)?;
+        let op = OperationId::new_random();
+        let denied = daemon
+            .send_text(&Caller::Local, &id, &op, &group, "not allowed", true)
+            .await;
+        assert!(matches!(denied, Err(SessionError::NotInAllowlist)));
+        if let Err(err) = &denied {
+            assert_eq!(err.code(), "NOT_IN_ALLOWLIST");
+        }
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_denied_write_is_audited_deny_and_allowed_write_allow() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("audit-deny").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = prepare_writable(&daemon, &id).await?;
+        // A chat outside the allowlist is denied by the write gate.
+        let stranger = jid("6281999999999@s.whatsapp.net")?;
+        let denied = daemon
+            .send_text(
+                &Caller::Local,
+                &id,
+                &OperationId::new_random(),
+                &stranger,
+                "not allowed",
+                true,
+            )
+            .await;
+        assert!(matches!(denied, Err(SessionError::NotInAllowlist)));
+        let audit = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        let deny_rows: Vec<&AuditEntry> = audit
+            .iter()
+            .filter(|entry| entry.decision == "deny")
+            .collect();
+        assert_eq!(deny_rows.len(), 1, "exactly one deny row: {audit:?}");
+        if let Some(row) = deny_rows.first() {
+            assert_eq!(row.result, "NOT_IN_ALLOWLIST");
+            assert_eq!(row.target, stranger.masked());
+            assert_eq!(row.caller, "local");
+            assert_eq!(row.session, id.as_str());
+            assert!(row.content_hash.is_empty());
+            assert!(row.operation_id.is_none());
+        }
+        // A write that passes the gate keeps the existing allow row.
+        let sent = daemon
+            .send_text(
+                &Caller::Local,
+                &id,
+                &OperationId::new_random(),
+                &dm,
+                "allowed",
+                true,
+            )
+            .await?;
+        assert_eq!(sent.chat_jid, DM_JID);
+        let audit = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        assert_eq!(
+            audit
+                .iter()
+                .filter(|entry| entry.decision == "deny")
+                .count(),
+            1,
+            "the allowed write must not add a deny row: {audit:?}"
+        );
+        assert!(
+            audit
+                .iter()
+                .any(|entry| entry.decision == "allow" && entry.action == "send_text"),
+            "the allowed write must keep its allow row: {audit:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_foreign_caller_precheck_denials_are_audited_deny() -> TestResult {
+        let cfg = test_cfg("audit-deny-precheck");
+        let daemon = Daemon::start(cfg.clone()).await?;
+        let alpha = sid("alpha")?;
+        let beta = sid("beta")?;
+        daemon.create_session(&Caller::Local, alpha.clone(), false)?;
+        daemon.create_session(&Caller::Local, beta.clone(), false)?;
+        let raw = daemon.create_token(&Caller::Admin, "session", Some(&alpha))?;
+        let caller = daemon
+            .authenticate(&raw)
+            .ok_or("session token must authenticate")?;
+        assert_eq!(caller, Caller::Session(alpha.clone()));
+        // The pre-gate in write_precheck rejects the foreign send
+        // before any other gate runs, so exactly one deny row lands.
+        // The write path runs after the existence check, so the
+        // scope denial is disguised as SESSION_NOT_FOUND.
+        let dm = jid(DM_JID)?;
+        let denied = daemon
+            .send_text(
+                &caller,
+                &beta,
+                &OperationId::new_random(),
+                &dm,
+                "foreign",
+                true,
+            )
+            .await;
+        assert!(matches!(denied, Err(SessionError::NotFound)));
+        if let Err(err) = &denied {
+            assert_eq!(err.code(), "SESSION_NOT_FOUND");
+        }
+        let audit = daemon.audit_list(&Caller::Local, Some(&beta), 100)?;
+        let deny_rows: Vec<&AuditEntry> = audit
+            .iter()
+            .filter(|entry| entry.decision == "deny")
+            .collect();
+        assert_eq!(deny_rows.len(), 1, "exactly one deny row: {audit:?}");
+        if let Some(row) = deny_rows.first() {
+            assert_eq!(row.result, "SESSION_NOT_FOUND");
+            assert_eq!(row.action, "write");
+            assert_eq!(row.target, dm.masked());
+            assert_eq!(row.session, beta.as_str());
+            assert!(row.content_hash.is_empty());
+            assert!(row.operation_id.is_none());
+        }
+        // A foreign lifecycle call is denied at its pre-gate too and
+        // adds exactly one more deny row, under its lifecycle action.
+        let denied_start = daemon.start_session(&caller, &beta).await;
+        assert!(matches!(denied_start, Err(SessionError::Forbidden)));
+        let audit = daemon.audit_list(&Caller::Local, Some(&beta), 100)?;
+        let deny_rows: Vec<&AuditEntry> = audit
+            .iter()
+            .filter(|entry| entry.decision == "deny")
+            .collect();
+        assert_eq!(deny_rows.len(), 2, "exactly two deny rows: {audit:?}");
+        assert_eq!(
+            deny_rows
+                .iter()
+                .filter(|row| row.action == "session_start" && row.result == "FORBIDDEN")
+                .count(),
+            1,
+            "one session_start deny row: {audit:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_foreign_write_disguise_matches_nonexistent_session() -> TestResult {
+        let cfg = test_cfg("audit-deny-write-disguise");
+        let daemon = Daemon::start(cfg.clone()).await?;
+        let alpha = sid("alpha")?;
+        let beta = sid("beta")?;
+        let gamma = sid("gamma")?;
+        daemon.create_session(&Caller::Local, alpha.clone(), false)?;
+        daemon.create_session(&Caller::Local, beta.clone(), false)?;
+        let caller = Caller::Session(beta.clone());
+        let dm = jid(DM_JID)?;
+        let foreign = daemon.mark_read(&caller, &alpha, &dm, &[]).await;
+        assert!(matches!(foreign, Err(SessionError::NotFound)));
+        let foreign_code = match &foreign {
+            Err(err) => err.code(),
+            Ok(_) => "",
+        };
+        assert_eq!(foreign_code, "SESSION_NOT_FOUND");
+        let audit = daemon.audit_list(&Caller::Local, Some(&alpha), 100)?;
+        let deny_rows: Vec<&AuditEntry> = audit
+            .iter()
+            .filter(|entry| entry.decision == "deny")
+            .collect();
+        assert_eq!(deny_rows.len(), 1, "exactly one deny row: {audit:?}");
+        if let Some(row) = deny_rows.first() {
+            assert_eq!(row.result, "SESSION_NOT_FOUND");
+            assert_eq!(row.session, alpha.as_str());
+        }
+        let missing = daemon.mark_read(&caller, &gamma, &dm, &[]).await;
+        assert!(matches!(missing, Err(SessionError::NotFound)));
+        if let Err(err) = &missing {
+            assert_eq!(err.code(), foreign_code);
+        }
+        let audit = daemon.audit_list(&Caller::Local, Some(&gamma), 100)?;
+        assert!(
+            audit.iter().all(|entry| entry.decision != "deny"),
+            "a nonexistent session writes no deny row: {audit:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_admin_gate_and_audit_list_denials_are_audited_deny() -> TestResult {
+        let cfg = test_cfg("audit-deny-admin-gates");
+        let daemon = Daemon::start(cfg.clone()).await?;
+        let alpha = sid("alpha")?;
+        let beta = sid("beta")?;
+        daemon.create_session(&Caller::Local, alpha.clone(), false)?;
+        daemon.create_session(&Caller::Local, beta.clone(), false)?;
+        let raw = daemon.create_token(&Caller::Admin, "session", Some(&alpha))?;
+        let caller = daemon
+            .authenticate(&raw)
+            .ok_or("session token must authenticate")?;
+        assert_eq!(caller, Caller::Session(alpha.clone()));
+        // A session caller asking for another session's audit rows
+        // is denied, and the deny row lands on the requested session.
+        let denied = daemon.audit_list(&caller, Some(&beta), 100);
+        assert!(matches!(denied, Err(SessionError::Forbidden)));
+        if let Err(err) = &denied {
+            assert_eq!(err.code(), "FORBIDDEN");
+        }
+        let audit = daemon.audit_list(&Caller::Local, Some(&beta), 100)?;
+        let deny_rows: Vec<&AuditEntry> = audit
+            .iter()
+            .filter(|entry| entry.decision == "deny")
+            .collect();
+        assert_eq!(deny_rows.len(), 1, "exactly one deny row: {audit:?}");
+        if let Some(row) = deny_rows.first() {
+            assert_eq!(row.result, "FORBIDDEN");
+            assert_eq!(row.action, "audit_list");
+            assert_eq!(row.target, "");
+            assert_eq!(row.session, beta.as_str());
+            assert!(row.content_hash.is_empty());
+            assert!(row.operation_id.is_none());
+        }
+        // A session caller is denied by the admin gates even for
+        // its own session, and each denial adds exactly one row.
+        let denied_allowlist = daemon.set_allowlist(&caller, &alpha, vec![DM_JID.to_owned()]);
+        assert!(matches!(denied_allowlist, Err(SessionError::Forbidden)));
+        let denied_writes = daemon.set_writes_enabled(&caller, &alpha, true);
+        assert!(matches!(denied_writes, Err(SessionError::Forbidden)));
+        let audit = daemon.audit_list(&Caller::Local, Some(&alpha), 100)?;
+        let deny_rows: Vec<&AuditEntry> = audit
+            .iter()
+            .filter(|entry| entry.decision == "deny")
+            .collect();
+        assert_eq!(deny_rows.len(), 2, "exactly two deny rows: {audit:?}");
+        assert_eq!(
+            deny_rows
+                .iter()
+                .filter(|row| row.action == "set_allowlist"
+                    && row.result == "FORBIDDEN"
+                    && row.target.is_empty()
+                    && row.session == alpha.as_str())
+                .count(),
+            1,
+            "one set_allowlist deny row: {audit:?}"
+        );
+        assert_eq!(
+            deny_rows
+                .iter()
+                .filter(|row| row.action == "set_writes_enabled"
+                    && row.result == "FORBIDDEN"
+                    && row.target.is_empty()
+                    && row.session == alpha.as_str())
+                .count(),
+            1,
+            "one set_writes_enabled deny row: {audit:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_create_and_token_create_denials_are_audited_deny() -> TestResult {
+        let cfg = test_cfg("audit-deny-create-gates");
+        let daemon = Daemon::start(cfg.clone()).await?;
+        let alpha = sid("alpha")?;
+        daemon.create_session(&Caller::Local, alpha.clone(), false)?;
+        let raw = daemon.create_token(&Caller::Admin, "session", Some(&alpha))?;
+        let caller = daemon
+            .authenticate(&raw)
+            .ok_or("session token must authenticate")?;
+        assert_eq!(caller, Caller::Session(alpha.clone()));
+        // A session caller creating a new session is denied at the
+        // create gate, and the deny row lands on the id it tried to
+        // create even though that session never exists.
+        let gamma = sid("gamma")?;
+        let denied = daemon.create_session(&caller, gamma.clone(), false);
+        assert!(matches!(denied, Err(SessionError::Forbidden)));
+        if let Err(err) = &denied {
+            assert_eq!(err.code(), "FORBIDDEN");
+        }
+        let audit = daemon.audit_list(&Caller::Local, Some(&gamma), 100)?;
+        let deny_rows: Vec<&AuditEntry> = audit
+            .iter()
+            .filter(|entry| entry.decision == "deny")
+            .collect();
+        assert_eq!(deny_rows.len(), 1, "exactly one deny row: {audit:?}");
+        if let Some(row) = deny_rows.first() {
+            assert_eq!(row.result, "FORBIDDEN");
+            assert_eq!(row.action, "session_create");
+            assert_eq!(row.target, "");
+            assert_eq!(row.session, gamma.as_str());
+            assert!(row.content_hash.is_empty());
+            assert!(row.operation_id.is_none());
+        }
+        // A session caller minting a token scoped to a session is
+        // denied the same way, with the row on the scoped session.
+        let beta = sid("beta")?;
+        let denied_token = daemon.create_token(&caller, "session", Some(&beta));
+        assert!(matches!(denied_token, Err(SessionError::Forbidden)));
+        let audit = daemon.audit_list(&Caller::Local, Some(&beta), 100)?;
+        let deny_rows: Vec<&AuditEntry> = audit
+            .iter()
+            .filter(|entry| entry.decision == "deny")
+            .collect();
+        assert_eq!(deny_rows.len(), 1, "exactly one deny row: {audit:?}");
+        if let Some(row) = deny_rows.first() {
+            assert_eq!(row.result, "FORBIDDEN");
+            assert_eq!(row.action, "token_create");
+            assert_eq!(row.target, "");
+            assert_eq!(row.session, beta.as_str());
+        }
+        // An admin scoped token request has no scoped session, so
+        // a session caller is audited on its own session instead.
+        let denied_admin = daemon.create_token(&caller, "admin", None);
+        assert!(matches!(denied_admin, Err(SessionError::Forbidden)));
+        if let Err(err) = &denied_admin {
+            assert_eq!(err.code(), "FORBIDDEN");
+        }
+        let audit = daemon.audit_list(&Caller::Local, Some(&alpha), 100)?;
+        let deny_rows: Vec<&AuditEntry> = audit
+            .iter()
+            .filter(|entry| entry.decision == "deny" && entry.action == "token_create")
+            .collect();
+        assert_eq!(deny_rows.len(), 1, "exactly one deny row: {audit:?}");
+        if let Some(row) = deny_rows.first() {
+            assert_eq!(row.result, "FORBIDDEN");
+            assert_eq!(row.action, "token_create");
+            assert_eq!(row.target, "");
+            assert_eq!(row.session, alpha.as_str());
+        }
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_rate_limited_calls_are_audited_deny() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("audit-rate-limit").await?;
+        let dm = prepare_writable(&daemon, &id).await?;
+        // Fill the write window through the chat gate, then the next
+        // chat write and the next global write are both rate limited.
+        for _ in 0..whandlr_policy::WRITE_LIMIT_PER_MINUTE {
+            daemon.check_write_and_rate(&Caller::Local, &id, &dm, WriteClass::Light, false)?;
+        }
+        let chat_denied =
+            daemon.check_write_and_rate(&Caller::Local, &id, &dm, WriteClass::Light, false);
+        assert!(matches!(chat_denied, Err(SessionError::RateLimited)));
+        let global_denied =
+            daemon.check_global_write(&Caller::Local, &id, WriteClass::Light, false);
+        assert!(matches!(global_denied, Err(SessionError::RateLimited)));
+        // Fill the read window, then the next read is rate limited.
+        for _ in 0..whandlr_policy::READ_LIMIT_PER_MINUTE {
+            daemon.check_read_and_rate(&Caller::Local, &id)?;
+        }
+        let read_denied = daemon.check_read_and_rate(&Caller::Local, &id);
+        assert!(matches!(read_denied, Err(SessionError::RateLimited)));
+        let audit = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        let deny_rows: Vec<&AuditEntry> = audit
+            .iter()
+            .filter(|entry| entry.decision == "deny")
+            .collect();
+        assert_eq!(deny_rows.len(), 3, "exactly three deny rows: {audit:?}");
+        assert!(
+            deny_rows.iter().all(|row| row.result == "RATE_LIMITED"),
+            "every rate limit denial carries the rate limit code: {audit:?}"
+        );
+        assert_eq!(
+            deny_rows
+                .iter()
+                .filter(|row| row.action == "write" && row.target == dm.masked())
+                .count(),
+            1,
+            "one chat write denial with the masked chat target: {audit:?}"
+        );
+        assert_eq!(
+            deny_rows
+                .iter()
+                .filter(|row| row.action == "write" && row.target.is_empty())
+                .count(),
+            1,
+            "one global write denial with an empty target: {audit:?}"
+        );
+        assert_eq!(
+            deny_rows
+                .iter()
+                .filter(|row| row.action == "read" && row.target.is_empty())
+                .count(),
+            1,
+            "one read denial with an empty target: {audit:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_session_token_cannot_access_other_session() -> TestResult {
+        let cfg = test_cfg("scope");
+        let daemon = Daemon::start(cfg.clone()).await?;
+        let alpha = sid("alpha")?;
+        let beta = sid("beta")?;
+        daemon.create_session(&Caller::Local, alpha.clone(), false)?;
+        daemon.create_session(&Caller::Local, beta.clone(), false)?;
+        let raw = daemon.create_token(&Caller::Admin, "session", Some(&alpha))?;
+        let caller = daemon.authenticate(&raw);
+        assert_eq!(caller, Some(Caller::Session(alpha.clone())));
+        if let Some(caller) = &caller {
+            let status = daemon.session_status(caller, &beta);
+            assert!(matches!(status, Err(SessionError::NotFound)));
+            let listed = daemon.list_sessions(caller)?;
+            assert_eq!(listed.len(), 1);
+            if let Some(first) = listed.first() {
+                assert_eq!(first.id, alpha);
+            }
+        }
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_second_daemon_on_same_data_dir_is_locked() -> TestResult {
+        let cfg = test_cfg("locked");
+        let daemon = Daemon::start(cfg.clone()).await?;
+        let second = Daemon::start(cfg.clone()).await;
+        assert!(matches!(second, Err(SessionError::Locked(_))));
+        if let Err(err) = &second {
+            assert_eq!(err.code(), "SESSION_LOCKED");
+            assert_eq!(err.http_status(), 423);
+        }
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_mark_read_clears_unread() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("markread").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = prepare_writable(&daemon, &id).await?;
+        let group = jid(GROUP_JID)?;
+        let marked_dm = daemon.mark_read(&Caller::Local, &id, &dm, &[]).await?;
+        assert_eq!(marked_dm.len(), 2);
+        assert_eq!(daemon.session_status(&Caller::Local, &id)?.unread_count, 1);
+        let marked_group = daemon.mark_read(&Caller::Local, &id, &group, &[]).await?;
+        assert_eq!(marked_group.len(), 1);
+        assert_eq!(daemon.session_status(&Caller::Local, &id)?.unread_count, 0);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_reaction_group_uses_stored_sender() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("reaction-group").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        prepare_writable(&daemon, &id).await?;
+        let group = jid(GROUP_JID)?;
+        daemon
+            .send_reaction(
+                &Caller::Local,
+                &id,
+                &group,
+                &MessageId("FAKE-M3".to_owned()),
+                "ok",
+            )
+            .await?;
+        let handle = daemon.fake_handle(&id).expect("fake handle");
+        assert!(handle.action_log().iter().any(|entry| entry
+            == &format!(
+                "reaction:{GROUP_JID}:FAKE-M3:ok:from_me=false:sender={GROUP_SENDER_JID}"
+            )));
+        let missing = daemon
+            .send_reaction(
+                &Caller::Local,
+                &id,
+                &group,
+                &MessageId("NOPE".to_owned()),
+                "ok",
+            )
+            .await;
+        assert!(matches!(missing, Err(SessionError::NotFound)));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_mark_read_group_groups_by_sender() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("markread-group").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        prepare_writable(&daemon, &id).await?;
+        let group = jid(GROUP_JID)?;
+        let sender_a = jid(GROUP_SENDER_JID)?;
+        let sender_b = jid(DM_JID)?;
+        seed_message(&daemon, &id, "g-a2", &group, &sender_a, 2_000_000_000)?;
+        seed_message(&daemon, &id, "g-b1", &group, &sender_b, 2_000_000_001)?;
+        let marked = daemon.mark_read(&Caller::Local, &id, &group, &[]).await?;
+        assert_eq!(marked.len(), 3);
+        let handle = daemon.fake_handle(&id).expect("fake handle");
+        let log = handle.action_log();
+        assert!(log.iter().any(|entry| entry
+            == &format!("mark_read:{GROUP_JID}:sender={GROUP_SENDER_JID}:FAKE-M3,g-a2")));
+        assert!(log
+            .iter()
+            .any(|entry| entry == &format!("mark_read:{GROUP_JID}:sender={DM_JID}:g-b1")));
+        let missing = daemon
+            .mark_read(&Caller::Local, &id, &group, &[MessageId("NOPE".to_owned())])
+            .await;
+        assert!(matches!(missing, Err(SessionError::NotFound)));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pin_invalid_duration_is_rejected() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pin-duration").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        prepare_writable(&daemon, &id).await?;
+        let group = jid(GROUP_JID)?;
+        let result = daemon
+            .pin_message(
+                &Caller::Local,
+                &id,
+                &group,
+                &MessageId("FAKE-M3".to_owned()),
+                true,
+                Some(5),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(SessionError::Wa(WaError::Validation(_)))
+        ));
+        daemon
+            .pin_message(
+                &Caller::Local,
+                &id,
+                &group,
+                &MessageId("FAKE-M3".to_owned()),
+                true,
+                Some(30),
+            )
+            .await?;
+        let handle = daemon.fake_handle(&id).expect("fake handle");
+        let pin_entry =
+            format!("pin_message:{GROUP_JID}:FAKE-M3:true:from_me=false:sender={GROUP_SENDER_JID}");
+        assert!(handle.action_log().iter().any(|entry| entry == &pin_entry));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_label_save_color_overflow_is_rejected() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("label-overflow").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        prepare_writable(&daemon, &id).await?;
+        let overflow = i64::from(i32::MAX) + 1;
+        let result = daemon
+            .label_save(&Caller::Local, &id, None, "big", Some(overflow))
+            .await;
+        assert!(matches!(
+            result,
+            Err(SessionError::Wa(WaError::Validation(_)))
+        ));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_exp_wait_new_returns_on_injected_message() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("exp-wait-new").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = jid(DM_JID)?;
+        let handle = match daemon.fake_handle(&id) {
+            Some(handle) => handle,
+            None => {
+                daemon.shutdown().await;
+                unreachable!("fake handle missing");
+            }
+        };
+        let waiter = {
+            let daemon_clone = Arc::clone(&daemon);
+            let id_clone = id.clone();
+            let chat_clone = dm.clone();
+            tokio::spawn(async move {
+                daemon_clone
+                    .wait_new_message(&Caller::Local, &id_clone, Some(&chat_clone), 10)
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        handle.inject_incoming(&dm, &dm, "hello wait");
+        let found = waiter.await??;
+        match found {
+            Some(message) => {
+                assert_eq!(message.body.as_deref(), Some("hello wait"));
+                assert_eq!(message.chat_jid, dm);
+            }
+            None => unreachable!("wait_new_message timed out"),
+        }
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_exp_wait_new_timeout_returns_none() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("exp-wait-timeout").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let invalid = daemon.wait_new_message(&Caller::Local, &id, None, 0).await;
+        assert!(matches!(invalid, Err(SessionError::Validation(_))));
+        let invalid = daemon
+            .wait_new_message(&Caller::Local, &id, None, 301)
+            .await;
+        assert!(matches!(invalid, Err(SessionError::Validation(_))));
+        let found = daemon
+            .wait_new_message(&Caller::Local, &id, None, 1)
+            .await?;
+        assert!(found.is_none());
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn session_exp_util_calculate_precedence_and_functions() {
+        let cases = [
+            ("2+3*4", 14.0),
+            ("(2+3)*4", 20.0),
+            ("2^3^2", 512.0),
+            ("sqrt(16)", 4.0),
+            ("min(3, 7)", 3.0),
+            ("max(3, 7)", 7.0),
+            ("abs(-5)", 5.0),
+            ("-3 + 1", -2.0),
+            ("-2^2", -4.0),
+            ("(-2)^2", 4.0),
+            ("2^-2", 0.25),
+            ("-2^-2", -0.25),
+            ("--2^2", 4.0),
+            ("10 % 3", 1.0),
+            ("pi", std::f64::consts::PI),
+        ];
+        for (expression, want) in cases {
+            match crate::util::evaluate(expression) {
+                Ok(value) => assert!((value - want).abs() < 1e-9, "{expression} = {value}"),
+                Err(err) => unreachable!("{expression} failed: {err}"),
+            }
+        }
+        assert!(crate::util::evaluate("10/0").is_err());
+        assert!(crate::util::evaluate("2; rm").is_err());
+        assert!(crate::util::evaluate("sqrt(-1)").is_err());
+        assert!(crate::util::evaluate("").is_err());
+    }
+
+    #[tokio::test]
+    async fn session_exp_util_calculate_via_daemon() -> TestResult {
+        let (daemon, cfg, _id) = daemon_with_session("exp-util-calc").await?;
+        let result = daemon.util_calculate("2 + 3 * 4")?;
+        assert_eq!(result.expression, "2 + 3 * 4");
+        assert!((result.result - 14.0).abs() < 1e-9);
+        let denied = daemon.util_calculate("1/0");
+        assert!(matches!(denied, Err(SessionError::Validation(_))));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_exp_util_datetime_default_tz() -> TestResult {
+        let (daemon, cfg, _id) = daemon_with_session("exp-util-datetime").await?;
+        let report = daemon.util_datetime(None)?;
+        // The default zone is the daemon host's local zone, never a
+        // hardcoded one: the reported name must parse as an IANA zone
+        // and the ISO offset must be that zone's offset at the
+        // reported instant.
+        let zone: chrono_tz::Tz = match report.timezone.parse() {
+            Ok(zone) => zone,
+            Err(_) => {
+                return Err(
+                    format!("default timezone is not an IANA zone: {}", report.timezone).into(),
+                );
+            }
+        };
+        let moment = chrono::DateTime::from_timestamp(report.unix, 0)
+            .ok_or("report unix timestamp out of range")?;
+        let offset = moment.with_timezone(&zone).format("%:z").to_string();
+        assert!(
+            report.iso.contains(&offset),
+            "iso: {} offset: {offset}",
+            report.iso
+        );
+        assert!(!report.human.is_empty());
+        assert!(report.unix > 0);
+        let denied = daemon.util_datetime(Some("Not/AZone"));
+        assert!(matches!(denied, Err(SessionError::Validation(_))));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    struct FakeFetcher {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl WeatherFetcher for FakeFetcher {
+        fn get_json(&self, url: &str) -> Result<String, String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if url.contains("geocoding") {
+                Ok("{\"results\":[{\"latitude\":-0.5167,\"longitude\":117.15,\"name\":\"Balikpapan\"}]}".to_owned())
+            } else if url.contains("forecast") {
+                Ok("{\"current\":{\"temperature_2m\":30.5,\"relative_humidity_2m\":70.0,\"weather_code\":0,\"wind_speed_10m\":12.0},\"daily\":{\"temperature_2m_max\":[33.0],\"temperature_2m_min\":[25.0]}}".to_owned())
+            } else {
+                Err(format!("unexpected url: {url}"))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_exp_util_weather_with_fake_fetcher() -> TestResult {
+        let cfg = test_cfg("exp-util-weather");
+        let fake = Arc::new(FakeFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let fetcher: Arc<dyn WeatherFetcher> = fake.clone();
+        let daemon = Daemon::start_with_fetcher(cfg.clone(), fetcher).await?;
+        let report = daemon.util_weather(Some("Balikpapan"), None, None).await?;
+        assert_eq!(report.location_name, "Balikpapan");
+        assert_eq!(report.condition, "Clear sky");
+        assert!((report.temperature_c - 30.5).abs() < 1e-9);
+        assert!((report.today_max_c - 33.0).abs() < 1e-9);
+        assert!((report.today_min_c - 25.0).abs() < 1e-9);
+        assert_eq!(report.humidity_percent, Some(70.0));
+        let calls_after_first = fake.calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(calls_after_first, 2);
+        let cached = daemon.util_weather(Some("Balikpapan"), None, None).await?;
+        assert_eq!(cached.condition, "Clear sky");
+        assert_eq!(
+            fake.calls.load(std::sync::atomic::Ordering::SeqCst),
+            calls_after_first
+        );
+        let denied = daemon.util_weather(None, None, None).await;
+        assert!(matches!(denied, Err(SessionError::Validation(_))));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_util_weather_rejects_invalid_coordinates() -> TestResult {
+        let cfg = test_cfg("exp-util-weather-validate");
+        let fake = Arc::new(FakeFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let fetcher: Arc<dyn WeatherFetcher> = fake.clone();
+        let daemon = Daemon::start_with_fetcher(cfg.clone(), fetcher).await?;
+        // Out-of-range, NaN, and infinite coordinates are validation
+        // errors at this layer, never upstream provider errors.
+        for (lat, lon) in [
+            (999.0, 999.0),
+            (-999.0, 0.0),
+            (0.0, 181.0),
+            (f64::NAN, 0.0),
+            (0.0, f64::INFINITY),
+        ] {
+            let rejected = daemon.util_weather(None, Some(lat), Some(lon)).await;
+            assert!(
+                matches!(rejected, Err(SessionError::Validation(_))),
+                "lat={lat} lon={lon}: {rejected:?}"
+            );
+        }
+        // An empty or whitespace-only location is rejected locally
+        // instead of being sent to the geocoder as an empty name.
+        for name in ["", "   "] {
+            let rejected = daemon.util_weather(Some(name), None, None).await;
+            assert!(
+                matches!(rejected, Err(SessionError::Validation(_))),
+                "location={name:?}: {rejected:?}"
+            );
+        }
+        // None of the rejected calls reached the fetcher.
+        assert_eq!(fake.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_weather_coord_entry_keeps_coordinate_label() -> TestResult {
+        let cfg = test_cfg("exp-util-weather-coordname");
+        let fake = Arc::new(FakeFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let fetcher: Arc<dyn WeatherFetcher> = fake.clone();
+        let daemon = Daemon::start_with_fetcher(cfg.clone(), fetcher).await?;
+        // Name lookup first: the returned report carries the place
+        // name, and the name is cached under loc:{name}.
+        let by_name = daemon.util_weather(Some("Balikpapan"), None, None).await?;
+        assert_eq!(by_name.location_name, "Balikpapan");
+        // A coordinate lookup in the same rounded cell hits the coord
+        // cache and must return the coordinate label, not the place
+        // name stored by the earlier name lookup.
+        let by_coords = daemon
+            .util_weather(None, Some(-0.5167), Some(117.15))
+            .await?;
+        assert_eq!(by_coords.location_name, "-0.52,117.15");
+        // And the name entry still serves the place name afterwards.
+        let by_name_again = daemon.util_weather(Some("Balikpapan"), None, None).await?;
+        assert_eq!(by_name_again.location_name, "Balikpapan");
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_exp_daemon_status_and_doctor() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("exp-status").await?;
+        let status = daemon.daemon_status(&Caller::Local)?;
+        assert_eq!(status.version, whandlr_core::VERSION);
+        assert!(status.sessions >= 1);
+        assert!(status.started_unix > 0);
+        let checks = daemon.daemon_doctor(&Caller::Local)?;
+        assert_eq!(checks.len(), 4);
+        assert!(checks.iter().all(|check| check.ok), "{checks:?}");
+        assert!(checks.iter().any(|check| check.name == "data_dir_writable"));
+        let denied = daemon.daemon_doctor(&Caller::Session(id.clone()));
+        assert!(matches!(denied, Err(SessionError::Forbidden)));
+        if let Err(err) = &denied {
+            assert_eq!(err.code(), "FORBIDDEN");
+        }
+        // The session caller denial is audited exactly once, on its
+        // own session, under the daemon_doctor action.
+        let audit = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        let deny_rows: Vec<&AuditEntry> = audit
+            .iter()
+            .filter(|entry| entry.decision == "deny" && entry.action == "daemon_doctor")
+            .collect();
+        assert_eq!(deny_rows.len(), 1, "exactly one deny row: {audit:?}");
+        if let Some(row) = deny_rows.first() {
+            assert_eq!(row.result, "FORBIDDEN");
+            assert_eq!(row.session, id.as_str());
+            assert_eq!(row.target, "");
+            assert!(row.content_hash.is_empty());
+            assert!(row.operation_id.is_none());
+        }
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_daemon_status_counts_only_caller_sessions() -> TestResult {
+        let cfg = test_cfg("status-scope");
+        let daemon = Daemon::start(cfg.clone()).await?;
+        let alpha = sid("alpha")?;
+        let beta = sid("beta")?;
+        daemon.create_session(&Caller::Local, alpha, false)?;
+        daemon.create_session(&Caller::Local, beta.clone(), false)?;
+        let scoped = daemon.daemon_status(&Caller::Session(beta.clone()))?;
+        assert_eq!(
+            scoped.sessions, 1,
+            "a session caller sees only its own count"
+        );
+        let gamma = sid("gamma")?;
+        daemon.create_session(&Caller::Local, gamma, false)?;
+        let scoped = daemon.daemon_status(&Caller::Session(beta))?;
+        assert_eq!(
+            scoped.sessions, 1,
+            "foreign creations must not move the scoped count"
+        );
+        let total = daemon.daemon_status(&Caller::Local)?;
+        assert_eq!(total.sessions, 3, "a local caller sees the true total");
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_exp_session_health_counts() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("exp-health").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let health = daemon.session_health(&Caller::Local, &id)?;
+        assert_eq!(health.session.id, id);
+        assert_eq!(health.adapter_state, "online");
+        assert!(health.stored_messages >= 3, "{}", health.stored_messages);
+        assert!(health.stored_chats >= 2, "{}", health.stored_chats);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn session_util_calculate_rejects_non_finite_results() {
+        assert!(crate::util::evaluate("0^-1").is_err(), "0^-1 is infinite");
+        assert!(crate::util::evaluate("10^400").is_err(), "10^400 overflows");
+        assert!(
+            crate::util::evaluate("10^308").is_ok(),
+            "large but finite is fine"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_weather_coordinate_fetch_does_not_poison_name_key() -> TestResult {
+        let cfg = test_cfg("exp-util-weather-keys");
+        let fake = Arc::new(FakeFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let fetcher: Arc<dyn WeatherFetcher> = fake.clone();
+        let daemon = Daemon::start_with_fetcher(cfg.clone(), fetcher).await?;
+        // Coordinate fetch that also carries a location label: the
+        // label was not geocoded, so the report is named by its
+        // coordinates and nothing is cached under the name.
+        let by_coords = daemon
+            .util_weather(Some("Balikpapan"), Some(-0.5167), Some(117.15))
+            .await?;
+        assert_eq!(by_coords.location_name, "-0.52,117.15");
+        assert_eq!(
+            fake.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "only the forecast call ran"
+        );
+        // A later name lookup must geocode for real (one more call),
+        // then reuse the coordinate cached forecast, and only now the
+        // name is bound to the report.
+        let by_name = daemon.util_weather(Some("Balikpapan"), None, None).await?;
+        assert_eq!(by_name.location_name, "Balikpapan");
+        assert_eq!(
+            fake.calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the name lookup geocoded instead of reading a poisoned entry"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_send_media_rejects_oversized_file() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("media-size").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = prepare_writable(&daemon, &id).await?;
+        std::fs::create_dir_all(&cfg.media_root)?;
+        let big = cfg.media_root.join("big.bin");
+        let file = std::fs::File::create(&big)?;
+        file.set_len(whandlr_core::MAX_MEDIA_BYTES + 1)?;
+        drop(file);
+        let op = OperationId::new_random();
+        let denied = daemon
+            .send_media(&Caller::Local, &id, &op, &dm, "big.bin", None, None, true)
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::Validation(_))),
+            "oversized media must be a validation error: {denied:?}"
+        );
+        match daemon.fake_handle(&id) {
+            Some(handle) => assert!(handle.sent_log().is_empty()),
+            None => unreachable!("fake handle missing"),
+        }
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_send_media_refuses_a_symlinked_media_root() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("media-root-link").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = prepare_writable(&daemon, &id).await?;
+        // A regular media root sends normally.
+        std::fs::create_dir_all(&cfg.media_root)?;
+        std::fs::write(cfg.media_root.join("ok.png"), b"fake png bytes")?;
+        let op = OperationId::new_random();
+        let sent = daemon
+            .send_media(&Caller::Local, &id, &op, &dm, "ok.png", None, None, true)
+            .await;
+        assert!(sent.is_ok(), "media in a regular root must send: {sent:?}");
+        // Replace the root with a symlink to an outside directory
+        // holding another file: validation must refuse instead of
+        // adopting the swapped root.
+        let outside = cfg.data_dir.join("outside");
+        std::fs::create_dir_all(&outside)?;
+        std::fs::write(outside.join("evil.png"), b"evil png bytes")?;
+        std::fs::remove_dir_all(&cfg.media_root)?;
+        std::os::unix::fs::symlink(&outside, &cfg.media_root)?;
+        let op = OperationId::new_random();
+        let denied = daemon
+            .send_media(&Caller::Local, &id, &op, &dm, "evil.png", None, None, true)
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::Validation(_))),
+            "a symlinked media root must be a validation error: {denied:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_group_set_picture_checks_access_before_media_path() -> TestResult {
+        let cfg = test_cfg("group-pic-order");
+        let daemon = Daemon::start(cfg.clone()).await?;
+        let alpha = sid("alpha")?;
+        let beta = sid("beta")?;
+        daemon.create_session(&Caller::Local, alpha.clone(), false)?;
+        daemon.create_session(&Caller::Local, beta.clone(), false)?;
+        let group = jid(GROUP_JID)?;
+        let caller = Caller::Session(beta);
+        // A foreign caller probing a missing path gets the disguised
+        // not found, never the validation error that would reveal
+        // whether the file exists.
+        let missing = daemon
+            .group_set_picture(&caller, &alpha, &group, "missing.png", true)
+            .await;
+        assert!(
+            matches!(missing, Err(SessionError::NotFound)),
+            "{missing:?}"
+        );
+        if let Err(err) = &missing {
+            assert_eq!(err.code(), "SESSION_NOT_FOUND");
+        }
+        // Same for a path that does exist in the media root.
+        std::fs::create_dir_all(&cfg.media_root)?;
+        std::fs::write(cfg.media_root.join("pic.png"), b"fake png bytes")?;
+        let existing = daemon
+            .group_set_picture(&caller, &alpha, &group, "pic.png", true)
+            .await;
+        assert!(
+            matches!(existing, Err(SessionError::NotFound)),
+            "{existing:?}"
+        );
+        if let Err(err) = &existing {
+            assert_eq!(err.code(), "SESSION_NOT_FOUND");
+        }
+        let audit = daemon.audit_list(&Caller::Local, Some(&alpha), 100)?;
+        let deny_rows: Vec<&AuditEntry> = audit
+            .iter()
+            .filter(|entry| entry.decision == "deny")
+            .collect();
+        assert_eq!(
+            deny_rows.len(),
+            2,
+            "one disguised deny row per probe: {audit:?}"
+        );
+        assert!(
+            deny_rows
+                .iter()
+                .all(|row| row.result == "SESSION_NOT_FOUND" && row.session == alpha.as_str()),
+            "every deny row is the disguised code on the target: {audit:?}"
+        );
+        // Legitimate callers still get media validation.
+        let local_missing = daemon
+            .group_set_picture(&Caller::Local, &alpha, &group, "missing.png", true)
+            .await;
+        assert!(
+            matches!(local_missing, Err(SessionError::Validation(_))),
+            "{local_missing:?}"
+        );
+        if let Err(err) = &local_missing {
+            assert_eq!(err.code(), "VALIDATION_ERROR");
+        }
+        let own_missing = daemon
+            .group_set_picture(
+                &Caller::Session(alpha.clone()),
+                &alpha,
+                &group,
+                "missing.png",
+                true,
+            )
+            .await;
+        assert!(
+            matches!(own_missing, Err(SessionError::Validation(_))),
+            "{own_missing:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_status_post_media_replay_survives_deleted_file() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("status-media-replay").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let _dm = prepare_writable(&daemon, &id).await?;
+        std::fs::create_dir_all(&cfg.media_root)?;
+        let media = cfg.media_root.join("status-pic.png");
+        std::fs::write(&media, b"fake png bytes")?;
+        let op = OperationId::new_random();
+        let receipt = daemon
+            .status_post_media(&Caller::Local, &id, &op, "status-pic.png", Some("hi"), true)
+            .await?;
+        assert_eq!(receipt.status, "sent");
+        assert!(receipt.message_id.is_some());
+        // Delete the media file, then retry the same operation id
+        // with the identical payload: the stored receipt must be
+        // replayed instead of failing media validation, matching
+        // send_media. On the old order, which validated the file
+        // before claiming, this retry was a validation error.
+        std::fs::remove_file(&media)?;
+        let replay = daemon
+            .status_post_media(&Caller::Local, &id, &op, "status-pic.png", Some("hi"), true)
+            .await?;
+        assert_eq!(replay.message_id, receipt.message_id);
+        assert_eq!(replay.operation_id, receipt.operation_id);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_remove_deletes_the_session_directory() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("remove-dir").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        assert!(dir.is_dir(), "session dir exists while the session lives");
+        daemon
+            .remove_session(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        assert!(
+            !dir.exists(),
+            "session dir must be deleted with the session: {}",
+            dir.display()
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn session_create_and_remove_race_leaves_consistent_state() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("race-create-remove").await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        for round in 0..100 {
+            // Race a remove against a create of the same id. Either
+            // operation may legitimately win or fail; what must never
+            // happen is a split outcome (a session row without its
+            // directory, or a directory without its session row).
+            let remove_daemon = Arc::clone(&daemon);
+            let remove_id = id.clone();
+            let remover = tokio::spawn(async move {
+                remove_daemon
+                    .remove_session(
+                        &Caller::Local,
+                        &remove_id,
+                        Confirmation::TypedExact(remove_id.as_str().to_owned()),
+                    )
+                    .await
+            });
+            let create_daemon = Arc::clone(&daemon);
+            let create_id = id.clone();
+            let creator = tokio::task::spawn_blocking(move || {
+                create_daemon.create_session(&Caller::Local, create_id, false)
+            });
+            let _ = remover.await;
+            let _ = creator.await;
+            let exists = daemon
+                .list_sessions(&Caller::Local)?
+                .iter()
+                .any(|view| view.id == id);
+            assert_eq!(
+                exists,
+                dir.is_dir(),
+                "round {round}: session exists = {exists} but dir exists = {}",
+                dir.is_dir()
+            );
+            // Reset for the next round: end with the session present.
+            if !exists {
+                daemon.create_session(&Caller::Local, id.clone(), false)?;
+            }
+        }
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_remove_dir_failure_keeps_session_and_retry_succeeds() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("remove-dir-failure").await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        assert!(dir.is_dir(), "session dir exists while the session lives");
+        // Portable obstruction: replace the session directory with a
+        // regular file at the same path. remove_dir_all on a file
+        // fails deterministically for any test user (including root,
+        // where a read-only directory would not fail), and the error
+        // kind is not NotFound, so the removal must abort.
+        std::fs::remove_dir_all(&dir)?;
+        std::fs::write(&dir, b"not a directory")?;
+        let denied = daemon
+            .remove_session(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::Validation(_))),
+            "directory failure must abort the removal: {denied:?}"
+        );
+        // No store rows were touched: the session still exists and
+        // the removal is retryable.
+        let ids: Vec<String> = daemon
+            .list_sessions(&Caller::Local)?
+            .iter()
+            .map(|view| view.id.as_str().to_owned())
+            .collect();
+        assert_eq!(ids, vec![id.as_str().to_owned()], "session survives");
+        // Clear the obstruction and retry: the removal now succeeds
+        // fully.
+        std::fs::remove_file(&dir)?;
+        daemon
+            .remove_session(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        assert!(daemon.list_sessions(&Caller::Local)?.is_empty());
+        assert!(!dir.exists(), "session dir gone after the retry");
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_remove_racing_start_cannot_leave_orphan_actor() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("remove-start-race").await?;
+        // Stub actor whose Stop handler replies at once but whose
+        // task then stays alive until the test releases it. That
+        // holds remove_session inside stop_actor's join phase, with
+        // the actors map already vacated, for as long as the test
+        // wants: exactly the window in which a concurrent start used
+        // to respawn a fresh actor that the remove then orphaned by
+        // deleting the session directory and store rows under it.
+        let state = Arc::new(Mutex::new(SessionState::Online));
+        let pairing = Arc::new(Mutex::new(PairingInfo::default()));
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<actor::Command>(64);
+        let stop_seen = Arc::new(tokio::sync::Notify::new());
+        let release_stop = Arc::new(tokio::sync::Notify::new());
+        let stub_stop_seen = Arc::clone(&stop_seen);
+        let stub_release = Arc::clone(&release_stop);
+        let join = tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    actor::Command::Stop { reply } => {
+                        let _ = reply.send(Ok(()));
+                        stub_stop_seen.notify_one();
+                        stub_release.notified().await;
+                        break;
+                    }
+                    actor::Command::Start { reply } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    actor::Command::Pair { reply } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let handle = actor::ActorHandle {
+            cmd_tx,
+            state,
+            pairing,
+            join: Arc::new(Mutex::new(Some(join))),
+        };
+        actor::lock(&daemon.actors).insert(id.clone(), handle);
+        let remove_daemon = Arc::clone(&daemon);
+        let remove_id = id.clone();
+        let remove_task = tokio::spawn(async move {
+            remove_daemon
+                .remove_session(
+                    &Caller::Local,
+                    &remove_id,
+                    Confirmation::TypedExact(remove_id.as_str().to_owned()),
+                )
+                .await
+        });
+        // Wait until the remove is inside the stub's stop handling,
+        // then until stop_actor has vacated the actors map and is
+        // blocked joining the still alive stub task.
+        tokio::time::timeout(std::time::Duration::from_secs(3), stop_seen.notified())
+            .await
+            .map_err(|_| "remove did not reach the stub stop handler")?;
+        for _ in 0..100 {
+            if daemon.actor_handle(&id).is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            daemon.actor_handle(&id).is_none(),
+            "stop_actor must vacate the actors map before its join phase"
+        );
+        // Start the same session while the remove is held in its
+        // join phase. With the lifecycle lock the start cannot run
+        // until the remove has finished; without it, the start would
+        // observe the empty map, respawn a live fake actor, and
+        // complete successfully within the window below.
+        let start_daemon = Arc::clone(&daemon);
+        let start_id = id.clone();
+        let start_task =
+            tokio::spawn(
+                async move { start_daemon.start_session(&Caller::Local, &start_id).await },
+            );
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !start_task.is_finished(),
+            "start completed while remove was still in its stop phase"
+        );
+        assert!(
+            daemon.actor_handle(&id).is_none(),
+            "start respawned an actor while remove was in flight"
+        );
+        // Let the stub actor finish: the remove now completes, and
+        // only then may the racing start run, at which point the
+        // session no longer exists.
+        release_stop.notify_one();
+        remove_task
+            .await
+            .map_err(|_| "remove task did not join")??;
+        let started = start_task.await.map_err(|_| "start task did not join")?;
+        assert!(
+            matches!(started, Err(SessionError::NotFound)),
+            "start racing remove must fail once the session is gone: {started:?}"
+        );
+        assert!(daemon.actor_handle(&id).is_none());
+        assert!(daemon.fake_handle(&id).is_none());
+        assert!(daemon.list_sessions(&Caller::Local)?.is_empty());
+        let restarted = daemon.start_session(&Caller::Local, &id).await;
+        assert!(matches!(restarted, Err(SessionError::NotFound)));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_l4_confirmation_rules() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("l4-confirmation").await?;
+        let dm = jid(DM_JID)?;
+        // TypedExact must equal the target identifier exactly.
+        let wrong = daemon
+            .chat_delete(
+                &Caller::Local,
+                &id,
+                &dm,
+                Confirmation::TypedExact("someone-else".to_owned()),
+            )
+            .await;
+        assert!(matches!(wrong, Err(SessionError::ConfirmationRequired)));
+        // InteractiveLocal is not accepted from token callers.
+        let token = daemon
+            .chat_delete(&Caller::Admin, &id, &dm, Confirmation::InteractiveLocal)
+            .await;
+        assert!(matches!(token, Err(SessionError::ConfirmationRequired)));
+        // remove_session additionally requires an admin or local caller
+        // even with a correct typed confirmation.
+        let scoped = Caller::Session(id.clone());
+        let denied = daemon
+            .remove_session(
+                &scoped,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await;
+        assert!(matches!(denied, Err(SessionError::Forbidden)));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_destructive_writes_check_access_before_confirmation() -> TestResult {
+        let cfg = test_cfg("destructive-order");
+        let daemon = Daemon::start(cfg.clone()).await?;
+        let alpha = sid("alpha")?;
+        let beta = sid("beta")?;
+        let gamma = sid("gamma")?;
+        daemon.create_session(&Caller::Local, alpha.clone(), false)?;
+        daemon.create_session(&Caller::Local, beta.clone(), false)?;
+        let caller = Caller::Session(beta);
+        let dm = jid(DM_JID)?;
+        let group = jid(GROUP_JID)?;
+        let wrong = || Confirmation::TypedExact("wrong".to_owned());
+        // Nonexistent target: the disguised not found is presented and
+        // no deny row is keyed to the missing session, even though the
+        // confirmation would have failed on its own.
+        let results = [
+            daemon
+                .chat_delete(&caller, &gamma, &dm, wrong())
+                .await
+                .map(|_| ()),
+            daemon
+                .chat_clear(&caller, &gamma, &dm, wrong())
+                .await
+                .map(|_| ()),
+            daemon
+                .group_remove_participants(&caller, &gamma, &group, &[], wrong())
+                .await,
+            daemon.group_leave(&caller, &gamma, &group, wrong()).await,
+        ];
+        for result in &results {
+            assert!(matches!(result, Err(SessionError::NotFound)), "{result:?}");
+            if let Err(err) = result {
+                assert_eq!(err.code(), "SESSION_NOT_FOUND");
+            }
+        }
+        let audit = daemon.audit_list(&Caller::Local, Some(&gamma), 100)?;
+        assert!(
+            audit.iter().all(|entry| entry.decision != "deny"),
+            "a nonexistent session writes no deny row: {audit:?}"
+        );
+        // Foreign existing target: same presented code, and exactly
+        // one disguised deny row per method keyed to the target.
+        let results = [
+            daemon
+                .chat_delete(&caller, &alpha, &dm, wrong())
+                .await
+                .map(|_| ()),
+            daemon
+                .chat_clear(&caller, &alpha, &dm, wrong())
+                .await
+                .map(|_| ()),
+            daemon
+                .group_remove_participants(&caller, &alpha, &group, &[], wrong())
+                .await,
+            daemon.group_leave(&caller, &alpha, &group, wrong()).await,
+        ];
+        for result in &results {
+            assert!(matches!(result, Err(SessionError::NotFound)), "{result:?}");
+            if let Err(err) = result {
+                assert_eq!(err.code(), "SESSION_NOT_FOUND");
+            }
+        }
+        let audit = daemon.audit_list(&Caller::Local, Some(&alpha), 100)?;
+        let deny_rows: Vec<&AuditEntry> = audit
+            .iter()
+            .filter(|entry| entry.decision == "deny")
+            .collect();
+        assert_eq!(
+            deny_rows.len(),
+            4,
+            "one disguised deny row per method: {audit:?}"
+        );
+        assert!(
+            deny_rows
+                .iter()
+                .all(|row| row.result == "SESSION_NOT_FOUND" && row.session == alpha.as_str()),
+            "every deny row is the disguised code on the target: {audit:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_create_strict_rejects_existing_id() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("create-strict").await?;
+        let again = daemon.create_session_strict(&Caller::Local, id.clone(), false);
+        assert!(matches!(again, Err(SessionError::AlreadyExists)));
+        if let Err(err) = &again {
+            assert_eq!(err.code(), "SESSION_EXISTS");
+        }
+        // The plain create stays idempotent for REST callers.
+        assert!(daemon
+            .create_session(&Caller::Local, id.clone(), false)
+            .is_ok());
+        let beta = sid("beta")?;
+        assert!(daemon
+            .create_session_strict(&Caller::Local, beta, false)
+            .is_ok());
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_create_strict_concurrent_same_id_has_exactly_one_winner() -> TestResult {
+        let cfg = test_cfg("create-strict-race");
+        let daemon = Daemon::start(cfg.clone()).await?;
+        // Loop the race so a check-then-insert window cannot slip
+        // through by luck: every round must produce exactly one Ok
+        // and one AlreadyExists.
+        for round in 0..25 {
+            let id = sid(&format!("race{round}"))?;
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                let daemon = Arc::clone(&daemon);
+                let barrier = Arc::clone(&barrier);
+                let id = id.clone();
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    daemon.create_session_strict(&Caller::Local, id, false)
+                }));
+            }
+            let mut ok = 0;
+            let mut already_exists = 0;
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(_view)) => ok += 1,
+                    Ok(Err(SessionError::AlreadyExists)) => already_exists += 1,
+                    Ok(Err(err)) => {
+                        return Err(format!("unexpected strict create error: {err}").into())
+                    }
+                    Err(_) => return Err("strict create thread panicked".into()),
+                }
+            }
+            assert_eq!(ok, 1, "round {round}");
+            assert_eq!(already_exists, 1, "round {round}");
+            // Remove the winner so the next round starts from an
+            // empty registry and the session cap is never approached.
+            daemon
+                .remove_session(
+                    &Caller::Local,
+                    &id,
+                    Confirmation::TypedExact(id.as_str().to_owned()),
+                )
+                .await?;
+        }
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_create_strict_cap_race_admits_exactly_one() -> TestResult {
+        let mut cfg = test_cfg("create-cap-race");
+        cfg.max_sessions = 2;
+        let daemon = Daemon::start(cfg.clone()).await?;
+        daemon.create_session(&Caller::Local, sid("alpha")?, false)?;
+        // One slot remains under the cap. Two barrier synchronized
+        // strict creates of different new ids race for it: exactly
+        // one may land, the other must get the limit error, and the
+        // registry must hold exactly the cap afterwards. Looped so a
+        // check-then-insert window cannot slip through by luck.
+        for round in 0..10 {
+            let ids = [sid(&format!("cap{round}a"))?, sid(&format!("cap{round}b"))?];
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let mut handles = Vec::new();
+            for id in &ids {
+                let daemon = Arc::clone(&daemon);
+                let barrier = Arc::clone(&barrier);
+                let id = id.clone();
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    let result = daemon.create_session_strict(&Caller::Local, id.clone(), false);
+                    (id, result)
+                }));
+            }
+            let mut winners: Vec<SessionId> = Vec::new();
+            let mut limited = 0;
+            for handle in handles {
+                match handle.join() {
+                    Ok((id, Ok(_view))) => winners.push(id),
+                    Ok((_id, Err(SessionError::LimitReached))) => limited += 1,
+                    Ok((_id, Err(err))) => {
+                        return Err(format!("unexpected cap race error: {err}").into())
+                    }
+                    Err(_) => return Err("cap race thread panicked".into()),
+                }
+            }
+            assert_eq!(winners.len(), 1, "round {round}");
+            assert_eq!(limited, 1, "round {round}");
+            assert_eq!(
+                daemon.list_sessions(&Caller::Local)?.len(),
+                2,
+                "round {round}"
+            );
+            // Remove the winner so the next round races for the same
+            // single free slot.
+            for winner in &winners {
+                daemon
+                    .remove_session(
+                        &Caller::Local,
+                        winner,
+                        Confirmation::TypedExact(winner.as_str().to_owned()),
+                    )
+                    .await?;
+            }
+        }
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_create_at_cap_existing_id_stays_idempotent() -> TestResult {
+        let mut cfg = test_cfg("create-at-cap");
+        cfg.max_sessions = 1;
+        let daemon = Daemon::start(cfg.clone()).await?;
+        let alpha = sid("alpha")?;
+        let beta = sid("beta")?;
+        daemon.create_session(&Caller::Local, alpha.clone(), false)?;
+        // At the cap, the plain create of an existing id inserts no
+        // new row and stays an idempotent success, while a new id is
+        // refused. The strict create keeps its own mapping: existing
+        // id is AlreadyExists, new id is LimitReached.
+        assert!(daemon
+            .create_session(&Caller::Local, alpha.clone(), false)
+            .is_ok());
+        let refused = daemon.create_session(&Caller::Local, beta.clone(), false);
+        assert!(matches!(refused, Err(SessionError::LimitReached)));
+        let strict_existing = daemon.create_session_strict(&Caller::Local, alpha.clone(), false);
+        assert!(matches!(strict_existing, Err(SessionError::AlreadyExists)));
+        let strict_new = daemon.create_session_strict(&Caller::Local, beta, false);
+        assert!(matches!(strict_new, Err(SessionError::LimitReached)));
+        if let Err(err) = &strict_new {
+            assert_eq!(err.code(), "SESSION_LIMIT_REACHED");
+        }
+        assert_eq!(daemon.list_sessions(&Caller::Local)?.len(), 1);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_group_info_validates_jid_kind() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("groupinfo").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = jid(DM_JID)?;
+        let denied = daemon.group_info(&Caller::Local, &id, &dm).await;
+        assert!(matches!(denied, Err(SessionError::Validation(_))));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+}
