@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use whandlr_core::{
     now_unix, BusinessProfile, CatalogProduct, ContactInfo, EventKind, EventSink, GroupInfo,
-    GroupParticipant, Jid, JidKind, LabelInfo, MediaDownload, MessageId, MessageKind,
+    GroupJoinOutcome, GroupParticipant, Jid, JidKind, LabelInfo, MediaDownload, MessageId,
+    MessageKind,
     MessageTarget, NewsletterInfo, NormalizedEvent, NormalizedMessage, OwnInfo, QuickReplyInfo,
     QuoteRef, ReadGroup, RegisteredCheck, SendOutcome, SessionId, SessionState, WaError, WaPort,
 };
@@ -1658,14 +1659,25 @@ impl WaPort for FakeWaAdapter {
     fn group_join<'a>(
         &'a mut self,
         target: &'a str,
-    ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
+    ) -> impl Future<Output = Result<GroupJoinOutcome, WaError>> + Send + 'a {
         async move {
             let mut state = lock_state(&self.inner);
             if state.logged_out {
                 return Err(WaError::LoggedOut);
             }
             push_capped(&mut state.action_log, format!("group_join:{target}"));
-            Ok(())
+            // A target that is a group JID joins that group; an
+            // invite code joins the seeded fake group, mirroring how
+            // the live adapter resolves a code to a group.
+            let group = match Jid::parse(target) {
+                Ok(parsed) if parsed.kind() == JidKind::Group => parsed,
+                _ => Jid::parse(FAKE_GROUP_JID)
+                    .map_err(|e| WaError::Validation(e.to_string()))?,
+            };
+            Ok(GroupJoinOutcome {
+                group,
+                pending_approval: false,
+            })
         }
     }
 

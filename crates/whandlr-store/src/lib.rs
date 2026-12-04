@@ -837,6 +837,25 @@ impl Store {
         Ok(())
     }
 
+    /// Record a chat the session is known to take part in, without
+    /// touching an existing row: group membership is learned from
+    /// joins, creates, and info fetches long before (or without)
+    /// any message being stored in the chat.
+    pub fn ensure_chat(&self, session: &SessionId, chat: &Jid) -> Result<(), StoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO chats (session, jid, kind, name, last_ts, last_preview) \
+             VALUES (?1, ?2, ?3, NULL, NULL, NULL) \
+             ON CONFLICT (session, jid) DO NOTHING",
+            params![
+                session.as_str(),
+                chat.as_str(),
+                chat_kind_str(chat_kind_of(chat)),
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn upsert_message(
         &self,
         session: &SessionId,

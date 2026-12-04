@@ -540,6 +540,15 @@ pub struct GroupParticipant {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Outcome of a successful group join: the group that was joined,
+/// and whether membership is still waiting for admin approval (in
+/// that case the session is not a member yet).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupJoinOutcome {
+    pub group: Jid,
+    pub pending_approval: bool,
+}
+
 pub struct GroupInfo {
     pub jid: Jid,
     pub subject: Option<String>,
@@ -994,7 +1003,7 @@ pub trait WaPort: Send {
     fn group_join<'a>(
         &'a mut self,
         _target: &'a str,
-    ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
+    ) -> impl Future<Output = Result<GroupJoinOutcome, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
                 "group_join is not wired in the live adapter in 0.5.0".to_owned(),

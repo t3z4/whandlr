@@ -2559,7 +2559,24 @@ impl Daemon {
                 reply,
             })
             .await?;
-        result.map_err(SessionError::from)
+        let info = result.map_err(SessionError::from)?;
+        // A successful live fetch proves the group exists for this
+        // session: record it, so group and chat lists include it
+        // even when no message was ever stored in it.
+        self.record_group_chat(id, &info);
+        Ok(info)
+    }
+
+    /// Record a fetched or created group in the store, with its
+    /// subject as the chat name when the fetch reported one.
+    fn record_group_chat(&self, id: &SessionId, info: &GroupInfo) {
+        let recorded = match &info.subject {
+            Some(subject) => self.store.set_chat_name(id, &info.jid, subject),
+            None => self.store.ensure_chat(id, &info.jid),
+        };
+        if let Err(err) = recorded {
+            tracing::warn!("recording a group chat failed: {err}");
+        }
     }
 
     pub fn audit_list(
@@ -3346,11 +3363,23 @@ impl Daemon {
         }
         self.ensure_ready(id)?;
         let target_owned = target.to_owned();
-        self.call_value(id, |reply| Command::GroupJoin {
-            target: target_owned,
-            reply,
-        })
-        .await
+        let outcome = self
+            .call_value(id, |reply| Command::GroupJoin {
+                target: target_owned,
+                reply,
+            })
+            .await?;
+        // Membership is the listing source: a joined group is
+        // recorded at join time, before any message exists in it.
+        // A join still waiting for admin approval is not membership
+        // yet, so it is only recorded once a later fetch or message
+        // proves it.
+        if !outcome.pending_approval {
+            if let Err(err) = self.store.ensure_chat(id, &outcome.group) {
+                tracing::warn!("recording a joined group failed: {err}");
+            }
+        }
+        Ok(())
     }
 
     pub async fn presence_set(
@@ -3769,6 +3798,7 @@ impl Daemon {
             "done",
             None,
         );
+        self.record_group_chat(id, &info);
         Ok(info)
     }
 
@@ -4923,6 +4953,27 @@ mod tests {
             chats.iter().any(|chat| chat.jid == info.jid),
             "created group missing from chat list"
         );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_joined_group_is_listed_without_any_messages() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-join-listing").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let joined = jid("120207000000000099@g.us")?;
+        daemon
+            .group_join(&Caller::Local, &id, joined.as_str())
+            .await?;
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            groups.iter().any(|group| group.jid == joined),
+            "joined group missing from group_list: {groups:?}"
+        );
+        let messages = daemon.list_messages(&Caller::Local, &id, &joined, 10, None)?;
+        assert!(messages.is_empty());
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
