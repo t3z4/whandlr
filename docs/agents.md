@@ -89,6 +89,20 @@ and aarch64) only, so on other platforms the command reports that no
 build exists. After a successful update, restart the daemon so it
 runs the new binary.
 
+A prerelease (a version with a suffix such as `0.6.0-rc.1`) is never
+an update target: the command refuses it and leaves the current
+binary untouched. Downloads are size capped and time out rather than
+running forever.
+
+With `--json`, the command prints the standard envelope
+`{"ok":true,"data":{...}}` like every other command. The `data`
+fields are `previous` (the version installed when the command
+started), `current` (the version installed when it finished),
+`latest` (the newest stable version offered), `updated` (whether
+the binary was replaced), and, only after a successful update,
+`path` (the replaced binary). Errors print
+`{"ok":false,"error":{"code":...,"message":...}}` as usual.
+
 ## Connect over MCP (HTTP only)
 
 The daemon serves MCP over HTTP only. Clients send requests to
