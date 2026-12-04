@@ -1097,7 +1097,7 @@ impl Daemon {
     /// Send a lifecycle command (Start or Pair) to a spawned actor,
     /// dropping a dead handle so a later call can retry.
     async fn lifecycle_command(&self, id: &SessionId, pair: bool) -> Result<(), SessionError> {
-        self.lifecycle_command_mode(id, pair, false, None).await
+        self.lifecycle_command_mode(id, pair, false, None, None).await
     }
 
     async fn lifecycle_command_mode(
@@ -1106,13 +1106,22 @@ impl Daemon {
         pair: bool,
         restart: bool,
         phone: Option<String>,
+        started_unix: Option<i64>,
     ) -> Result<(), SessionError> {
         let sent = if pair && restart {
-            self.send_command(id, |reply| Command::PairRestart { phone, reply })
-                .await
+            self.send_command(id, |reply| Command::PairRestart {
+                phone,
+                started_unix,
+                reply,
+            })
+            .await
         } else if pair {
-            self.send_command(id, |reply| Command::Pair { phone, reply })
-                .await
+            self.send_command(id, |reply| Command::Pair {
+                phone,
+                started_unix,
+                reply,
+            })
+            .await
         } else {
             self.send_command(id, |reply| Command::Start { reply })
                 .await
@@ -1372,7 +1381,8 @@ impl Daemon {
         caller: &Caller,
         id: &SessionId,
     ) -> Result<PairingStart, SessionError> {
-        self.pair_session_locked_mode(caller, id, false, None).await
+        self.pair_session_locked_mode(caller, id, false, None, None)
+            .await
     }
 
     async fn pair_session_locked_mode(
@@ -1381,6 +1391,7 @@ impl Daemon {
         id: &SessionId,
         restart: bool,
         phone: Option<String>,
+        started_unix: Option<i64>,
     ) -> Result<PairingStart, SessionError> {
         // Starting a pairing flow needs a local or admin caller, and
         // only those caller classes ever receive the pairing payload.
@@ -1401,7 +1412,7 @@ impl Daemon {
         // a logged out session, while Pair is the legal re-pair path
         // out of LoggedOut.
         self.ensure_actor(id)?;
-        self.lifecycle_command_mode(id, true, restart, phone)
+        self.lifecycle_command_mode(id, true, restart, phone, started_unix)
             .await?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         // The first moment the poll loop observes the session Online
@@ -1587,7 +1598,7 @@ impl Daemon {
             None
         };
         let start = match self
-            .pair_session_locked_mode(caller, id, restart, pair_phone)
+            .pair_session_locked_mode(caller, id, restart, pair_phone, Some(started))
             .await
         {
             Ok(start) => start,
@@ -1634,11 +1645,21 @@ impl Daemon {
     /// reported attempt result never depends on when a status poll
     /// happens to run. Terminal attempts are left untouched.
     fn fail_pending_pairing_attempt(&self, id: &SessionId, reason: &str) {
+        let mut settled = false;
         if let Some(attempt) = lock(&self.pairing_attempts).get_mut(id) {
             if attempt.status == PairingAttemptStatus::Pending {
                 attempt.status = PairingAttemptStatus::Failed;
                 attempt.failure_reason = Some(reason.to_owned());
                 attempt.payload = PairingInfo::default();
+                settled = true;
+            }
+        }
+        if settled {
+            // The attempt is dead: veto its generation in the actor
+            // so a link that still arrives cannot fire
+            // pairing_success for it.
+            if let Some(handle) = self.actor_handle(id) {
+                handle.pairing_gate.veto_current();
             }
         }
     }
@@ -1702,9 +1723,7 @@ impl Daemon {
             // The attempt is dead: a link that still arrives later
             // must not publish pairing_success for it.
             if let Some(handle) = self.actor_handle(id) {
-                handle
-                    .pairing_live
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                handle.pairing_gate.veto_current();
             }
         }
         Ok(view)
@@ -6295,7 +6314,7 @@ mod tests {
             cmd_tx,
             state,
             pairing,
-            pairing_live: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pairing_gate: Arc::new(actor::PairingGate::new()),
             join: Arc::new(Mutex::new(Some(join))),
         };
         actor::lock(&daemon.actors).insert(id.clone(), handle);
@@ -6358,7 +6377,7 @@ mod tests {
             cmd_tx,
             state,
             pairing,
-            pairing_live: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pairing_gate: Arc::new(actor::PairingGate::new()),
             join: Arc::new(Mutex::new(Some(join))),
         };
         actor::lock(&daemon.actors).insert(id.clone(), handle);
@@ -6418,7 +6437,7 @@ mod tests {
             cmd_tx,
             state,
             pairing,
-            pairing_live: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pairing_gate: Arc::new(actor::PairingGate::new()),
             join: Arc::new(Mutex::new(Some(join))),
         };
         actor::lock(&daemon.actors).insert(id.clone(), handle);
@@ -8454,7 +8473,7 @@ mod tests {
             cmd_tx,
             state,
             pairing,
-            pairing_live: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pairing_gate: Arc::new(actor::PairingGate::new()),
             join: Arc::new(Mutex::new(Some(join))),
         };
         actor::lock(&daemon.actors).insert(id.clone(), handle);
