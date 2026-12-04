@@ -3921,8 +3921,14 @@ impl Daemon {
         // message kept its pre-edit body forever and the id the edit
         // returned fetched nothing. A replayed receipt re-applies the
         // same edit, which is a no-op the second time.
-        let edit_id = receipt.message_id.as_ref().map(|raw| MessageId(raw.clone()));
-        if let Err(err) = self.store.apply_edit(id, chat, message_id, text, edit_id.as_ref()) {
+        let edit_id = receipt
+            .message_id
+            .as_ref()
+            .map(|raw| MessageId(raw.clone()));
+        if let Err(err) = self
+            .store
+            .apply_edit(id, chat, message_id, text, edit_id.as_ref())
+        {
             tracing::warn!("persisting a message edit failed: {err}");
         }
         Ok(receipt)
@@ -5314,14 +5320,12 @@ mod tests {
         let after = daemon.message_get(&Caller::Local, &id, &dm, &original)?;
         assert_eq!(after.body.as_deref(), Some("the payment has been sent"));
         // The id the edit returned resolves to the same stored message.
-        let by_edit_id = daemon.message_get(
-            &Caller::Local,
-            &id,
-            &dm,
-            &MessageId(edit_id),
-        )?;
+        let by_edit_id = daemon.message_get(&Caller::Local, &id, &dm, &MessageId(edit_id))?;
         assert_eq!(by_edit_id.id, original);
-        assert_eq!(by_edit_id.body.as_deref(), Some("the payment has been sent"));
+        assert_eq!(
+            by_edit_id.body.as_deref(),
+            Some("the payment has been sent")
+        );
         // Search follows the edited body, not the replaced one.
         let hits = daemon.search(
             &Caller::Local,
@@ -5334,16 +5338,7 @@ mod tests {
             10,
         )?;
         assert!(hits.iter().any(|hit| hit.id == original));
-        let stale = daemon.search(
-            &Caller::Local,
-            &id,
-            "invoice",
-            None,
-            None,
-            None,
-            None,
-            10,
-        )?;
+        let stale = daemon.search(&Caller::Local, &id, "invoice", None, None, None, None, 10)?;
         assert!(stale.iter().all(|hit| hit.id != original));
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);

@@ -1008,9 +1008,8 @@ impl Store {
             )
             .ok();
         if let Some((body, ts)) = newest {
-            let preview: Option<String> = body
-                .as_ref()
-                .map(|text| text.chars().take(120).collect());
+            let preview: Option<String> =
+                body.as_ref().map(|text| text.chars().take(120).collect());
             conn.execute(
                 "UPDATE chats SET last_ts = ?3, last_preview = ?4 \
                  WHERE session = ?1 AND jid = ?2",
