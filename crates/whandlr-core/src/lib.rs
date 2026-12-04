@@ -405,6 +405,13 @@ pub struct NormalizedMessage {
     pub media: Option<MediaMeta>,
     pub is_from_me: bool,
     pub quoted_id: Option<MessageId>,
+    /// Alternate form of the sender JID reported by the protocol:
+    /// for a direct chat the phone number form when the sender is a
+    /// LID, or the LID when the sender is a phone number.
+    pub sender_alt: Option<Jid>,
+    /// Alternate form of the recipient JID, same pairing as
+    /// `sender_alt`, for messages the account sent.
+    pub recipient_alt: Option<Jid>,
 }
 
 /// Reference to the message a reply quotes: its id, its author, and
@@ -1408,6 +1415,8 @@ mod tests {
             media: None,
             is_from_me: false,
             quoted_id: None,
+            sender_alt: None,
+            recipient_alt: None,
         };
         let target = MessageTarget::from_message(&message, &group);
         assert_eq!(target.sender, Some(sender.clone()));

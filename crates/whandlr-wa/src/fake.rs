@@ -306,6 +306,8 @@ fn try_fixture_messages(now: i64) -> Option<Vec<NormalizedMessage>> {
             media: None,
             is_from_me: false,
             quoted_id: None,
+            sender_alt: None,
+            recipient_alt: None,
         },
         NormalizedMessage {
             id: MessageId("FAKE-M2".to_owned()),
@@ -317,6 +319,8 @@ fn try_fixture_messages(now: i64) -> Option<Vec<NormalizedMessage>> {
             media: None,
             is_from_me: false,
             quoted_id: None,
+            sender_alt: None,
+            recipient_alt: None,
         },
         NormalizedMessage {
             id: MessageId("FAKE-M3".to_owned()),
@@ -328,6 +332,8 @@ fn try_fixture_messages(now: i64) -> Option<Vec<NormalizedMessage>> {
             media: None,
             is_from_me: false,
             quoted_id: None,
+            sender_alt: None,
+            recipient_alt: None,
         },
     ])
 }
@@ -406,6 +412,8 @@ impl FakeHandle {
                 media: None,
                 is_from_me: false,
                 quoted_id: None,
+                sender_alt: None,
+                recipient_alt: None,
             };
             let event = message_event(&state.session_id.clone(), message);
             (state.sink.clone(), event)

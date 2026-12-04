@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ merge a contact's lid and phone number threads into the phone number thread once the pairing is learned: read state survives the merge, edit ids keep resolving, search by either sender form finds the messages, and removing a session forgets the pairing
 + fix the pairing wizard discarding a linked session when the save confirmation read a stray empty line or the input ended: it asks again for an exact `yes` (up to three answers), re-checks the session is online before saving, and its errors name what was read or last seen instead of a bare "session not confirmed"
 + fix missing message and chat lookups reporting SESSION_NOT_FOUND: they now return MESSAGE_NOT_FOUND and CHAT_NOT_FOUND, so a bad message or chat id is no longer indistinguishable from a bad session id
 + fix MCP state toggles reporting true for both directions: chat_archive, chat_pin, chat_mute, chat_lock, message_pin, message_star, and business_assign_label now report the state that was actually applied
