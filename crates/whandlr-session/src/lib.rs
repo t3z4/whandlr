@@ -236,6 +236,7 @@ struct PairingAttempt {
 #[derive(Clone, Debug, Serialize)]
 pub struct PairingAttemptView {
     pub session: SessionId,
+    pub generation: u64,
     pub method: PairingMethod,
     pub status: PairingAttemptStatus,
     pub failure_reason: Option<String>,
@@ -246,6 +247,7 @@ pub struct PairingAttemptView {
 fn attempt_view(id: &SessionId, attempt: &PairingAttempt) -> PairingAttemptView {
     PairingAttemptView {
         session: id.clone(),
+        generation: attempt.generation,
         method: attempt.method,
         status: attempt.status,
         failure_reason: attempt.failure_reason.clone(),
@@ -5363,7 +5365,7 @@ mod tests {
         let code = start.code.clone().unwrap_or_default();
         assert_eq!(code, "FAKE1234");
         let _ = daemon.pairing_status(&Caller::Admin, &id)?;
-        let rows = daemon.store().audit_for_session(&id)?;
+        let rows = daemon.store().list_audit(Some(&id), 100)?;
         let blob = format!("{rows:?}");
         assert!(!blob.contains(&code), "pairing code leaked into audit");
         assert!(

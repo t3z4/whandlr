@@ -1080,6 +1080,7 @@ struct PairBody {
 fn pairing_attempt_json(view: &PairingAttemptView) -> Value {
     json!({
         "session": view.session.as_str(),
+        "generation": view.generation,
         "method": view.method.name(),
         "status": view.status.name(),
         "failure_reason": view.failure_reason,

@@ -1552,6 +1552,7 @@ mod tests {
             state_shared: Arc::new(Mutex::new(SessionState::Created)),
             pairing_shared: Arc::new(Mutex::new(PairingInfo::default())),
             adapter: None,
+            pair_phone: None,
             state: SessionState::Created,
             seq: 0,
             seq_high_water: Arc::new(Mutex::new(HashMap::new())),

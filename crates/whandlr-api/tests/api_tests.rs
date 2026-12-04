@@ -1133,7 +1133,7 @@ async fn api_pair_by_phone_returns_code_and_status_never_leaks_payload() {
     // The audit log rows for the session carry no secret either.
     let rows = daemon
         .store()
-        .audit_for_session(&session)
+        .list_audit(Some(&session), 100)
         .expect("audit rows");
     let blob = format!("{rows:?}");
     assert!(!blob.contains("FAKE1234"), "audit leaked the code");
