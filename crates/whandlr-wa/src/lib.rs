@@ -25,9 +25,9 @@ use std::path::{Path, PathBuf};
 
 use whandlr_core::{
     BusinessProfile, CatalogProduct, ContactInfo, EventSink, GroupInfo, GroupJoinOutcome, Jid,
-    LabelInfo,
-    MediaDownload, MessageId, MessageKind, MessageTarget, NewsletterInfo, OwnInfo, QuickReplyInfo,
-    QuoteRef, ReadGroup, RegisteredCheck, SendOutcome, SessionId, SessionState, WaError, WaPort,
+    LabelInfo, MediaDownload, MessageId, MessageKind, MessageTarget, NewsletterInfo, OwnInfo,
+    QuickReplyInfo, QuoteRef, ReadGroup, RegisteredCheck, SendOutcome, SessionId, SessionState,
+    WaError, WaPort,
 };
 
 pub use fake::{FakeHandle, FakeWaAdapter};

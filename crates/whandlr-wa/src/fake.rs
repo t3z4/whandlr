@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use whandlr_core::{
     now_unix, BusinessProfile, CatalogProduct, ContactInfo, EventKind, EventSink, GroupInfo,
     GroupJoinOutcome, GroupParticipant, Jid, JidKind, LabelInfo, MediaDownload, MessageId,
-    MessageKind,
-    MessageTarget, NewsletterInfo, NormalizedEvent, NormalizedMessage, OwnInfo, QuickReplyInfo,
-    QuoteRef, ReadGroup, RegisteredCheck, SendOutcome, SessionId, SessionState, WaError, WaPort,
+    MessageKind, MessageTarget, NewsletterInfo, NormalizedEvent, NormalizedMessage, OwnInfo,
+    QuickReplyInfo, QuoteRef, ReadGroup, RegisteredCheck, SendOutcome, SessionId, SessionState,
+    WaError, WaPort,
 };
 
 use crate::AdapterConfig;
@@ -1671,8 +1671,7 @@ impl WaPort for FakeWaAdapter {
             // the live adapter resolves a code to a group.
             let group = match Jid::parse(target) {
                 Ok(parsed) if parsed.kind() == JidKind::Group => parsed,
-                _ => Jid::parse(FAKE_GROUP_JID)
-                    .map_err(|e| WaError::Validation(e.to_string()))?,
+                _ => Jid::parse(FAKE_GROUP_JID).map_err(|e| WaError::Validation(e.to_string()))?,
             };
             Ok(GroupJoinOutcome {
                 group,

@@ -219,8 +219,7 @@ const GROUP_ERROR_ALREADY_MEMBER: u16 = 304;
 /// Map a group join failure: the already a member case is a typed
 /// validation error, everything else stays an upstream error.
 fn map_group_join_error(err: whatsapp_rust::GroupError) -> WaError {
-    if let whatsapp_rust::GroupError::Iq(whatsapp_rust::IqError::ServerError { code, .. }) = &err
-    {
+    if let whatsapp_rust::GroupError::Iq(whatsapp_rust::IqError::ServerError { code, .. }) = &err {
         if *code == GROUP_ERROR_ALREADY_MEMBER {
             return WaError::Validation("already a member of this group".to_owned());
         }
