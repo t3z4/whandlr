@@ -5908,6 +5908,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn critic_r3_respawn_stale_veto_kills_fresh_link() -> TestResult {
+        // Respawn form of the stale veto race: attempt 1 starts on
+        // actor A and is settled Expired by a status read, which
+        // captures its gate generation for the post-lock veto. In
+        // the open window after that settle, stop_session removes
+        // actor A and a fresh start_pairing respawns actor B, whose
+        // attempt 2 arms a generation in B's brand new gate. The
+        // stale veto for attempt 1 is then delivered through the
+        // re-resolved current handle, exactly the way
+        // pairing_status_at delivers it. Gate generations restart
+        // at 1 on a fresh gate, so on the broken code attempt 2
+        // records the same generation as attempt 1 and the stale
+        // veto clears its live mark: its link then emits no
+        // pairing_success at all.
+        let (daemon, cfg, id) = daemon_with_session("critic-r3-respawn").await?;
+        daemon.ensure_actor(&id)?;
+        let handle_a = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after actor spawn")?;
+        handle_a.hold_pairing();
+        let mut receiver = match daemon.subscribe(&id) {
+            Some(receiver) => receiver,
+            None => unreachable!("session must be subscribable"),
+        };
+        let first = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(first.view.status, PairingAttemptStatus::Pending);
+        let first_gate_generation = lock(&daemon.pairing_attempts)
+            .get(&id)
+            .map(|attempt| attempt.gate_generation)
+            .unwrap_or(0);
+        assert_ne!(
+            first_gate_generation, 0,
+            "the first attempt's gate generation must be recorded"
+        );
+        // Settle attempt 1 the way a status poll at its deadline
+        // does; the veto it issues lands on actor A's gate here.
+        let expired = daemon.pairing_status_at(&Caller::Admin, &id, first.view.expires_unix)?;
+        assert_eq!(expired.status, PairingAttemptStatus::Expired);
+        // The open window: the session stops, actor A is removed,
+        // and a fresh pairing start respawns actor B.
+        daemon.stop_session(&Caller::Admin, &id).await?;
+        daemon.ensure_actor(&id)?;
+        let handle_b = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after actor respawn")?;
+        handle_b.hold_pairing();
+        let second = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(second.view.status, PairingAttemptStatus::Pending);
+        let second_gate_generation = lock(&daemon.pairing_attempts)
+            .get(&id)
+            .map(|attempt| attempt.gate_generation)
+            .unwrap_or(0);
+        assert_ne!(
+            second_gate_generation, 0,
+            "the respawned attempt's gate generation must be recorded"
+        );
+        assert_ne!(
+            second_gate_generation, first_gate_generation,
+            "a respawned actor must never reuse a settled attempt's gate generation"
+        );
+        // The stale veto for attempt 1 lands now, delivered via
+        // the current (respawned) actor handle, as pairing_status_at
+        // delivers it after re-resolving the handle.
+        let current_handle = daemon
+            .actor_handle(&id)
+            .ok_or("actor handle missing after respawn")?;
+        assert!(
+            !current_handle.pairing_gate.veto(first_gate_generation),
+            "the stale veto for attempt 1 must not clear attempt 2's live generation"
+        );
+        assert_eq!(
+            current_handle.pairing_gate.live_generation(),
+            second_gate_generation,
+            "attempt 2's generation must still be live after the stale veto"
+        );
+        handle_b.complete_pairing();
+        let view = daemon.wait_pairing(&Caller::Admin, &id, 10).await?;
+        assert_eq!(view.status, PairingAttemptStatus::Linked);
+        let mut successes = 0;
+        let collect = async {
+            while let Ok(event) = receiver.recv().await {
+                if event.kind == EventKind::PairingSuccess {
+                    successes += 1;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), collect).await;
+        assert_eq!(
+            successes, 1,
+            "exactly one pairing_success for the respawned attempt"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn session_pairing_success_event_fires_once_for_pair_session_flow() -> TestResult {
         // The plain pair flow: the fake connect presents its payloads
         // and links in one pass, and the adapter emits no success
