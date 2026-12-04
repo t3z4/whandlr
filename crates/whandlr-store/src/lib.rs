@@ -143,6 +143,13 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     msg_id UNINDEXED,
     body
 );
+CREATE TABLE IF NOT EXISTS message_aliases (
+    session TEXT NOT NULL,
+    chat_jid TEXT NOT NULL,
+    alias_id TEXT NOT NULL,
+    canonical_id TEXT NOT NULL,
+    PRIMARY KEY (session, chat_jid, alias_id)
+);
 CREATE TABLE IF NOT EXISTS tokens (
     hash TEXT PRIMARY KEY,
     caller TEXT NOT NULL,
@@ -177,6 +184,28 @@ CREATE TABLE IF NOT EXISTS audit (
 CREATE INDEX IF NOT EXISTS idx_audit_session ON audit (session, id DESC);
 CREATE INDEX IF NOT EXISTS idx_operations_session ON operations (session);
 ";
+
+/// Resolve a message id through the alias table (edit protocol ids
+/// point at the canonical stored message). One hop is enough:
+/// aliases are only ever recorded against canonical ids.
+fn resolve_alias(
+    conn: &Connection,
+    session: &SessionId,
+    chat: &Jid,
+    id: &MessageId,
+) -> Result<Option<MessageId>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT canonical_id FROM message_aliases \
+         WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+    )?;
+    let mut rows = stmt.query_map(params![session.as_str(), chat.as_str(), id.0], |row| {
+        row.get::<_, String>(0)
+    })?;
+    match rows.next() {
+        Some(raw) => Ok(Some(MessageId(raw?))),
+        None => Ok(None),
+    }
+}
 
 fn kind_str(kind: MessageKind) -> &'static str {
     match kind {
@@ -800,6 +829,10 @@ impl Store {
         )?;
         conn.execute("DELETE FROM chats WHERE session = ?1", params![id.as_str()])?;
         conn.execute(
+            "DELETE FROM message_aliases WHERE session = ?1",
+            params![id.as_str()],
+        )?;
+        conn.execute(
             "DELETE FROM tokens WHERE session = ?1",
             params![id.as_str()],
         )?;
@@ -908,6 +941,83 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// Apply a successful edit to a stored message. The body is
+    /// replaced in place and the search index follows; the chat
+    /// preview is recomputed when the edited message is the newest
+    /// one in its chat. The message keeps its original id: that is
+    /// the id WhatsApp clients keep showing for an edited message.
+    /// `edit_id` (the id of the edit protocol message the send
+    /// returned, when the adapter reports one) is recorded as an
+    /// alias, so `get_message` with the edit id resolves to the same
+    /// stored message under its canonical id. An edit addressed at
+    /// an alias resolves through it, so repeated edits land on the
+    /// one stored row. Returns false when the message is not stored.
+    pub fn apply_edit(
+        &self,
+        session: &SessionId,
+        chat: &Jid,
+        original_id: &MessageId,
+        new_body: &str,
+        edit_id: Option<&MessageId>,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock();
+        let canonical = resolve_alias(&conn, session, chat, original_id)?;
+        let target = canonical.as_ref().unwrap_or(original_id);
+        let changed = conn.execute(
+            "UPDATE messages SET body = ?4 \
+             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+            params![session.as_str(), chat.as_str(), target.0, new_body],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        conn.execute(
+            "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
+            params![session.as_str(), chat.as_str(), target.0],
+        )?;
+        if !new_body.is_empty() {
+            conn.execute(
+                "INSERT INTO messages_fts (session, chat_jid, msg_id, body) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![session.as_str(), chat.as_str(), target.0, new_body],
+            )?;
+        }
+        if let Some(edit_id) = edit_id {
+            if edit_id != target {
+                conn.execute(
+                    "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                     VALUES (?1, ?2, ?3, ?4) \
+                     ON CONFLICT (session, chat_jid, alias_id) \
+                     DO UPDATE SET canonical_id = excluded.canonical_id",
+                    params![session.as_str(), chat.as_str(), edit_id.0, target.0],
+                )?;
+            }
+        }
+        // Refresh the chat row from the newest stored message, the
+        // same source upsert_message maintains, so a preview that
+        // quoted the pre-edit body cannot survive the edit.
+        let newest: Option<(Option<String>, i64)> = conn
+            .query_row(
+                "SELECT body, ts FROM messages \
+                 WHERE session = ?1 AND chat_jid = ?2 \
+                 ORDER BY ts DESC, id DESC LIMIT 1",
+                params![session.as_str(), chat.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok();
+        if let Some((body, ts)) = newest {
+            let preview: Option<String> = body
+                .as_ref()
+                .map(|text| text.chars().take(120).collect());
+            conn.execute(
+                "UPDATE chats SET last_ts = ?3, last_preview = ?4 \
+                 WHERE session = ?1 AND jid = ?2",
+                params![session.as_str(), chat.as_str(), ts, preview],
+            )?;
+        }
+        Ok(true)
     }
 
     pub fn list_chats(
@@ -1646,12 +1756,35 @@ impl Store {
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3"
         );
         let conn = self.lock();
-        let mut stmt = conn.prepare(&sql)?;
-        let mut rows =
-            stmt.query_map(params![session.as_str(), chat.as_str(), id.0], row_message)?;
-        match rows.next() {
-            Some(row) => Ok(Some(row?)),
-            None => Ok(None),
+        let found = {
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows =
+                stmt.query_map(params![session.as_str(), chat.as_str(), id.0], row_message)?;
+            match rows.next() {
+                Some(row) => Some(row?),
+                None => None,
+            }
+        };
+        if found.is_some() {
+            return Ok(found);
+        }
+        // Edit protocol ids are aliases of the stored message: the
+        // id an edit call returned fetches the message it edited,
+        // under the canonical (original) id.
+        let canonical = resolve_alias(&conn, session, chat, id)?;
+        match canonical {
+            Some(canonical) if &canonical != id => {
+                let mut stmt = conn.prepare(&sql)?;
+                let mut rows = stmt.query_map(
+                    params![session.as_str(), chat.as_str(), canonical.0],
+                    row_message,
+                )?;
+                match rows.next() {
+                    Some(row) => Ok(Some(row?)),
+                    None => Ok(None),
+                }
+            }
+            _ => Ok(None),
         }
     }
 
@@ -1675,6 +1808,10 @@ impl Store {
             params![session.as_str(), chat.as_str()],
         )?;
         conn.execute(
+            "DELETE FROM message_aliases WHERE session = ?1 AND chat_jid = ?2",
+            params![session.as_str(), chat.as_str()],
+        )?;
+        conn.execute(
             "DELETE FROM messages WHERE session = ?1 AND chat_jid = ?2",
             params![session.as_str(), chat.as_str()],
         )?;
@@ -1689,6 +1826,10 @@ impl Store {
         let conn = self.lock();
         conn.execute(
             "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?2",
+            params![session.as_str(), chat.as_str()],
+        )?;
+        conn.execute(
+            "DELETE FROM message_aliases WHERE session = ?1 AND chat_jid = ?2",
             params![session.as_str(), chat.as_str()],
         )?;
         let changed = conn.execute(
@@ -2872,6 +3013,74 @@ mod tests {
                 assert!(found_msg.is_none());
             } else {
                 unreachable!("get_message missing failed");
+            }
+        }
+    }
+
+    #[test]
+    fn store_apply_edit_updates_body_alias_search_and_preview() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, chat, sender)) = ready {
+            let m1 = msg("e1", &chat, &sender, 100, Some("original wording"), false);
+            let m2 = msg("e2", &chat, &sender, 200, Some("draft agenda"), false);
+            assert!(store.upsert_message(&session, &m1).is_ok());
+            assert!(store.upsert_message(&session, &m2).is_ok());
+            // Editing an unknown message reports false and changes nothing.
+            let missing = store.apply_edit(
+                &session,
+                &chat,
+                &MessageId("nope".to_owned()),
+                "nobody",
+                None,
+            );
+            assert!(matches!(missing, Ok(false)));
+            // Edit the newest message: body, alias, and preview move.
+            let edit_id = MessageId("EDIT-1".to_owned());
+            let applied = store.apply_edit(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "final agenda",
+                Some(&edit_id),
+            );
+            assert!(matches!(applied, Ok(true)));
+            let by_original = store.get_message(&session, &chat, &MessageId("e2".to_owned()));
+            if let Ok(Some(found)) = by_original {
+                assert_eq!(found.body.as_deref(), Some("final agenda"));
+            } else {
+                unreachable!("edited message missing under its original id");
+            }
+            let by_alias = store.get_message(&session, &chat, &edit_id);
+            if let Ok(Some(found)) = by_alias {
+                assert_eq!(found.id.0, "e2");
+                assert_eq!(found.body.as_deref(), Some("final agenda"));
+            } else {
+                unreachable!("edited message missing under the edit id");
+            }
+            let chats = store.list_chats(&session, 10, false, None);
+            if let Ok(chats) = chats {
+                assert_eq!(chats.len(), 1);
+                assert_eq!(chats[0].last_preview.as_deref(), Some("final agenda"));
+            } else {
+                unreachable!("list_chats failed");
+            }
+            // Search follows the new body only.
+            let hits = store.search(&session, "final", None, None, None, None, 10);
+            assert!(matches!(&hits, Ok(results) if results.len() == 1));
+            let stale = store.search(&session, "draft", None, None, None, None, 10);
+            if let Ok(results) = stale {
+                assert!(results.iter().all(|hit| hit.id.0 != "e2"));
+            }
+            // A second edit addressed at the first edit id lands on
+            // the same stored row.
+            let applied = store.apply_edit(&session, &chat, &edit_id, "final agenda v2", None);
+            assert!(matches!(applied, Ok(true)));
+            let after = store.get_message(&session, &chat, &MessageId("e2".to_owned()));
+            if let Ok(Some(found)) = after {
+                assert_eq!(found.body.as_deref(), Some("final agenda v2"));
+            } else {
+                unreachable!("message missing after the second edit");
             }
         }
     }

@@ -3899,23 +3899,33 @@ impl Daemon {
         let chat_owned = chat.clone();
         let message_owned = message_id.clone();
         let text_owned = text.to_owned();
-        self.confirmed_send(
-            caller,
-            id,
-            op,
-            Some(chat),
-            chat,
-            confirmed,
-            "edit_message",
-            &hash,
-            |reply| Command::EditMessage {
-                chat: chat_owned,
-                message_id: message_owned,
-                text: text_owned,
-                reply,
-            },
-        )
-        .await
+        let receipt = self
+            .confirmed_send(
+                caller,
+                id,
+                op,
+                Some(chat),
+                chat,
+                confirmed,
+                "edit_message",
+                &hash,
+                |reply| Command::EditMessage {
+                    chat: chat_owned,
+                    message_id: message_owned,
+                    text: text_owned,
+                    reply,
+                },
+            )
+            .await?;
+        // Reflect the edit in the store: without this the stored
+        // message kept its pre-edit body forever and the id the edit
+        // returned fetched nothing. A replayed receipt re-applies the
+        // same edit, which is a no-op the second time.
+        let edit_id = receipt.message_id.as_ref().map(|raw| MessageId(raw.clone()));
+        if let Err(err) = self.store.apply_edit(id, chat, message_id, text, edit_id.as_ref()) {
+            tracing::warn!("persisting a message edit failed: {err}");
+        }
+        Ok(receipt)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5270,6 +5280,71 @@ mod tests {
             Some(handle) => assert_eq!(handle.sent_log().len(), 1),
             None => unreachable!("fake handle missing"),
         }
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_edit_message_updates_the_store_and_aliases_the_edit_id() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("edit-store").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = prepare_writable(&daemon, &id).await?;
+        let original = MessageId("FAKE-M1".to_owned());
+        let before = daemon.message_get(&Caller::Local, &id, &dm, &original)?;
+        assert_eq!(before.body.as_deref(), Some("Hi, is the invoice ready?"));
+        let receipt = daemon
+            .edit_message(
+                &Caller::Local,
+                &id,
+                &OperationId::new_random(),
+                &dm,
+                &original,
+                "the payment has been sent",
+                true,
+            )
+            .await?;
+        assert_eq!(receipt.status, "sent");
+        let edit_id = receipt
+            .message_id
+            .clone()
+            .expect("edit receipt carries the edit message id");
+        // The stored message shows the edited body under its original id.
+        let after = daemon.message_get(&Caller::Local, &id, &dm, &original)?;
+        assert_eq!(after.body.as_deref(), Some("the payment has been sent"));
+        // The id the edit returned resolves to the same stored message.
+        let by_edit_id = daemon.message_get(
+            &Caller::Local,
+            &id,
+            &dm,
+            &MessageId(edit_id),
+        )?;
+        assert_eq!(by_edit_id.id, original);
+        assert_eq!(by_edit_id.body.as_deref(), Some("the payment has been sent"));
+        // Search follows the edited body, not the replaced one.
+        let hits = daemon.search(
+            &Caller::Local,
+            &id,
+            "payment has been sent",
+            None,
+            None,
+            None,
+            None,
+            10,
+        )?;
+        assert!(hits.iter().any(|hit| hit.id == original));
+        let stale = daemon.search(
+            &Caller::Local,
+            &id,
+            "invoice",
+            None,
+            None,
+            None,
+            None,
+            10,
+        )?;
+        assert!(stale.iter().all(|hit| hit.id != original));
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
