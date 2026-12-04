@@ -1,0 +1,4722 @@
+//! whandlr command line interface.
+//!
+//! A thin client over the daemon REST and WebSocket surfaces, with a small
+//! set of in-process fallbacks (session registry and token management) that
+//! operate directly on the local store when no daemon is running.
+//!
+//! Exit codes: 0 ok, 1 general error, 2 validation, 3 daemon unreachable,
+//! 4 rejected (auth, policy, or missing confirmation).
+//!
+//! Daemon and surface APIs (whandlr-session, whandlr-api, whandlr-ws,
+//! whandlr-mcp):
+//! - `Daemon::start(DaemonConfig)` is async and returns `Arc<Daemon>`; the
+//!   surface routers each take that `Arc`. Local in-process calls use
+//!   `Caller::Local`.
+//! - REST lives under `/v1` (health, sessions, chats, messages, a single
+//!   `/send` endpoint keyed by a `kind` body field, mark-read, allowlist,
+//!   writes-enabled, audit) and confirmed sends carry the
+//!   `x-whandlr-confirm: true` header plus an `operation_id` body field.
+//! - The WebSocket at `/v1/ws` accepts a JSON subscribe message of the form
+//!   `{"type":"subscribe","session":"...","since_seq":0}`.
+
+use std::io::{IsTerminal, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use axum::serve::ListenerExt as _;
+use clap::{Parser, Subcommand, ValueEnum};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use whandlr_core::{Confirmation, Jid, OperationId, SessionId};
+use whandlr_policy::Caller;
+use whandlr_session::{AdapterMode, Daemon, DaemonConfig};
+use whandlr_store::{hash_token, Store};
+
+mod menu;
+mod spinner;
+mod style;
+mod tls;
+mod wizard;
+
+const EXIT_GENERAL: i32 = 1;
+const EXIT_VALIDATION: i32 = 2;
+const EXIT_NO_DAEMON: i32 = 3;
+const EXIT_REJECTED: i32 = 4;
+
+const CONFIRM_HEADER: &str = "x-whandlr-confirm";
+const DEFAULT_BIND: &str = "127.0.0.1:9741";
+const DEFAULT_API_URL: &str = "http://127.0.0.1:9741";
+const PAIR_TIMEOUT_SECS: u64 = 120;
+
+#[derive(Debug)]
+struct CliError {
+    code: i32,
+    message: String,
+}
+
+impl CliError {
+    fn new(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+    fn general(message: impl Into<String>) -> Self {
+        Self::new(EXIT_GENERAL, message)
+    }
+    fn validation(message: impl Into<String>) -> Self {
+        Self::new(EXIT_VALIDATION, message)
+    }
+    fn no_daemon(message: impl Into<String>) -> Self {
+        Self::new(EXIT_NO_DAEMON, message)
+    }
+    fn rejected(message: impl Into<String>) -> Self {
+        Self::new(EXIT_REJECTED, message)
+    }
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CliError {}
+
+type CliResult<T> = Result<T, CliError>;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum Adapter {
+    Fake,
+    Upstream,
+}
+
+impl Adapter {
+    fn to_mode(self) -> AdapterMode {
+        match self {
+            Self::Fake => AdapterMode::Fake,
+            Self::Upstream => AdapterMode::Upstream,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum TokenScope {
+    Admin,
+    Session,
+}
+
+#[derive(Parser)]
+#[command(name = "whandlr", version, about = "WhatsApp backend for AI agents")]
+struct Cli {
+    /// Print machine readable JSON instead of a human summary.
+    #[arg(long, global = true)]
+    json: bool,
+    /// Data directory (default: $WHANDLR_DATA_DIR or ~/.local/state/whandlr).
+    #[arg(long, global = true, value_name = "PATH")]
+    data_dir: Option<PathBuf>,
+    /// Base URL of the running daemon.
+    #[arg(long, global = true)]
+    api_url: Option<String>,
+    /// Bearer token (default: $WHANDLR_TOKEN or <data-dir>/cli.token).
+    #[arg(long, global = true)]
+    token: Option<String>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run, stop, or inspect the daemon.
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonCommand,
+    },
+    /// Pair a session in-process (the daemon must not be running).
+    Pair {
+        #[arg(long)]
+        session: String,
+        #[arg(long, value_enum, default_value = "upstream")]
+        adapter: Adapter,
+    },
+    /// Manage sessions.
+    Session {
+        #[command(subcommand)]
+        action: SessionCommand,
+    },
+    /// Create or revoke API tokens.
+    Token {
+        #[command(subcommand)]
+        action: TokenCommand,
+    },
+    /// List chats.
+    Chats {
+        #[command(subcommand)]
+        action: ChatsCommand,
+    },
+    /// Read and search messages.
+    Messages {
+        #[command(subcommand)]
+        action: MessagesCommand,
+    },
+    /// List groups.
+    Groups {
+        #[command(subcommand)]
+        action: GroupsCommand,
+    },
+    /// List contacts.
+    Contacts {
+        #[command(subcommand)]
+        action: ContactsCommand,
+    },
+    /// Send messages (writes are confirmed and allowlist checked).
+    Send {
+        #[command(subcommand)]
+        action: SendCommand,
+    },
+    /// Stream live events for a session over WebSocket.
+    Events {
+        #[arg(long)]
+        session: String,
+    },
+    /// Check local state and daemon health.
+    Doctor,
+    /// Read or replace the per-session write allowlist.
+    Allowlist {
+        #[command(subcommand)]
+        action: AllowlistCommand,
+    },
+    /// Read the audit log.
+    Audit {
+        #[command(subcommand)]
+        action: AuditCommand,
+    },
+    /// Small daemon utilities: weather, date and time, calculator.
+    Util {
+        #[command(subcommand)]
+        action: UtilCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum DaemonCommand {
+    /// Start the daemon in the foreground.
+    #[command(alias = "start")]
+    Serve {
+        #[arg(long)]
+        bind: Option<String>,
+        #[arg(long, value_enum, default_value = "upstream")]
+        adapter: Adapter,
+        // Accepts a bare flag (on) and the explicit =true / =false
+        // forms; the menu autostart passes =false when the setting
+        // is off.
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_value_t = true,
+            default_missing_value = "true",
+            value_parser = clap::value_parser!(bool)
+        )]
+        mcp_enabled: bool,
+    },
+    /// Stop the daemon started by `daemon serve` (SIGTERM via pid file).
+    Stop,
+    /// Show daemon health.
+    Status,
+}
+
+#[derive(Subcommand)]
+enum SessionCommand {
+    /// Register a new session with the interactive pairing wizard (L3).
+    Add {
+        id: String,
+        #[arg(long)]
+        autostart: bool,
+    },
+    /// Connect a stored, offline session and wait until it is online.
+    Connect { id: String },
+    /// Re-run the pairing wizard for an existing session (L3).
+    Pair { id: String },
+    /// List registered sessions.
+    List {
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Start a session.
+    Start { id: String },
+    /// Stop a session.
+    Stop { id: String },
+    /// Log a session out (requires re-pairing, L4 type-to-confirm).
+    Logout {
+        id: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Remove a session and its local data.
+    Remove {
+        id: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Show one session.
+    Status { id: String },
+}
+
+#[derive(Subcommand)]
+enum TokenCommand {
+    /// Create a token. The raw token is printed exactly once.
+    Create {
+        #[arg(long, value_enum)]
+        scope: TokenScope,
+        #[arg(long)]
+        session: Option<String>,
+        /// Also save the token as the local CLI token
+        /// (<data-dir>/cli.token, mode 0600), so later CLI commands
+        /// authenticate without --token or WHANDLR_TOKEN.
+        #[arg(long)]
+        save_cli: bool,
+    },
+    /// Revoke a token given its raw value.
+    Revoke {
+        /// The raw token value to revoke.
+        raw_token: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ChatsCommand {
+    List {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        only_unread: bool,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum GroupsCommand {
+    List {
+        #[arg(long)]
+        session: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ContactsCommand {
+    List {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum MessagesCommand {
+    List {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        chat: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    Unread {
+        #[arg(long)]
+        session: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    Search {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        query: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    MarkRead {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        chat: String,
+    },
+    /// Wait for the next new message (standby mode for agents).
+    WaitNew {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        chat: Option<String>,
+        #[arg(long, default_value_t = 30)]
+        timeout_secs: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum SendCommand {
+    Text {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        text: String,
+        /// Confirm the send without an interactive prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+    Media {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        to: String,
+        /// File path relative to the daemon media root.
+        #[arg(long)]
+        file: String,
+        #[arg(long)]
+        caption: Option<String>,
+        /// Confirm the send without an interactive prompt.
+        #[arg(long)]
+        yes: bool,
+    },
+    React {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        message: String,
+        #[arg(long)]
+        emoji: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum UtilCommand {
+    /// Weather for a location name or for coordinates.
+    Weather {
+        #[arg(long)]
+        location: Option<String>,
+        #[arg(long)]
+        lat: Option<f64>,
+        #[arg(long)]
+        lon: Option<f64>,
+    },
+    /// Current date and time, optionally in an IANA timezone.
+    Datetime {
+        #[arg(long)]
+        tz: Option<String>,
+    },
+    /// Evaluate an arithmetic expression.
+    Calc {
+        /// The expression, for example "2+3*4".
+        expression: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum AllowlistCommand {
+    List {
+        #[arg(long)]
+        session: String,
+    },
+    Set {
+        #[arg(long)]
+        session: String,
+        /// Chat JIDs to allow writes to (replaces the current list).
+        entries: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuditCommand {
+    List {
+        #[arg(long)]
+        session: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+}
+
+fn data_dir(cli: &Cli) -> PathBuf {
+    resolve_data_dir(cli.data_dir.as_ref(), |key| std::env::var(key).ok())
+}
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.is_empty())
+}
+
+fn resolve_data_dir(
+    explicit: Option<&PathBuf>,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> PathBuf {
+    if let Some(dir) = explicit {
+        return dir.clone();
+    }
+    if let Some(dir) = non_empty(get_env("WHANDLR_DATA_DIR")) {
+        return PathBuf::from(dir);
+    }
+    if let Some(home) = non_empty(get_env("HOME")) {
+        return PathBuf::from(home).join(".local/state/whandlr");
+    }
+    // Windows does not set HOME by default; USERPROFILE is its home base.
+    if let Some(profile) = non_empty(get_env("USERPROFILE")) {
+        return PathBuf::from(profile).join(".local/state/whandlr");
+    }
+    PathBuf::from(".whandlr")
+}
+
+#[cfg(test)]
+mod data_dir_tests {
+    use super::resolve_data_dir;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    fn env_from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        move |key| map.get(key).cloned()
+    }
+
+    fn state_dir(base: &str) -> PathBuf {
+        PathBuf::from(base).join(".local/state/whandlr")
+    }
+
+    #[test]
+    fn explicit_dir_and_env_override_win_first() {
+        let explicit = PathBuf::from("/explicit");
+        let env = env_from(&[
+            ("WHANDLR_DATA_DIR", "/from-env"),
+            ("HOME", "/home/user"),
+            ("USERPROFILE", "/users/user"),
+        ]);
+        assert_eq!(
+            resolve_data_dir(Some(&explicit), &env),
+            PathBuf::from("/explicit")
+        );
+        assert_eq!(resolve_data_dir(None, &env), PathBuf::from("/from-env"));
+    }
+
+    #[test]
+    fn home_wins_over_userprofile() {
+        let env = env_from(&[("HOME", "/home/user"), ("USERPROFILE", "/users/user")]);
+        assert_eq!(resolve_data_dir(None, &env), state_dir("/home/user"));
+    }
+
+    #[test]
+    fn userprofile_used_when_home_is_absent() {
+        let env = env_from(&[("USERPROFILE", "/users/user")]);
+        assert_eq!(resolve_data_dir(None, &env), state_dir("/users/user"));
+    }
+
+    #[test]
+    fn userprofile_used_when_home_is_empty() {
+        let env = env_from(&[("HOME", ""), ("USERPROFILE", "/users/user")]);
+        assert_eq!(resolve_data_dir(None, &env), state_dir("/users/user"));
+    }
+
+    #[test]
+    fn falls_back_to_relative_dir_when_no_home_is_set() {
+        let env = env_from(&[]);
+        assert_eq!(resolve_data_dir(None, &env), PathBuf::from(".whandlr"));
+    }
+
+    #[test]
+    fn falls_back_to_relative_dir_when_home_values_are_empty() {
+        let env = env_from(&[("HOME", ""), ("USERPROFILE", "")]);
+        assert_eq!(resolve_data_dir(None, &env), PathBuf::from(".whandlr"));
+    }
+}
+
+fn cli_token(cli: &Cli) -> Option<String> {
+    if let Some(token) = &cli.token {
+        return Some(token.clone());
+    }
+    if let Ok(token) = std::env::var("WHANDLR_TOKEN") {
+        if !token.is_empty() {
+            return Some(token);
+        }
+    }
+    let file = data_dir(cli).join("cli.token");
+    match read_file_guarded(&file) {
+        Ok(raw) => {
+            let trimmed = raw.trim().to_owned();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+/// Reads a file inside the data dir without ever blocking on or
+/// following a plant. A symlink, FIFO, or other non-regular file at
+/// a predictable data dir path must not redirect the read or hang
+/// the CLI: the metadata check refuses links and non-regular files
+/// up front, the open carries O_NOFOLLOW plus O_NONBLOCK from libc
+/// so a FIFO swapped in after the check fails instead of blocking,
+/// and the opened handle is verified to be a regular file before
+/// any byte is read. A missing file is an ordinary error, exactly
+/// like `fs::read_to_string`, so callers keep their old fallback.
+#[cfg(unix)]
+fn read_file_guarded(path: &Path) -> Result<String, String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("reading {} failed: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "refusing to read {}: the path is a link or not a regular file",
+            path.display()
+        ));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("reading {} failed: {e}", path.display()))?;
+    let handle_meta = file
+        .metadata()
+        .map_err(|e| format!("reading {} failed: {e}", path.display()))?;
+    if !handle_meta.is_file() {
+        return Err(format!(
+            "refusing to read {}: the opened file is not a regular file",
+            path.display()
+        ));
+    }
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)
+        .map_err(|e| format!("reading {} failed: {e}", path.display()))?;
+    Ok(raw)
+}
+
+#[cfg(not(unix))]
+fn read_file_guarded(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("reading {} failed: {e}", path.display()))
+}
+
+/// Write the local CLI token file (`<data-dir>/cli.token`). On Unix
+/// the file is created with mode 0600, and an existing file is
+/// tightened to 0600 as well, because it holds a bearer token.
+/// Writes `bytes` to `path` with exactly `mode` permissions,
+/// refusing to write through anything that is not a plain regular
+/// file owned by this path alone. A symlink or hardlink planted at
+/// the path would otherwise redirect the write onto the file it
+/// names; a planted FIFO would block the write forever. The
+/// destination itself is never opened: an existing destination is
+/// refused up front when it is a link, has extra hardlinks, or is
+/// not a regular file, and the bytes go to a uniquely named temp
+/// file in the same directory, created exclusively with `mode`,
+/// verified on its handle, written, and synced. Only then does a
+/// rename move the temp file onto the path. Rename replaces the
+/// directory entry itself, never the inode a link points at, so a
+/// link or hardlink swapped in between the check and the rename
+/// cannot receive the bytes or lose its own contents, and a plain
+/// regular file that was already there is simply replaced.
+/// Every sensitive file the CLI writes goes through here: the CLI
+/// token, the daemon pid file, the TLS material, and settings.
+#[cfg(unix)]
+fn write_file_guarded(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.nlink() > 1 {
+            return Err(format!(
+                "refusing to write {}: the path is a link or not a regular file; remove it and retry",
+                path.display()
+            ));
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_owned());
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let tmp_path = parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    options.mode(mode);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut file = options
+        .open(&tmp_path)
+        .map_err(|e| format!("writing {} failed: {e}", path.display()))?;
+    let written = (|| -> Result<(), String> {
+        let handle_meta = file
+            .metadata()
+            .map_err(|e| format!("checking {} failed: {e}", path.display()))?;
+        if !handle_meta.is_file() || handle_meta.nlink() > 1 {
+            return Err(format!(
+                "refusing to write {}: the opened file is a link or not a regular file",
+                path.display()
+            ));
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("setting permissions on {} failed: {e}", path.display()))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("writing {} failed: {e}", path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("writing {} failed: {e}", path.display()))
+    })();
+    drop(file);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("writing {} failed: {e}", path.display())
+    })
+}
+
+#[cfg(not(unix))]
+fn write_file_guarded(path: &Path, bytes: &[u8], _mode: u32) -> Result<(), String> {
+    std::fs::write(path, bytes).map_err(|e| format!("writing {} failed: {e}", path.display()))
+}
+
+/// Open `path` as a directory handle bound to the verified inode:
+/// O_DIRECTORY plus O_NOFOLLOW, so a symlink at the path fails the
+/// open instead of being followed, and the handle keeps naming the
+/// same directory no matter how the path is swapped afterwards.
+#[cfg(unix)]
+fn open_dir_anchored(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let file = options.open(path).map_err(|e| {
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            format!("{} is a symlink; refusing to use it", path.display())
+        } else {
+            format!("opening {} failed: {e}", path.display())
+        }
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("checking {} failed: {e}", path.display()))?;
+    if !meta.is_dir() {
+        return Err(format!(
+            "{} is not a directory; refusing to use it",
+            path.display()
+        ));
+    }
+    Ok(file)
+}
+
+/// Open the subdirectory named by `cname` through the parent
+/// directory handle `parent_fd`: openat with O_DIRECTORY plus
+/// O_NOFOLLOW, verified to be a directory on its handle. Every
+/// operation binds to the parent handle's inode, so a swap of the
+/// subdirectory path cannot redirect the result. `Ok(None)` means
+/// the subdirectory does not exist.
+#[cfg(unix)]
+fn open_subdir_at(
+    parent_fd: &std::fs::File,
+    parent: &Path,
+    name: &str,
+    cname: &std::ffi::CString,
+) -> Result<Option<std::fs::File>, String> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let display = parent.join(name);
+    let fd = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            cname.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(None);
+        }
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return Err(format!(
+                "{} is a symlink; refusing to use it",
+                display.display()
+            ));
+        }
+        return Err(format!("opening {} failed: {e}", display.display()));
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("checking {} failed: {e}", display.display()))?;
+    if !meta.is_dir() {
+        return Err(format!(
+            "{} is not a directory; refusing to use it",
+            display.display()
+        ));
+    }
+    Ok(Some(file))
+}
+
+/// Open the subdirectory `name` of `parent` anchored on the parent
+/// directory handle (see `open_subdir_at`). `Ok(None)` means the
+/// parent or the subdirectory does not exist.
+#[cfg(unix)]
+fn open_anchored_subdir(parent: &Path, name: &str) -> Result<Option<std::fs::File>, String> {
+    let parent_fd = match open_dir_anchored(parent) {
+        Ok(file) => file,
+        Err(e) => {
+            if std::fs::symlink_metadata(parent).is_err() {
+                return Ok(None);
+            }
+            return Err(e);
+        }
+    };
+    let cname =
+        std::ffi::CString::new(name).map_err(|_| format!("invalid directory name {name}"))?;
+    open_subdir_at(&parent_fd, parent, name, &cname)
+}
+
+/// Create the subdirectory `name` of `parent` when missing and open
+/// it anchored on the parent directory handle: mkdirat relative to
+/// the handle (an existing entry is fine), then the anchored open
+/// of `open_subdir_at`. Operations done through the returned handle
+/// bind to its inode, so a later swap of the subdirectory path
+/// cannot redirect them outside the parent.
+#[cfg(unix)]
+fn ensure_anchored_subdir(parent: &Path, name: &str) -> Result<std::fs::File, String> {
+    use std::os::unix::io::AsRawFd;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("creating {} failed: {e}", parent.display()))?;
+    let parent_fd = open_dir_anchored(parent)?;
+    let cname =
+        std::ffi::CString::new(name).map_err(|_| format!("invalid directory name {name}"))?;
+    let rc = unsafe { libc::mkdirat(parent_fd.as_raw_fd(), cname.as_ptr(), 0o777) };
+    if rc != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::EEXIST) {
+            return Err(format!(
+                "creating {} failed: {e}",
+                parent.join(name).display()
+            ));
+        }
+    }
+    match open_subdir_at(&parent_fd, parent, name, &cname)? {
+        Some(file) => Ok(file),
+        None => Err(format!(
+            "creating {} failed: the directory vanished while it was being opened",
+            parent.join(name).display()
+        )),
+    }
+}
+
+/// Write `bytes` to the file `name` inside the anchored directory
+/// handle `dir`, with the same discipline as `write_file_guarded`
+/// (a planted link, hardlink, or non-regular leaf is refused, and
+/// the bytes land in an exclusive temp file that is verified on
+/// its handle, written, synced, and renamed over the leaf), except
+/// that every step is relative to the directory handle: the leaf
+/// check, the temp file, and the rename all bind to the handle's
+/// inode, so a swap of the directory path cannot redirect the
+/// write outside the anchored directory.
+#[cfg(unix)]
+fn write_file_in_dir(
+    dir: &std::fs::File,
+    name: &str,
+    display: &Path,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::io::Write as _;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let dir_fd = dir.as_raw_fd();
+    let cname = CString::new(name).map_err(|_| format!("invalid file name {name}"))?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstatat(dir_fd, cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc == 0 {
+        if st.st_mode & libc::S_IFMT != libc::S_IFREG || st.st_nlink > 1 {
+            return Err(format!(
+                "refusing to write {}: the path is a link or not a regular file; remove it and retry",
+                display.display()
+            ));
+        }
+    } else {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::ENOENT) {
+            return Err(format!("checking {} failed: {e}", display.display()));
+        }
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let tmp_name = format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+    );
+    let ctmp = CString::new(tmp_name).map_err(|_| "invalid temp file name".to_owned())?;
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            ctmp.as_ptr(),
+            libc::O_WRONLY
+                | libc::O_CREAT
+                | libc::O_EXCL
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_CLOEXEC,
+            mode,
+        )
+    };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(format!("writing {} failed: {e}", display.display()));
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let written = (|| -> Result<(), String> {
+        let handle_meta = file
+            .metadata()
+            .map_err(|e| format!("checking {} failed: {e}", display.display()))?;
+        if !handle_meta.is_file() || handle_meta.nlink() > 1 {
+            return Err(format!(
+                "refusing to write {}: the opened file is a link or not a regular file",
+                display.display()
+            ));
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("setting permissions on {} failed: {e}", display.display()))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("writing {} failed: {e}", display.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("writing {} failed: {e}", display.display()))
+    })();
+    drop(file);
+    if let Err(e) = written {
+        unsafe { libc::unlinkat(dir_fd, ctmp.as_ptr(), 0) };
+        return Err(e);
+    }
+    let rc = unsafe { libc::renameat(dir_fd, ctmp.as_ptr(), dir_fd, cname.as_ptr()) };
+    if rc != 0 {
+        let e = std::io::Error::last_os_error();
+        unsafe { libc::unlinkat(dir_fd, ctmp.as_ptr(), 0) };
+        return Err(format!("writing {} failed: {e}", display.display()));
+    }
+    Ok(())
+}
+
+/// Read the file `name` inside the anchored directory handle
+/// `dir`, with the same discipline as `read_file_guarded`: the
+/// leaf is opened with openat relative to the handle, with
+/// O_NOFOLLOW plus O_NONBLOCK so a link or FIFO planted at the
+/// leaf fails instead of being followed or blocking, and the
+/// opened handle is verified to be a regular file before any byte
+/// is read. `Ok(None)` means the leaf does not exist.
+#[cfg(unix)]
+fn read_file_in_dir(
+    dir: &std::fs::File,
+    name: &str,
+    display: &Path,
+) -> Result<Option<String>, String> {
+    use std::ffi::CString;
+    use std::io::Read as _;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let cname = CString::new(name).map_err(|_| format!("invalid file name {name}"))?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            cname.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(None);
+        }
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return Err(format!(
+                "refusing to read {}: the path is a link or not a regular file",
+                display.display()
+            ));
+        }
+        return Err(format!("reading {} failed: {e}", display.display()));
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let handle_meta = file
+        .metadata()
+        .map_err(|e| format!("reading {} failed: {e}", display.display()))?;
+    if !handle_meta.is_file() {
+        return Err(format!(
+            "refusing to read {}: the opened file is not a regular file",
+            display.display()
+        ));
+    }
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)
+        .map_err(|e| format!("reading {} failed: {e}", display.display()))?;
+    Ok(Some(raw))
+}
+
+fn write_cli_token_file(dir: &Path, raw: &str) -> CliResult<PathBuf> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| CliError::general(format!("creating the data dir failed: {e}")))?;
+    let path = dir.join("cli.token");
+    // The file holds a bearer token: never write through a link.
+    write_file_guarded(&path, format!("{raw}\n").as_bytes(), 0o600).map_err(CliError::general)?;
+    Ok(path)
+}
+
+fn parse_session(raw: &str) -> CliResult<SessionId> {
+    SessionId::new(raw).map_err(|e| CliError::validation(e.to_string()))
+}
+
+fn parse_jid(raw: &str) -> CliResult<Jid> {
+    Jid::parse(raw).map_err(|e| CliError::validation(e.to_string()))
+}
+
+fn url_encode(raw: &str) -> String {
+    let mut out = String::new();
+    for byte in raw.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+    out
+}
+
+fn value_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// Pull the payload out of the standard `{"ok":true,"data":...}` envelope.
+fn data_of(value: &Value) -> Value {
+    match value.get("data") {
+        Some(data) => data.clone(),
+        None => value.clone(),
+    }
+}
+
+fn field_str(value: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(found) = value.get(key) {
+            match found {
+                Value::String(text) => return Some(text.clone()),
+                Value::Number(num) => return Some(num.to_string()),
+                Value::Bool(flag) => return Some(flag.to_string()),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn deep_find_str(value: &Value, keys: &[&str]) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            for key in keys {
+                if let Some(Value::String(text)) = map.get(*key) {
+                    return Some(text.clone());
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = deep_find_str(child, keys) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => {
+            for child in items {
+                if let Some(found) = deep_find_str(child, keys) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Extract a session state name from either a plain state string, a
+/// `SessionState` JSON object (`{"state":"online", ...}`), or a status
+/// object wrapping one.
+fn state_name(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Object(_) => {
+            if let Some(state) = value.get("state") {
+                return state_name(state);
+            }
+            if let Some(status) = value.get("status") {
+                return state_name(status);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+struct Rest {
+    http: reqwest::Client,
+    base: String,
+    token: Option<String>,
+}
+
+/// Build the HTTP client for the configured API URL. For an `https://`
+/// URL the daemon self-signed certificate from the data dir is added as
+/// the only extra trust root; when that file is missing the client
+/// refuses with guidance instead of silently trusting any certificate.
+fn build_http_client(cli: &Cli) -> CliResult<reqwest::Client> {
+    let mut builder = reqwest::Client::builder();
+    if configured_api_url(cli).starts_with("https://") {
+        let dir = data_dir(cli);
+        match tls::load_cert_pem(&dir) {
+            Some(pem) => {
+                let cert = reqwest::Certificate::from_pem(pem.as_bytes()).map_err(|e| {
+                    CliError::general(format!(
+                        "parsing the daemon TLS certificate at {} failed: {e}",
+                        tls::cert_path(&dir).display()
+                    ))
+                })?;
+                builder = builder.add_root_certificate(cert);
+            }
+            None => {
+                return Err(CliError::general(format!(
+                    "the API URL {} uses HTTPS but no daemon certificate was found at {}; \
+                     start the daemon in LAN mode first so it creates one, or check --data-dir",
+                    configured_api_url(cli),
+                    tls::cert_path(&dir).display()
+                )));
+            }
+        }
+    }
+    builder
+        .build()
+        .map_err(|e| CliError::general(format!("building the HTTP client failed: {e}")))
+}
+
+impl Rest {
+    fn new(cli: &Cli) -> CliResult<Self> {
+        Ok(Self {
+            http: build_http_client(cli)?,
+            base: configured_api_url(cli).trim_end_matches('/').to_owned(),
+            token: cli_token(cli),
+        })
+    }
+
+    async fn health_ok(&self) -> bool {
+        self.request(reqwest::Method::GET, "/v1/health", None, false)
+            .await
+            .is_ok()
+    }
+
+    async fn require_daemon(&self) -> CliResult<()> {
+        if self.health_ok().await {
+            Ok(())
+        } else {
+            Err(CliError::no_daemon(format!(
+                "daemon is not running (no answer at {}); start it with: whandlr daemon serve",
+                self.base
+            )))
+        }
+    }
+
+    async fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+        confirmed: bool,
+    ) -> CliResult<Value> {
+        let confirm_value = if confirmed { Some("true") } else { None };
+        self.request_with_confirm_value(method, path, body, confirm_value)
+            .await
+    }
+
+    /// Like `request`, but the `x-whandlr-confirm` header carries an exact
+    /// value instead of the boolean form. L4 REST calls must carry the
+    /// exact target id (the session id, or the chat JID for chat level
+    /// actions); the `"true"` form is only valid for L2 sends and for
+    /// session start.
+    async fn request_with_confirm_value(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+        confirm_value: Option<&str>,
+    ) -> CliResult<Value> {
+        let url = format!("{}{path}", self.base);
+        let mut builder = self.http.request(method, &url);
+        if let Some(token) = &self.token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        if let Some(value) = confirm_value {
+            builder = builder.header(CONFIRM_HEADER, value);
+        }
+        if let Some(body) = body {
+            builder = builder.json(&body);
+        }
+        let response = builder.send().await.map_err(|e| {
+            if e.is_connect() {
+                CliError::no_daemon(format!("cannot reach the daemon at {}: {e}", self.base))
+            } else {
+                CliError::general(format!("request to {url} failed: {e}"))
+            }
+        })?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| CliError::general(format!("reading the daemon response failed: {e}")))?;
+        let parsed: Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(_) => Value::String(text.clone()),
+        };
+        if status.is_success() {
+            return Ok(parsed);
+        }
+        let detail =
+            deep_find_str(&parsed, &["message", "error", "detail"]).unwrap_or_else(|| text.clone());
+        // Keep the machine readable error code (for example
+        // SESSION_EXISTS) in the message: callers such as the wizard's
+        // strict create map on it, and it is lost otherwise because the
+        // envelope nests it beside the human readable message.
+        let detail = match deep_find_str(&parsed, &["code"]) {
+            Some(code) if !detail.contains(&code) => format!("{code}: {detail}"),
+            _ => detail,
+        };
+        let message = format!("daemon returned {status}: {detail}");
+        match status.as_u16() {
+            401 => Err(CliError::rejected(format!(
+                "{message}. Hint: create a token with `whandlr token create --scope admin` \
+                 and pass it with --token or WHANDLR_TOKEN."
+            ))),
+            403 | 428 => Err(CliError::rejected(message)),
+            400 | 422 => Err(CliError::validation(message)),
+            _ => Err(CliError::general(message)),
+        }
+    }
+
+    async fn get(&self, path: &str) -> CliResult<Value> {
+        self.request(reqwest::Method::GET, path, None, false).await
+    }
+
+    async fn post(&self, path: &str, body: Option<Value>, confirmed: bool) -> CliResult<Value> {
+        self.request(reqwest::Method::POST, path, body, confirmed)
+            .await
+    }
+
+    async fn put(&self, path: &str, body: Value) -> CliResult<Value> {
+        self.request(reqwest::Method::PUT, path, Some(body), false)
+            .await
+    }
+
+    async fn post_with_confirm_value(
+        &self,
+        path: &str,
+        body: Option<Value>,
+        confirm_value: &str,
+    ) -> CliResult<Value> {
+        self.request_with_confirm_value(reqwest::Method::POST, path, body, Some(confirm_value))
+            .await
+    }
+
+    async fn delete_with_confirm_value(&self, path: &str, confirm_value: &str) -> CliResult<Value> {
+        self.request_with_confirm_value(reqwest::Method::DELETE, path, None, Some(confirm_value))
+            .await
+    }
+}
+
+fn print_value(cli: &Cli, value: &Value, render: fn(&Value) -> String) {
+    if cli.json {
+        match serde_json::to_string_pretty(value) {
+            Ok(text) => println!("{text}"),
+            Err(_) => println!("{value}"),
+        }
+    } else {
+        println!("{}", render(&data_of(value)));
+    }
+}
+
+fn render_generic(data: &Value) -> String {
+    match data {
+        Value::String(text) => text.clone(),
+        Value::Null => "ok".to_owned(),
+        other => match serde_json::to_string_pretty(other) {
+            Ok(text) => text,
+            Err(_) => other.to_string(),
+        },
+    }
+}
+
+/// The items of a page envelope (`{items, next_cursor}`), or a plain
+/// array payload for older shapes.
+fn page_items<'a>(data: &'a Value, key: &str) -> Option<Vec<&'a Value>> {
+    match data {
+        Value::Array(items) => Some(items.iter().collect()),
+        Value::Object(_) => match data.get("items").or_else(|| data.get(key)) {
+            Some(Value::Array(items)) => Some(items.iter().collect()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn next_cursor_line(data: &Value) -> Option<String> {
+    match data.get("next_cursor") {
+        Some(Value::String(cursor)) => Some(format!("next cursor: {cursor}")),
+        _ => None,
+    }
+}
+
+fn render_sessions(data: &Value) -> String {
+    let items: Vec<&Value> = match page_items(data, "sessions") {
+        Some(items) => items,
+        None => match data {
+            Value::Object(_) => vec![data],
+            _ => return render_generic(data),
+        },
+    };
+    if items.is_empty() {
+        return "no sessions".to_owned();
+    }
+    let mut lines = Vec::new();
+    for item in items {
+        let id = field_str(item, &["id", "session_id"]).unwrap_or_else(|| "?".to_owned());
+        let state = state_name(item)
+            .or_else(|| field_str(item, &["state"]))
+            .unwrap_or_else(|| "?".to_owned());
+        let own = field_str(item, &["own_jid"]).unwrap_or_else(|| "-".to_owned());
+        let autostart = field_str(item, &["autostart"]).unwrap_or_else(|| "false".to_owned());
+        let writes = field_str(item, &["writes_enabled"]).unwrap_or_else(|| "false".to_owned());
+        lines.push(format!(
+            "{id}  state={state}  own={own}  autostart={autostart}  writes={writes}"
+        ));
+    }
+    if let Some(line) = next_cursor_line(data) {
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
+fn render_chats(data: &Value) -> String {
+    let items: Vec<&Value> = match page_items(data, "chats") {
+        Some(items) => items,
+        None => return render_generic(data),
+    };
+    if items.is_empty() {
+        return "no chats".to_owned();
+    }
+    let mut lines = Vec::new();
+    for item in items {
+        let jid = field_str(item, &["jid", "chat_jid"]).unwrap_or_else(|| "?".to_owned());
+        let name = field_str(item, &["name", "display_name"]).unwrap_or_else(|| "-".to_owned());
+        let unread = field_str(item, &["unread_count"]).unwrap_or_else(|| "0".to_owned());
+        let preview = field_str(item, &["last_preview"]).unwrap_or_default();
+        lines.push(format!("{jid}  {name}  unread={unread}  {preview}"));
+    }
+    if let Some(line) = next_cursor_line(data) {
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
+fn render_contacts(data: &Value) -> String {
+    let items: Vec<&Value> = match page_items(data, "contacts") {
+        Some(items) => items,
+        None => return render_generic(data),
+    };
+    if items.is_empty() {
+        return "no contacts".to_owned();
+    }
+    let mut lines = Vec::new();
+    for item in items {
+        let jid = field_str(item, &["jid"]).unwrap_or_else(|| "?".to_owned());
+        let name = field_str(item, &["display_name", "name"]).unwrap_or_else(|| "-".to_owned());
+        lines.push(format!("{jid}  {name}"));
+    }
+    if let Some(line) = next_cursor_line(data) {
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
+fn render_one_message(item: &Value) -> String {
+    let ts = field_str(item, &["timestamp_unix", "ts"]).unwrap_or_else(|| "?".to_owned());
+    let sender = field_str(item, &["sender_jid", "sender"]).unwrap_or_else(|| "?".to_owned());
+    let body = field_str(item, &["body", "text"]).unwrap_or_else(|| "(no text)".to_owned());
+    format!("[{ts}] {sender}: {body}")
+}
+
+fn render_messages(data: &Value) -> String {
+    let items: Vec<&Value> = match page_items(data, "messages") {
+        Some(items) => items,
+        None => return render_generic(data),
+    };
+    if items.is_empty() {
+        return "no messages".to_owned();
+    }
+    let mut lines: Vec<String> = items.iter().map(|item| render_one_message(item)).collect();
+    if let Some(line) = next_cursor_line(data) {
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
+fn render_unread(data: &Value) -> String {
+    let groups: Vec<&Value> = match data {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(_) => match data.get("chats").or_else(|| data.get("groups")) {
+            Some(Value::Array(items)) => items.iter().collect(),
+            _ => return render_generic(data),
+        },
+        _ => return render_generic(data),
+    };
+    let total = field_str(data, &["total_unread", "total"]);
+    let mut lines = Vec::new();
+    if let Some(total) = total {
+        lines.push(format!("total unread: {total}"));
+    }
+    for group in groups {
+        let chat = group.get("chat").unwrap_or(group);
+        let jid = field_str(chat, &["jid", "chat_jid"]).unwrap_or_else(|| "?".to_owned());
+        let unread = field_str(chat, &["unread_count"]).unwrap_or_else(|| "?".to_owned());
+        lines.push(format!("{jid}  unread={unread}"));
+        if let Some(Value::Array(messages)) = group.get("messages") {
+            for message in messages {
+                lines.push(format!("  {}", render_one_message(message)));
+            }
+        }
+    }
+    if lines.is_empty() {
+        return "no unread messages".to_owned();
+    }
+    lines.join("\n")
+}
+
+fn render_allowlist(data: &Value) -> String {
+    let items: Vec<&Value> = match data {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(_) => match data.get("chats").or_else(|| data.get("allowlist")) {
+            Some(Value::Array(items)) => items.iter().collect(),
+            _ => return render_generic(data),
+        },
+        _ => return render_generic(data),
+    };
+    if items.is_empty() {
+        return "allowlist is empty (all writes are refused)".to_owned();
+    }
+    items
+        .iter()
+        .map(|item| value_text(item))
+        .collect::<Vec<String>>()
+        .join("\n")
+}
+
+fn render_audit(data: &Value) -> String {
+    let items: Vec<&Value> = match data {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(_) => match data.get("entries") {
+            Some(Value::Array(items)) => items.iter().collect(),
+            _ => return render_generic(data),
+        },
+        _ => return render_generic(data),
+    };
+    if items.is_empty() {
+        return "no audit entries".to_owned();
+    }
+    let mut lines = Vec::new();
+    for item in items {
+        let ts = field_str(item, &["ts_unix", "timestamp_unix"]).unwrap_or_else(|| "?".to_owned());
+        let caller = field_str(item, &["caller"]).unwrap_or_else(|| "?".to_owned());
+        let action = field_str(item, &["action"]).unwrap_or_else(|| "?".to_owned());
+        let target = field_str(item, &["target"]).unwrap_or_else(|| "-".to_owned());
+        let decision = field_str(item, &["decision"]).unwrap_or_else(|| "?".to_owned());
+        let result = field_str(item, &["result"]).unwrap_or_else(|| "?".to_owned());
+        lines.push(format!(
+            "[{ts}] {caller} {action} -> {target} decision={decision} result={result}"
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Ask for interactive confirmation. Returns `false` without prompting when
+/// stdin is not a terminal, so scripted callers must opt in explicitly.
+fn confirm_prompt(prompt: &str) -> CliResult<bool> {
+    if !std::io::stdin().is_terminal() {
+        return Ok(false);
+    }
+    print!("{prompt}");
+    std::io::stdout()
+        .flush()
+        .map_err(|e| CliError::general(format!("writing the prompt failed: {e}")))?;
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| CliError::general(format!("reading confirmation failed: {e}")))?;
+    let answer = line.trim();
+    Ok(answer == "y" || answer == "Y" || answer.eq_ignore_ascii_case("yes"))
+}
+
+/// Gate a write behind `--yes` or an interactive prompt. Anything else is a
+/// rejection (exit 4), never a silent send.
+fn require_confirmation(yes: bool, prompt: &str) -> CliResult<()> {
+    if yes {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(CliError::rejected(
+            "confirmation required: re-run with --yes to confirm this send",
+        ));
+    }
+    if confirm_prompt(prompt)? {
+        Ok(())
+    } else {
+        Err(CliError::rejected("send cancelled by user"))
+    }
+}
+
+fn session_record_json(record: &whandlr_store::SessionRecord) -> Value {
+    json!({
+        "id": record.id.as_str(),
+        "own_jid": record.own_jid.as_ref().map(|j| j.as_str()),
+        "state": record.state,
+        "autostart": record.autostart,
+        "writes_enabled": record.writes_enabled,
+        "created_unix": record.created_unix,
+    })
+}
+
+fn open_store(cli: &Cli) -> CliResult<Store> {
+    let dir = data_dir(cli);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| CliError::general(format!("creating {} failed: {e}", dir.display())))?;
+    Store::open(&dir.join("whandlr.db"))
+        .map_err(|e| CliError::general(format!("opening the local store failed: {e}")))
+}
+
+fn daemon_config(cli: &Cli, adapter: Adapter) -> DaemonConfig {
+    let dir = data_dir(cli);
+    DaemonConfig {
+        data_dir: dir.clone(),
+        media_root: dir.join("media"),
+        max_sessions: whandlr_core::DEFAULT_MAX_SESSIONS,
+        adapter_mode: adapter.to_mode(),
+    }
+}
+
+/// Resolves when the daemon should shut down gracefully: Ctrl+C, or
+/// on Unix SIGTERM, which is what `daemon stop` and service managers
+/// send. Listening only for Ctrl+C left the graceful path (pid file
+/// removal, orderly session shutdown) unreachable for a daemon that
+/// was stopped instead of interrupted.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut terminate = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                match terminate.as_mut() {
+                    Some(stream) => {
+                        stream.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Create the daemon media root under `dir`, refusing a planted
+/// symlink at the media path: creating through it and tightening
+/// its mode by path would otherwise land on a directory outside
+/// the data dir. On unix the create and the mode tightening bind
+/// to an anchored directory handle (see `ensure_anchored_subdir`),
+/// so a swap of the media path cannot redirect the chmod onto the
+/// link target. The non-unix fallback keeps the path checks, which
+/// run before and after the create; a swap landing between the
+/// final check and the chmod can still beat those.
+#[cfg(unix)]
+fn ensure_media_root(dir: &Path) -> CliResult<PathBuf> {
+    let media = dir.join("media");
+    let handle = ensure_anchored_subdir(dir, "media").map_err(CliError::general)?;
+    use std::os::unix::fs::PermissionsExt;
+    let _ = handle.set_permissions(std::fs::Permissions::from_mode(0o700));
+    Ok(media)
+}
+
+#[cfg(not(unix))]
+fn ensure_media_root(dir: &Path) -> CliResult<PathBuf> {
+    let media = dir.join("media");
+    let refuse_symlink = |media: &Path| -> CliResult<()> {
+        if let Ok(meta) = std::fs::symlink_metadata(media) {
+            if meta.file_type().is_symlink() {
+                return Err(CliError::general(format!(
+                    "the media root {} is a symlink; refusing to use it",
+                    media.display()
+                )));
+            }
+        }
+        Ok(())
+    };
+    refuse_symlink(&media)?;
+    std::fs::create_dir_all(&media)
+        .map_err(|e| CliError::general(format!("creating the media root failed: {e}")))?;
+    refuse_symlink(&media)?;
+    Ok(media)
+}
+
+async fn cmd_daemon_serve(
+    cli: &Cli,
+    bind: &str,
+    adapter: Adapter,
+    mcp_enabled: bool,
+) -> CliResult<()> {
+    tracing_subscriber::fmt::init();
+    let dir = data_dir(cli);
+    ensure_media_root(&dir)?;
+    let daemon = Daemon::start(daemon_config(cli, adapter))
+        .await
+        .map_err(|e| CliError::general(format!("starting the daemon failed: {e}")))?;
+    let pid_path = dir.join("daemon.pid");
+    if let Err(e) = write_file_guarded(&pid_path, std::process::id().to_string().as_bytes(), 0o600)
+    {
+        tracing::warn!("could not write {}: {e}", pid_path.display());
+    }
+    // One shutdown broadcast for every long lived surface: when the
+    // shutdown signal arrives, the MCP router terminates its SSE
+    // sessions and every WebSocket handler closes its socket, so
+    // the graceful server shutdown below completes in bounded time
+    // instead of waiting for streaming clients to disconnect.
+    let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+    let app = whandlr_api::router(std::sync::Arc::clone(&daemon))
+        .merge(whandlr_ws::router_with_shutdown(
+            std::sync::Arc::clone(&daemon),
+            shutdown_tx.clone(),
+        ))
+        .merge(whandlr_mcp::router_with_shutdown(
+            std::sync::Arc::clone(&daemon),
+            whandlr_mcp::McpConfig {
+                enabled: mcp_enabled,
+                elicitation_timeout_secs: whandlr_core::CONFIRMATION_TIMEOUT_SECS,
+            },
+            shutdown_tx.clone(),
+        ));
+    let signal_tx = shutdown_tx.clone();
+    let graceful = async move {
+        shutdown_signal().await;
+        let _ = signal_tx.send(());
+    };
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .map_err(|e| CliError::general(format!("binding {bind} failed: {e}")))?;
+    let make_service = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let served = if tls::serve_scheme(bind) == "http" {
+        println!("whandlr {} listening on {bind}", whandlr_core::VERSION);
+        axum::serve(listener, make_service)
+            .with_graceful_shutdown(graceful)
+            .await
+            .map_err(|e| CliError::general(format!("serving failed: {e}")))
+    } else {
+        // LAN binds never serve plaintext: bearer tokens cross the
+        // network on every call, so the daemon terminates TLS with its
+        // self-signed certificate and prints the fingerprint to pin.
+        let material = tls::ensure_tls_material(&dir, bind).map_err(CliError::general)?;
+        let config = tls::server_config(&material).map_err(CliError::general)?;
+        println!(
+            "whandlr {} listening on {bind} (HTTPS, self-signed certificate)",
+            whandlr_core::VERSION
+        );
+        println!("tls certificate: {}", tls::cert_path(&dir).display());
+        println!("tls sha256 fingerprint: {}", material.fingerprint);
+        axum::serve(
+            tls::TlsListener::new(listener, config).tap_io(|_| {}),
+            make_service,
+        )
+        .with_graceful_shutdown(graceful)
+        .await
+        .map_err(|e| CliError::general(format!("serving failed: {e}")))
+    };
+    let _ = std::fs::remove_file(&pid_path);
+    daemon.shutdown().await;
+    served
+}
+
+/// What `daemon stop` may do with the pid recorded on disk.
+///
+/// The pid file survives daemon crashes, and pids are recycled, so the
+/// pid alone never authorizes a signal: a pid may only be signalled
+/// when the daemon lock for the same data dir is held, which proves a
+/// local daemon is actually running. This decision is the unit the
+/// regression tests exercise; no test ever signals a real process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DaemonStopDecision {
+    /// The lock is held and the pid file names a plausible pid: signal it.
+    Signal(i32),
+    /// The lock is free, so the pid file is stale: remove it and report
+    /// the daemon as not running. Nothing is signalled.
+    StalePidFile,
+    /// No pid file and no held lock: the daemon is not running.
+    NotRunning,
+    /// The pid parses but is not positive. A zero or negative pid passed
+    /// to `kill` has broadcast semantics, so this is always a refusal.
+    CorruptPidFile,
+    /// The lock is held but the pid file is missing or unparseable:
+    /// report the situation and signal nothing.
+    LockHeldWithoutUsablePid,
+}
+
+/// Decide what `daemon stop` may do from the raw pid file contents and
+/// whether the daemon lock is held. Pure: no filesystem, no signals.
+fn daemon_stop_decision(pid_raw: Option<&str>, lock_held: bool) -> DaemonStopDecision {
+    match pid_raw {
+        None => {
+            if lock_held {
+                DaemonStopDecision::LockHeldWithoutUsablePid
+            } else {
+                DaemonStopDecision::NotRunning
+            }
+        }
+        Some(raw) => match raw.trim().parse::<i32>() {
+            Ok(pid) if pid <= 0 => DaemonStopDecision::CorruptPidFile,
+            Ok(pid) => {
+                if lock_held {
+                    DaemonStopDecision::Signal(pid)
+                } else {
+                    DaemonStopDecision::StalePidFile
+                }
+            }
+            Err(_) => {
+                if lock_held {
+                    DaemonStopDecision::LockHeldWithoutUsablePid
+                } else {
+                    DaemonStopDecision::StalePidFile
+                }
+            }
+        },
+    }
+}
+
+/// Read the local daemon state for `dir` and apply the side effect the
+/// decision calls for before any signal: a stale pid file is removed.
+/// Returns the decision; the caller only signals on
+/// [`DaemonStopDecision::Signal`].
+fn daemon_stop_plan(dir: &std::path::Path) -> DaemonStopDecision {
+    let pid_path = dir.join("daemon.pid");
+    let raw = read_file_guarded(&pid_path).ok();
+    let decision = daemon_stop_decision(raw.as_deref(), daemon_lock_held(dir));
+    if decision == DaemonStopDecision::StalePidFile {
+        let _ = std::fs::remove_file(&pid_path);
+    }
+    decision
+}
+
+fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
+    let dir = data_dir(cli);
+    let pid_path = dir.join("daemon.pid");
+    match daemon_stop_plan(&dir) {
+        DaemonStopDecision::Signal(pid) => {
+            #[cfg(unix)]
+            {
+                let status = std::process::Command::new("kill")
+                    .arg(pid.to_string())
+                    .status()
+                    .map_err(|e| CliError::general(format!("running kill failed: {e}")))?;
+                if status.success() {
+                    println!("sent SIGTERM to the whandlr daemon (pid {pid})");
+                    return Ok(());
+                }
+                let _ = std::fs::remove_file(&pid_path);
+                Err(CliError::no_daemon(format!(
+                    "daemon process {pid} is not running (removed the stale pid file)"
+                )))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = pid;
+                Err(CliError::general(
+                    "daemon stop is only supported on unix in 0.5.0; stop the daemon with Ctrl-C instead",
+                ))
+            }
+        }
+        DaemonStopDecision::StalePidFile => Err(CliError::no_daemon(
+            "daemon is not running (removed the stale pid file)",
+        )),
+        DaemonStopDecision::NotRunning => Err(CliError::no_daemon(
+            "daemon is not running (no pid file found; it may have been started outside `whandlr daemon serve`)",
+        )),
+        DaemonStopDecision::CorruptPidFile => Err(CliError::general(format!(
+            "pid file {} is corrupt",
+            pid_path.display()
+        ))),
+        DaemonStopDecision::LockHeldWithoutUsablePid => Err(CliError::general(
+            "a daemon appears to be running (its lock is held) but the pid file is missing or corrupt, so no process was signalled; stop the daemon with Ctrl-C in its terminal",
+        )),
+    }
+}
+
+async fn cmd_daemon_status(cli: &Cli, rest: &Rest) -> CliResult<()> {
+    match rest.get("/v1/health").await {
+        Ok(value) => {
+            if cli.json {
+                print_value(cli, &value, render_generic);
+            } else {
+                println!("daemon is running at {}", configured_api_url(cli));
+                println!("{}", render_generic(&data_of(&value)));
+            }
+            Ok(())
+        }
+        Err(_) => Err(CliError::no_daemon(format!(
+            "daemon is not running (no answer at {})",
+            configured_api_url(cli)
+        ))),
+    }
+}
+
+async fn cmd_pair(cli: &Cli, session: &str, adapter: Adapter) -> CliResult<()> {
+    // Same gates as the pairing wizard (`session add` / `session pair`):
+    // pairing is L3 session sensitive, local and interactive only, and
+    // pairing payloads are never handed out in JSON mode.
+    if wizard::wizard_rejects_json(cli.json) {
+        return Err(CliError::rejected(
+            "the pairing wizard does not support --json; run it in an interactive terminal",
+        ));
+    }
+    wizard::ensure_interactive(std::io::stdin().is_terminal()).map_err(CliError::rejected)?;
+    let sid = parse_session(session)?;
+    let daemon = Daemon::start(daemon_config(cli, adapter))
+        .await
+        .map_err(|e| {
+            CliError::rejected(format!(
+                "could not start an in-process daemon ({e}). If the main daemon is already \
+             running it holds the session lock, and pairing through the running daemon \
+             is not supported in 0.5.0. Stop the daemon first, then run pair again."
+            ))
+        })?;
+    if daemon.session_status(&Caller::Local, &sid).is_err() {
+        daemon
+            .create_session(&Caller::Local, sid.clone(), false)
+            .map_err(|e| CliError::general(format!("creating session {sid} failed: {e}")))?;
+    }
+    let start = daemon
+        .pair_session(&Caller::Local, &sid)
+        .await
+        .map_err(|e| CliError::general(format!("pairing session {sid} failed: {e}")))?;
+    // The caller is local, so the pairing payload must be present.
+    let info = start.pairing.ok_or_else(|| {
+        CliError::general(format!(
+            "pairing session {sid} returned no pairing payload for a local caller"
+        ))
+    })?;
+    match &info.qr {
+        Some(qr) => {
+            let rendered = wizard::render_qr_ascii(qr).map_err(CliError::general)?;
+            println!("Scan this QR code with WhatsApp on your phone:");
+            println!("{rendered}");
+        }
+        None => println!("QR payload: (none reported by the adapter)"),
+    }
+    match &info.code {
+        Some(code) => println!("Pairing code: {code}"),
+        None => println!("Pairing code: (none reported by the adapter)"),
+    }
+    println!("waiting up to {PAIR_TIMEOUT_SECS}s for session {sid} to come online");
+    // This wait is not the wizard's, so it owns its own Ctrl-C handling:
+    // the select on ctrl_c below is the single listener here and it
+    // produces the same Cancelled outcome `wait_online` callers use.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(PAIR_TIMEOUT_SECS);
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    let mut outcome = WaitOutcome::TimedOut;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(view) = daemon.session_status(&Caller::Local, &sid) {
+            if view.state.name() == "online" {
+                outcome = WaitOutcome::Online;
+                break;
+            }
+        }
+        tokio::select! {
+            _ = &mut ctrl_c => {
+                outcome = WaitOutcome::Cancelled;
+                break;
+            }
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
+    }
+    daemon.shutdown().await;
+    match outcome {
+        WaitOutcome::Online => {
+            println!("session {sid} is online");
+            Ok(())
+        }
+        WaitOutcome::TimedOut => Err(CliError::general(format!(
+            "session {sid} did not come online within {PAIR_TIMEOUT_SECS}s"
+        ))),
+        WaitOutcome::Cancelled => Err(CliError::rejected("pairing cancelled")),
+    }
+}
+
+fn prompt_line(prompt: &str) -> CliResult<String> {
+    print!("{prompt}");
+    std::io::stdout()
+        .flush()
+        .map_err(|e| CliError::general(format!("writing the prompt failed: {e}")))?;
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| CliError::general(format!("reading input failed: {e}")))?;
+    Ok(line)
+}
+
+/// L4 gate: `--yes`, or typing the exact session name in a terminal.
+/// Anything else is a rejection (exit 4), never a silent destructive run.
+fn require_type_name_confirmation(yes: bool, name: &str, label: &str) -> CliResult<()> {
+    if yes {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(CliError::rejected(format!(
+            "{label} is L4 destructive: re-run with --yes or confirm by typing \
+             the session name in an interactive terminal"
+        )));
+    }
+    let line = prompt_line("Type the session name to confirm: ")?;
+    if wizard::confirm_type_name(&line, name) {
+        Ok(())
+    } else {
+        Err(CliError::rejected("cancelled"))
+    }
+}
+
+fn session_dir_path(cli: &Cli, sid: &SessionId) -> PathBuf {
+    data_dir(cli).join("sessions").join(sid.as_str())
+}
+
+#[cfg(unix)]
+fn set_session_db_private(cli: &Cli, sid: &SessionId) {
+    let db = session_dir_path(cli, sid).join("session.db");
+    chmod_session_db_private(&db);
+}
+
+#[cfg(unix)]
+fn chmod_session_db_private(db: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = match std::fs::symlink_metadata(db) {
+        Ok(meta) => meta,
+        Err(_) => return false,
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        eprintln!(
+            "warning: skipping permissions change for {}: the path is a link or not a regular file",
+            db.display()
+        );
+        return false;
+    }
+    std::fs::set_permissions(db, std::fs::Permissions::from_mode(0o600)).is_ok()
+}
+
+#[cfg(not(unix))]
+fn set_session_db_private(cli: &Cli, sid: &SessionId) {
+    let _ = (cli, sid);
+}
+
+/// Why pairing cannot run while the daemon is up: pairing payloads are
+/// local only by design, so the REST pair route can never hand the wizard
+/// a QR payload or a pairing code. Mirrors the guidance `cmd_pair` gives
+/// for its own daemon running case, with the concrete stop command.
+const PAIRING_DAEMON_RUNNING_MESSAGE: &str =
+    "pairing runs in-process, and pairing through the running daemon \
+     is not supported in 0.5.0 because pairing payloads are local only. \
+     Stop the daemon first with `whandlr daemon stop`, then run this command again.";
+
+fn daemon_running_pairing_error() -> CliError {
+    CliError::rejected(PAIRING_DAEMON_RUNNING_MESSAGE)
+}
+
+/// Whether the local daemon lock for `dir` is currently held. This is
+/// the same lock `Daemon::start` takes on `<data dir>/daemon.lock`:
+/// probing it with a non blocking exclusive lock succeeds only when no
+/// daemon holds it. The probe file is opened without creating it, so a
+/// missing lock file simply means no daemon ever started for this data
+/// dir. Probing never touches the network, so an unrelated service
+/// answering on the configurable API URL cannot false positive here.
+fn daemon_lock_held(dir: &std::path::Path) -> bool {
+    use fs2::FileExt;
+    let lock_path = dir.join("daemon.lock");
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        Err(_) => return false,
+    };
+    match file.try_lock_exclusive() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+/// Whether the pid recorded in `<data dir>/daemon.pid` names a live
+/// process. A stale pid file (dead pid, corrupt contents, missing file)
+/// is not a running daemon.
+fn daemon_pid_alive(dir: &std::path::Path) -> bool {
+    let raw = match read_file_guarded(&dir.join("daemon.pid")) {
+        Ok(raw) => raw,
+        Err(_) => return false,
+    };
+    let pid: i32 = match raw.trim().parse() {
+        Ok(pid) => pid,
+        Err(_) => return false,
+    };
+    #[cfg(unix)]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Whether a daemon for this machine's data dir is running, judged
+/// purely from local state: the daemon lock is held, or the pid file
+/// names a live process.
+fn local_daemon_running(dir: &std::path::Path) -> bool {
+    daemon_lock_held(dir) || daemon_pid_alive(dir)
+}
+
+/// Fail fast, before anything is created, when the local daemon for
+/// this data dir is running: the pairing wizard must run in-process
+/// instead, and `Daemon::start` would refuse the lock anyway.
+fn ensure_daemon_not_running_for_pairing(dir: &std::path::Path) -> CliResult<()> {
+    if local_daemon_running(dir) {
+        Err(daemon_running_pairing_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Pairing backend for the wizard. Pairing always runs against an
+/// in-process daemon; the `Rest` variant is kept only as a defense in
+/// depth seam whose `pair` refuses with the daemon running guidance, and
+/// so the REST paths stay unit testable against a fake backend.
+#[derive(Clone)]
+#[allow(dead_code)]
+enum PairBackend {
+    Rest(Rest),
+    Local(std::sync::Arc<Daemon>),
+}
+
+impl PairBackend {
+    async fn exists(&self, sid: &SessionId) -> bool {
+        match self {
+            Self::Rest(rest) => rest
+                .get(&format!("/v1/sessions/{}", sid.as_str()))
+                .await
+                .is_ok(),
+            Self::Local(daemon) => {
+                matches!(daemon.store().session(sid), Ok(Some(_)))
+            }
+        }
+    }
+
+    /// Strict creation for the wizard: fails when the session id is
+    /// already taken, so two racing wizards cannot both proceed.
+    async fn create_strict(&self, sid: &SessionId, autostart: bool) -> CliResult<()> {
+        match self {
+            Self::Rest(rest) => {
+                // No exists-then-create check: the REST create route is
+                // idempotent by default, so the pre-check raced and could
+                // never observe a conflict. Send `strict: true` instead;
+                // the route then answers 409 SESSION_EXISTS when the id
+                // is taken, which maps to the local branch's error below.
+                rest.post(
+                    "/v1/sessions",
+                    Some(json!({
+                        "id": sid.as_str(),
+                        "autostart": autostart,
+                        "strict": true,
+                    })),
+                    false,
+                )
+                .await
+                .map_err(|e| {
+                    if e.message.contains("SESSION_EXISTS") || e.message.contains("already exists")
+                    {
+                        CliError::validation(format!("session {sid} already exists"))
+                    } else {
+                        e
+                    }
+                })?;
+                Ok(())
+            }
+            Self::Local(daemon) => daemon
+                .create_session_strict(&Caller::Local, sid.clone(), autostart)
+                .map(|_| ())
+                .map_err(|e| {
+                    if e.to_string().contains("SESSION_EXISTS")
+                        || e.to_string().contains("already exists")
+                    {
+                        CliError::validation(format!("session {sid} already exists"))
+                    } else {
+                        CliError::general(format!("creating session {sid} failed: {e}"))
+                    }
+                }),
+        }
+    }
+
+    async fn pair(&self, sid: &SessionId) -> CliResult<(Option<String>, Option<String>)> {
+        match self {
+            Self::Rest(_) => {
+                // Defense in depth: the wizard refuses a running daemon
+                // before it ever builds this backend, but if this path is
+                // reached anyway, fail with the same actionable guidance
+                // instead of a payload free `(None, None)` that surfaces
+                // later as a confusing adapter error. No REST pair call is
+                // made: the route cannot return a pairing payload.
+                let _ = sid;
+                Err(daemon_running_pairing_error())
+            }
+            Self::Local(daemon) => {
+                let start = daemon
+                    .pair_session(&Caller::Local, sid)
+                    .await
+                    .map_err(|e| CliError::general(format!("pairing session {sid} failed: {e}")))?;
+                match start.pairing {
+                    Some(info) => Ok((info.qr, info.code)),
+                    None => Err(CliError::general(format!(
+                        "pairing session {sid} returned no pairing payload for a local caller"
+                    ))),
+                }
+            }
+        }
+    }
+
+    async fn status(&self, sid: &SessionId) -> CliResult<(String, Option<String>)> {
+        match self {
+            Self::Rest(rest) => {
+                let value = rest.get(&format!("/v1/sessions/{}", sid.as_str())).await?;
+                let data = data_of(&value);
+                let state = state_name(&data).unwrap_or_else(|| "?".to_owned());
+                Ok((state, field_str(&data, &["own_jid"])))
+            }
+            Self::Local(daemon) => {
+                let view = daemon
+                    .session_status(&Caller::Local, sid)
+                    .map_err(|e| CliError::general(format!("reading session {sid} failed: {e}")))?;
+                Ok((
+                    view.state.name().to_owned(),
+                    view.own_jid.map(|j| j.as_str().to_owned()),
+                ))
+            }
+        }
+    }
+
+    async fn own_identity(&self, sid: &SessionId) -> CliResult<(String, String)> {
+        match self {
+            Self::Rest(rest) => {
+                let value = rest
+                    .get(&format!("/v1/sessions/{}/identity", sid.as_str()))
+                    .await?;
+                let data = data_of(&value);
+                let phone = match field_str(&data, &["phone"]) {
+                    Some(phone) => phone,
+                    None => match field_str(&data, &["jid", "own_jid"]) {
+                        Some(jid) => jid
+                            .split('@')
+                            .next()
+                            .unwrap_or_default()
+                            .split(':')
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned(),
+                        None => String::new(),
+                    },
+                };
+                let name = field_str(&data, &["name", "push_name"]).unwrap_or_default();
+                Ok((phone, name))
+            }
+            Self::Local(daemon) => {
+                let info = daemon
+                    .own_info(&Caller::Local, sid)
+                    .await
+                    .map_err(|e| CliError::general(format!("reading own info failed: {e}")))?;
+                let phone = info
+                    .phone
+                    .clone()
+                    .unwrap_or_else(|| info.jid.user_part().to_owned());
+                Ok((phone, info.name.clone().unwrap_or_default()))
+            }
+        }
+    }
+
+    async fn stop(&self, sid: &SessionId) {
+        match self {
+            Self::Rest(rest) => {
+                let _ = rest
+                    .post(&format!("/v1/sessions/{}/stop", sid.as_str()), None, false)
+                    .await;
+            }
+            Self::Local(daemon) => {
+                let _ = daemon.stop_session(&Caller::Local, sid).await;
+            }
+        }
+    }
+
+    async fn remove(&self, sid: &SessionId) {
+        match self {
+            Self::Rest(rest) => {
+                let _ = rest
+                    .delete_with_confirm_value(
+                        &format!("/v1/sessions/{}", sid.as_str()),
+                        sid.as_str(),
+                    )
+                    .await;
+            }
+            Self::Local(daemon) => {
+                let _ = daemon
+                    .remove_session(&Caller::Local, sid, Confirmation::InteractiveLocal)
+                    .await;
+            }
+        }
+    }
+
+    async fn shutdown(&self) {
+        if let Self::Local(daemon) = self {
+            daemon.shutdown().await;
+        }
+    }
+}
+
+enum WaitOutcome {
+    Online,
+    TimedOut,
+    Cancelled,
+}
+
+/// Poll a session until it is online or the timeout passes.
+///
+/// This helper deliberately has no Ctrl-C handling of its own. Its only
+/// caller is the pairing wizard (`complete_pairing`), whose global Ctrl-C
+/// handler is the single owner of cancellation and cleanup there; a
+/// second listener here fired on the same Ctrl-C and ran the cleanup
+/// twice concurrently. Non-wizard callers that need a wait like this
+/// must wrap the call site in their own `tokio::select!` on
+/// `tokio::signal::ctrl_c()` and translate that into `WaitOutcome::Cancelled`
+/// themselves (see `cmd_pair` for the pattern in its own wait loop).
+async fn wait_online(
+    backend: &PairBackend,
+    sid: &SessionId,
+    interval: Duration,
+    timeout: Duration,
+) -> WaitOutcome {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Ok((state, _)) = backend.status(sid).await {
+            if state == "online" {
+                return WaitOutcome::Online;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return WaitOutcome::TimedOut;
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
+async fn complete_pairing(
+    cli: &Cli,
+    backend: &PairBackend,
+    sid: &SessionId,
+    is_add: bool,
+    use_qr: bool,
+    pairing: (Option<String>, Option<String>),
+) -> CliResult<()> {
+    let (qr, code) = pairing;
+    if use_qr {
+        let payload =
+            qr.ok_or_else(|| CliError::general("the adapter did not provide a QR payload"))?;
+        let rendered = wizard::render_qr_ascii(&payload).map_err(CliError::general)?;
+        println!("Scan this QR code with WhatsApp on your phone:");
+        println!("{rendered}");
+    } else {
+        let code =
+            code.ok_or_else(|| CliError::general("the adapter did not provide a pairing code"))?;
+        println!("{}", wizard::pairing_code_instructions(&code));
+    }
+    match wait_online(
+        backend,
+        sid,
+        Duration::from_secs(2),
+        Duration::from_secs(120),
+    )
+    .await
+    {
+        WaitOutcome::Online => {}
+        WaitOutcome::TimedOut => {
+            return Err(CliError::rejected(if is_add {
+                "pairing timed out, nothing was saved"
+            } else {
+                "pairing timed out"
+            }));
+        }
+        WaitOutcome::Cancelled => {
+            return Err(CliError::rejected(if is_add {
+                "pairing cancelled, nothing was saved"
+            } else {
+                "pairing cancelled"
+            }));
+        }
+    }
+    println!("Step 3 of 3: verify account");
+    let (number, name) = match backend.own_identity(sid).await {
+        Ok(identity) => identity,
+        Err(_) => match backend.status(sid).await {
+            Ok((_, Some(own_jid))) => (
+                own_jid
+                    .split('@')
+                    .next()
+                    .unwrap_or_default()
+                    .split(':')
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned(),
+                String::new(),
+            ),
+            _ => (String::new(), String::new()),
+        },
+    };
+    if number.is_empty() {
+        println!("Number: (unknown)");
+    } else {
+        println!("Number: {number}");
+    }
+    if name.is_empty() {
+        println!("Name: -");
+    } else {
+        println!("Name: {name}");
+    }
+    let answer = prompt_line("Type yes to save this session: ")?;
+    if !wizard::confirm_typed_yes(&answer) {
+        return Err(CliError::rejected(if is_add {
+            "session not confirmed, nothing was saved"
+        } else {
+            "session not confirmed"
+        }));
+    }
+    set_session_db_private(cli, sid);
+    println!("Session saved: {sid}");
+    println!("Number: {number}");
+    println!("Status: Online");
+    Ok(())
+}
+
+/// A session created by the pairing wizard, registered so a Ctrl-C at
+/// any prompt can run the same cleanup as the wizard error path (stop,
+/// remove, delete the session dir) instead of leaving the half paired
+/// session registered.
+struct WizardCleanup {
+    backend: PairBackend,
+    sid: SessionId,
+    session_dir: PathBuf,
+}
+
+type WizardCleanupState = std::sync::Arc<std::sync::Mutex<Option<WizardCleanup>>>;
+
+fn new_wizard_cleanup_state() -> WizardCleanupState {
+    std::sync::Arc::new(std::sync::Mutex::new(None))
+}
+
+fn set_wizard_cleanup(state: &WizardCleanupState, cleanup: WizardCleanup) {
+    let mut guard = match state.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *guard = Some(cleanup);
+}
+
+fn clear_wizard_cleanup(state: &WizardCleanupState) {
+    let mut guard = match state.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *guard = None;
+}
+
+fn take_wizard_cleanup(state: &WizardCleanupState) -> Option<WizardCleanup> {
+    let mut guard = match state.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.take()
+}
+
+async fn run_wizard_cleanup(cleanup: WizardCleanup) {
+    cleanup.backend.stop(&cleanup.sid).await;
+    cleanup.backend.remove(&cleanup.sid).await;
+    let _ = std::fs::remove_dir_all(&cleanup.session_dir);
+}
+
+/// Spawn the wizard Ctrl-C handler. On Ctrl-C it runs the registered
+/// cleanup, if any, and exits the process with code 130, the usual
+/// SIGINT exit code. The returned handle is aborted when the wizard
+/// finishes normally.
+fn spawn_wizard_ctrl_c_handler(state: &WizardCleanupState) -> tokio::task::JoinHandle<()> {
+    let state = std::sync::Arc::clone(state);
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        if let Some(cleanup) = take_wizard_cleanup(&state) {
+            run_wizard_cleanup(cleanup).await;
+        }
+        std::process::exit(130);
+    })
+}
+
+async fn pairing_wizard_inner(
+    cli: &Cli,
+    backend: &PairBackend,
+    sid: &SessionId,
+    autostart: bool,
+    is_add: bool,
+    cleanup_state: &WizardCleanupState,
+) -> CliResult<()> {
+    println!("Step 1 of 3: session name");
+    if is_add {
+        if backend.exists(sid).await {
+            return Err(CliError::validation(format!(
+                "session {sid} already exists"
+            )));
+        }
+        println!("Session name: {sid}");
+    } else if !backend.exists(sid).await {
+        return Err(CliError::general(format!("session {sid} not found")));
+    }
+    println!("Step 2 of 3: link a device");
+    println!("1) Pairing code  2) QR code");
+    let choice = prompt_line("Choose pairing method [1/2]: ")?;
+    let use_qr = match choice.trim() {
+        "1" => false,
+        "2" => true,
+        _ => {
+            return Err(CliError::validation(
+                "choose 1 for pairing code or 2 for QR code",
+            ));
+        }
+    };
+    if is_add {
+        backend.create_strict(sid, autostart).await?;
+        // From here on a Ctrl-C must not leave the created session
+        // behind: register it with the Ctrl-C handler, and clear the
+        // registration once pairing completes successfully.
+        set_wizard_cleanup(
+            cleanup_state,
+            WizardCleanup {
+                backend: backend.clone(),
+                sid: sid.clone(),
+                session_dir: session_dir_path(cli, sid),
+            },
+        );
+    }
+    let pairing = backend.pair(sid).await;
+    let result = match pairing {
+        Ok(pairing) => complete_pairing(cli, backend, sid, is_add, use_qr, pairing).await,
+        Err(err) => Err(err),
+    };
+    if result.is_err() {
+        backend.stop(sid).await;
+        if is_add {
+            backend.remove(sid).await;
+            let _ = std::fs::remove_dir_all(session_dir_path(cli, sid));
+            clear_wizard_cleanup(cleanup_state);
+        }
+    } else {
+        clear_wizard_cleanup(cleanup_state);
+    }
+    result
+}
+
+async fn cmd_pairing_wizard(cli: &Cli, id: &str, autostart: bool, is_add: bool) -> CliResult<()> {
+    if wizard::wizard_rejects_json(cli.json) {
+        return Err(CliError::rejected(
+            "the pairing wizard does not support --json; run it in an interactive terminal",
+        ));
+    }
+    wizard::ensure_interactive(std::io::stdin().is_terminal()).map_err(CliError::rejected)?;
+    let sid = parse_session(id)?;
+    // Pairing payloads are local only, so a running daemon can never serve
+    // this wizard. Refuse before creating a session, starting pairing, or
+    // deleting anything, with the stop and re-run guidance. The check is
+    // local only (daemon lock and pid file for this data dir): an
+    // unrelated service answering on the API URL must not block pairing.
+    ensure_daemon_not_running_for_pairing(&data_dir(cli))?;
+    let backend = match Daemon::start(daemon_config(cli, Adapter::Upstream)).await {
+        Ok(daemon) => PairBackend::Local(daemon),
+        Err(e) => {
+            return Err(CliError::rejected(format!(
+                "could not start an in-process daemon ({e}). If the main daemon is \
+                 already running it holds the session lock; stop it first, then \
+                 run the wizard again."
+            )));
+        }
+    };
+    let cleanup_state = new_wizard_cleanup_state();
+    let ctrl_c_handler = spawn_wizard_ctrl_c_handler(&cleanup_state);
+    let result = pairing_wizard_inner(cli, &backend, &sid, autostart, is_add, &cleanup_state).await;
+    ctrl_c_handler.abort();
+    clear_wizard_cleanup(&cleanup_state);
+    backend.shutdown().await;
+    result
+}
+
+async fn cmd_session_connect(cli: &Cli, rest: &Rest, id: &str) -> CliResult<()> {
+    let sid = parse_session(id)?;
+    rest.require_daemon().await?;
+    let existing = rest.get(&format!("/v1/sessions/{}", sid.as_str())).await;
+    if let Err(err) = existing {
+        return Err(match err.code {
+            EXIT_GENERAL => CliError::general(format!("session {sid} not found")),
+            _ => err,
+        });
+    }
+    rest.post_with_confirm_value(
+        &format!("/v1/sessions/{}/start", sid.as_str()),
+        None,
+        "true",
+    )
+    .await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    let interactive = std::io::stdout().is_terminal();
+    let mut last_status: Option<Value> = None;
+    let online = loop {
+        if let Ok(value) = rest.get(&format!("/v1/sessions/{}", sid.as_str())).await {
+            let data = data_of(&value);
+            let state = state_name(&data).unwrap_or_else(|| "?".to_owned());
+            if interactive {
+                print!("\rstatus: {state}   ");
+                let _ = std::io::stdout().flush();
+            } else {
+                println!("status: {state}");
+            }
+            last_status = Some(value);
+            if state == "online" {
+                break true;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break false;
+        }
+        let cancelled = tokio::select! {
+            _ = &mut ctrl_c => true,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => false,
+        };
+        if cancelled {
+            if interactive {
+                println!();
+            }
+            return Err(CliError::rejected("connect cancelled"));
+        }
+    };
+    if interactive {
+        println!();
+    }
+    if !online {
+        return Err(CliError::general(format!(
+            "session {sid} did not come online within 60s"
+        )));
+    }
+    let (number, name) = match rest
+        .get(&format!("/v1/sessions/{}/identity", sid.as_str()))
+        .await
+    {
+        Ok(value) => {
+            let data = data_of(&value);
+            let number = match field_str(&data, &["phone"]) {
+                Some(phone) => phone,
+                None => match field_str(&data, &["jid", "own_jid"]) {
+                    Some(jid) => jid
+                        .split('@')
+                        .next()
+                        .unwrap_or_default()
+                        .split(':')
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    None => String::new(),
+                },
+            };
+            (
+                number,
+                field_str(&data, &["name", "push_name"]).unwrap_or_default(),
+            )
+        }
+        Err(_) => {
+            let own = match &last_status {
+                Some(value) => field_str(&data_of(value), &["own_jid"]),
+                None => None,
+            };
+            match own {
+                Some(jid) => (
+                    jid.split('@')
+                        .next()
+                        .unwrap_or_default()
+                        .split(':')
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    String::new(),
+                ),
+                None => (String::new(), String::new()),
+            }
+        }
+    };
+    let shown = if interactive {
+        number.clone()
+    } else {
+        wizard::mask_phone(&number)
+    };
+    println!("Session connected: {sid}");
+    if !name.is_empty() {
+        println!("Name: {name}");
+    }
+    if shown.is_empty() {
+        println!("Number: (unknown)");
+    } else {
+        println!("Number: {shown}");
+    }
+    println!("Status: Online");
+    let _ = cli;
+    Ok(())
+}
+
+async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResult<()> {
+    match action {
+        SessionCommand::Add { id, autostart } => {
+            cmd_pairing_wizard(cli, id, *autostart, true).await
+        }
+        SessionCommand::Connect { id } => cmd_session_connect(cli, rest, id).await,
+        SessionCommand::Pair { id } => cmd_pairing_wizard(cli, id, false, false).await,
+        SessionCommand::List { limit, cursor } => {
+            if rest.health_ok().await {
+                let mut path = format!("/v1/sessions?limit={limit}");
+                if let Some(cursor) = cursor {
+                    path.push_str(&format!("&cursor={}", url_encode(cursor)));
+                }
+                let value = rest.get(&path).await?;
+                print_value(cli, &value, render_sessions);
+                Ok(())
+            } else {
+                let store = open_store(cli)?;
+                let records = store
+                    .list_sessions()
+                    .map_err(|e| CliError::general(format!("listing sessions failed: {e}")))?;
+                let items: Vec<Value> = records.iter().map(session_record_json).collect();
+                let page = whandlr_core::paginate_by_key(
+                    items,
+                    whandlr_core::clamp_page_limit(*limit, whandlr_core::PAGE_DEFAULT_SESSIONS),
+                    cursor.as_deref(),
+                    |item| {
+                        item.get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned()
+                    },
+                );
+                let value = json!({
+                    "ok": true,
+                    "data": { "items": page.items, "next_cursor": page.next_cursor },
+                });
+                print_value(cli, &value, render_sessions);
+                Ok(())
+            }
+        }
+        SessionCommand::Status { id } => {
+            let sid = parse_session(id)?;
+            if rest.health_ok().await {
+                let value = rest.get(&format!("/v1/sessions/{}", sid.as_str())).await?;
+                print_value(cli, &value, render_sessions);
+                Ok(())
+            } else {
+                let store = open_store(cli)?;
+                let record = store
+                    .session(&sid)
+                    .map_err(|e| CliError::general(format!("reading session failed: {e}")))?;
+                match record {
+                    Some(record) => {
+                        let value = json!({ "ok": true, "data": session_record_json(&record) });
+                        print_value(cli, &value, render_sessions);
+                        Ok(())
+                    }
+                    None => Err(CliError::general(format!("session {sid} not found"))),
+                }
+            }
+        }
+        SessionCommand::Start { id } => {
+            let sid = parse_session(id)?;
+            rest.require_daemon().await?;
+            let value = rest
+                .post_with_confirm_value(
+                    &format!("/v1/sessions/{}/start", sid.as_str()),
+                    None,
+                    "true",
+                )
+                .await?;
+            print_value(cli, &value, render_sessions);
+            Ok(())
+        }
+        SessionCommand::Stop { id } => {
+            let sid = parse_session(id)?;
+            rest.require_daemon().await?;
+            let value = rest
+                .post(&format!("/v1/sessions/{}/stop", sid.as_str()), None, false)
+                .await?;
+            print_value(cli, &value, render_sessions);
+            Ok(())
+        }
+        SessionCommand::Logout { id, yes } => {
+            let sid = parse_session(id)?;
+            require_type_name_confirmation(*yes, sid.as_str(), "session logout")?;
+            rest.require_daemon().await?;
+            let value = rest
+                .post_with_confirm_value(
+                    &format!("/v1/sessions/{}/logout", sid.as_str()),
+                    None,
+                    sid.as_str(),
+                )
+                .await?;
+            print_value(cli, &value, render_sessions);
+            Ok(())
+        }
+        SessionCommand::Remove { id, yes } => {
+            let sid = parse_session(id)?;
+            require_type_name_confirmation(*yes, sid.as_str(), "session remove")?;
+            rest.require_daemon().await.map_err(|_| {
+                CliError::no_daemon(
+                    "session remove requires the running daemon; the in-process fallback \
+                     refuses to delete a session registry behind the daemon's back",
+                )
+            })?;
+            let value = rest
+                .delete_with_confirm_value(&format!("/v1/sessions/{}", sid.as_str()), sid.as_str())
+                .await?;
+            print_value(cli, &value, render_generic);
+            Ok(())
+        }
+    }
+}
+
+fn cmd_token(cli: &Cli, action: &TokenCommand) -> CliResult<()> {
+    match action {
+        TokenCommand::Create {
+            scope,
+            session,
+            save_cli,
+        } => {
+            // Stored caller strings must match Daemon::authenticate, which
+            // maps "admin" to Caller::Admin and "session" (with a session
+            // id) to Caller::Session.
+            let (caller, sid) = match scope {
+                TokenScope::Admin => ("admin".to_owned(), None),
+                TokenScope::Session => {
+                    let raw = session.as_deref().ok_or_else(|| {
+                        CliError::validation("--session is required for --scope session")
+                    })?;
+                    let sid = parse_session(raw)?;
+                    ("session".to_owned(), Some(sid))
+                }
+            };
+            // Token creation writes only a hash to the registry database,
+            // which is safe to do in-process over SQLite WAL; it never
+            // touches a live WhatsApp session database or the daemon lock.
+            let store = open_store(cli)?;
+            let raw = format!(
+                "wh_{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            );
+            store
+                .save_token(&hash_token(&raw), &caller, sid.as_ref())
+                .map_err(|e| CliError::general(format!("saving the token failed: {e}")))?;
+            let saved_to = if *save_cli {
+                Some(write_cli_token_file(&data_dir(cli), &raw)?)
+            } else {
+                None
+            };
+            if cli.json {
+                let value = json!({
+                    "ok": true,
+                    "data": {
+                        "token": raw,
+                        "scope": caller,
+                        "session": sid.as_ref().map(|s| s.as_str()),
+                        "cli_token_saved": saved_to.is_some(),
+                    },
+                });
+                print_value(cli, &value, render_generic);
+            } else {
+                println!("{raw}");
+                match &saved_to {
+                    Some(path) => eprintln!(
+                        "saved as the local CLI token in {} (mode 0600); it is shown above only once",
+                        path.display()
+                    ),
+                    None => eprintln!("store this token now; it is shown only once"),
+                }
+            }
+            Ok(())
+        }
+        TokenCommand::Revoke { raw_token } => {
+            let store = open_store(cli)?;
+            let deleted = store
+                .delete_token(&hash_token(raw_token))
+                .map_err(|e| CliError::general(format!("revoking the token failed: {e}")))?;
+            if !deleted {
+                return Err(CliError::general("token not found: nothing was revoked"));
+            }
+            if cli.json {
+                println!("{}", json!({ "ok": true, "data": { "revoked": true } }));
+            } else {
+                println!("token revoked");
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_chats(cli: &Cli, rest: &Rest, action: &ChatsCommand) -> CliResult<()> {
+    match action {
+        ChatsCommand::List {
+            session,
+            only_unread,
+            query,
+            limit,
+            cursor,
+        } => {
+            let sid = parse_session(session)?;
+            let mut path = format!(
+                "/v1/sessions/{}/chats?limit={limit}&only_unread={only_unread}",
+                sid.as_str()
+            );
+            if let Some(query) = query {
+                path.push_str(&format!("&query={}", url_encode(query)));
+            }
+            if let Some(cursor) = cursor {
+                path.push_str(&format!("&cursor={}", url_encode(cursor)));
+            }
+            let value = rest.get(&path).await?;
+            print_value(cli, &value, render_chats);
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_groups(cli: &Cli, rest: &Rest, action: &GroupsCommand) -> CliResult<()> {
+    match action {
+        GroupsCommand::List {
+            session,
+            limit,
+            cursor,
+        } => {
+            let sid = parse_session(session)?;
+            let mut path = format!("/v1/sessions/{}/groups?limit={limit}", sid.as_str());
+            if let Some(cursor) = cursor {
+                path.push_str(&format!("&cursor={}", url_encode(cursor)));
+            }
+            let value = rest.get(&path).await?;
+            print_value(cli, &value, render_chats);
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_contacts(cli: &Cli, rest: &Rest, action: &ContactsCommand) -> CliResult<()> {
+    match action {
+        ContactsCommand::List {
+            session,
+            query,
+            limit,
+            cursor,
+        } => {
+            let sid = parse_session(session)?;
+            let mut path = format!("/v1/sessions/{}/contacts?limit={limit}", sid.as_str());
+            if let Some(query) = query {
+                path.push_str(&format!("&query={}", url_encode(query)));
+            }
+            if let Some(cursor) = cursor {
+                path.push_str(&format!("&cursor={}", url_encode(cursor)));
+            }
+            let value = rest.get(&path).await?;
+            print_value(cli, &value, render_contacts);
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_messages(cli: &Cli, rest: &Rest, action: &MessagesCommand) -> CliResult<()> {
+    match action {
+        MessagesCommand::List {
+            session,
+            chat,
+            limit,
+            cursor,
+        } => {
+            let sid = parse_session(session)?;
+            let jid = parse_jid(chat)?;
+            let mut path = format!(
+                "/v1/sessions/{}/messages?chat={}&limit={limit}",
+                sid.as_str(),
+                url_encode(jid.as_str())
+            );
+            if let Some(cursor) = cursor {
+                path.push_str(&format!("&cursor={}", url_encode(cursor)));
+            }
+            let value = rest.get(&path).await?;
+            print_value(cli, &value, render_messages);
+            Ok(())
+        }
+        MessagesCommand::Unread { session, limit } => {
+            let sid = parse_session(session)?;
+            let path = format!(
+                "/v1/sessions/{}/messages/unread?limit={limit}",
+                sid.as_str()
+            );
+            let value = rest.get(&path).await?;
+            print_value(cli, &value, render_unread);
+            Ok(())
+        }
+        MessagesCommand::Search {
+            session,
+            query,
+            limit,
+            cursor,
+        } => {
+            let sid = parse_session(session)?;
+            let mut path = format!(
+                "/v1/sessions/{}/messages/search?q={}&limit={limit}",
+                sid.as_str(),
+                url_encode(query)
+            );
+            if let Some(cursor) = cursor {
+                path.push_str(&format!("&cursor={}", url_encode(cursor)));
+            }
+            let value = rest.get(&path).await?;
+            print_value(cli, &value, render_messages);
+            Ok(())
+        }
+        MessagesCommand::WaitNew {
+            session,
+            chat,
+            timeout_secs,
+        } => {
+            let sid = parse_session(session)?;
+            rest.require_daemon().await?;
+            let mut path = format!(
+                "/v1/sessions/{}/messages/wait-new?timeout_secs={timeout_secs}",
+                sid.as_str()
+            );
+            if let Some(chat) = chat {
+                let jid = parse_jid(chat)?;
+                path.push_str(&format!("&chat={}", url_encode(jid.as_str())));
+            }
+            let value = rest.get(&path).await?;
+            print_value(cli, &value, render_messages);
+            Ok(())
+        }
+        MessagesCommand::MarkRead { session, chat } => {
+            let sid = parse_session(session)?;
+            let jid = parse_jid(chat)?;
+            let value = rest
+                .post(
+                    &format!("/v1/sessions/{}/mark-read", sid.as_str()),
+                    Some(json!({ "chat_jid": jid.as_str() })),
+                    false,
+                )
+                .await?;
+            print_value(cli, &value, render_generic);
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_send(cli: &Cli, rest: &Rest, action: &SendCommand) -> CliResult<()> {
+    match action {
+        SendCommand::Text {
+            session,
+            to,
+            text,
+            yes,
+        } => {
+            let sid = parse_session(session)?;
+            let jid = parse_jid(to)?;
+            let prompt = format!("Send to {}? [y/N] ", jid.masked());
+            require_confirmation(*yes, &prompt)?;
+            let value = rest
+                .post(
+                    &format!("/v1/sessions/{}/send", sid.as_str()),
+                    Some(json!({
+                        "kind": "text",
+                        "chat_jid": jid.as_str(),
+                        "text": text,
+                        "operation_id": OperationId::new_random().0,
+                    })),
+                    true,
+                )
+                .await?;
+            print_value(cli, &value, render_generic);
+            Ok(())
+        }
+        SendCommand::Media {
+            session,
+            to,
+            file,
+            caption,
+            yes,
+        } => {
+            let sid = parse_session(session)?;
+            let jid = parse_jid(to)?;
+            let media_root = data_dir(cli).join("media");
+            let candidate = media_root.join(file);
+            if !candidate.is_file() {
+                return Err(CliError::validation(format!(
+                    "media file not found under {}: {file}",
+                    media_root.display()
+                )));
+            }
+            let prompt = format!("Send media to {}? [y/N] ", jid.masked());
+            require_confirmation(*yes, &prompt)?;
+            let value = rest
+                .post(
+                    &format!("/v1/sessions/{}/send", sid.as_str()),
+                    Some(json!({
+                        "kind": "media",
+                        "chat_jid": jid.as_str(),
+                        "media_path": file,
+                        "caption": caption,
+                        "operation_id": OperationId::new_random().0,
+                    })),
+                    true,
+                )
+                .await?;
+            print_value(cli, &value, render_generic);
+            Ok(())
+        }
+        SendCommand::React {
+            session,
+            to,
+            message,
+            emoji,
+        } => {
+            let sid = parse_session(session)?;
+            let jid = parse_jid(to)?;
+            let value = rest
+                .post(
+                    &format!("/v1/sessions/{}/send", sid.as_str()),
+                    Some(json!({
+                        "kind": "reaction",
+                        "chat_jid": jid.as_str(),
+                        "message_id": message,
+                        "emoji": emoji,
+                        "operation_id": OperationId::new_random().0,
+                    })),
+                    false,
+                )
+                .await?;
+            print_value(cli, &value, render_generic);
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_events(cli: &Cli, session: &str) -> CliResult<()> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let sid = parse_session(session)?;
+    let ws_base = configured_api_url(cli)
+        .trim_end_matches('/')
+        .replacen("https://", "wss://", 1)
+        .replacen("http://", "ws://", 1);
+    let url = format!("{ws_base}/v1/ws");
+    let mut request = url
+        .as_str()
+        .into_client_request()
+        .map_err(|e| CliError::general(format!("building the WebSocket request failed: {e}")))?;
+    if let Some(token) = cli_token(cli) {
+        let header = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|e| CliError::validation(format!("invalid token header: {e}")))?;
+        request.headers_mut().insert("authorization", header);
+    }
+    if url.starts_with("wss://") {
+        let stream = connect_events_tls(cli, &url).await?;
+        let (socket, _response) = tokio_tungstenite::client_async(request, stream)
+            .await
+            .map_err(|e| CliError::no_daemon(format!("cannot connect to {url}: {e}")))?;
+        return stream_events(socket, &sid).await;
+    }
+    let (socket, _response) = tokio_tungstenite::connect_async(request)
+        .await
+        .map_err(|e| CliError::no_daemon(format!("cannot connect to {url}: {e}")))?;
+    stream_events(socket, &sid).await
+}
+
+/// Open a TLS connection to the daemon for a `wss://` events URL,
+/// trusting only the daemon self-signed certificate from the data dir.
+async fn connect_events_tls(
+    cli: &Cli,
+    url: &str,
+) -> CliResult<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    let dir = data_dir(cli);
+    let pem = tls::load_cert_pem(&dir).ok_or_else(|| {
+        CliError::general(format!(
+            "the API URL uses HTTPS but no daemon certificate was found at {}; \
+             start the daemon in LAN mode first so it creates one, or check --data-dir",
+            tls::cert_path(&dir).display()
+        ))
+    })?;
+    let config = tls::client_config(&pem).map_err(CliError::general)?;
+    let authority = url
+        .split("://")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or_default();
+    let (host, port) = tls::host_port(authority, 9741);
+    let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
+        .await
+        .map_err(|e| CliError::no_daemon(format!("cannot connect to {url}: {e}")))?;
+    let name = tls::server_name(&host).map_err(CliError::general)?;
+    tokio_rustls::TlsConnector::from(config)
+        .connect(name, tcp)
+        .await
+        .map_err(|e| CliError::general(format!("the TLS handshake with {url} failed: {e}")))
+}
+
+async fn stream_events<S>(
+    mut socket: tokio_tungstenite::WebSocketStream<S>,
+    sid: &SessionId,
+) -> CliResult<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let subscribe = json!({ "type": "subscribe", "session": sid.as_str(), "since_seq": 0 });
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            subscribe.to_string(),
+        ))
+        .await
+        .map_err(|e| CliError::general(format!("sending the subscribe message failed: {e}")))?;
+    eprintln!("streaming events for session {sid} (Ctrl-C to stop)");
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            next = socket.next() => {
+                match next {
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
+                        println!("{text}");
+                    }
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) | None => break,
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => {
+                        return Err(CliError::general(format!("WebSocket error: {e}")));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_file_mode(lines: &mut Vec<(String, String)>, label: &str, path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode == 0o600 {
+                lines.push(("ok".to_owned(), format!("{label} permissions are 0600")));
+            } else {
+                lines.push((
+                    "warn".to_owned(),
+                    format!("{label} permissions are {mode:04o}, expected 0600"),
+                ));
+            }
+        }
+        Err(_) => {
+            lines.push(("warn".to_owned(), format!("{label} does not exist yet")));
+        }
+    }
+}
+
+/// True when a unix file mode grants any group or other access.
+#[cfg(unix)]
+fn mode_grants_group_or_other(mode: u32) -> bool {
+    mode & 0o077 != 0
+}
+
+#[cfg(unix)]
+fn check_cli_token_mode(lines: &mut Vec<(String, String)>, path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mode = meta.permissions().mode() & 0o777;
+        if mode_grants_group_or_other(mode) {
+            lines.push((
+                "warn".to_owned(),
+                format!(
+                    "cli.token permissions are {mode:04o}, group and other access should be removed (expected 0600)"
+                ),
+            ));
+        }
+    }
+}
+
+async fn cmd_doctor(cli: &Cli, rest: &Rest) -> CliResult<()> {
+    let mut lines: Vec<(String, String)> = Vec::new();
+    let dir = data_dir(cli);
+    if dir.is_dir() {
+        lines.push((
+            "ok".to_owned(),
+            format!("data dir exists: {}", dir.display()),
+        ));
+    } else {
+        lines.push((
+            "warn".to_owned(),
+            format!("data dir does not exist yet: {}", dir.display()),
+        ));
+    }
+    match std::env::current_exe() {
+        Ok(exe) => {
+            lines.push((
+                "ok".to_owned(),
+                format!(
+                    "installed binary: {} (whandlr {})",
+                    exe.display(),
+                    env!("CARGO_PKG_VERSION")
+                ),
+            ));
+            let exe_dir = exe.parent().map(|p| p.to_path_buf());
+            let path_var = std::env::var_os("PATH").unwrap_or_default();
+            let on_path = exe_dir
+                .as_ref()
+                .is_some_and(|dir| std::env::split_paths(&path_var).any(|entry| entry == *dir));
+            if on_path {
+                lines.push(("ok".to_owned(), "install dir is on PATH".to_owned()));
+            } else {
+                lines.push((
+                    "warn".to_owned(),
+                    "install dir is not on PATH; add it in your shell profile".to_owned(),
+                ));
+            }
+        }
+        Err(e) => {
+            lines.push((
+                "warn".to_owned(),
+                format!("could not locate the binary: {e}"),
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        check_file_mode(&mut lines, "whandlr.db", &dir.join("whandlr.db"));
+        check_file_mode(&mut lines, "session.db", &dir.join("session.db"));
+        check_cli_token_mode(&mut lines, &dir.join("cli.token"));
+        let sessions_dir = dir.join("sessions");
+        if let Ok(entries) = std::fs::read_dir(&sessions_dir) {
+            for entry in entries.flatten() {
+                let candidate = entry.path().join("session.db");
+                if candidate.exists() {
+                    let label = format!("session.db ({})", entry.file_name().to_string_lossy());
+                    check_file_mode(&mut lines, &label, &candidate);
+                }
+            }
+        }
+    }
+    let pid_path = dir.join("daemon.pid");
+    match read_file_guarded(&pid_path) {
+        Ok(raw) => {
+            let alive = match raw.trim().parse::<i32>() {
+                Ok(pid) => std::process::Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false),
+                Err(_) => false,
+            };
+            if alive {
+                lines.push((
+                    "ok".to_owned(),
+                    format!("daemon lock is held (pid {})", raw.trim()),
+                ));
+            } else {
+                lines.push((
+                    "warn".to_owned(),
+                    "daemon pid file exists but the process is gone (stale lock)".to_owned(),
+                ));
+            }
+        }
+        Err(_) => {
+            lines.push(("ok".to_owned(), "daemon lock is not held".to_owned()));
+        }
+    }
+    if rest.health_ok().await {
+        lines.push((
+            "ok".to_owned(),
+            format!(
+                "daemon answers health checks at {}",
+                configured_api_url(cli)
+            ),
+        ));
+    } else {
+        lines.push((
+            "warn".to_owned(),
+            format!(
+                "daemon is not running (no answer at {})",
+                configured_api_url(cli)
+            ),
+        ));
+    }
+    let db_path = dir.join("whandlr.db");
+    // symlink_metadata, not exists(): a dangling symlink at the db
+    // path is present, and Store::open must get to refuse it the
+    // same way daemon serve does instead of doctor reporting a
+    // fresh install.
+    if std::fs::symlink_metadata(&db_path).is_ok() {
+        match Store::open(&db_path) {
+            Ok(store) => match store.list_sessions() {
+                Ok(records) => {
+                    if records.is_empty() {
+                        lines.push(("ok".to_owned(), "no sessions registered".to_owned()));
+                    }
+                    for record in &records {
+                        lines.push((
+                            "ok".to_owned(),
+                            format!("session {}: state {}", record.id, record.state),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    lines.push(("fail".to_owned(), format!("listing sessions failed: {e}")));
+                }
+            },
+            Err(e) => {
+                lines.push(("fail".to_owned(), format!("opening the store failed: {e}")));
+            }
+        }
+    }
+    let failed = lines.iter().any(|(level, _)| level == "fail");
+    if cli.json {
+        // In json mode stdout must carry exactly one document: on the
+        // failing path main prints the error envelope, so the success
+        // envelope is only printed when no check failed.
+        if !failed {
+            let items: Vec<Value> = lines
+                .iter()
+                .map(|(level, message)| json!({ "level": level, "message": message }))
+                .collect();
+            println!("{}", json!({ "ok": true, "data": { "checks": items } }));
+        }
+    } else {
+        for (level, message) in &lines {
+            println!("[{level}] {message}");
+        }
+    }
+    if failed {
+        Err(CliError::general("doctor found failing checks"))
+    } else {
+        Ok(())
+    }
+}
+
+async fn cmd_allowlist(cli: &Cli, rest: &Rest, action: &AllowlistCommand) -> CliResult<()> {
+    match action {
+        AllowlistCommand::List { session } => {
+            let sid = parse_session(session)?;
+            let value = rest
+                .get(&format!("/v1/sessions/{}/allowlist", sid.as_str()))
+                .await?;
+            print_value(cli, &value, render_allowlist);
+            Ok(())
+        }
+        AllowlistCommand::Set { session, entries } => {
+            let sid = parse_session(session)?;
+            let validated = whandlr_policy::validate_allowlist(entries)
+                .map_err(|e| CliError::validation(e.to_string()))?;
+            let value = rest
+                .put(
+                    &format!("/v1/sessions/{}/allowlist", sid.as_str()),
+                    json!({ "allowlist": validated }),
+                )
+                .await?;
+            print_value(cli, &value, render_allowlist);
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_audit(cli: &Cli, rest: &Rest, action: &AuditCommand) -> CliResult<()> {
+    match action {
+        AuditCommand::List { session, limit } => {
+            let sid = parse_session(session)?;
+            let value = rest
+                .get(&format!(
+                    "/v1/sessions/{}/audit?limit={limit}",
+                    sid.as_str()
+                ))
+                .await?;
+            print_value(cli, &value, render_audit);
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_util(cli: &Cli, rest: &Rest, action: &UtilCommand) -> CliResult<()> {
+    match action {
+        UtilCommand::Weather { location, lat, lon } => {
+            rest.require_daemon().await?;
+            let mut path = "/v1/util/weather".to_owned();
+            let mut params: Vec<String> = Vec::new();
+            if let Some(location) = location {
+                params.push(format!("location={}", url_encode(location)));
+            }
+            if let Some(lat) = lat {
+                params.push(format!("latitude={lat}"));
+            }
+            if let Some(lon) = lon {
+                params.push(format!("longitude={lon}"));
+            }
+            if !params.is_empty() {
+                path.push('?');
+                path.push_str(&params.join("&"));
+            }
+            let value = rest.get(&path).await?;
+            print_value(cli, &value, render_generic);
+            Ok(())
+        }
+        UtilCommand::Datetime { tz } => {
+            rest.require_daemon().await?;
+            let mut path = "/v1/util/datetime".to_owned();
+            if let Some(tz) = tz {
+                path.push_str(&format!("?timezone={}", url_encode(tz)));
+            }
+            let value = rest.get(&path).await?;
+            print_value(cli, &value, render_generic);
+            Ok(())
+        }
+        UtilCommand::Calc { expression } => {
+            rest.require_daemon().await?;
+            let value = rest
+                .post(
+                    "/v1/util/calculate",
+                    Some(json!({ "expression": expression })),
+                    false,
+                )
+                .await?;
+            print_value(cli, &value, render_generic);
+            Ok(())
+        }
+    }
+}
+
+async fn run(cli: &Cli) -> CliResult<()> {
+    match &cli.command {
+        None => cmd_menu(cli).await,
+        Some(command) => {
+            let rest = Rest::new(cli)?;
+            run_command(cli, &rest, command).await
+        }
+    }
+}
+
+/// A `Rest` client for `cli` with the API URL replaced, used by the
+/// menu when LAN mode upgrades the URL scheme to HTTPS.
+fn rest_with_url(cli: &Cli, api_url: &str) -> CliResult<Rest> {
+    let owned = Cli {
+        json: false,
+        data_dir: cli.data_dir.clone(),
+        api_url: Some(api_url.to_owned()),
+        token: cli.token.clone(),
+        command: None,
+    };
+    Rest::new(&owned)
+}
+
+async fn run_command(cli: &Cli, rest: &Rest, command: &Command) -> CliResult<()> {
+    match command {
+        Command::Daemon { action } => match action {
+            DaemonCommand::Serve {
+                bind,
+                adapter,
+                mcp_enabled,
+            } => {
+                let bind = serve_bind(bind.as_deref(), settings_port(&data_dir(cli)));
+                cmd_daemon_serve(cli, &bind, *adapter, *mcp_enabled).await
+            }
+            DaemonCommand::Stop => cmd_daemon_stop(cli),
+            DaemonCommand::Status => cmd_daemon_status(cli, rest).await,
+        },
+        Command::Pair { session, adapter } => cmd_pair(cli, session, *adapter).await,
+        Command::Session { action } => cmd_session(cli, rest, action).await,
+        Command::Token { action } => cmd_token(cli, action),
+        Command::Chats { action } => cmd_chats(cli, rest, action).await,
+        Command::Messages { action } => cmd_messages(cli, rest, action).await,
+        Command::Groups { action } => cmd_groups(cli, rest, action).await,
+        Command::Contacts { action } => cmd_contacts(cli, rest, action).await,
+        Command::Send { action } => cmd_send(cli, rest, action).await,
+        Command::Events { session } => cmd_events(cli, session).await,
+        Command::Doctor => cmd_doctor(cli, rest).await,
+        Command::Allowlist { action } => cmd_allowlist(cli, rest, action).await,
+        Command::Audit { action } => cmd_audit(cli, rest, action).await,
+        Command::Util { action } => cmd_util(cli, rest, action).await,
+    }
+}
+
+struct CliMenuActions {
+    data_dir: PathBuf,
+    api_url: String,
+    token: Option<String>,
+}
+
+enum MenuJob {
+    Add(String),
+    Connect(String),
+    Delete(String),
+}
+
+async fn run_menu_job(cli: &Cli, rest: &Rest, job: MenuJob) -> CliResult<()> {
+    match job {
+        MenuJob::Add(name) => cmd_pairing_wizard(cli, &name, false, true).await,
+        MenuJob::Connect(name) => cmd_session_connect(cli, rest, &name).await,
+        MenuJob::Delete(name) => {
+            rest.request_with_confirm_value(
+                reqwest::Method::DELETE,
+                &format!("/v1/sessions/{name}"),
+                None,
+                Some(&name),
+            )
+            .await?;
+            Ok(())
+        }
+    }
+}
+
+impl CliMenuActions {
+    fn cli_like(&self) -> Cli {
+        Cli {
+            json: false,
+            data_dir: Some(self.data_dir.clone()),
+            api_url: Some(self.api_url.clone()),
+            token: self.token.clone(),
+            command: None,
+        }
+    }
+
+    fn run_blocking(&self, job: MenuJob) -> i32 {
+        let cli = self.cli_like();
+        let handle = std::thread::spawn(move || {
+            let runtime = match tokio::runtime::Runtime::new() {
+                Ok(runtime) => runtime,
+                Err(e) => {
+                    return Err(CliError::general(format!("starting a runtime failed: {e}")));
+                }
+            };
+            let rest = Rest::new(&cli)?;
+            runtime.block_on(run_menu_job(&cli, &rest, job))
+        });
+        match handle.join() {
+            Ok(Ok(())) => 0,
+            Ok(Err(err)) => {
+                eprintln!("error: {}", err.message);
+                err.code
+            }
+            Err(_) => EXIT_GENERAL,
+        }
+    }
+}
+
+impl menu::MenuActions for CliMenuActions {
+    fn add_session(&self) -> i32 {
+        use std::io::BufRead;
+        print!("Session name: ");
+        let _ = std::io::stdout().flush();
+        let stdin = std::io::stdin();
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line).is_err() {
+            return EXIT_GENERAL;
+        }
+        let name = line.trim().to_owned();
+        if name.is_empty() {
+            eprintln!("error: a session name is required");
+            return EXIT_VALIDATION;
+        }
+        self.run_blocking(MenuJob::Add(name))
+    }
+
+    fn connect_session(&self, name: &str) {
+        let code = self.run_blocking(MenuJob::Connect(name.to_owned()));
+        if code != 0 {
+            eprintln!("connect finished with exit code {code}");
+        }
+    }
+
+    fn delete_session(&self, name: &str) {
+        let code = self.run_blocking(MenuJob::Delete(name.to_owned()));
+        if code != 0 {
+            eprintln!("delete finished with exit code {code}");
+        }
+    }
+
+    fn open_docs(&self) {
+        if let Err(e) = menu::open_browser(&menu::docs_url(&self.api_url)) {
+            eprintln!("could not open a browser: {e}");
+            println!("docs: {}", menu::docs_url(&self.api_url));
+        }
+    }
+
+    fn tail_logs(&self) -> Vec<String> {
+        let path = self.data_dir.join("daemon.log");
+        match read_file_guarded(&path) {
+            Ok(text) => {
+                let lines: Vec<String> = text.lines().map(ToOwned::to_owned).collect();
+                lines
+                    .get(lines.len().saturating_sub(20)..)
+                    .unwrap_or(&[])
+                    .to_vec()
+            }
+            Err(_) => vec![
+                "(no daemon log file; daemon logs go to the terminal that runs daemon serve)"
+                    .to_owned(),
+            ],
+        }
+    }
+
+    fn stop_daemon(&self) {
+        let cli = self.cli_like();
+        let _ = cmd_daemon_stop(&cli);
+    }
+}
+
+/// The port saved in `<data-dir>/settings.json`, if the file exists
+/// and carries a valid one.
+fn settings_port(dir: &Path) -> Option<u16> {
+    let raw = read_file_guarded(&dir.join("settings.json")).ok()?;
+    let value = serde_json::from_str::<Value>(&raw).ok()?;
+    let port = value.get("port").and_then(Value::as_u64)?;
+    u16::try_from(port).ok().filter(|port| *port > 0)
+}
+
+/// The API URL the user configured, or the built-in default when
+/// `--api-url` was not passed. The flag is an `Option` so callers
+/// that let a saved setting replace the default can tell an absent
+/// flag from an explicit value, even one equal to the default.
+fn configured_api_url(cli: &Cli) -> &str {
+    cli.api_url.as_deref().unwrap_or(DEFAULT_API_URL)
+}
+
+/// The base URL for menu-driven daemon work: a port saved in
+/// settings replaces the port of the built-in default `--api-url`,
+/// because that setting is how a menu user expects the daemon to
+/// come back ("applies on next daemon start"). An explicit
+/// `--api-url` always wins, even one equal to the default.
+fn menu_base_url(api_url: Option<&str>, saved_port: Option<u16>) -> String {
+    match api_url {
+        Some(url) => url.to_owned(),
+        None => match saved_port {
+            Some(port) => format!("http://127.0.0.1:{port}"),
+            None => DEFAULT_API_URL.to_owned(),
+        },
+    }
+}
+
+/// The bind address for `daemon serve`: a port saved in settings
+/// replaces the port of the default `--bind`, mirroring the menu
+/// rule, so the setting takes effect on every start path. An
+/// explicit `--bind` always wins, even one equal to the default.
+fn serve_bind(bind: Option<&str>, saved_port: Option<u16>) -> String {
+    match bind {
+        Some(bind) => bind.to_owned(),
+        None => match saved_port {
+            Some(port) => format!("127.0.0.1:{port}"),
+            None => DEFAULT_BIND.to_owned(),
+        },
+    }
+}
+
+/// Arguments for the daemon the menu autostarts. The MCP setting from
+/// `settings.json` must reach the spawned `daemon serve`: without the
+/// explicit flag the serve default (MCP on) would silently override a
+/// menu choice of off.
+fn daemon_serve_args(bind: &str, mcp_enabled: bool) -> Vec<String> {
+    let mut args = vec![
+        "daemon".to_owned(),
+        "serve".to_owned(),
+        "--bind".to_owned(),
+        bind.to_owned(),
+    ];
+    if !mcp_enabled {
+        args.push("--mcp-enabled=false".to_owned());
+    }
+    args
+}
+
+/// Line-buffered stdin reader for the interactive menu.
+///
+/// The menu must never hold the stdin lock between lines: flows the
+/// menu launches (the add-session name prompt, the pairing wizard)
+/// read the same terminal through `std::io::stdin()`, whose reads
+/// take the lock per call, and they deadlock behind a `StdinLock`
+/// kept alive for the menu's whole lifetime. This reader pulls one
+/// line at a time through a short-lived lock and buffers only that
+/// line, so interleaved readers always make progress and no input
+/// is swallowed ahead of time.
+/// One line of terminal input per call, returning its byte count
+/// (zero at end of input).
+type LineSource = Box<dyn FnMut(&mut String) -> std::io::Result<usize> + Send>;
+
+struct StdinLineReader {
+    source: LineSource,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl StdinLineReader {
+    fn stdin() -> Self {
+        Self {
+            source: Box::new(|line| std::io::stdin().read_line(line)),
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+}
+
+impl std::io::Read for StdinLineReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let mut avail = std::io::BufRead::fill_buf(self)?;
+        let n = avail.read(out)?;
+        std::io::BufRead::consume(self, n);
+        Ok(n)
+    }
+}
+
+impl std::io::BufRead for StdinLineReader {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.pos == self.buf.len() {
+            let mut line = String::new();
+            if (self.source)(&mut line)? == 0 {
+                return Ok(&[]);
+            }
+            self.buf = line.into_bytes();
+            self.pos = 0;
+        }
+        Ok(self.buf.get(self.pos..).unwrap_or(&[]))
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pos = (self.pos + amt).min(self.buf.len());
+    }
+}
+
+async fn cmd_menu(cli: &Cli) -> CliResult<()> {
+    if cli.json {
+        return Err(CliError::rejected(
+            "the interactive menu does not support --json; run a subcommand instead",
+        ));
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(CliError::rejected(
+            "the interactive menu needs a terminal; use subcommands instead (see whandlr --help)",
+        ));
+    }
+    // The menu renders to stdout, so stdout's terminal-ness (not
+    // stdin's, which was only the interactivity gate above) decides
+    // whether the style may emit escape codes.
+    let style = style::Style::new(style::menu_detect_from_env(
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+        false,
+        false,
+    ));
+    let dir = data_dir(cli);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| CliError::general(format!("creating the data dir failed: {e}")))?;
+    let settings_path = dir.join("settings.json");
+    let settings_exist = settings_path.exists();
+    let mut lan = false;
+    let mut mcp_enabled = true;
+    if let Ok(raw) = read_file_guarded(&settings_path) {
+        if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+            lan = value.get("lan").and_then(Value::as_bool).unwrap_or(false);
+            mcp_enabled = value
+                .get("mcp_enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+        }
+    }
+    // The saved port drives where the menu expects the daemon, on
+    // this and every later start, unless --api-url was explicit.
+    let base_url = menu_base_url(cli.api_url.as_deref(), settings_port(&dir));
+    // In LAN mode the daemon serves HTTPS, so every client built from
+    // here on must use the upgraded URL (and the daemon certificate).
+    // The client is built lazily: before the daemon first starts, its
+    // certificate does not exist yet, so an HTTPS client cannot be
+    // built (and a running LAN daemon always has one, so a build
+    // failure here means the daemon is down).
+    let mut effective_url = tls::url_with_exposure(&base_url, lan);
+    let mut rest: Option<Rest> = rest_with_url(cli, &effective_url).ok();
+    let daemon_up = match &rest {
+        Some(rest) => rest.health_ok().await,
+        None => false,
+    };
+    if !daemon_up {
+        if !settings_exist {
+            let mut input = StdinLineReader::stdin();
+            let mut out = std::io::stdout();
+            lan = menu::choose_expose_prompt(&mut input, &mut out, &style);
+            let port = base_url
+                .rsplit(':')
+                .next()
+                .and_then(|p| p.trim_end_matches('/').parse::<u16>().ok())
+                .unwrap_or(9741);
+            let settings = json!({ "lan": lan, "port": port });
+            let _ = write_file_guarded(&settings_path, settings.to_string().as_bytes(), 0o600);
+            effective_url = tls::url_with_exposure(&base_url, lan);
+            rest = None;
+        }
+        let host = if lan { "0.0.0.0" } else { "127.0.0.1" };
+        let port = base_url
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.trim_end_matches('/').parse::<u16>().ok())
+            .unwrap_or(9741);
+        let exe = std::env::current_exe()
+            .map_err(|e| CliError::general(format!("locating the whandlr binary failed: {e}")))?;
+        let spinner = spinner::Spinner::start(style, "starting daemon".to_owned());
+        let bind = format!("{host}:{port}");
+        let spawned = std::process::Command::new(exe)
+            .arg("--data-dir")
+            .arg(dir.as_os_str())
+            .arg("--api-url")
+            .arg(&effective_url)
+            .args(daemon_serve_args(&bind, mcp_enabled))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        if let Err(e) = spawned {
+            spinner.stop("daemon failed to start".to_owned()).await;
+            return Err(CliError::general(format!(
+                "starting the daemon failed: {e}"
+            )));
+        }
+        let mut up = false;
+        for _ in 0..50 {
+            if rest.is_none() {
+                // The starting daemon creates its certificate early in
+                // startup; retry the client build until it appears.
+                rest = rest_with_url(cli, &effective_url).ok();
+            }
+            if let Some(rest) = &rest {
+                if rest.health_ok().await {
+                    up = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        spinner
+            .stop(if up {
+                "daemon running".to_owned()
+            } else {
+                "daemon did not answer in time".to_owned()
+            })
+            .await;
+        if !up {
+            return Err(CliError::no_daemon(format!(
+                "the daemon did not come up at {}; check the data dir logs",
+                effective_url
+            )));
+        }
+    }
+    let rest = match rest {
+        Some(rest) => rest,
+        None => rest_with_url(cli, &effective_url)?,
+    };
+    let data = menu::RestMenuData::new(
+        effective_url.clone(),
+        rest.token.clone(),
+        dir.join("settings.json"),
+    );
+    let actions = CliMenuActions {
+        data_dir: dir,
+        api_url: effective_url,
+        token: rest.token.clone(),
+    };
+    let input = StdinLineReader::stdin();
+    let stdout = std::io::stdout();
+    let code = menu::run_menu(&data, input, stdout.lock(), style, &actions).await;
+    if code != 0 {
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::mode_grants_group_or_other;
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn bx<E: std::fmt::Display>(e: E) -> Box<dyn std::error::Error> {
+        e.to_string().into()
+    }
+
+    #[test]
+    fn chmod_session_db_private_tightens_a_regular_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("whandlr-chmod-reg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("session.db");
+        assert!(std::fs::write(&db, b"db").is_ok());
+        assert!(std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).is_ok());
+        assert!(chmod_session_db_private(&db));
+        let mode = std::fs::metadata(&db)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0);
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chmod_session_db_private_refuses_a_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("whandlr-chmod-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let victim = dir.join("victim");
+        assert!(std::fs::write(&victim, b"victim").is_ok());
+        assert!(std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).is_ok());
+        let db = dir.join("session.db");
+        assert!(std::os::unix::fs::symlink(&victim, &db).is_ok());
+        assert!(!chmod_session_db_private(&db));
+        let mode = std::fs::metadata(&victim)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0);
+        assert_eq!(mode, 0o644, "chmod must not follow the symlink");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A healthy fake REST backend for the wizard tests. It records every
+    /// session creation and pair call so a test can prove the wizard
+    /// created and paired nothing.
+    struct FakeRest {
+        creates: AtomicUsize,
+        pair_calls: AtomicUsize,
+        session_gets: AtomicUsize,
+        strict_seen: AtomicBool,
+        existing_id: Option<String>,
+        session_state: Mutex<String>,
+        last_create_body: Mutex<Option<Value>>,
+    }
+
+    impl FakeRest {
+        fn new(existing_id: Option<&str>, session_state: &str) -> Self {
+            Self {
+                creates: AtomicUsize::new(0),
+                pair_calls: AtomicUsize::new(0),
+                session_gets: AtomicUsize::new(0),
+                strict_seen: AtomicBool::new(false),
+                existing_id: existing_id.map(ToOwned::to_owned),
+                session_state: Mutex::new(session_state.to_owned()),
+                last_create_body: Mutex::new(None),
+            }
+        }
+    }
+
+    async fn fake_health() -> axum::Json<Value> {
+        axum::Json(json!({ "ok": true, "data": { "status": "ok" } }))
+    }
+
+    async fn fake_create_session(
+        axum::extract::State(fake): axum::extract::State<Arc<FakeRest>>,
+        axum::Json(body): axum::Json<Value>,
+    ) -> (axum::http::StatusCode, axum::Json<Value>) {
+        fake.creates.fetch_add(1, Ordering::SeqCst);
+        if body.get("strict").and_then(Value::as_bool) == Some(true) {
+            fake.strict_seen.store(true, Ordering::SeqCst);
+        }
+        if let Ok(mut last) = fake.last_create_body.lock() {
+            *last = Some(body.clone());
+        }
+        let id = body.get("id").and_then(Value::as_str).unwrap_or_default();
+        if body.get("strict").and_then(Value::as_bool) == Some(true)
+            && fake.existing_id.as_deref() == Some(id)
+        {
+            return (
+                axum::http::StatusCode::CONFLICT,
+                axum::Json(json!({
+                    "ok": false,
+                    "error": { "code": "SESSION_EXISTS", "message": "session already exists" },
+                })),
+            );
+        }
+        (
+            axum::http::StatusCode::CREATED,
+            axum::Json(json!({ "ok": true, "data": { "id": id, "state": "created" } })),
+        )
+    }
+
+    async fn fake_get_session(
+        axum::extract::State(fake): axum::extract::State<Arc<FakeRest>>,
+        axum::extract::Path(id): axum::extract::Path<String>,
+    ) -> axum::Json<Value> {
+        fake.session_gets.fetch_add(1, Ordering::SeqCst);
+        let state = match fake.session_state.lock() {
+            Ok(state) => state.clone(),
+            Err(_) => "pairing".to_owned(),
+        };
+        axum::Json(json!({ "ok": true, "data": { "id": id, "state": state } }))
+    }
+
+    async fn fake_pair_session(
+        axum::extract::State(fake): axum::extract::State<Arc<FakeRest>>,
+    ) -> axum::Json<Value> {
+        fake.pair_calls.fetch_add(1, Ordering::SeqCst);
+        axum::Json(json!({
+            "ok": true,
+            "data": { "state": "pairing", "pairing": "started; complete it in the local CLI" },
+        }))
+    }
+
+    async fn spawn_fake_rest(fake: &Arc<FakeRest>) -> Result<String, Box<dyn std::error::Error>> {
+        let app = axum::Router::new()
+            .route("/v1/health", axum::routing::get(fake_health))
+            .route("/v1/sessions", axum::routing::post(fake_create_session))
+            .route("/v1/sessions/{id}", axum::routing::get(fake_get_session))
+            .route(
+                "/v1/sessions/{id}/pair",
+                axum::routing::post(fake_pair_session),
+            )
+            .with_state(Arc::clone(fake));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok(format!("http://{addr}"))
+    }
+
+    fn rest_at(base: String) -> Rest {
+        Rest {
+            http: reqwest::Client::new(),
+            base,
+            token: None,
+        }
+    }
+
+    #[test]
+    fn stdin_line_reader_never_reads_ahead() {
+        use std::io::BufRead;
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&pulls);
+        let mut queue: std::collections::VecDeque<String> =
+            ["2\n", "acct1\n"].into_iter().map(str::to_owned).collect();
+        let mut reader = StdinLineReader {
+            source: Box::new(move |line| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                match queue.pop_front() {
+                    Some(next) => {
+                        let n = next.len();
+                        line.push_str(&next);
+                        Ok(n)
+                    }
+                    None => Ok(0),
+                }
+            }),
+            buf: Vec::new(),
+            pos: 0,
+        };
+        let mut first = String::new();
+        assert!(reader.read_line(&mut first).is_ok());
+        assert_eq!(first, "2\n");
+        // Exactly one line was pulled for the first read: a second
+        // reader of the same terminal would still see the next line.
+        assert_eq!(pulls.load(Ordering::SeqCst), 1);
+        let mut second = String::new();
+        assert!(reader.read_line(&mut second).is_ok());
+        assert_eq!(second, "acct1\n");
+        assert_eq!(pulls.load(Ordering::SeqCst), 2);
+        // End of input reads as zero bytes, not an error.
+        let mut third = String::new();
+        assert_eq!(reader.read_line(&mut third).unwrap_or(1), 0);
+    }
+
+    #[test]
+    fn saved_port_wins_over_the_default_url_and_bind() {
+        // The settings port replaces the default port on both the
+        // menu path and the plain serve path when the flag is absent.
+        assert_eq!(menu_base_url(None, Some(19873)), "http://127.0.0.1:19873");
+        assert_eq!(serve_bind(None, Some(19873)), "127.0.0.1:19873");
+        // No saved port: the built-in defaults apply.
+        assert_eq!(menu_base_url(None, None), DEFAULT_API_URL);
+        assert_eq!(serve_bind(None, None), "127.0.0.1:9741");
+        // An explicit --api-url or --bind always wins over settings,
+        // even when the explicit value equals the built-in default.
+        assert_eq!(
+            menu_base_url(Some("http://127.0.0.1:5555"), Some(19873)),
+            "http://127.0.0.1:5555"
+        );
+        assert_eq!(
+            menu_base_url(Some(DEFAULT_API_URL), Some(19873)),
+            DEFAULT_API_URL
+        );
+        assert_eq!(
+            serve_bind(Some("0.0.0.0:9741"), Some(19873)),
+            "0.0.0.0:9741"
+        );
+        assert_eq!(
+            serve_bind(Some("127.0.0.1:9741"), Some(19873)),
+            "127.0.0.1:9741"
+        );
+    }
+
+    #[test]
+    fn menu_daemon_spawn_args_carry_the_mcp_setting() {
+        let on = daemon_serve_args("127.0.0.1:9741", true);
+        assert_eq!(on, ["daemon", "serve", "--bind", "127.0.0.1:9741"]);
+        let off = daemon_serve_args("0.0.0.0:9741", false);
+        assert_eq!(
+            off,
+            [
+                "daemon",
+                "serve",
+                "--bind",
+                "0.0.0.0:9741",
+                "--mcp-enabled=false"
+            ]
+        );
+        // The flag form must parse back to mcp_enabled = false.
+        let cli = Cli::try_parse_from([
+            "whandlr",
+            "daemon",
+            "serve",
+            "--bind",
+            "0.0.0.0:9741",
+            "--mcp-enabled=false",
+        ]);
+        assert!(cli.is_ok());
+        if let Ok(cli) = cli {
+            assert!(matches!(
+                cli.command,
+                Some(Command::Daemon {
+                    action: DaemonCommand::Serve {
+                        mcp_enabled: false,
+                        ..
+                    },
+                })
+            ));
+        }
+        // The bare flag and the omitted flag both keep MCP on.
+        for argv in [
+            vec!["whandlr", "daemon", "serve", "--mcp-enabled"],
+            vec!["whandlr", "daemon", "serve"],
+            vec!["whandlr", "daemon", "serve", "--mcp-enabled=true"],
+        ] {
+            let parsed = Cli::try_parse_from(argv);
+            assert!(parsed.is_ok());
+            if let Ok(parsed) = parsed {
+                assert!(matches!(
+                    parsed.command,
+                    Some(Command::Daemon {
+                        action: DaemonCommand::Serve {
+                            mcp_enabled: true,
+                            ..
+                        },
+                    })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn cli_token_file_is_written_tight_and_read_back() {
+        let dir = guard_temp_dir("cli-token");
+        let written = write_cli_token_file(&dir, "wh_testtoken");
+        assert!(written.is_ok());
+        if let Ok(path) = written {
+            assert_eq!(path, dir.join("cli.token"));
+            let raw = std::fs::read_to_string(&path);
+            assert!(raw.is_ok());
+            if let Ok(raw) = raw {
+                assert_eq!(raw.trim(), "wh_testtoken");
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&path).map(|meta| meta.permissions().mode() & 0o777);
+                assert_eq!(mode.ok(), Some(0o600));
+            }
+            // A pre-existing loose file is tightened on rewrite.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let loose = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
+                assert!(loose.is_ok());
+                assert!(write_cli_token_file(&dir, "wh_testtoken2").is_ok());
+                let mode = std::fs::metadata(&path).map(|meta| meta.permissions().mode() & 0o777);
+                assert_eq!(mode.ok(), Some(0o600));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_token_file_refuses_a_planted_symlink() {
+        let dir = guard_temp_dir("cli-token-link");
+        let victim = dir.join("victim.txt");
+        let written = std::fs::write(&victim, "IMPORTANT-ORIGINAL-CONTENT\n");
+        assert!(written.is_ok());
+        let linked = std::os::unix::fs::symlink(&victim, dir.join("cli.token"));
+        assert!(linked.is_ok());
+        let result = write_cli_token_file(&dir, "wh_testtoken");
+        assert!(result.is_err(), "a symlinked cli.token must be refused");
+        let content = std::fs::read_to_string(&victim);
+        assert!(content.is_ok());
+        if let Ok(content) = content {
+            assert_eq!(content, "IMPORTANT-ORIGINAL-CONTENT\n");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_token_file_refuses_a_planted_fifo() {
+        let dir = guard_temp_dir("fifo");
+        let fifo = dir.join("cli.token");
+        let c_path = std::ffi::CString::new(fifo.display().to_string());
+        assert!(c_path.is_ok());
+        let Ok(c_path) = c_path else {
+            return;
+        };
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+        // A FIFO at the token path must be refused outright; opening
+        // it for writing would block forever.
+        let result = write_cli_token_file(&dir, "tok-fifo-secret");
+        assert!(result.is_err(), "a FIFO at the token path must be refused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_token_file_refuses_a_planted_hardlink() {
+        let dir = guard_temp_dir("cli-token-hardlink");
+        let victim = dir.join("victim.txt");
+        let written = std::fs::write(&victim, "IMPORTANT-ORIGINAL-CONTENT\n");
+        assert!(written.is_ok());
+        let linked = std::fs::hard_link(&victim, dir.join("cli.token"));
+        assert!(linked.is_ok());
+        let result = write_cli_token_file(&dir, "wh_testtoken");
+        assert!(result.is_err(), "a hardlinked cli.token must be refused");
+        let content = std::fs::read_to_string(&victim);
+        assert!(content.is_ok());
+        if let Ok(content) = content {
+            assert_eq!(content, "IMPORTANT-ORIGINAL-CONTENT\n");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_token_file_rewrite_replaces_the_inode_instead_of_truncating() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = guard_temp_dir("cli-token-inode");
+        assert!(write_cli_token_file(&dir, "wh_first").is_ok());
+        let path = dir.join("cli.token");
+        let before = std::fs::metadata(&path).map(|meta| meta.ino());
+        assert!(write_cli_token_file(&dir, "wh_second").is_ok());
+        let after = std::fs::metadata(&path).map(|meta| meta.ino());
+        // The guarded writer must never open the existing file with
+        // O_TRUNC: it writes a temp file and renames it over the
+        // path, so the rewritten file is a different inode.
+        assert_ne!(before.ok(), after.ok(), "a rewrite must replace the inode");
+        let raw = std::fs::read_to_string(&path);
+        assert_eq!(raw.ok().as_deref(), Some("wh_second\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_token_file_write_race_with_a_hardlink_swapper_never_touches_the_victim() {
+        let dir = guard_temp_dir("cli-token-race");
+        let victim = dir.join("victim.txt");
+        assert!(std::fs::write(&victim, "VICTIM-ORIGINAL-CONTENT-0123456789").is_ok());
+        let target = dir.join("cli.token");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let swapper = {
+            let stop = std::sync::Arc::clone(&stop);
+            let victim = victim.clone();
+            let target = target.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = std::fs::remove_file(&target);
+                    let _ = std::fs::hard_link(&victim, &target);
+                }
+            })
+        };
+        for _ in 0..150 {
+            let _ = write_cli_token_file(&dir, "wh_racetoken");
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = swapper.join();
+        let content = std::fs::read_to_string(&victim);
+        assert_eq!(
+            content.ok().as_deref(),
+            Some("VICTIM-ORIGINAL-CONTENT-0123456789"),
+            "a raced hardlink must never truncate or overwrite the victim"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guarded_reads_refuse_symlinked_data_dir_files() {
+        let dir = guard_temp_dir("read-symlink");
+        let victim = dir.join("victim.json");
+        assert!(std::fs::write(&victim, "{\"port\": 19873}").is_ok());
+        assert!(std::os::unix::fs::symlink(&victim, dir.join("settings.json")).is_ok());
+        assert_eq!(
+            settings_port(&dir),
+            None,
+            "a symlinked settings.json must not be read through"
+        );
+        let token_victim = dir.join("victim.token");
+        assert!(std::fs::write(&token_victim, "wh_victimtoken\n").is_ok());
+        assert!(std::os::unix::fs::symlink(&token_victim, dir.join("cli.token")).is_ok());
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: None,
+            token: None,
+            command: None,
+        };
+        assert_eq!(
+            cli_token(&cli),
+            None,
+            "a symlinked cli.token must not be read through"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guarded_reads_do_not_block_on_planted_fifos() {
+        let dir = guard_temp_dir("read-fifo");
+        for name in ["settings.json", "daemon.pid", "cli.token"] {
+            let fifo = dir.join(name);
+            let c_path = std::ffi::CString::new(fifo.display().to_string());
+            assert!(c_path.is_ok());
+            if let Ok(c_path) = c_path {
+                let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+                assert_eq!(rc, 0, "mkfifo failed");
+            }
+        }
+        // Each of these reads a planted FIFO on the old code and
+        // blocks forever; the guarded read must refuse promptly.
+        assert_eq!(settings_port(&dir), None);
+        assert!(!daemon_pid_alive(&dir));
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: None,
+            token: None,
+            command: None,
+        };
+        assert_eq!(cli_token(&cli), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guarded_read_round_trips_a_regular_file_and_errors_on_a_missing_one() {
+        let dir = guard_temp_dir("read-round-trip");
+        let path = dir.join("settings.json");
+        assert!(std::fs::write(&path, "{\"port\": 9741}").is_ok());
+        assert_eq!(
+            read_file_guarded(&path).ok().as_deref(),
+            Some("{\"port\": 9741}")
+        );
+        assert!(
+            read_file_guarded(&dir.join("absent.json")).is_err(),
+            "a missing file stays an ordinary error, not a panic or a hang"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_token_mode_warns_only_on_group_or_other_access() {
+        assert!(!mode_grants_group_or_other(0o600));
+        assert!(!mode_grants_group_or_other(0o400));
+        assert!(mode_grants_group_or_other(0o640));
+        assert!(mode_grants_group_or_other(0o604));
+        assert!(mode_grants_group_or_other(0o644));
+        assert!(mode_grants_group_or_other(0o777));
+    }
+
+    fn guard_temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("whandlr-cli-guard-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_media_root_refuses_a_symlinked_media_dir() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = guard_temp_dir("media-symlink");
+        let outside = guard_temp_dir("media-symlink-outside");
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755))?;
+        std::os::unix::fs::symlink(&outside, dir.join("media"))?;
+        let result = ensure_media_root(&dir);
+        assert!(result.is_err(), "a symlinked media root must be refused");
+        let mode = std::fs::metadata(&outside)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "the symlink target must not be chmodded");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_media_root_creates_a_private_regular_dir() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = guard_temp_dir("media-regular");
+        let media = ensure_media_root(&dir).map_err(bx)?;
+        assert_eq!(media, dir.join("media"));
+        let meta = std::fs::symlink_metadata(&media)?;
+        assert!(meta.is_dir() && !meta.file_type().is_symlink());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn wizard_fails_fast_when_the_local_daemon_lock_is_held() -> TestResult {
+        use fs2::FileExt;
+        let dir = guard_temp_dir("lock-held");
+        // Hold daemon.lock exactly the way Daemon::start does.
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("daemon.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        let err = match ensure_daemon_not_running_for_pairing(&dir) {
+            Ok(()) => return Err("the wizard guard accepted a held daemon lock".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert!(err.message.contains("pairing runs in-process"));
+        assert!(err.message.contains("whandlr daemon stop"));
+        assert!(err.message.contains("run this command again"));
+        let _ = lock_file.unlock();
+        // Once the lock is released the guard passes again.
+        ensure_daemon_not_running_for_pairing(&dir)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn wizard_guard_uses_local_state_not_the_api_url() -> TestResult {
+        // No lock file and no pid file: no local daemon, guard passes.
+        // The guard takes no URL at all, so a healthy unrelated service
+        // on the configured API URL cannot block pairing.
+        let dir = guard_temp_dir("no-daemon");
+        ensure_daemon_not_running_for_pairing(&dir)?;
+        // An unlocked lock file is not a running daemon either.
+        std::fs::write(dir.join("daemon.lock"), "")?;
+        ensure_daemon_not_running_for_pairing(&dir)?;
+        // A stale pid file naming a dead process is not a daemon.
+        std::fs::write(dir.join("daemon.pid"), "999999")?;
+        ensure_daemon_not_running_for_pairing(&dir)?;
+        // A pid file naming a live process is a running daemon.
+        std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
+        let err = match ensure_daemon_not_running_for_pairing(&dir) {
+            Ok(()) => return Err("the wizard guard accepted a live daemon pid".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_stop_decision_signals_only_when_the_lock_is_held() {
+        assert_eq!(
+            daemon_stop_decision(Some("4242"), true),
+            DaemonStopDecision::Signal(4242)
+        );
+        assert_eq!(
+            daemon_stop_decision(Some("4242"), false),
+            DaemonStopDecision::StalePidFile,
+            "a recycled pid must never be signalled on the pid file alone"
+        );
+        assert_eq!(
+            daemon_stop_decision(None, false),
+            DaemonStopDecision::NotRunning
+        );
+        assert_eq!(
+            daemon_stop_decision(None, true),
+            DaemonStopDecision::LockHeldWithoutUsablePid
+        );
+        assert_eq!(
+            daemon_stop_decision(Some("not-a-pid"), true),
+            DaemonStopDecision::LockHeldWithoutUsablePid
+        );
+        assert_eq!(
+            daemon_stop_decision(Some("not-a-pid"), false),
+            DaemonStopDecision::StalePidFile
+        );
+    }
+
+    #[test]
+    fn daemon_stop_decision_refuses_non_positive_pids() {
+        for raw in ["0", "-1", "-2147483648"] {
+            for lock_held in [true, false] {
+                assert_eq!(
+                    daemon_stop_decision(Some(raw), lock_held),
+                    DaemonStopDecision::CorruptPidFile,
+                    "pid {raw} (lock held: {lock_held}) must be refused, never signalled"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn daemon_stop_plan_removes_a_stale_pid_file_and_signals_nothing() -> TestResult {
+        // No lock file in this dir, so the lock is free and the pid
+        // file is stale by definition, whatever pid it names.
+        let dir = guard_temp_dir("stop-stale");
+        std::fs::write(dir.join("daemon.pid"), "999999")?;
+        let decision = daemon_stop_plan(&dir);
+        assert_eq!(decision, DaemonStopDecision::StalePidFile);
+        assert!(
+            !dir.join("daemon.pid").exists(),
+            "the stale pid file must be removed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_stop_plan_refuses_a_non_positive_pid_without_cleaning_up() -> TestResult {
+        let dir = guard_temp_dir("stop-corrupt");
+        std::fs::write(dir.join("daemon.pid"), "-3")?;
+        let decision = daemon_stop_plan(&dir);
+        assert_eq!(decision, DaemonStopDecision::CorruptPidFile);
+        assert!(
+            dir.join("daemon.pid").exists(),
+            "a corrupt pid file is reported, not silently removed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_pair_backend_refuses_with_the_daemon_running_guidance() -> TestResult {
+        let fake = Arc::new(FakeRest::new(None, "pairing"));
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        let err = match backend.pair(&sid).await {
+            Ok(_) => return Err("the REST pair backend returned a pairing payload".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert_eq!(err.message, PAIRING_DAEMON_RUNNING_MESSAGE);
+        assert!(err.message.contains("whandlr daemon stop"));
+        // The refusal is local: no REST pair call was ever made.
+        assert_eq!(fake.pair_calls.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_create_strict_sends_strict_and_maps_session_exists() -> TestResult {
+        let fake = Arc::new(FakeRest::new(Some("dup-one"), "pairing"));
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("dup-one").map_err(bx)?;
+        let err = match backend.create_strict(&sid, false).await {
+            Ok(()) => return Err("strict create accepted an existing session id".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_VALIDATION);
+        assert_eq!(err.message, "session dup-one already exists");
+        // Exactly one request, the create itself: no exists pre-check GET,
+        // and the body carried strict mode.
+        assert_eq!(fake.creates.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.session_gets.load(Ordering::SeqCst), 0);
+        assert!(fake.strict_seen.load(Ordering::SeqCst));
+        let last = match fake.last_create_body.lock() {
+            Ok(last) => last.clone(),
+            Err(_) => None,
+        };
+        assert_eq!(
+            last.as_ref().and_then(|body| body.get("strict")),
+            Some(&json!(true))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wait_online_reports_online_and_timeout_without_a_ctrl_c_listener() -> TestResult {
+        let sid = SessionId::new("main").map_err(bx)?;
+
+        let online_fake = Arc::new(FakeRest::new(None, "online"));
+        let base = spawn_fake_rest(&online_fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let outcome = wait_online(
+            &backend,
+            &sid,
+            Duration::from_millis(5),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(matches!(outcome, WaitOutcome::Online));
+
+        let pairing_fake = Arc::new(FakeRest::new(None, "pairing"));
+        let base = spawn_fake_rest(&pairing_fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let outcome = wait_online(
+            &backend,
+            &sid,
+            Duration::from_millis(5),
+            Duration::from_millis(40),
+        )
+        .await;
+        assert!(matches!(outcome, WaitOutcome::TimedOut));
+        assert!(pairing_fake.session_gets.load(Ordering::SeqCst) > 1);
+        Ok(())
+    }
+
+    #[test]
+    fn rest_client_refuses_https_without_a_daemon_certificate() -> TestResult {
+        let dir = guard_temp_dir("https-cert");
+        let cli_for = |api_url: &str| Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some(api_url.to_owned()),
+            token: None,
+            command: None,
+        };
+        let err = match Rest::new(&cli_for("https://127.0.0.1:9741")) {
+            Ok(_) => {
+                return Err("an HTTPS client was built without a daemon certificate".into());
+            }
+            Err(err) => err,
+        };
+        assert!(
+            err.message.contains("no daemon certificate was found"),
+            "the refusal must name the missing certificate: {}",
+            err.message
+        );
+        // Plain HTTP loopback never needs a certificate.
+        let _ = Rest::new(&cli_for("http://127.0.0.1:9741")).map_err(bx)?;
+        // Once the daemon certificate exists, the HTTPS client builds
+        // and pins it as its trust root.
+        let _ = tls::ensure_tls_material(&dir, "127.0.0.1:9741").map_err(bx)?;
+        let _ = Rest::new(&cli_for("https://127.0.0.1:9741")).map_err(bx)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_create_strict_accepts_a_new_session_id() -> TestResult {
+        let fake = Arc::new(FakeRest::new(Some("dup-one"), "pairing"));
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("fresh-one").map_err(bx)?;
+        backend.create_strict(&sid, true).await.map_err(bx)?;
+        assert_eq!(fake.creates.load(Ordering::SeqCst), 1);
+        assert!(fake.strict_seen.load(Ordering::SeqCst));
+        Ok(())
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    match run(&cli).await {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if cli.json {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": false,
+                        "error": { "code": err.code, "message": err.message },
+                    })
+                );
+            } else {
+                eprintln!("error: {}", err.message);
+            }
+            std::process::exit(err.code);
+        }
+    }
+}

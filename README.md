@@ -1,0 +1,127 @@
+<p align="center">
+  <img src="docs/assets/icon.png" width="160" alt="whandlr icon">
+</p>
+
+<h1 align="center">whandlr</h1>
+
+<p align="center">WhatsApp, but for AI agents.</p>
+
+<p align="center">
+  <a href="https://github.com/t3z4/whandlr/releases"><img src="https://img.shields.io/github/v/release/t3z4/whandlr" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/built%20with-Rust-000000?logo=rust&logoColor=white" alt="Built with Rust">
+</p>
+
+whandlr is a headless WhatsApp backend in a single Rust binary. A daemon owns your WhatsApp sessions and serves them through a CLI, a REST API, a WebSocket event stream, and a native MCP server, so scripts and AI agents can read your messages and, only with your confirmation, reply. It links to your account as a companion device, the way WhatsApp Web does: no Meta Cloud API account, no per-message fees, and up to 20 accounts in one daemon.
+
+## Install
+
+Linux and macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/t3z4/whandlr/main/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/t3z4/whandlr/main/install.ps1 | iex
+```
+
+Open a new terminal so the PATH change takes effect, then run `whandlr --version`. Prefer a manual install? Download an archive from [Releases](https://github.com/t3z4/whandlr/releases) and verify it against the `SHA256SUMS` file from the same release.
+
+### Let your agent install it
+
+Paste this prompt into your own agent (Claude Code, Hermes, OpenCode, or any harness with shell access) and it sets everything up itself:
+
+```text
+Set up whandlr on this machine for me.
+
+Read the full setup protocol here before starting:
+https://raw.githubusercontent.com/t3z4/whandlr/main/FOR_YOUR_AGENT.md
+
+Follow it exactly, step by step, and run every check it lists. Setup is read-only: do not send any WhatsApp message during setup. When you are done, report back: the installed version, the session name, the daemon address, how many MCP tools you can see, and the doctor result.
+```
+
+Full agent setup details, including how write confirmations work, are in [docs/agents.md](docs/agents.md).
+
+## Quick start
+
+```sh
+whandlr session add main
+whandlr daemon serve &
+whandlr token create --scope admin --save-cli
+whandlr messages unread --session main --json
+```
+
+The first command pairs an account (keep your phone nearby to scan the QR code or type the pairing code) and creates the session in one flow. The daemon listens on `127.0.0.1:9741`.
+
+## Features
+
+- One binary, terminal first: a daemon plus a thin CLI, no browser, no GUI
+- Multi-session: up to 20 WhatsApp accounts in one daemon, each with its own store, lock, and state machine
+- REST API and a WebSocket event stream with the same normalized message schema everywhere
+- A native MCP server with a full tool catalog: agents read freely, sends need human confirmation
+- Four bundled agent Skills in the agentskills.io standard layout: check inbox, draft a reply, daily summary, search messages
+- WhatsApp Business through the companion path: business profile, catalog reading, labels, and quick replies
+- Guardrails in daemon code, not in prompts: per-session tokens, a recipient allowlist, send rate limits, idempotent sends, and an audit log
+- Realtime without polling: WebSocket push for new messages and receipts, plus a blocking wait-for-new-message call
+
+## Architecture
+
+One daemon process owns every session. Clients never talk to WhatsApp directly; they talk to the daemon, and the daemon talks to the protocol library through a single adapter crate.
+
+```mermaid
+flowchart LR
+    CLI[CLI] --> Daemon
+    REST[REST API] --> Daemon
+    WS[WebSocket] --> Daemon
+    MCP[MCP server] --> Daemon
+    Daemon --> Sessions["Session actors"]
+    Sessions --> Adapter["whandlr-wa"]
+    Adapter --> Upstream["whatsapp-rust"]
+```
+
+| Crate | What it does |
+| --- | --- |
+| `whandlr-core` | Domain types, identifiers, the session state machine, and the adapter port |
+| `whandlr-wa` | The WhatsApp adapter; the only crate that depends on whatsapp-rust |
+| `whandlr-store` | SQLite persistence for sessions, messages, tokens, operations, and the audit log |
+| `whandlr-policy` | Caller scope, write allowlist, confirmation, and rate limit policy |
+| `whandlr-session` | Per-session actors, supervision, idempotent writes, and the event hub |
+| `whandlr-api` | The REST API, built on axum |
+| `whandlr-ws` | The WebSocket event stream |
+| `whandlr-mcp` | The MCP server, Streamable HTTP |
+| `whandlr-cli` | The `whandlr` binary: CLI, interactive menu, and daemon entry point |
+
+## Skills and MCP
+
+The MCP server runs at `http://127.0.0.1:9741/mcp` (Streamable HTTP, bearer token) and exposes the full tool catalog with plain names such as `session_list` and `message_list_unread`. The catalog is in [docs/mcp-tools.md](docs/mcp-tools.md).
+
+The bundled Skills install to every detected agent harness in one command:
+
+```sh
+npx skills add t3z4/whandlr --all
+```
+
+## Notes
+
+- whandlr is unofficial and is not affiliated with WhatsApp LLC or Meta Platforms, Inc. It links to an existing account as a companion device, like WhatsApp Web.
+- Using an unofficial client can get an account restricted or banned. Use a number you can afford to lose, and keep volumes low.
+- Credential export is not supported. Session credentials never leave the daemon data directory.
+- The daemon binds to 127.0.0.1 by default. LAN mode serves HTTPS only, with a self-signed certificate, and still requires a token; use it only on a trusted network.
+
+## Documentation
+
+- [Agent setup](docs/agents.md)
+- [MCP tool catalog](docs/mcp-tools.md)
+- [Meta Cloud API parity](docs/meta-api-parity.md)
+- [Pagination standard](docs/pagination.md)
+
+## Contributing
+
+Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for the module map and the house rules, and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) before opening a pull request.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

@@ -1,0 +1,1707 @@
+//! Per session actor: owns the adapter, the session file lock, the current
+//! state, and event ordering (store first, then publish with the next seq).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use fs2::FileExt;
+use tokio::sync::{broadcast, mpsc, oneshot};
+use whandlr_core::{
+    now_unix, BackoffReason, BusinessProfile, CatalogProduct, ContactInfo, EventKind, EventSink,
+    GroupInfo, Jid, LabelInfo, MediaDownload, MessageId, MessageKind, MessageTarget,
+    NewsletterInfo, NormalizedEvent, OwnInfo, QuickReplyInfo, QuoteRef, ReadGroup, RegisteredCheck,
+    SendOutcome, Seq, SessionId, SessionState, StopReason, WaError, WaPort,
+};
+use whandlr_store::Store;
+use whandlr_wa::{AdapterConfig, FakeHandle, WaAdapter};
+
+use crate::{AdapterMode, PairingInfo};
+
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub enum Command {
+    Start {
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    Pair {
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    Stop {
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    Logout {
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    SendText {
+        chat: Jid,
+        text: String,
+        quote: Option<QuoteRef>,
+        reply: oneshot::Sender<Result<SendOutcome, WaError>>,
+    },
+    SendMedia {
+        chat: Jid,
+        path: PathBuf,
+        kind: MessageKind,
+        caption: Option<String>,
+        reply: oneshot::Sender<Result<SendOutcome, WaError>>,
+    },
+    SendReaction {
+        chat: Jid,
+        message_id: MessageId,
+        target: MessageTarget,
+        emoji: String,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    MarkRead {
+        chat: Jid,
+        groups: Vec<ReadGroup>,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    Typing {
+        chat: Jid,
+        composing: bool,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    Catalog {
+        business: Jid,
+        reply: oneshot::Sender<Result<Vec<CatalogProduct>, WaError>>,
+    },
+    Profile {
+        business: Jid,
+        reply: oneshot::Sender<Result<BusinessProfile, WaError>>,
+    },
+    Labels {
+        reply: oneshot::Sender<Result<Vec<LabelInfo>, WaError>>,
+    },
+    QuickReplies {
+        reply: oneshot::Sender<Result<Vec<QuickReplyInfo>, WaError>>,
+    },
+    GroupInfo {
+        group: Jid,
+        reply: oneshot::Sender<Result<GroupInfo, WaError>>,
+    },
+    OwnInfo {
+        reply: oneshot::Sender<Result<OwnInfo, WaError>>,
+    },
+    ContactCheck {
+        phone: String,
+        reply: oneshot::Sender<Result<RegisteredCheck, WaError>>,
+    },
+    ContactInfo {
+        jid: Jid,
+        reply: oneshot::Sender<Result<ContactInfo, WaError>>,
+    },
+    ContactAbout {
+        jid: Jid,
+        reply: oneshot::Sender<Result<Option<String>, WaError>>,
+    },
+    ContactPicture {
+        jid: Jid,
+        reply: oneshot::Sender<Result<Option<String>, WaError>>,
+    },
+    ContactDevices {
+        jid: Jid,
+        reply: oneshot::Sender<Result<Vec<Jid>, WaError>>,
+    },
+    ChatArchive {
+        jid: Jid,
+        archived: bool,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    ChatPin {
+        jid: Jid,
+        pinned: bool,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    ChatMute {
+        jid: Jid,
+        muted: bool,
+        until_ms: Option<i64>,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    ChatLock {
+        jid: Jid,
+        locked: bool,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    ChatDelete {
+        jid: Jid,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    ChatClear {
+        jid: Jid,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    ChatSetEphemeral {
+        jid: Jid,
+        seconds: u32,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    ChatSetReadState {
+        jid: Jid,
+        read: bool,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    SendLocation {
+        chat: Jid,
+        lat: f64,
+        lon: f64,
+        name: Option<String>,
+        reply: oneshot::Sender<Result<SendOutcome, WaError>>,
+    },
+    SendContactCard {
+        chat: Jid,
+        name: String,
+        phone: String,
+        reply: oneshot::Sender<Result<SendOutcome, WaError>>,
+    },
+    EditMessage {
+        chat: Jid,
+        message_id: MessageId,
+        text: String,
+        reply: oneshot::Sender<Result<SendOutcome, WaError>>,
+    },
+    RevokeMessage {
+        chat: Jid,
+        message_id: MessageId,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    PinMessage {
+        chat: Jid,
+        message_id: MessageId,
+        target: MessageTarget,
+        pinned: bool,
+        duration_days: Option<u32>,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    ForwardMessage {
+        from_chat: Jid,
+        message_id: MessageId,
+        to_chat: Jid,
+        reply: oneshot::Sender<Result<SendOutcome, WaError>>,
+    },
+    StarMessage {
+        chat: Jid,
+        message_id: MessageId,
+        target: MessageTarget,
+        starred: bool,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    DownloadMedia {
+        chat: Jid,
+        message_id: MessageId,
+        reply: oneshot::Sender<Result<MediaDownload, WaError>>,
+    },
+    GroupCreate {
+        subject: String,
+        participants: Vec<Jid>,
+        reply: oneshot::Sender<Result<GroupInfo, WaError>>,
+    },
+    GroupAddParticipants {
+        group: Jid,
+        participants: Vec<Jid>,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    GroupRemoveParticipants {
+        group: Jid,
+        participants: Vec<Jid>,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    GroupSetAdmin {
+        group: Jid,
+        participants: Vec<Jid>,
+        admin: bool,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    GroupSetSubject {
+        group: Jid,
+        subject: String,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    GroupSetDescription {
+        group: Jid,
+        description: String,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    GroupSetPicture {
+        group: Jid,
+        path: PathBuf,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    GroupInviteLink {
+        group: Jid,
+        revoke: bool,
+        reply: oneshot::Sender<Result<String, WaError>>,
+    },
+    GroupJoin {
+        target: String,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    GroupLeave {
+        group: Jid,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    GroupSetAnnounce {
+        group: Jid,
+        announce: bool,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    GroupSetLocked {
+        group: Jid,
+        locked: bool,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    PresenceSet {
+        available: bool,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    PresenceSubscribe {
+        jid: Jid,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    SendRecording {
+        jid: Jid,
+        recording: bool,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    BusinessUpdateProfile {
+        jid: Jid,
+        name: Option<String>,
+        description: Option<String>,
+        email: Option<String>,
+        websites: Vec<String>,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    CatalogProduct {
+        business: Jid,
+        product_id: String,
+        reply: oneshot::Sender<Result<CatalogProduct, WaError>>,
+    },
+    QuickReplySave {
+        id: Option<String>,
+        shortcut: String,
+        text: String,
+        reply: oneshot::Sender<Result<QuickReplyInfo, WaError>>,
+    },
+    QuickReplyDelete {
+        id: String,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    LabelSave {
+        id: Option<String>,
+        name: String,
+        color: Option<i64>,
+        reply: oneshot::Sender<Result<LabelInfo, WaError>>,
+    },
+    LabelDelete {
+        id: String,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    LabelAssign {
+        label_id: String,
+        chat: Jid,
+        assigned: bool,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    StatusPostText {
+        text: String,
+        reply: oneshot::Sender<Result<SendOutcome, WaError>>,
+    },
+    StatusPostMedia {
+        path: PathBuf,
+        caption: Option<String>,
+        reply: oneshot::Sender<Result<SendOutcome, WaError>>,
+    },
+    NewsletterList {
+        reply: oneshot::Sender<Result<Vec<NewsletterInfo>, WaError>>,
+    },
+    NewsletterInfo {
+        jid: Jid,
+        reply: oneshot::Sender<Result<NewsletterInfo, WaError>>,
+    },
+    NewsletterSubscribe {
+        jid: Jid,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    NewsletterUnsubscribe {
+        jid: Jid,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+}
+
+#[derive(Clone)]
+pub struct ActorHandle {
+    pub cmd_tx: mpsc::Sender<Command>,
+    pub state: Arc<Mutex<SessionState>>,
+    pub pairing: Arc<Mutex<PairingInfo>>,
+    /// Join handle of the actor task, shared so the daemon can wait for
+    /// the actor to finish (and abort it when it does not) on stop.
+    pub join: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+}
+
+impl ActorHandle {
+    /// True once the actor task has finished, for example because it
+    /// could not take the per session file lock at startup.
+    pub fn is_finished(&self) -> bool {
+        match lock(&self.join).as_ref() {
+            Some(join) => join.is_finished(),
+            None => self.cmd_tx.is_closed(),
+        }
+    }
+}
+
+pub struct SessionActor {
+    id: SessionId,
+    mode: AdapterMode,
+    session_dir: PathBuf,
+    store: Arc<Store>,
+    hub: broadcast::Sender<NormalizedEvent>,
+    fake_handles: Arc<Mutex<HashMap<SessionId, FakeHandle>>>,
+    state_shared: Arc<Mutex<SessionState>>,
+    pairing_shared: Arc<Mutex<PairingInfo>>,
+    adapter: Option<WaAdapter>,
+    state: SessionState,
+    seq: u64,
+    seq_high_water: Arc<Mutex<HashMap<SessionId, u64>>>,
+    attempt: u32,
+    event_tx: mpsc::Sender<NormalizedEvent>,
+    event_rx: mpsc::Receiver<NormalizedEvent>,
+    cmd_rx: mpsc::Receiver<Command>,
+}
+
+/// Map a persisted session state name to the actor's starting state.
+/// Only the terminal states survive a respawn: a session that was
+/// logged out or stopped must not silently come back as Created, or
+/// the daemon view would disagree with the store and a logged out
+/// session could be started instead of re-paired. Every transient
+/// state (created, pairing, connecting, online, backoff, unknown)
+/// restarts as Created.
+/// The starting seq for a respawned actor: whichever of the persisted
+/// and in-memory high-water values is further ahead.
+pub fn merge_seq(persisted: u64, memory: u64) -> u64 {
+    persisted.max(memory)
+}
+
+pub fn initial_state_from_persisted(persisted: Option<&str>) -> SessionState {
+    match persisted {
+        Some("logged_out") => SessionState::LoggedOut,
+        Some("stopped") => SessionState::Stopped {
+            reason: StopReason::User,
+        },
+        _ => SessionState::Created,
+    }
+}
+
+impl SessionActor {
+    pub fn spawn(
+        id: SessionId,
+        mode: AdapterMode,
+        session_dir: PathBuf,
+        store: Arc<Store>,
+        hub: broadcast::Sender<NormalizedEvent>,
+        fake_handles: Arc<Mutex<HashMap<SessionId, FakeHandle>>>,
+        seq_high_water: Arc<Mutex<HashMap<SessionId, u64>>>,
+    ) -> ActorHandle {
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (event_tx, event_rx) = mpsc::channel(256);
+        let initial_state = initial_state_from_persisted(
+            store
+                .session(&id)
+                .ok()
+                .flatten()
+                .map(|record| record.state)
+                .as_deref(),
+        );
+        let state_shared = Arc::new(Mutex::new(initial_state));
+        let pairing_shared = Arc::new(Mutex::new(PairingInfo::default()));
+        // Resume the event sequence where the previous actor (or daemon
+        // process) left it, so seq stays monotonic across respawns.
+        // The daemon's in-memory high-water mark covers the case where
+        // the persisted value is stale or its write failed.
+        let persisted_seq = store.last_seq(&id).unwrap_or(0);
+        let memory_seq = lock(&seq_high_water).get(&id).copied().unwrap_or(0);
+        let seq = merge_seq(persisted_seq, memory_seq);
+        let actor = Self {
+            id,
+            mode,
+            session_dir,
+            store,
+            hub,
+            fake_handles,
+            state_shared: Arc::clone(&state_shared),
+            pairing_shared: Arc::clone(&pairing_shared),
+            adapter: None,
+            state: initial_state,
+            seq,
+            seq_high_water,
+            attempt: 0,
+            event_tx,
+            event_rx,
+            cmd_rx,
+        };
+        let join = tokio::spawn(async move {
+            let mut actor = actor;
+            actor.run().await;
+        });
+        ActorHandle {
+            cmd_tx,
+            state: state_shared,
+            pairing: pairing_shared,
+            join: Arc::new(Mutex::new(Some(join))),
+        }
+    }
+
+    fn set_state(&mut self, state: SessionState) {
+        // Enforce the state machine: an adapter supplied state that is
+        // not a legal transition from the current state is ignored.
+        if !self.state.can_transition_to(&state) {
+            return;
+        }
+        let previous = self.state;
+        self.state = state;
+        *lock(&self.state_shared) = state;
+        if previous != SessionState::Online && state == SessionState::Online {
+            // Pairing is complete: drop any QR code or pairing code so
+            // a stale payload can never be served for this session.
+            *lock(&self.pairing_shared) = PairingInfo::default();
+        }
+        let _ = self.store.set_session_state(&self.id, state.name(), None);
+    }
+
+    /// Publish the current state as a connection event. Adapter
+    /// driven transitions arrive as adapter events, but stop and
+    /// logout shut the adapter down first, so without this the hub
+    /// would never report the session going offline.
+    fn publish_connection_state(&mut self) {
+        let mut event = NormalizedEvent::new(self.id.clone(), EventKind::Connection, now_unix());
+        event.state = Some(self.state);
+        self.publish(event);
+    }
+
+    fn publish(&mut self, mut event: NormalizedEvent) {
+        self.seq += 1;
+        event.seq = Seq(self.seq);
+        // Update the in-memory high-water mark first: even when the
+        // store write below fails, a respawn inside this daemon will
+        // resume past this seq instead of reusing it.
+        {
+            let mut high_water = lock(&self.seq_high_water);
+            let entry = high_water.entry(self.id.clone()).or_insert(0);
+            if self.seq > *entry {
+                *entry = self.seq;
+            }
+        }
+        if self.store.set_last_seq(&self.id, self.seq).is_err() {
+            tracing::warn!(
+                session = %self.id,
+                "failed to persist last event seq; in-memory high-water mark retained"
+            );
+        }
+        // Pairing payloads are secrets: they live only in the actor's
+        // pairing slot, which the daemon hands to local callers. The
+        // broadcast copy is redacted so hub subscribers (any token with
+        // session access, for example over the websocket) never receive
+        // a live QR payload or pairing code.
+        let outbound = if matches!(event.kind, EventKind::PairingQr | EventKind::PairingCode) {
+            let mut redacted = event.clone();
+            redacted.text = None;
+            redacted
+        } else {
+            event
+        };
+        let _ = self.hub.send(outbound);
+    }
+
+    fn handle_event(&mut self, event: NormalizedEvent) {
+        match event.kind {
+            EventKind::MessageNew => {
+                if let Some(message) = &event.message {
+                    // Store first: an event whose message cannot be
+                    // persisted is not published, so subscribers never
+                    // see a message the store does not have.
+                    if let Err(err) = self.store.upsert_message(&self.id, message) {
+                        let kind = match &err {
+                            whandlr_store::StoreError::Sqlite(_) => "sqlite",
+                            whandlr_store::StoreError::Json(_) => "json",
+                            whandlr_store::StoreError::NotFound(_) => "not_found",
+                            whandlr_store::StoreError::TooBroad(_) => "too_broad",
+                            whandlr_store::StoreError::InvalidPath(_) => "invalid_path",
+                        };
+                        tracing::error!(
+                            session = %self.id,
+                            error_kind = kind,
+                            "failed to persist incoming message; event not published"
+                        );
+                        return;
+                    }
+                }
+                self.publish(event);
+            }
+            EventKind::Connection => {
+                if let Some(state) = event.state {
+                    self.set_state(state);
+                }
+                self.publish(event);
+            }
+            EventKind::PairingQr => {
+                lock(&self.pairing_shared).qr = event.text.clone();
+                self.publish(event);
+            }
+            EventKind::PairingCode => {
+                lock(&self.pairing_shared).code = event.text.clone();
+                self.publish(event);
+            }
+            _ => self.publish(event),
+        }
+    }
+
+    fn ensure_adapter(&mut self) {
+        if self.adapter.is_some() {
+            return;
+        }
+        let cfg = AdapterConfig {
+            session_id: self.id.clone(),
+            data_dir: self.session_dir.clone(),
+            device_os_name: "whandlr".to_owned(),
+        };
+        match self.mode {
+            AdapterMode::Fake => {
+                let (adapter, handle) = WaAdapter::fake(cfg);
+                lock(&self.fake_handles).insert(self.id.clone(), handle);
+                self.adapter = Some(adapter);
+            }
+            AdapterMode::Upstream => {
+                self.adapter = Some(WaAdapter::upstream(cfg));
+            }
+        }
+    }
+
+    async fn try_connect(&mut self) -> Result<(), WaError> {
+        self.ensure_adapter();
+        self.attempt = self.attempt.saturating_add(1);
+        let attempt = self.attempt;
+        self.set_state(SessionState::Connecting);
+        let event_tx = self.event_tx.clone();
+        let sink_store = Arc::clone(&self.store);
+        let sink_session = self.id.clone();
+        let sink: EventSink = Arc::new(move |event| {
+            // No silent drops: when the bounded channel is full, message
+            // events are persisted straight to the store as a fallback
+            // (the actor would upsert them on receipt anyway) and the
+            // overflow is logged. Other event kinds are logged as well.
+            match event_tx.try_send(event) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(event)) => {
+                    tracing::warn!(
+                        session = %sink_session,
+                        kind = ?event.kind,
+                        "adapter event channel full; applying store fallback"
+                    );
+                    if let Some(message) = &event.message {
+                        let _ = sink_store.upsert_message(&sink_session, message);
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    tracing::warn!(
+                        session = %sink_session,
+                        "adapter event channel closed; event dropped"
+                    );
+                }
+            }
+        });
+        let adapter = match self.adapter.as_mut() {
+            Some(adapter) => adapter,
+            None => return Err(WaError::NotConnected),
+        };
+        let outcome = adapter.connect(sink).await;
+        let online = adapter.adapter_state() == SessionState::Online;
+        match outcome {
+            Ok(()) => {
+                self.attempt = 0;
+                if online {
+                    self.set_state(SessionState::Online);
+                    self.refresh_own_jid().await;
+                }
+                Ok(())
+            }
+            Err(WaError::LoggedOut) => {
+                self.set_state(SessionState::LoggedOut);
+                Err(WaError::LoggedOut)
+            }
+            Err(WaError::TemporaryBan { expire_unix }) => {
+                self.set_state(SessionState::Backoff {
+                    attempt,
+                    reason: BackoffReason::TemporaryBan { expire_unix },
+                });
+                Ok(())
+            }
+            Err(_) => {
+                self.set_state(SessionState::Backoff {
+                    attempt,
+                    reason: BackoffReason::Network,
+                });
+                Ok(())
+            }
+        }
+    }
+
+    /// Persist the adapter account JID as the session own JID
+    /// whenever the session is online. Both connect success in
+    /// `try_connect` and the connection event that completes pairing
+    /// call this, so an already paired start and a fresh pair are
+    /// both covered for either adapter. The stored JID is compared
+    /// on every call and overwritten when it differs, so a session
+    /// re-paired to a different account stops reporting the previous
+    /// account JID. A read failure is not fatal: the next connection
+    /// event retries, and while the JID is unknown sent messages are
+    /// not stored under a false sender.
+    async fn refresh_own_jid(&mut self) {
+        if self.state != SessionState::Online {
+            return;
+        }
+        let Some(adapter) = self.adapter.as_mut() else {
+            return;
+        };
+        if let Ok(info) = adapter.own_info().await {
+            let stored = match self.store.session(&self.id) {
+                Ok(Some(record)) => record.own_jid,
+                _ => None,
+            };
+            if stored.as_ref() != Some(&info.jid) {
+                let _ = self
+                    .store
+                    .set_session_state(&self.id, self.state.name(), Some(&info.jid));
+            }
+        }
+    }
+
+    async fn shutdown_adapter(&mut self) {
+        if let Some(adapter) = self.adapter.as_mut() {
+            let _ = adapter.shutdown().await;
+        }
+    }
+
+    pub async fn run(&mut self) {
+        // A session dir (or sessions root) swapped for a symlink
+        // would move the lock and state files outside the tree and
+        // land the mode tightening below on the link target; the
+        // actor refuses to start, like the guarded lock open below.
+        for candidate in
+            std::iter::once(self.session_dir.as_path()).chain(self.session_dir.parent())
+        {
+            if let Ok(meta) = std::fs::symlink_metadata(candidate) {
+                if meta.file_type().is_symlink() {
+                    return;
+                }
+            }
+        }
+        let _ = std::fs::create_dir_all(&self.session_dir);
+        if let Ok(meta) = std::fs::symlink_metadata(&self.session_dir) {
+            if meta.file_type().is_symlink() {
+                return;
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(&self.session_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let lock_path = self.session_dir.join("session.lock");
+        // Guarded open: a planted FIFO, symlink, or hardlink at the
+        // lock path fails the start here instead of blocking the
+        // actor forever or flocking a foreign inode; the caller sees
+        // the dead actor as a clean start error.
+        let lock_file = match crate::open_lock_file_guarded(&lock_path) {
+            Ok(file) => file,
+            Err(_) => return,
+        };
+        if lock_file.try_lock_exclusive().is_err() {
+            return;
+        }
+        loop {
+            let backoff_dur = match self.state {
+                SessionState::Backoff { attempt, .. } => {
+                    Duration::from_secs((2u64.saturating_mul(u64::from(attempt))).min(30))
+                }
+                _ => Duration::from_secs(86_400),
+            };
+            tokio::select! {
+                maybe_cmd = self.cmd_rx.recv() => {
+                    let cmd = match maybe_cmd {
+                        Some(cmd) => cmd,
+                        None => break,
+                    };
+                    if self.handle_command(cmd).await {
+                        break;
+                    }
+                }
+                maybe_event = self.event_rx.recv() => {
+                    if let Some(event) = maybe_event {
+                        let connection = event.kind == EventKind::Connection;
+                        self.handle_event(event);
+                        if connection {
+                            self.refresh_own_jid().await;
+                        }
+                    }
+                }
+                _ = tokio::time::sleep(backoff_dur) => {
+                    if matches!(self.state, SessionState::Backoff { .. }) {
+                        let _ = self.try_connect().await;
+                    }
+                }
+            }
+        }
+        let _ = lock_file.unlock();
+    }
+
+    /// Returns true when the actor loop should exit.
+    async fn handle_command(&mut self, cmd: Command) -> bool {
+        match cmd {
+            Command::Start { reply } => {
+                let result = if self.state == SessionState::Online {
+                    Ok(())
+                } else if self.state == SessionState::Connecting {
+                    // A connect is already in flight and will drive
+                    // the state; starting a second upstream connect on
+                    // the same session store must never happen.
+                    Ok(())
+                } else if self.state == SessionState::LoggedOut {
+                    // A logged out session must be re-paired by a human;
+                    // connecting again cannot repair it. The daemon view
+                    // already flags this state as needs_repair.
+                    Err(WaError::LoggedOut)
+                } else {
+                    self.try_connect().await
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::Pair { reply } => {
+                let result = match self.state {
+                    SessionState::Online => Ok(()),
+                    SessionState::Connecting => {
+                        // Same re-entrant guard as Start: the
+                        // in-flight connect will drive the state.
+                        Ok(())
+                    }
+                    SessionState::LoggedOut => {
+                        // The one legal exit from LoggedOut is into
+                        // Pairing; from there the connect flow runs and
+                        // the adapter produces fresh pairing events.
+                        self.set_state(SessionState::Pairing);
+                        self.try_connect().await
+                    }
+                    _ => self.try_connect().await,
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::Stop { reply } => {
+                self.shutdown_adapter().await;
+                self.set_state(SessionState::Stopped {
+                    reason: StopReason::User,
+                });
+                self.publish_connection_state();
+                let _ = reply.send(Ok(()));
+                true
+            }
+            Command::Logout { reply } => {
+                self.shutdown_adapter().await;
+                if self.state == SessionState::Created {
+                    // Nothing was ever paired or connected, so there is
+                    // nothing to log out of: treat it as a plain stop.
+                    self.set_state(SessionState::Stopped {
+                        reason: StopReason::User,
+                    });
+                } else {
+                    self.set_state(SessionState::LoggedOut);
+                }
+                self.publish_connection_state();
+                let _ = reply.send(Ok(()));
+                true
+            }
+            Command::SendText {
+                chat,
+                text,
+                quote,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.send_text(&chat, &text, quote.as_ref()).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::SendMedia {
+                chat,
+                path,
+                kind,
+                caption,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => {
+                        adapter
+                            .send_media(&chat, &path, kind, caption.as_deref())
+                            .await
+                    }
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::SendReaction {
+                chat,
+                message_id,
+                target,
+                emoji,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => {
+                        adapter
+                            .send_reaction(&chat, &message_id, &target, &emoji)
+                            .await
+                    }
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::MarkRead {
+                chat,
+                groups,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.mark_read(&chat, &groups).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::Typing {
+                chat,
+                composing,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.send_typing(&chat, composing).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::Catalog { business, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.business_catalog(&business).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::Profile { business, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.business_profile(&business).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::Labels { reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.labels().await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::QuickReplies { reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.quick_replies().await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::GroupInfo { group, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.group_info(&group).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::OwnInfo { reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.own_info().await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::ContactCheck { phone, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.contact_check(&phone).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::ContactInfo { jid, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.contact_info(&jid).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::ContactAbout { jid, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.contact_about(&jid).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::ContactPicture { jid, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.contact_picture(&jid).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::ContactDevices { jid, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.contact_devices(&jid).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::ChatArchive {
+                jid,
+                archived,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.chat_archive(&jid, archived).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::ChatPin { jid, pinned, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.chat_pin_chat(&jid, pinned).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::ChatMute {
+                jid,
+                muted,
+                until_ms,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.chat_mute(&jid, muted, until_ms).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::ChatLock { jid, locked, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.chat_lock(&jid, locked).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::ChatDelete { jid, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.chat_delete(&jid).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::ChatClear { jid, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.chat_clear(&jid).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::ChatSetEphemeral {
+                jid,
+                seconds,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.chat_set_ephemeral(&jid, seconds).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::ChatSetReadState { jid, read, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.chat_set_read_state(&jid, read).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::SendLocation {
+                chat,
+                lat,
+                lon,
+                name,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => {
+                        adapter
+                            .send_location(&chat, lat, lon, name.as_deref())
+                            .await
+                    }
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::SendContactCard {
+                chat,
+                name,
+                phone,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.send_contact_card(&chat, &name, &phone).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::EditMessage {
+                chat,
+                message_id,
+                text,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.edit_message(&chat, &message_id, &text).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::RevokeMessage {
+                chat,
+                message_id,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.revoke_message(&chat, &message_id).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::PinMessage {
+                chat,
+                message_id,
+                target,
+                pinned,
+                duration_days,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => {
+                        adapter
+                            .pin_message(&chat, &message_id, &target, pinned, duration_days)
+                            .await
+                    }
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::ForwardMessage {
+                from_chat,
+                message_id,
+                to_chat,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => {
+                        adapter
+                            .forward_message(&from_chat, &message_id, &to_chat)
+                            .await
+                    }
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::StarMessage {
+                chat,
+                message_id,
+                target,
+                starred,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => {
+                        adapter
+                            .star_message(&chat, &message_id, &target, starred)
+                            .await
+                    }
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::DownloadMedia {
+                chat,
+                message_id,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.download_media(&chat, &message_id).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::GroupCreate {
+                subject,
+                participants,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.group_create(&subject, &participants).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::GroupAddParticipants {
+                group,
+                participants,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.group_add_participants(&group, &participants).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::GroupRemoveParticipants {
+                group,
+                participants,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => {
+                        adapter
+                            .group_remove_participants(&group, &participants)
+                            .await
+                    }
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::GroupSetAdmin {
+                group,
+                participants,
+                admin,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.group_set_admin(&group, &participants, admin).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::GroupSetSubject {
+                group,
+                subject,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.group_set_subject(&group, &subject).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::GroupSetDescription {
+                group,
+                description,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.group_set_description(&group, &description).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::GroupSetPicture { group, path, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.group_set_picture(&group, &path).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::GroupInviteLink {
+                group,
+                revoke,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.group_invite_link(&group, revoke).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::GroupJoin { target, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.group_join(&target).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::GroupLeave { group, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.group_leave(&group).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::GroupSetAnnounce {
+                group,
+                announce,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.group_set_announce(&group, announce).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::GroupSetLocked {
+                group,
+                locked,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.group_set_locked(&group, locked).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::PresenceSet { available, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.presence_set(available).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::PresenceSubscribe { jid, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.presence_subscribe(&jid).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::SendRecording {
+                jid,
+                recording,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.send_recording(&jid, recording).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::BusinessUpdateProfile {
+                jid,
+                name,
+                description,
+                email,
+                websites,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => {
+                        adapter
+                            .business_update_profile(
+                                &jid,
+                                name.as_deref(),
+                                description.as_deref(),
+                                email.as_deref(),
+                                &websites,
+                            )
+                            .await
+                    }
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::CatalogProduct {
+                business,
+                product_id,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.catalog_product(&business, &product_id).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::QuickReplySave {
+                id,
+                shortcut,
+                text,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => {
+                        adapter
+                            .quick_reply_save(id.as_deref(), &shortcut, &text)
+                            .await
+                    }
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::QuickReplyDelete { id, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.quick_reply_delete(&id).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::LabelSave {
+                id,
+                name,
+                color,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.label_save(id.as_deref(), &name, color).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::LabelDelete { id, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.label_delete(&id).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::LabelAssign {
+                label_id,
+                chat,
+                assigned,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.label_assign(&label_id, &chat, assigned).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::StatusPostText { text, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.status_post_text(&text).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::StatusPostMedia {
+                path,
+                caption,
+                reply,
+            } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.status_post_media(&path, caption.as_deref()).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::NewsletterList { reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.newsletter_list().await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::NewsletterInfo { jid, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.newsletter_info(&jid).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::NewsletterSubscribe { jid, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.newsletter_subscribe(&jid).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+            Command::NewsletterUnsubscribe { jid, reply } => {
+                let result = match self.adapter.as_mut() {
+                    Some(adapter) => adapter.newsletter_unsubscribe(&jid).await,
+                    None => Err(WaError::NotConnected),
+                };
+                let _ = reply.send(result);
+                false
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_actor(store: Arc<Store>, id: SessionId) -> SessionActor {
+        let (_cmd_tx, cmd_rx) = mpsc::channel(64);
+        let (event_tx, event_rx) = mpsc::channel(256);
+        let (hub, _rx) = broadcast::channel(16);
+        SessionActor {
+            id,
+            mode: AdapterMode::Fake,
+            session_dir: std::env::temp_dir().join("whandlr-actor-test"),
+            store,
+            hub,
+            fake_handles: Arc::new(Mutex::new(HashMap::new())),
+            state_shared: Arc::new(Mutex::new(SessionState::Created)),
+            pairing_shared: Arc::new(Mutex::new(PairingInfo::default())),
+            adapter: None,
+            state: SessionState::Created,
+            seq: 0,
+            seq_high_water: Arc::new(Mutex::new(HashMap::new())),
+            attempt: 0,
+            event_tx,
+            event_rx,
+            cmd_rx,
+        }
+    }
+
+    #[test]
+    fn actor_illegal_adapter_transition_is_ignored() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        let mut actor = test_actor(store, id);
+        // Created cannot jump straight to Online.
+        actor.set_state(SessionState::Online);
+        assert_eq!(actor.state, SessionState::Created);
+        assert_eq!(*lock(&actor.state_shared), SessionState::Created);
+        // Legal transitions still apply.
+        actor.set_state(SessionState::Connecting);
+        assert_eq!(actor.state, SessionState::Connecting);
+        actor.set_state(SessionState::Online);
+        assert_eq!(actor.state, SessionState::Online);
+        // Online cannot go back to Created.
+        actor.set_state(SessionState::Created);
+        assert_eq!(actor.state, SessionState::Online);
+    }
+
+    #[test]
+    fn actor_merge_seq_takes_the_further_ahead_value() {
+        assert_eq!(merge_seq(7, 3), 7);
+        assert_eq!(merge_seq(3, 9), 9);
+        assert_eq!(merge_seq(0, 0), 0);
+        assert_eq!(merge_seq(5, 5), 5);
+    }
+
+    #[test]
+    fn actor_publish_updates_the_high_water_mark() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(store, id.clone());
+        let high_water = Arc::clone(&actor.seq_high_water);
+        let event = NormalizedEvent::new(id.clone(), EventKind::Presence, 1_700_000_000);
+        actor.publish(event);
+        assert_eq!(lock(&high_water).get(&id).copied(), Some(1));
+        // A respawned actor whose store value was rewound still
+        // resumes past the mark through the merge.
+        assert_eq!(
+            merge_seq(0, lock(&high_water).get(&id).copied().unwrap_or(0)),
+            1
+        );
+    }
+
+    #[test]
+    fn actor_stop_state_publishes_a_connection_event() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(store, id.clone());
+        let mut rx = actor.hub.subscribe();
+        actor.set_state(SessionState::Stopped {
+            reason: StopReason::User,
+        });
+        actor.publish_connection_state();
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event.kind, EventKind::Connection);
+        assert_eq!(
+            event.state,
+            Some(SessionState::Stopped {
+                reason: StopReason::User
+            })
+        );
+        assert_eq!(event.seq, Seq(1));
+    }
+
+    #[test]
+    fn actor_initial_state_restores_terminal_persisted_states() {
+        assert_eq!(
+            initial_state_from_persisted(Some("logged_out")),
+            SessionState::LoggedOut
+        );
+        assert_eq!(
+            initial_state_from_persisted(Some("stopped")),
+            SessionState::Stopped {
+                reason: StopReason::User
+            }
+        );
+        for other in [
+            Some("created"),
+            Some("pairing"),
+            Some("connecting"),
+            Some("online"),
+            Some("backoff"),
+            Some("mystery"),
+            None,
+        ] {
+            assert_eq!(
+                initial_state_from_persisted(other),
+                SessionState::Created,
+                "persisted {other:?} restarts as Created"
+            );
+        }
+    }
+
+    #[test]
+    fn actor_pairing_events_are_redacted_on_the_hub() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        let mut actor = test_actor(store, id.clone());
+        let mut receiver = actor.hub.subscribe();
+        let mut qr = NormalizedEvent::new(id.clone(), EventKind::PairingQr, 1_700_000_000);
+        qr.text = Some("FAKE-QR-PAYLOAD".to_owned());
+        actor.handle_event(qr);
+        let mut code = NormalizedEvent::new(id.clone(), EventKind::PairingCode, 1_700_000_000);
+        code.text = Some("FAKE1234".to_owned());
+        actor.handle_event(code);
+        for _ in 0..2 {
+            let received = receiver.try_recv().unwrap();
+            assert_eq!(received.text, None, "hub copy must be redacted");
+        }
+        // The internal pairing slot keeps the real payloads for the
+        // daemon's local pair_session return.
+        let pairing = lock(&actor.pairing_shared);
+        assert_eq!(pairing.qr.as_deref(), Some("FAKE-QR-PAYLOAD"));
+        assert_eq!(pairing.code.as_deref(), Some("FAKE1234"));
+    }
+
+    #[tokio::test]
+    async fn actor_start_and_pair_while_connecting_do_not_reconnect() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(store, id);
+        // Model the in-flight connect window directly: the actor is
+        // Connecting and no adapter connect has completed yet.
+        actor.state = SessionState::Connecting;
+        *lock(&actor.state_shared) = SessionState::Connecting;
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let exits = actor
+            .handle_command(Command::Start { reply: reply_tx })
+            .await;
+        assert!(!exits);
+        assert!(matches!(reply_rx.await, Ok(Ok(()))));
+        assert_eq!(actor.attempt, 0, "Start while Connecting reconnected");
+        assert!(actor.adapter.is_none());
+        assert_eq!(actor.state, SessionState::Connecting);
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let exits = actor
+            .handle_command(Command::Pair { reply: reply_tx })
+            .await;
+        assert!(!exits);
+        assert!(matches!(reply_rx.await, Ok(Ok(()))));
+        assert_eq!(actor.attempt, 0, "Pair while Connecting reconnected");
+        assert!(actor.adapter.is_none());
+        assert_eq!(actor.state, SessionState::Connecting);
+    }
+
+    #[test]
+    fn actor_publish_continues_seq_loaded_from_store() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        // A previous actor published up to seq 7 and persisted it.
+        store.set_last_seq(&id, 7).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        // spawn() loads exactly this value into the new actor.
+        actor.seq = store.last_seq(&id).unwrap();
+        let mut receiver = actor.hub.subscribe();
+        let event = NormalizedEvent::new(id.clone(), EventKind::Presence, 1_700_000_000);
+        actor.publish(event);
+        let received = receiver.try_recv().unwrap();
+        assert_eq!(received.seq, Seq(8), "seq continues from the stored value");
+        assert_eq!(
+            store.last_seq(&id).unwrap(),
+            8,
+            "publish persists the new seq"
+        );
+    }
+}

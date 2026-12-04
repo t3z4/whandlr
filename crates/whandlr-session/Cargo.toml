@@ -1,0 +1,30 @@
+[package]
+name = "whandlr-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Session daemon for whandlr: per session actors, supervision, idempotent writes, and event hub."
+
+[lints]
+workspace = true
+
+[dependencies]
+whandlr-core = { path = "../whandlr-core" }
+whandlr-wa = { path = "../whandlr-wa" }
+whandlr-store = { path = "../whandlr-store" }
+whandlr-policy = { path = "../whandlr-policy" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+sha2 = { workspace = true }
+uuid = { workspace = true }
+fs2 = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+ureq = { version = "3", features = ["rustls"] }
+chrono = "0.4"
+chrono-tz = "0.10"

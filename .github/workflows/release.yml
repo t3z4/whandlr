@@ -1,0 +1,176 @@
+name: Release
+
+# Manual only, per project policy: releases are cut by hand with
+# workflow_dispatch, never from a push or a tag push.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (for example 0.5.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.artifact_os }}-${{ matrix.artifact_arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact_os: linux
+            artifact_arch: x86_64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact_os: linux
+            artifact_arch: aarch64
+          - runner: macos-13
+            target: x86_64-apple-darwin
+            artifact_os: macos
+            artifact_arch: x86_64
+          - runner: macos-14
+            target: aarch64-apple-darwin
+            artifact_os: macos
+            artifact_arch: aarch64
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact_os: windows
+            artifact_arch: x86_64
+    steps:
+      - name: Validate the release tag
+        env:
+          TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -eu
+          case "$TAG" in
+            "" | -* | .* | *[!A-Za-z0-9._-]*)
+              echo "invalid release tag: $TAG" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Check out the release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked -p whandlr-cli --target ${{ matrix.target }}
+
+      - name: Package (unix)
+        if: runner.os != 'Windows'
+        env:
+          TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -eu
+          stage="$(mktemp -d)"
+          cp "target/${{ matrix.target }}/release/whandlr" "$stage/whandlr"
+          cp README.md LICENSE "$stage/"
+          archive="whandlr-${TAG}-${{ matrix.artifact_os }}-${{ matrix.artifact_arch }}.tar.gz"
+          tar -czf "$archive" -C "$stage" whandlr README.md LICENSE
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+
+      - name: Package (windows)
+        if: runner.os == 'Windows'
+        env:
+          TAG: ${{ inputs.tag }}
+        shell: pwsh
+        run: |
+          $archive = "whandlr-$env:TAG-windows-x86_64.zip"
+          $stage = Join-Path $env:RUNNER_TEMP "whandlr-stage"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/whandlr.exe" $stage
+          Copy-Item README.md, LICENSE $stage
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $archive -Force
+          "ARCHIVE=$archive" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: whandlr-${{ inputs.tag }}-${{ matrix.artifact_os }}-${{ matrix.artifact_arch }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Validate the release tag
+        env:
+          TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -eu
+          case "$TAG" in
+            "" | -* | .* | *[!A-Za-z0-9._-]*)
+              echo "invalid release tag: $TAG" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Check out the release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Build SHA256SUMS
+        shell: bash
+        run: |
+          set -eu
+          cd dist
+          ls -1
+          sha256sum whandlr-*.tar.gz whandlr-*.zip > SHA256SUMS
+          cat SHA256SUMS
+
+      # Release notes stay short: one "+ ..." line per change, taken
+      # from the matching section of CHANGELOG.md.
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -eu
+          tag="$TAG"
+          version="${tag#v}"
+          awk -v ver="$version" '
+            $0 ~ "^## " ver "([ ]|$)" { in_section = 1; next }
+            /^## / && in_section { exit }
+            in_section { print }
+          ' CHANGELOG.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            printf '+ whandlr %s\n' "$version" > release-notes.md
+          fi
+          cat release-notes.md
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -eu
+          gh release create "$TAG" \
+            --title "$TAG" \
+            --notes-file release-notes.md \
+            dist/whandlr-*.tar.gz dist/whandlr-*.zip dist/SHA256SUMS

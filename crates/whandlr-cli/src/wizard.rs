@@ -1,0 +1,160 @@
+//! Pure helpers for the interactive pairing wizard.
+//!
+//! Pairing and other session sensitive (L3) work is only allowed from an
+//! interactive local terminal, never from `--json` or a pipe. The helpers
+//! here are pure and unit tested; the flow that uses them lives in main.rs.
+
+/// Fail when the caller is not an interactive terminal.
+pub fn ensure_interactive(is_tty: bool) -> Result<(), String> {
+    if is_tty {
+        Ok(())
+    } else {
+        Err("this action is L3 session sensitive: run it in an interactive terminal".to_owned())
+    }
+}
+
+/// The wizard never runs in JSON mode.
+pub fn wizard_rejects_json(json: bool) -> bool {
+    json
+}
+
+fn trim_newline(input: &str) -> &str {
+    input.trim_end_matches(['\n', '\r'])
+}
+
+/// True only for an exact typed `yes` (a trailing newline is ignored,
+/// letter case and any other characters are not).
+pub fn confirm_typed_yes(input: &str) -> bool {
+    trim_newline(input) == "yes"
+}
+
+/// True only when the typed input is exactly `expected`.
+pub fn confirm_type_name(input: &str, expected: &str) -> bool {
+    trim_newline(input) == expected
+}
+
+/// Mask a phone number for non-interactive output: first 4 characters,
+/// then `***`, then the last 3. Short values keep only their last 2
+/// characters visible.
+pub fn mask_phone(full: &str) -> String {
+    let chars: Vec<char> = full.chars().collect();
+    if chars.len() > 7 {
+        let head: String = chars.iter().take(4).collect();
+        let tail: String = chars.iter().skip(chars.len() - 3).collect();
+        format!("{head}***{tail}")
+    } else if chars.len() > 2 {
+        let tail: String = chars.iter().skip(chars.len() - 2).collect();
+        format!("***{tail}")
+    } else {
+        "***".to_owned()
+    }
+}
+
+/// Human instructions for linking with a pairing code on the phone.
+pub fn pairing_code_instructions(code: &str) -> String {
+    format!(
+        "Pairing code: {code}\n\
+         On your phone, open WhatsApp > Settings > Linked devices > Link a device > \
+         Link with phone number instead, then enter the code above."
+    )
+}
+
+/// Render a QR payload as terminal text. An empty payload is an error.
+pub fn render_qr_ascii(payload: &str) -> Result<String, String> {
+    if payload.trim().is_empty() {
+        return Err("cannot render an empty QR payload".to_owned());
+    }
+    let code = qrcode::QrCode::new(payload.as_bytes())
+        .map_err(|e| format!("building the QR code failed: {e}"))?;
+    Ok(code
+        .render::<qrcode::render::unicode::Dense1x2>()
+        .dark_color(qrcode::render::unicode::Dense1x2::Light)
+        .light_color(qrcode::render::unicode::Dense1x2::Dark)
+        .build())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wizard_rejects_non_tty() {
+        assert!(ensure_interactive(false).is_err());
+        assert_eq!(
+            ensure_interactive(false).err(),
+            Some(
+                "this action is L3 session sensitive: run it in an interactive terminal".to_owned()
+            )
+        );
+        assert!(ensure_interactive(true).is_ok());
+    }
+
+    #[test]
+    fn wizard_json_rejected() {
+        assert!(wizard_rejects_json(true));
+        assert!(!wizard_rejects_json(false));
+    }
+
+    #[test]
+    fn pair_rejects_non_tty_and_json() {
+        // The top level `whandlr pair` command applies the same gates as
+        // the pairing wizard, through these same helpers.
+        assert!(ensure_interactive(false).is_err());
+        assert_eq!(
+            ensure_interactive(false).err(),
+            Some(
+                "this action is L3 session sensitive: run it in an interactive terminal".to_owned()
+            )
+        );
+        assert!(wizard_rejects_json(true));
+        assert!(ensure_interactive(true).is_ok());
+        assert!(!wizard_rejects_json(false));
+    }
+
+    #[test]
+    fn wizard_typed_yes_exact() {
+        assert!(confirm_typed_yes("yes"));
+        assert!(confirm_typed_yes("yes\n"));
+        assert!(!confirm_typed_yes("Yes"));
+        assert!(!confirm_typed_yes("y"));
+        assert!(!confirm_typed_yes(""));
+        assert!(!confirm_typed_yes("yes "));
+        assert!(!confirm_typed_yes(" yes"));
+    }
+
+    #[test]
+    fn wizard_type_name_exact() {
+        assert!(confirm_type_name("main", "main"));
+        assert!(confirm_type_name("main\n", "main"));
+        assert!(!confirm_type_name("Main", "main"));
+        assert!(!confirm_type_name("", "main"));
+        assert!(!confirm_type_name("main ", "main"));
+        assert!(!confirm_type_name("other", "main"));
+    }
+
+    #[test]
+    fn wizard_mask_phone() {
+        let masked = mask_phone("6281234567890");
+        assert_eq!(masked, "6281***890");
+        assert!(!masked.contains("234567"));
+        assert_eq!(mask_phone("12345"), "***45");
+        assert_eq!(mask_phone("12"), "***");
+    }
+
+    #[test]
+    fn wizard_pairing_instructions_content() {
+        let text = pairing_code_instructions("ABCD1234");
+        assert!(text.contains("ABCD1234"));
+        assert!(text.contains("Linked devices"));
+        assert!(text.contains("Link with phone number instead"));
+    }
+
+    #[test]
+    fn wizard_qr_render_nonempty() {
+        let rendered = render_qr_ascii("FAKE-QR-PAYLOAD").unwrap_or_default();
+        assert!(!rendered.is_empty());
+        assert!(rendered.lines().count() > 1);
+        assert!(render_qr_ascii("").is_err());
+        assert!(render_qr_ascii("   ").is_err());
+    }
+}

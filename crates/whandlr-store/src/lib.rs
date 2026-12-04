@@ -1,0 +1,3722 @@
+//! SQLite persistence for whandlr: sessions, chats, messages with FTS5
+//! search, bearer token hashes, idempotent operations, and the audit log.
+
+use rusqlite::{params, Connection};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+use whandlr_core::{
+    now_unix, ChatKind, ChatSummary, Jid, JidKind, MediaMeta, MessageId, MessageKind,
+    NormalizedMessage, OperationId, Page, SessionId,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionRecord {
+    pub id: SessionId,
+    pub own_jid: Option<Jid>,
+    pub state: String,
+    pub autostart: bool,
+    pub writes_enabled: bool,
+    pub created_unix: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnreadGroup {
+    pub chat: ChatSummary,
+    pub messages: Vec<NormalizedMessage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditEntry {
+    pub id: i64,
+    pub ts_unix: i64,
+    pub caller: String,
+    pub session: String,
+    pub action: String,
+    pub target: String,
+    pub content_hash: String,
+    pub decision: String,
+    pub result: String,
+    pub operation_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenRecord {
+    pub caller: String,
+    pub session: Option<SessionId>,
+}
+
+/// Outcome of an atomic operation claim. See `Store::claim_operation`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaimOutcome {
+    /// The caller won the claim; the operation is now recorded as
+    /// in progress with the presented content hash bound to it.
+    Claimed,
+    /// The operation already completed; the payload is the stored
+    /// result JSON (a serialized send receipt for send operations).
+    AlreadySent(String),
+    /// Another attempt with this operation id is currently in progress.
+    InProgress,
+    /// A previous attempt with this operation id failed cleanly, so a
+    /// retry is safe. The row still holds the failed status; use
+    /// `Store::reset_operation_in_progress` to retake it.
+    Failed,
+    /// A previous attempt ended with an uncertain result.
+    Uncertain,
+    /// The operation id was already used with a different payload:
+    /// the stored content hash differs from the presented one.
+    PayloadMismatch,
+}
+
+/// Outcome of a capped session registration. See
+/// `Store::register_session_with_limit`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegisterOutcome {
+    /// A new session row was inserted by this call.
+    Inserted,
+    /// A session row with this id already existed; nothing was
+    /// inserted, so the session cap does not apply.
+    AlreadyExists,
+    /// The id is new but the store already holds the maximum number
+    /// of sessions; nothing was inserted.
+    LimitReached,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("too broad: {0}")]
+    TooBroad(String),
+    #[error("invalid store path: {0}")]
+    InvalidPath(String),
+}
+
+pub fn hash_token(raw: &str) -> String {
+    let digest = Sha256::digest(raw.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+const MIGRATION: &str = "
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    own_jid TEXT,
+    state TEXT NOT NULL DEFAULT 'created',
+    autostart INTEGER NOT NULL DEFAULT 0,
+    writes_enabled INTEGER NOT NULL DEFAULT 0,
+    created_unix INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS chats (
+    session TEXT NOT NULL,
+    jid TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'dm',
+    name TEXT,
+    last_ts INTEGER,
+    last_preview TEXT,
+    PRIMARY KEY (session, jid)
+);
+CREATE TABLE IF NOT EXISTS messages (
+    session TEXT NOT NULL,
+    chat_jid TEXT NOT NULL,
+    id TEXT NOT NULL,
+    sender_jid TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'text',
+    body TEXT,
+    media_json TEXT,
+    is_from_me INTEGER NOT NULL DEFAULT 0,
+    quoted_id TEXT,
+    read_flag INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (session, chat_jid, id)
+);
+CREATE INDEX IF NOT EXISTS idx_messages_chat_ts
+    ON messages (session, chat_jid, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_unread
+    ON messages (session, chat_jid, read_flag, is_from_me);
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    session UNINDEXED,
+    chat_jid UNINDEXED,
+    msg_id UNINDEXED,
+    body
+);
+CREATE TABLE IF NOT EXISTS tokens (
+    hash TEXT PRIMARY KEY,
+    caller TEXT NOT NULL,
+    session TEXT
+);
+CREATE TABLE IF NOT EXISTS operations (
+    op_id TEXT NOT NULL,
+    session TEXT NOT NULL,
+    status TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    content_hash TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (op_id, session)
+);
+CREATE TABLE IF NOT EXISTS session_meta (
+    session TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (session, key)
+);
+CREATE TABLE IF NOT EXISTS audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_unix INTEGER NOT NULL,
+    caller TEXT NOT NULL,
+    session TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    result TEXT NOT NULL,
+    operation_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_audit_session ON audit (session, id DESC);
+CREATE INDEX IF NOT EXISTS idx_operations_session ON operations (session);
+";
+
+fn kind_str(kind: MessageKind) -> &'static str {
+    match kind {
+        MessageKind::Text => "text",
+        MessageKind::Image => "image",
+        MessageKind::Video => "video",
+        MessageKind::Audio => "audio",
+        MessageKind::Document => "document",
+        MessageKind::Sticker => "sticker",
+        MessageKind::Reaction => "reaction",
+        MessageKind::Other => "other",
+    }
+}
+
+fn kind_parse(raw: &str) -> MessageKind {
+    match raw {
+        "image" => MessageKind::Image,
+        "video" => MessageKind::Video,
+        "audio" => MessageKind::Audio,
+        "document" => MessageKind::Document,
+        "sticker" => MessageKind::Sticker,
+        "reaction" => MessageKind::Reaction,
+        "other" => MessageKind::Other,
+        _ => MessageKind::Text,
+    }
+}
+
+fn chat_kind_str(kind: ChatKind) -> &'static str {
+    match kind {
+        ChatKind::Dm => "dm",
+        ChatKind::Group => "group",
+        ChatKind::Newsletter => "newsletter",
+    }
+}
+
+fn chat_kind_parse(raw: &str, jid: &Jid) -> ChatKind {
+    match raw {
+        "group" => ChatKind::Group,
+        "newsletter" => ChatKind::Newsletter,
+        "dm" => ChatKind::Dm,
+        _ => chat_kind_of(jid),
+    }
+}
+
+fn chat_kind_of(jid: &Jid) -> ChatKind {
+    match jid.kind() {
+        JidKind::Group => ChatKind::Group,
+        JidKind::Newsletter => ChatKind::Newsletter,
+        _ => ChatKind::Dm,
+    }
+}
+
+fn parse_jid(raw: Option<String>) -> Option<Jid> {
+    raw.and_then(|value| Jid::parse(&value).ok())
+}
+
+fn parse_session(raw: Option<String>) -> Option<SessionId> {
+    raw.and_then(|value| SessionId::new(&value).ok())
+}
+
+fn row_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
+    let id_raw: String = row.get(0)?;
+    let own_raw: Option<String> = row.get(1)?;
+    Ok(SessionRecord {
+        id: SessionId::new(&id_raw).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+        })?,
+        own_jid: parse_jid(own_raw),
+        state: row.get(2)?,
+        autostart: row.get::<_, i64>(3)? != 0,
+        writes_enabled: row.get::<_, i64>(4)? != 0,
+        created_unix: row.get(5)?,
+    })
+}
+
+fn row_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<NormalizedMessage> {
+    let chat_raw: String = row.get(0)?;
+    let sender_raw: String = row.get(1)?;
+    let kind_raw: String = row.get(3)?;
+    let media_raw: Option<String> = row.get(5)?;
+    let media = match media_raw {
+        Some(text) => serde_json::from_str::<MediaMeta>(&text).ok(),
+        None => None,
+    };
+    let quoted_raw: Option<String> = row.get(7)?;
+    Ok(NormalizedMessage {
+        id: MessageId(row.get(2)?),
+        chat_jid: Jid::parse(&chat_raw).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+        })?,
+        sender_jid: Jid::parse(&sender_raw).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(e))
+        })?,
+        timestamp_unix: row.get(4)?,
+        kind: kind_parse(&kind_raw),
+        body: row.get(6)?,
+        media,
+        is_from_me: row.get::<_, i64>(8)? != 0,
+        quoted_id: quoted_raw.map(MessageId),
+    })
+}
+
+const MESSAGE_COLUMNS: &str =
+    "chat_jid, sender_jid, id, kind, ts, media_json, body, quoted_id, is_from_me";
+
+fn row_chat(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatSummary> {
+    let jid_raw: String = row.get(0)?;
+    let kind_raw: String = row.get(1)?;
+    let jid = Jid::parse(&jid_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let unread: i64 = row.get(5)?;
+    Ok(ChatSummary {
+        kind: chat_kind_parse(&kind_raw, &jid),
+        jid,
+        name: row.get(2)?,
+        unread_count: u32::try_from(unread).unwrap_or(0),
+        last_message_at: row.get(3)?,
+        last_preview: row.get(4)?,
+    })
+}
+
+const MESSAGE_COLUMNS_PREFIXED: &str = "m.chat_jid, m.sender_jid, m.id, m.kind, \
+    m.ts, m.media_json, m.body, m.quoted_id, m.is_from_me";
+
+const CHAT_COLUMNS: &str = "c.jid, c.kind, c.name, c.last_ts, c.last_preview, \
+    (SELECT COUNT(*) FROM messages m WHERE m.session = c.session \
+     AND m.chat_jid = c.jid AND m.read_flag = 0 AND m.is_from_me = 0)";
+
+/// Retention cap for the operations table, mirroring the audit log:
+/// only the newest rows per session are kept.
+pub const OPERATIONS_RETENTION: i64 = 10_000;
+
+/// Upper bound on how many messages one full text search may match
+/// after its filters apply. Searches matching more are refused and
+/// the caller narrows them with a chat, sender, or date range filter.
+pub const SEARCH_EVAL_CAP: i64 = 10_000;
+
+/// Upper bound on how many candidate keys one full text search may
+/// examine before the filters apply. Without it, a selective filter
+/// over a term with millions of matches would enumerate the term's
+/// whole match list (and hold the store lock) to find a handful of
+/// rows. A search whose candidate list exceeds this is refused, the
+/// same as one that matches too much.
+pub const SEARCH_EXAMINE_LIMIT: i64 = 100_000;
+
+const SEARCH_EVAL_CAP_USIZE: usize = 10_000;
+const SEARCH_EXAMINE_LIMIT_USIZE: usize = 100_000;
+const SEARCH_PROBE_CHUNK: usize = 500;
+
+/// Delete a session's operations rows beyond the newest `cap`, keeping
+/// other sessions untouched. Rows are ordered by rowid, which grows
+/// with insertion order for this table.
+fn prune_operations(conn: &Connection, session: &str, cap: i64) -> Result<(), StoreError> {
+    conn.execute(
+        "DELETE FROM operations WHERE session = ?1 AND rowid NOT IN \
+         (SELECT rowid FROM operations WHERE session = ?1 ORDER BY rowid DESC LIMIT ?2)",
+        params![session, cap],
+    )?;
+    Ok(())
+}
+
+/// How long a chat traversal snapshot stays servable. Five minutes
+/// is far longer than any interactive scroll or programmatic walk
+/// needs, and short enough that the frozen JID lists stay cheap.
+const CHAT_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Upper bound on live chat traversal snapshots per store.
+const MAX_CHAT_SNAPSHOTS: usize = 128;
+
+/// One frozen chat traversal: the ordered matching chat JIDs at the
+/// moment the traversal started, bound to the session that created
+/// it. See `Store::list_chats_page`.
+struct ChatSnapshot {
+    created: std::time::Instant,
+    session: SessionId,
+    jids: Vec<String>,
+}
+
+/// Parse a chat traversal cursor of the form `snap:<id>:<offset>`.
+/// Anything else (including the pre-snapshot `"<ts>:<jid>"` format)
+/// is not a chat cursor and yields an empty page upstream.
+fn parse_chat_cursor(raw: &str) -> Option<(String, usize)> {
+    let rest = raw.strip_prefix("snap:")?;
+    let (id, offset) = rest.rsplit_once(':')?;
+    if id.is_empty() {
+        return None;
+    }
+    offset.parse::<usize>().ok().map(|o| (id.to_owned(), o))
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+    /// Anchor handle the Linux open path bound the database inode
+    /// with (see `open_database`); held for the store's lifetime so
+    /// the fd path SQLite resolved stays valid. Always `None` off
+    /// Linux and for in-memory stores.
+    db_anchor: Option<std::fs::File>,
+    chat_snapshots: Mutex<std::collections::HashMap<String, ChatSnapshot>>,
+    snapshot_counter: std::sync::atomic::AtomicU64,
+}
+
+fn symlink_refusal(path: &Path) -> StoreError {
+    StoreError::InvalidPath(format!(
+        "database path {} is a symlink; refusing to open it",
+        path.display()
+    ))
+}
+
+fn hardlink_refusal(path: &Path) -> StoreError {
+    StoreError::InvalidPath(format!(
+        "database path {} has more than one hard link; refusing to open it",
+        path.display()
+    ))
+}
+
+/// Opens the SQLite connection behind `Store::open`, refusing to
+/// let a symlink at the database path redirect the store onto the
+/// link target, and refusing a database file with more than one
+/// hard link (the store must be the only name for its inode).
+/// Returns the connection plus, on Linux, the anchor
+/// handle the connection was bound through.
+///
+/// Linux: two layers. First the file is opened directly with
+/// O_NOFOLLOW, which binds a handle (the anchor) to the verified
+/// inode: a symlink planted or raced into place fails that open
+/// with ELOOP instead of being followed, and a missing file is
+/// created through the same handle. SQLite then opens
+/// /proc/self/fd/<fd>. That open alone is not trusted: the VFS can
+/// resolve the fd name to a path, and a swap of the database path
+/// landing in the window between the anchor open and the SQLite
+/// open can steer the connection onto the swap target. So, second,
+/// before the connection is returned (and before `Store::init`
+/// writes anything), the identity of the file the connection
+/// actually landed on is verified against the anchor inode via
+/// `PRAGMA database_list`; a mismatch is refused. Once the
+/// connection is verified bound to the anchor inode, a later swap
+/// of the database path cannot redirect it: every write goes
+/// through the connection's own file handle, and the -wal and -shm
+/// sidecars stay next to the verified database file. The anchor is
+/// kept for the store's lifetime so the fd name stays valid.
+#[cfg(target_os = "linux")]
+fn open_database(path: &Path) -> Result<(Connection, Option<std::fs::File>), StoreError> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(symlink_refusal(path));
+        }
+        if meta.is_file() && meta.nlink() > 1 {
+            return Err(hardlink_refusal(path));
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    options.mode(0o600);
+    options.custom_flags(libc::O_NOFOLLOW);
+    let file = options.open(path).map_err(|e| {
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            symlink_refusal(path)
+        } else {
+            StoreError::InvalidPath(format!(
+                "opening the database file {} failed: {e}",
+                path.display()
+            ))
+        }
+    })?;
+    match file.metadata() {
+        Ok(meta) if meta.is_file() && meta.nlink() == 1 => {}
+        Ok(meta) if meta.is_file() => {
+            return Err(hardlink_refusal(path));
+        }
+        _ => {
+            return Err(StoreError::InvalidPath(format!(
+                "database path {} is not a regular file; refusing to open it",
+                path.display()
+            )));
+        }
+    }
+    let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
+    let conn = Connection::open(&fd_path)?;
+    // Post-open identity check, before init can write: ask the
+    // connection which file its main database is bound to. This is
+    // a read-only pragma; on a zero byte file it writes nothing.
+    let anchor_meta = file.metadata().map_err(|e| {
+        StoreError::InvalidPath(format!(
+            "stat of the database file {} failed: {e}",
+            path.display()
+        ))
+    })?;
+    let anchor_id = (anchor_meta.dev(), anchor_meta.ino());
+    let reported: Option<String> = {
+        let mut stmt = conn.prepare("PRAGMA database_list")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(2)?))
+        })?;
+        let mut main_file = None;
+        for row in rows {
+            let (seq, file_name) = row?;
+            if seq == 0 {
+                main_file = Some(file_name);
+            }
+        }
+        main_file
+    };
+    let refusal = || {
+        StoreError::InvalidPath(format!(
+            "database path {} resolved to a different file while it was being opened; refusing to use it",
+            path.display()
+        ))
+    };
+    match reported.as_deref() {
+        // The connection reports the fd name itself: in this
+        // process that name always denotes the anchor inode, so
+        // the binding is verified by construction.
+        Some(reported_file) if reported_file == fd_path => {}
+        Some(reported_file) if !reported_file.is_empty() => {
+            let landed = std::fs::metadata(reported_file)
+                .map(|meta| (meta.dev(), meta.ino()))
+                .ok();
+            if landed != Some(anchor_id) {
+                drop(conn);
+                return Err(refusal());
+            }
+        }
+        _ => {
+            drop(conn);
+            return Err(refusal());
+        }
+    }
+    Ok((conn, Some(file)))
+}
+
+/// Non-Linux fallback for `open_database`: the symlink refusal plus
+/// an inode comparison around the SQLite open (stat before and
+/// after, refuse when dev+inode changed). This is weaker than the
+/// Linux path by construction: a swap landing between the second
+/// stat and SQLite's first write is still possible there, which is
+/// why the fd-bound open above is used wherever it exists.
+#[cfg(not(target_os = "linux"))]
+fn open_database(path: &Path) -> Result<(Connection, Option<std::fs::File>), StoreError> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(symlink_refusal(path));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.is_file() && meta.nlink() > 1 {
+                return Err(hardlink_refusal(path));
+            }
+        }
+    }
+    #[cfg(unix)]
+    let before = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()))
+    };
+    let conn = Connection::open(path)?;
+    #[cfg(unix)]
+    if let Some(want) = before {
+        use std::os::unix::fs::MetadataExt;
+        let after = std::fs::metadata(path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()));
+        if after != Some(want) {
+            return Err(StoreError::InvalidPath(format!(
+                "database path {} changed while it was being opened; refusing to use it",
+                path.display()
+            )));
+        }
+    }
+    Ok((conn, None))
+}
+
+impl Store {
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn init(conn: Connection) -> Result<Self, StoreError> {
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch(MIGRATION)?;
+        // Migration for databases created before the content_hash column
+        // existed: the ALTER fails with a duplicate column error on
+        // current databases, which is expected and ignored.
+        let _ = conn.execute(
+            "ALTER TABLE operations ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        Ok(Self {
+            conn: Mutex::new(conn),
+            db_anchor: None,
+            chat_snapshots: Mutex::new(std::collections::HashMap::new()),
+            snapshot_counter: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    fn lock_snapshots(&self) -> MutexGuard<'_, std::collections::HashMap<String, ChatSnapshot>> {
+        self.chat_snapshots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let (conn, anchor) = open_database(path)?;
+        let mut store = Self::init(conn)?;
+        store.db_anchor = anchor;
+        // The database holds credentials and message history: restrict it
+        // to the owner. Best effort, matching the daemon data dir handling;
+        // a failure here must not make an otherwise usable store unusable.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = path.as_os_str().to_owned();
+                sidecar.push(suffix);
+                let _ = std::fs::set_permissions(
+                    std::path::PathBuf::from(sidecar),
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ =
+                        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+        Ok(store)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    pub fn register_session(
+        &self,
+        id: &SessionId,
+        autostart: bool,
+    ) -> Result<SessionRecord, StoreError> {
+        {
+            let conn = self.lock();
+            conn.execute(
+                "INSERT OR IGNORE INTO sessions \
+                 (id, own_jid, state, autostart, writes_enabled, created_unix) \
+                 VALUES (?1, NULL, 'created', ?2, 0, ?3)",
+                params![id.as_str(), i64::from(autostart), now_unix()],
+            )?;
+        }
+        match self.session(id)? {
+            Some(record) => Ok(record),
+            None => Err(StoreError::NotFound(id.to_string())),
+        }
+    }
+
+    /// Strict registration: insert the session row only when the id is
+    /// absent, reporting whether this call inserted it. The plain
+    /// INSERT runs under the store lock in this single call, so two
+    /// racing callers cannot both observe the id as absent and both
+    /// succeed: the primary key constraint rejects the second insert,
+    /// which is mapped to `Ok(false)` instead of an error.
+    pub fn register_session_strict(
+        &self,
+        id: &SessionId,
+        autostart: bool,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock();
+        match conn.execute(
+            "INSERT INTO sessions \
+             (id, own_jid, state, autostart, writes_enabled, created_unix) \
+             VALUES (?1, NULL, 'created', ?2, 0, ?3)",
+            params![id.as_str(), i64::from(autostart), now_unix()],
+        ) {
+            Ok(_) => Ok(true),
+            Err(rusqlite::Error::SqliteFailure(failure, _))
+                if failure.code == rusqlite::ffi::ErrorCode::ConstraintViolation =>
+            {
+                Ok(false)
+            }
+            Err(err) => Err(StoreError::from(err)),
+        }
+    }
+
+    /// Register a session under a cap on the total number of
+    /// sessions. The existence check, the count check, and the insert
+    /// all run under one store lock acquisition, so two racing
+    /// registrations of different new ids cannot both pass the count
+    /// check and land past the cap. An id that already exists reports
+    /// `RegisterOutcome::AlreadyExists` without touching the cap: no
+    /// new row is inserted for it, at any count.
+    pub fn register_session_with_limit(
+        &self,
+        id: &SessionId,
+        autostart: bool,
+        max_sessions: usize,
+    ) -> Result<RegisterOutcome, StoreError> {
+        let conn = self.lock();
+        let exists = {
+            let mut stmt = conn.prepare("SELECT COUNT(*) FROM sessions WHERE id = ?1")?;
+            let mut rows = stmt.query(params![id.as_str()])?;
+            match rows.next()? {
+                Some(row) => row.get::<_, i64>(0)? > 0,
+                None => false,
+            }
+        };
+        if exists {
+            return Ok(RegisterOutcome::AlreadyExists);
+        }
+        let count = {
+            let mut stmt = conn.prepare("SELECT COUNT(*) FROM sessions")?;
+            let mut rows = stmt.query([])?;
+            match rows.next()? {
+                Some(row) => row.get::<_, i64>(0)?,
+                None => 0,
+            }
+        };
+        if usize::try_from(count).unwrap_or(usize::MAX) >= max_sessions {
+            return Ok(RegisterOutcome::LimitReached);
+        }
+        conn.execute(
+            "INSERT INTO sessions \
+             (id, own_jid, state, autostart, writes_enabled, created_unix) \
+             VALUES (?1, NULL, 'created', ?2, 0, ?3)",
+            params![id.as_str(), i64::from(autostart), now_unix()],
+        )?;
+        Ok(RegisterOutcome::Inserted)
+    }
+
+    pub fn session(&self, id: &SessionId) -> Result<Option<SessionRecord>, StoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, own_jid, state, autostart, writes_enabled, created_unix \
+             FROM sessions WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![id.as_str()], row_session)?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_sessions(&self) -> Result<Vec<SessionRecord>, StoreError> {
+        Ok(self.list_sessions_page(usize::MAX, None)?.items)
+    }
+
+    /// Sessions are ordered by session id ascending. The cursor is the
+    /// session id of the last record of the previous page.
+    pub fn list_sessions_page(
+        &self,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Page<SessionRecord>, StoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, own_jid, state, autostart, writes_enabled, created_unix \
+             FROM sessions WHERE (?1 IS NULL OR id > ?1) ORDER BY id ASC LIMIT ?2",
+        )?;
+        let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![cursor, fetch], row_session)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        let next_cursor = if out.len() > limit {
+            out.truncate(limit);
+            out.last().map(|record| record.id.as_str().to_owned())
+        } else {
+            None
+        };
+        Ok(Page {
+            items: out,
+            next_cursor,
+        })
+    }
+
+    pub fn set_session_state(
+        &self,
+        id: &SessionId,
+        state: &str,
+        own_jid: Option<&Jid>,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE sessions SET state = ?2, \
+             own_jid = COALESCE(?3, own_jid) WHERE id = ?1",
+            params![id.as_str(), state, own_jid.map(|j| j.as_str())],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_writes_enabled(&self, id: &SessionId, enabled: bool) -> Result<(), StoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE sessions SET writes_enabled = ?2 WHERE id = ?1",
+            params![id.as_str(), i64::from(enabled)],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_session(&self, id: &SessionId) -> Result<(), StoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM messages_fts WHERE session = ?1",
+            params![id.as_str()],
+        )?;
+        conn.execute(
+            "DELETE FROM messages WHERE session = ?1",
+            params![id.as_str()],
+        )?;
+        conn.execute("DELETE FROM chats WHERE session = ?1", params![id.as_str()])?;
+        conn.execute(
+            "DELETE FROM tokens WHERE session = ?1",
+            params![id.as_str()],
+        )?;
+        conn.execute(
+            "DELETE FROM operations WHERE session = ?1",
+            params![id.as_str()],
+        )?;
+        conn.execute("DELETE FROM audit WHERE session = ?1", params![id.as_str()])?;
+        conn.execute(
+            "DELETE FROM session_meta WHERE session = ?1",
+            params![id.as_str()],
+        )?;
+        conn.execute("DELETE FROM sessions WHERE id = ?1", params![id.as_str()])?;
+        Ok(())
+    }
+
+    pub fn set_chat_name(
+        &self,
+        session: &SessionId,
+        chat: &Jid,
+        name: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO chats (session, jid, kind, name, last_ts, last_preview) \
+             VALUES (?1, ?2, ?3, ?4, NULL, NULL) \
+             ON CONFLICT (session, jid) DO UPDATE SET name = excluded.name",
+            params![
+                session.as_str(),
+                chat.as_str(),
+                chat_kind_str(chat_kind_of(chat)),
+                name
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_message(
+        &self,
+        session: &SessionId,
+        msg: &NormalizedMessage,
+    ) -> Result<(), StoreError> {
+        let media_json = match &msg.media {
+            Some(media) => Some(serde_json::to_string(media)?),
+            None => None,
+        };
+        let preview: Option<String> = msg
+            .body
+            .as_ref()
+            .map(|body| body.chars().take(120).collect());
+        let read_flag: i64 = i64::from(msg.is_from_me);
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO messages \
+             (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
+              is_from_me, quoted_id, read_flag) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+             ON CONFLICT (session, chat_jid, id) DO UPDATE SET \
+              sender_jid = excluded.sender_jid, ts = excluded.ts, \
+              kind = excluded.kind, body = excluded.body, \
+              media_json = excluded.media_json, is_from_me = excluded.is_from_me, \
+              quoted_id = excluded.quoted_id, \
+              read_flag = MAX(messages.read_flag, excluded.read_flag)",
+            params![
+                session.as_str(),
+                msg.chat_jid.as_str(),
+                msg.id.0,
+                msg.sender_jid.as_str(),
+                msg.timestamp_unix,
+                kind_str(msg.kind),
+                msg.body,
+                media_json,
+                i64::from(msg.is_from_me),
+                msg.quoted_id.as_ref().map(|q| q.0.as_str()),
+                read_flag,
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO chats (session, jid, kind, name, last_ts, last_preview) \
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5) \
+             ON CONFLICT (session, jid) DO UPDATE SET \
+              kind = excluded.kind, \
+              last_ts = CASE WHEN COALESCE(chats.last_ts, -1) <= excluded.last_ts \
+                            THEN excluded.last_ts ELSE chats.last_ts END, \
+              last_preview = CASE WHEN COALESCE(chats.last_ts, -1) <= excluded.last_ts \
+                            THEN excluded.last_preview ELSE chats.last_preview END",
+            params![
+                session.as_str(),
+                msg.chat_jid.as_str(),
+                chat_kind_str(chat_kind_of(&msg.chat_jid)),
+                msg.timestamp_unix,
+                preview,
+            ],
+        )?;
+        conn.execute(
+            "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
+            params![session.as_str(), msg.chat_jid.as_str(), msg.id.0],
+        )?;
+        if let Some(body) = &msg.body {
+            if !body.is_empty() {
+                conn.execute(
+                    "INSERT INTO messages_fts (session, chat_jid, msg_id, body) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![session.as_str(), msg.chat_jid.as_str(), msg.id.0, body],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn list_chats(
+        &self,
+        session: &SessionId,
+        limit: usize,
+        only_unread: bool,
+        query: Option<&str>,
+    ) -> Result<Vec<ChatSummary>, StoreError> {
+        Ok(self
+            .list_chats_page(session, limit, only_unread, query, None)?
+            .items)
+    }
+
+    /// Chats are ordered by last activity descending (chats with no
+    /// activity sort last), with chat JID ascending as the tie-break.
+    ///
+    /// Pagination uses a traversal snapshot, not a bare keyset
+    /// cursor: the sort key (`last_ts`) is mutable, because a new
+    /// message raises it, so a keyset cursor over it can skip a chat
+    /// forever when activity lands between pages (the chat jumps
+    /// ahead of the cursor and is never visited). The first call of a
+    /// traversal therefore freezes the ordered list of matching chat
+    /// JIDs in a snapshot held by the store, and the returned cursor
+    /// names the snapshot and the next offset into it. Later pages
+    /// serve chat rows for the frozen JIDs in the frozen order; field
+    /// values are read fresh, but membership and order cannot change
+    /// mid traversal. Chats created after the snapshot are not part
+    /// of the traversal, and chats deleted mid traversal simply drop
+    /// out of their page. Snapshots expire after five minutes and are
+    /// capped in count; an unknown or expired cursor yields an empty
+    /// page, the same stale-cursor contract as the other surfaces: a
+    /// stale cursor never restarts the listing. The filters
+    /// (`only_unread`, `query`) are part of the snapshot: they are
+    /// taken from the first call and ignored on cursor calls. A
+    /// snapshot is bound to the session that created it: presenting
+    /// its cursor for a different session yields an empty page.
+    pub fn list_chats_page(
+        &self,
+        session: &SessionId,
+        limit: usize,
+        only_unread: bool,
+        query: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<Page<ChatSummary>, StoreError> {
+        if limit == 0 {
+            return Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        let (snapshot_id, offset) = match cursor {
+            Some(raw) => match parse_chat_cursor(raw) {
+                Some(parsed) => parsed,
+                None => {
+                    return Ok(Page {
+                        items: Vec::new(),
+                        next_cursor: None,
+                    })
+                }
+            },
+            None => (self.snapshot_chats(session, only_unread, query)?, 0),
+        };
+        let (total, page_jids): (usize, Vec<String>) = {
+            let snapshots = self.lock_snapshots();
+            match snapshots.get(&snapshot_id) {
+                Some(snapshot)
+                    if snapshot.session == *session
+                        && snapshot.created.elapsed() <= CHAT_SNAPSHOT_TTL =>
+                {
+                    (
+                        snapshot.jids.len(),
+                        snapshot
+                            .jids
+                            .iter()
+                            .skip(offset)
+                            .take(limit)
+                            .cloned()
+                            .collect(),
+                    )
+                }
+                _ => {
+                    return Ok(Page {
+                        items: Vec::new(),
+                        next_cursor: None,
+                    })
+                }
+            }
+        };
+        if page_jids.is_empty() {
+            return Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        let placeholders = page_jids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let sql = format!(
+            "SELECT {CHAT_COLUMNS} FROM chats c \
+             WHERE c.session = ? AND c.jid IN ({placeholders})"
+        );
+        let mut values: Vec<rusqlite::types::Value> =
+            vec![rusqlite::types::Value::Text(session.as_str().to_owned())];
+        values.extend(
+            page_jids
+                .iter()
+                .map(|jid| rusqlite::types::Value::Text(jid.clone())),
+        );
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), row_chat)?;
+        let mut by_jid: std::collections::HashMap<String, ChatSummary> =
+            std::collections::HashMap::new();
+        for row in rows {
+            let chat = row?;
+            by_jid.insert(chat.jid.as_str().to_owned(), chat);
+        }
+        drop(stmt);
+        drop(conn);
+        let items: Vec<ChatSummary> = page_jids
+            .iter()
+            .filter_map(|jid| by_jid.remove(jid))
+            .collect();
+        let next_cursor = if offset + limit < total {
+            Some(format!("snap:{snapshot_id}:{}", offset + limit))
+        } else {
+            None
+        };
+        Ok(Page { items, next_cursor })
+    }
+
+    /// Freeze the ordered JID list for one chat traversal and return
+    /// its snapshot id. Expired snapshots are swept and the total
+    /// count is capped, evicting the oldest first.
+    fn snapshot_chats(
+        &self,
+        session: &SessionId,
+        only_unread: bool,
+        query: Option<&str>,
+    ) -> Result<String, StoreError> {
+        // Escape LIKE wildcards in the caller query so a literal
+        // percent, underscore, or backslash in a chat name or JID
+        // matches literally.
+        let like: Option<String> = query.map(|q| {
+            let escaped = q
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            format!("%{escaped}%")
+        });
+        let jids: Vec<String> = {
+            let conn = self.lock();
+            let mut stmt = conn.prepare(
+                "SELECT c.jid FROM chats c WHERE c.session = ?1 \
+                 AND (?2 = 0 OR (SELECT COUNT(*) FROM messages m \
+                      WHERE m.session = c.session AND m.chat_jid = c.jid \
+                      AND m.read_flag = 0 AND m.is_from_me = 0) > 0) \
+                 AND (?3 IS NULL OR c.name LIKE ?3 ESCAPE '\\' \
+                      OR c.jid LIKE ?3 ESCAPE '\\') \
+                 ORDER BY COALESCE(c.last_ts, -1) DESC, c.jid ASC",
+            )?;
+            let rows = stmt.query_map(
+                params![session.as_str(), i64::from(only_unread), like],
+                |row| row.get::<_, String>(0),
+            )?;
+            let mut collected = Vec::new();
+            for row in rows {
+                collected.push(row?);
+            }
+            collected
+        };
+        let counter = self
+            .snapshot_counter
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let id = format!("{counter:x}-{nanos:x}");
+        let mut snapshots = self.lock_snapshots();
+        snapshots.retain(|_, snap| snap.created.elapsed() <= CHAT_SNAPSHOT_TTL);
+        while snapshots.len() >= MAX_CHAT_SNAPSHOTS {
+            let oldest = snapshots
+                .iter()
+                .min_by_key(|(_, snap)| snap.created)
+                .map(|(key, _)| key.clone());
+            match oldest {
+                Some(key) => {
+                    snapshots.remove(&key);
+                }
+                None => break,
+            }
+        }
+        snapshots.insert(
+            id.clone(),
+            ChatSnapshot {
+                created: std::time::Instant::now(),
+                session: session.clone(),
+                jids,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Chats ordered by JID ascending, optionally restricted to group
+    /// chats only (`groups = Some(true)`), non-group chats only
+    /// (`Some(false)`), or all chats (`None`), with the same escaped
+    /// name/JID query filter as `list_chats_page`. The work per call is
+    /// bounded by the page size: filtering, ordering, and the cursor
+    /// predicate all run in SQL. The cursor is the last JID of the
+    /// previous page; a cursor that matches no chat in the filtered
+    /// set yields an empty page, so a stale cursor never restarts the
+    /// listing.
+    pub fn list_chats_by_jid_page(
+        &self,
+        session: &SessionId,
+        groups: Option<bool>,
+        query: Option<&str>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Page<ChatSummary>, StoreError> {
+        let like: Option<String> = query.map(|q| {
+            let escaped = q
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            format!("%{escaped}%")
+        });
+        let groups_flag: Option<i64> = groups.map(i64::from);
+        if let Some(cursor_jid) = cursor {
+            let conn = self.lock();
+            let mut stmt = conn.prepare(
+                "SELECT COUNT(*) FROM chats c \
+                 WHERE c.session = ?1 \
+                 AND (?2 IS NULL OR (c.kind = 'group') = ?2) \
+                 AND (?3 IS NULL OR c.name LIKE ?3 ESCAPE '\\' OR c.jid LIKE ?3 ESCAPE '\\') \
+                 AND c.jid = ?4",
+            )?;
+            let mut rows = stmt.query(params![
+                session.as_str(),
+                groups_flag,
+                like.as_deref(),
+                cursor_jid,
+            ])?;
+            let found = match rows.next()? {
+                Some(row) => row.get::<_, i64>(0)? > 0,
+                None => false,
+            };
+            if !found {
+                return Ok(Page {
+                    items: Vec::new(),
+                    next_cursor: None,
+                });
+            }
+        }
+        let sql = format!(
+            "SELECT {CHAT_COLUMNS} FROM chats c WHERE c.session = ?1 \
+             AND (?2 IS NULL OR (c.kind = 'group') = ?2) \
+             AND (?3 IS NULL OR c.name LIKE ?3 ESCAPE '\\' OR c.jid LIKE ?3 ESCAPE '\\') \
+             AND (?4 IS NULL OR c.jid > ?4) \
+             ORDER BY c.jid ASC LIMIT ?5"
+        );
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&sql)?;
+        let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(
+            params![session.as_str(), groups_flag, like, cursor, fetch,],
+            row_chat,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        let next_cursor = if out.len() > limit {
+            out.truncate(limit);
+            out.last().map(|chat| chat.jid.as_str().to_owned())
+        } else {
+            None
+        };
+        Ok(Page {
+            items: out,
+            next_cursor,
+        })
+    }
+
+    pub fn list_messages(
+        &self,
+        session: &SessionId,
+        chat: &Jid,
+        limit: usize,
+        before_id: Option<&str>,
+    ) -> Result<Vec<NormalizedMessage>, StoreError> {
+        Ok(self
+            .list_messages_page(session, chat, limit, before_id)?
+            .items)
+    }
+
+    /// Messages are ordered by timestamp descending, with message id
+    /// ascending as the tie-break. The cursor is the message id of the
+    /// last message of the previous page. Resolution first tries the
+    /// cursor as an exact message id in this chat, so ids containing
+    /// ":" or shaped like "<digits>:<rest>" page correctly. Only when
+    /// no row carries that exact id does the "<ts>:<id>" split form
+    /// apply, and then only when a row with that (ts, id) exists in
+    /// the chat; otherwise the cursor is unresolvable and the page is
+    /// empty.
+    pub fn list_messages_page(
+        &self,
+        session: &SessionId,
+        chat: &Jid,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Page<NormalizedMessage>, StoreError> {
+        let lookup_ts = |raw_id: &str| -> Result<Option<i64>, StoreError> {
+            let conn = self.lock();
+            let mut stmt = conn.prepare(
+                "SELECT ts FROM messages WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+            )?;
+            let mut rows = stmt.query(params![session.as_str(), chat.as_str(), raw_id])?;
+            match rows.next()? {
+                Some(row) => Ok(Some(row.get(0)?)),
+                None => Ok(None),
+            }
+        };
+        let (cursor_ts, cursor_id): (Option<i64>, Option<String>) = match cursor {
+            Some(raw) => match lookup_ts(raw)? {
+                Some(ts) => (Some(ts), Some(raw.to_owned())),
+                None => match raw.split_once(':') {
+                    Some((ts_raw, id)) => match ts_raw.parse::<i64>() {
+                        Ok(ts) => match lookup_ts(id)? {
+                            Some(stored_ts) if stored_ts == ts => (Some(ts), Some(id.to_owned())),
+                            _ => (None, Some(raw.to_owned())),
+                        },
+                        Err(_) => (None, Some(raw.to_owned())),
+                    },
+                    None => (None, Some(raw.to_owned())),
+                },
+            },
+            None => (None, None),
+        };
+        if cursor.is_some() && cursor_ts.is_none() {
+            return Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        let sql = format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages \
+             WHERE session = ?1 AND chat_jid = ?2 \
+             AND (?3 IS NULL OR ts < ?3 OR (ts = ?3 AND id > ?4)) \
+             ORDER BY ts DESC, id ASC LIMIT ?5"
+        );
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&sql)?;
+        let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(
+            params![session.as_str(), chat.as_str(), cursor_ts, cursor_id, fetch,],
+            row_message,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        let next_cursor = if out.len() > limit {
+            out.truncate(limit);
+            out.last().map(|message| message.id.0.clone())
+        } else {
+            None
+        };
+        Ok(Page {
+            items: out,
+            next_cursor,
+        })
+    }
+
+    pub fn unread(
+        &self,
+        session: &SessionId,
+        limit: usize,
+        per_chat: usize,
+    ) -> Result<Vec<UnreadGroup>, StoreError> {
+        let chats = self.list_chats(session, limit, true, None)?;
+        let conn = self.lock();
+        let mut groups = Vec::new();
+        for chat in chats {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {MESSAGE_COLUMNS} FROM messages \
+                 WHERE session = ?1 AND chat_jid = ?2 AND read_flag = 0 AND is_from_me = 0 \
+                 ORDER BY ts DESC, id DESC LIMIT ?3"
+            ))?;
+            let rows = stmt.query_map(
+                params![
+                    session.as_str(),
+                    chat.jid.as_str(),
+                    i64::try_from(per_chat).unwrap_or(i64::MAX),
+                ],
+                row_message,
+            )?;
+            let mut messages = Vec::new();
+            for row in rows {
+                messages.push(row?);
+            }
+            if !messages.is_empty() {
+                groups.push(UnreadGroup { chat, messages });
+            }
+        }
+        Ok(groups)
+    }
+
+    pub fn unread_count(&self, session: &SessionId) -> Result<u32, StoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT COUNT(*) FROM messages \
+             WHERE session = ?1 AND read_flag = 0 AND is_from_me = 0",
+        )?;
+        let mut rows = stmt.query(params![session.as_str()])?;
+        match rows.next()? {
+            Some(row) => {
+                let count: i64 = row.get(0)?;
+                Ok(u32::try_from(count).unwrap_or(0))
+            }
+            None => Ok(0),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search(
+        &self,
+        session: &SessionId,
+        query: &str,
+        chat: Option<&Jid>,
+        sender: Option<&Jid>,
+        after: Option<i64>,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<NormalizedMessage>, StoreError> {
+        Ok(self
+            .search_page(session, query, chat, sender, after, before, limit, None)?
+            .items)
+    }
+
+    /// Search results are ordered by timestamp descending, chat JID
+    /// ascending, then message id ascending. Message ids are only unique
+    /// within a chat, so the keyset must include the chat: the cursor
+    /// encodes the full sort key of the last result of the previous page
+    /// as "<ts>|<chat_jid>|<id>". The "|" delimiter is safe because JIDs
+    /// never contain "|" (or a newline), while they routinely contain
+    /// ":" and "@", which ruled out the delimiters used elsewhere.
+    /// Cursor resolution is scoped to the exact (session, chat_jid, id)
+    /// row; a malformed or unresolvable cursor yields an empty page.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_page(
+        &self,
+        session: &SessionId,
+        query: &str,
+        chat: Option<&Jid>,
+        sender: Option<&Jid>,
+        after: Option<i64>,
+        before: Option<i64>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Page<NormalizedMessage>, StoreError> {
+        let fts_query: String = query
+            .split_whitespace()
+            .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
+            .collect::<Vec<String>>()
+            .join(" ");
+        if fts_query.is_empty() {
+            return Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        // Resolve the cursor against the exact (session, chat_jid, id)
+        // row it points at. The encoded timestamp must match the stored
+        // row, otherwise the cursor is stale and pages to an empty page.
+        let cursor_key: Option<(i64, String, String)> = match cursor {
+            Some(raw) => {
+                let mut parts = raw.splitn(3, '|');
+                let parsed = match (parts.next(), parts.next(), parts.next()) {
+                    (Some(ts), Some(chat_jid), Some(id))
+                        if !chat_jid.is_empty() && !id.is_empty() =>
+                    {
+                        ts.parse::<i64>()
+                            .ok()
+                            .map(|ts| (ts, chat_jid.to_owned(), id.to_owned()))
+                    }
+                    _ => None,
+                };
+                match parsed {
+                    Some((ts, chat_jid, id)) => {
+                        let conn = self.lock();
+                        let mut stmt = conn.prepare(
+                            "SELECT ts FROM messages \
+                             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                        )?;
+                        let mut rows = stmt.query(params![session.as_str(), chat_jid, id])?;
+                        match rows.next()? {
+                            Some(row) if row.get::<_, i64>(0)? == ts => Some((ts, chat_jid, id)),
+                            _ => None,
+                        }
+                    }
+                    None => None,
+                }
+            }
+            None => None,
+        };
+        if cursor.is_some() && cursor_key.is_none() {
+            return Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        let (cursor_ts, cursor_chat, cursor_id): (Option<i64>, Option<String>, Option<String>) =
+            match cursor_key {
+                Some((ts, chat_jid, id)) => (Some(ts), Some(chat_jid), Some(id)),
+                None => (None, None, None),
+            };
+        // Evaluate the search in one bounded pass. First collect the
+        // candidate keys from the FTS index alone, capped at
+        // SEARCH_EXAMINE_LIMIT + 1 keys: enumerating docids fetches no
+        // message rows, and the cap stops even that enumeration, so a
+        // term with millions of matches cannot keep the store busy.
+        // Then probe the messages table in chunks of candidate keys
+        // (primary key lookups), applying the chat, sender, date, and
+        // cursor filters per chunk, and keep the rows that pass. At
+        // most SEARCH_EVAL_CAP rows may pass; more than that, or a
+        // candidate list that hit the examine cap, refuses the search
+        // instead of returning a partial answer.
+        let candidates: Vec<(String, String)> = {
+            let conn = self.lock();
+            let mut stmt = conn.prepare(
+                "SELECT f.chat_jid, f.msg_id FROM messages_fts f \
+                 WHERE messages_fts MATCH ?1 AND f.session = ?2 \
+                 ORDER BY f.rowid ASC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(
+                params![&fts_query, session.as_str(), SEARCH_EXAMINE_LIMIT + 1],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?;
+            let mut keys = Vec::new();
+            for row in rows {
+                keys.push(row?);
+            }
+            keys
+        };
+        if candidates.len() > SEARCH_EXAMINE_LIMIT_USIZE {
+            return Err(StoreError::TooBroad(format!(
+                "search has more than the {SEARCH_EXAMINE_LIMIT} candidate evaluation limit; \
+                 narrow it with a chat, sender, or date range filter"
+            )));
+        }
+        let mut matched: Vec<NormalizedMessage> = Vec::new();
+        for chunk in candidates.chunks(SEARCH_PROBE_CHUNK) {
+            let pairs = chunk.len();
+            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(1 + 2 * pairs + 7);
+            values.push(rusqlite::types::Value::Text(session.as_str().to_owned()));
+            for (chat_jid, msg_id) in chunk {
+                values.push(rusqlite::types::Value::Text(chat_jid.clone()));
+                values.push(rusqlite::types::Value::Text(msg_id.clone()));
+            }
+            let text_or_null = |value: Option<&str>| match value {
+                Some(text) => rusqlite::types::Value::Text(text.to_owned()),
+                None => rusqlite::types::Value::Null,
+            };
+            let int_or_null = |value: Option<i64>| match value {
+                Some(num) => rusqlite::types::Value::Integer(num),
+                None => rusqlite::types::Value::Null,
+            };
+            values.push(text_or_null(chat.map(|j| j.as_str())));
+            values.push(text_or_null(sender.map(|j| j.as_str())));
+            values.push(int_or_null(after));
+            values.push(int_or_null(before));
+            values.push(int_or_null(cursor_ts));
+            values.push(text_or_null(cursor_chat.as_deref()));
+            values.push(text_or_null(cursor_id.as_deref()));
+            let mut placeholders = String::new();
+            for i in 0..pairs {
+                if i > 0 {
+                    placeholders.push_str(", ");
+                }
+                placeholders.push_str(&format!("(?{}, ?{})", 2 + 2 * i, 3 + 2 * i));
+            }
+            let f = 2 + 2 * pairs;
+            let sql = format!(
+                "SELECT {MESSAGE_COLUMNS_PREFIXED} FROM messages m \
+                 WHERE m.session = ?1 \
+                 AND (m.chat_jid, m.id) IN (VALUES {placeholders}) \
+                 AND (?{f} IS NULL OR m.chat_jid = ?{f}) \
+                 AND (?{} IS NULL OR m.sender_jid = ?{}) \
+                 AND (?{} IS NULL OR m.ts >= ?{}) \
+                 AND (?{} IS NULL OR m.ts <= ?{}) \
+                 AND (?{} IS NULL OR m.ts < ?{} \
+                      OR (m.ts = ?{} AND m.chat_jid > ?{}) \
+                      OR (m.ts = ?{} AND m.chat_jid = ?{} AND m.id > ?{}))",
+                f + 1,
+                f + 1,
+                f + 2,
+                f + 2,
+                f + 3,
+                f + 3,
+                f + 4,
+                f + 4,
+                f + 4,
+                f + 5,
+                f + 4,
+                f + 5,
+                f + 6,
+            );
+            let conn = self.lock();
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), row_message)?;
+            for row in rows {
+                matched.push(row?);
+                if matched.len() > SEARCH_EVAL_CAP_USIZE {
+                    return Err(StoreError::TooBroad(format!(
+                        "search matches more than the {SEARCH_EVAL_CAP} message evaluation limit; \
+                         narrow it with a chat, sender, or date range filter"
+                    )));
+                }
+            }
+        }
+        matched.sort_by(|a, b| {
+            b.timestamp_unix
+                .cmp(&a.timestamp_unix)
+                .then_with(|| a.chat_jid.as_str().cmp(b.chat_jid.as_str()))
+                .then_with(|| a.id.0.cmp(&b.id.0))
+        });
+        let next_cursor = if matched.len() > limit {
+            matched.truncate(limit);
+            matched.last().map(|message| {
+                format!(
+                    "{}|{}|{}",
+                    message.timestamp_unix,
+                    message.chat_jid.as_str(),
+                    message.id.0
+                )
+            })
+        } else {
+            None
+        };
+        Ok(Page {
+            items: matched,
+            next_cursor,
+        })
+    }
+
+    pub fn mark_read(
+        &self,
+        session: &SessionId,
+        chat: &Jid,
+        ids: &[MessageId],
+    ) -> Result<Vec<MessageId>, StoreError> {
+        let conn = self.lock();
+        let marked: Vec<MessageId> = if ids.is_empty() {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM messages WHERE session = ?1 AND chat_jid = ?2 \
+                 AND read_flag = 0 AND is_from_me = 0 ORDER BY ts ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![session.as_str(), chat.as_str()], |row| {
+                let raw: String = row.get(0)?;
+                Ok(MessageId(raw))
+            })?;
+            let mut found = Vec::new();
+            for row in rows {
+                found.push(row?);
+            }
+            found
+        } else {
+            let placeholders: Vec<&str> = ids.iter().map(|_| "?").collect();
+            let sql = format!(
+                "SELECT id FROM messages WHERE session = ? AND chat_jid = ? \
+                 AND read_flag = 0 AND is_from_me = 0 AND id IN ({}) \
+                 ORDER BY ts ASC, id ASC",
+                placeholders.join(", ")
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut values: Vec<rusqlite::types::Value> = vec![
+                rusqlite::types::Value::Text(session.as_str().to_owned()),
+                rusqlite::types::Value::Text(chat.as_str().to_owned()),
+            ];
+            for id in ids {
+                values.push(id.0.clone().into());
+            }
+            let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                let raw: String = row.get(0)?;
+                Ok(MessageId(raw))
+            })?;
+            let mut found = Vec::new();
+            for row in rows {
+                found.push(row?);
+            }
+            found
+        };
+        for id in &marked {
+            conn.execute(
+                "UPDATE messages SET read_flag = 1 \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                params![session.as_str(), chat.as_str(), id.0],
+            )?;
+        }
+        Ok(marked)
+    }
+
+    /// Ids that mark_read with an empty id list would mark: unread
+    /// incoming messages of the chat, oldest first. Read only; mark_read
+    /// performs the update.
+    pub fn mark_read_preview(
+        &self,
+        session: &SessionId,
+        chat: &Jid,
+    ) -> Result<Vec<MessageId>, StoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id FROM messages WHERE session = ?1 AND chat_jid = ?2 \
+             AND read_flag = 0 AND is_from_me = 0 ORDER BY ts ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![session.as_str(), chat.as_str()], |row| {
+            let raw: String = row.get(0)?;
+            Ok(MessageId(raw))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_message(
+        &self,
+        session: &SessionId,
+        chat: &Jid,
+        id: &MessageId,
+    ) -> Result<Option<NormalizedMessage>, StoreError> {
+        let sql = format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages \
+             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3"
+        );
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows =
+            stmt.query_map(params![session.as_str(), chat.as_str(), id.0], row_message)?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn mark_chat_unread(&self, session: &SessionId, chat: &Jid) -> Result<usize, StoreError> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE messages SET read_flag = 0 \
+             WHERE session = ?1 AND chat_jid = ?2 AND is_from_me = 0 \
+             AND id = (SELECT id FROM messages \
+                       WHERE session = ?1 AND chat_jid = ?2 AND is_from_me = 0 \
+                       ORDER BY ts DESC, id DESC LIMIT 1)",
+            params![session.as_str(), chat.as_str()],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn delete_chat(&self, session: &SessionId, chat: &Jid) -> Result<(), StoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?2",
+            params![session.as_str(), chat.as_str()],
+        )?;
+        conn.execute(
+            "DELETE FROM messages WHERE session = ?1 AND chat_jid = ?2",
+            params![session.as_str(), chat.as_str()],
+        )?;
+        conn.execute(
+            "DELETE FROM chats WHERE session = ?1 AND jid = ?2",
+            params![session.as_str(), chat.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_chat(&self, session: &SessionId, chat: &Jid) -> Result<usize, StoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?2",
+            params![session.as_str(), chat.as_str()],
+        )?;
+        let changed = conn.execute(
+            "DELETE FROM messages WHERE session = ?1 AND chat_jid = ?2",
+            params![session.as_str(), chat.as_str()],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn count_messages(&self, session: &SessionId) -> Result<usize, StoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT COUNT(*) FROM messages WHERE session = ?1")?;
+        let mut rows = stmt.query(params![session.as_str()])?;
+        match rows.next()? {
+            Some(row) => {
+                let count: i64 = row.get(0)?;
+                Ok(usize::try_from(count).unwrap_or(0))
+            }
+            None => Ok(0),
+        }
+    }
+
+    pub fn count_chats(&self, session: &SessionId) -> Result<usize, StoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT COUNT(*) FROM chats WHERE session = ?1")?;
+        let mut rows = stmt.query(params![session.as_str()])?;
+        match rows.next()? {
+            Some(row) => {
+                let count: i64 = row.get(0)?;
+                Ok(usize::try_from(count).unwrap_or(0))
+            }
+            None => Ok(0),
+        }
+    }
+
+    pub fn save_token(
+        &self,
+        hash_hex: &str,
+        caller: &str,
+        session: Option<&SessionId>,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO tokens (hash, caller, session) VALUES (?1, ?2, ?3) \
+             ON CONFLICT (hash) DO UPDATE SET caller = excluded.caller, \
+             session = excluded.session",
+            params![hash_hex, caller, session.map(|s| s.as_str())],
+        )?;
+        Ok(())
+    }
+
+    pub fn find_token(&self, hash_hex: &str) -> Result<Option<TokenRecord>, StoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT caller, session FROM tokens WHERE hash = ?1")?;
+        let mut rows = stmt.query_map(params![hash_hex], |row| {
+            let caller: String = row.get(0)?;
+            let session_raw: Option<String> = row.get(1)?;
+            Ok(TokenRecord {
+                caller,
+                session: parse_session(session_raw),
+            })
+        })?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn delete_token(&self, hash_hex: &str) -> Result<bool, StoreError> {
+        let conn = self.lock();
+        let deleted = conn.execute("DELETE FROM tokens WHERE hash = ?1", params![hash_hex])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn save_operation(
+        &self,
+        op: &OperationId,
+        session: &SessionId,
+        status: &str,
+        result_json: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO operations (op_id, session, status, result_json) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT (op_id, session) DO UPDATE SET status = excluded.status, \
+             result_json = excluded.result_json",
+            params![op.0, session.as_str(), status, result_json],
+        )?;
+        prune_operations(&conn, session.as_str(), OPERATIONS_RETENTION)?;
+        Ok(())
+    }
+
+    pub fn operation(
+        &self,
+        op: &OperationId,
+        session: &SessionId,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT status, result_json FROM operations WHERE op_id = ?1 AND session = ?2",
+        )?;
+        let mut rows = stmt.query_map(params![op.0, session.as_str()], |row| {
+            let status: String = row.get(0)?;
+            let result_json: String = row.get(1)?;
+            Ok((status, result_json))
+        })?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Like `operation`, but also returns the content hash bound to the
+    /// operation when it was claimed (empty for rows written before
+    /// payload binding existed).
+    pub fn operation_with_hash(
+        &self,
+        op: &OperationId,
+        session: &SessionId,
+    ) -> Result<Option<(String, String, String)>, StoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT status, result_json, content_hash FROM operations \
+             WHERE op_id = ?1 AND session = ?2",
+        )?;
+        let mut rows = stmt.query_map(params![op.0, session.as_str()], |row| {
+            let status: String = row.get(0)?;
+            let result_json: String = row.get(1)?;
+            let content_hash: String = row.get(2)?;
+            Ok((status, result_json, content_hash))
+        })?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Atomically claim an operation id for a session. The insert and
+    /// the read of any pre-existing row happen under one lock hold, so
+    /// two racing callers cannot both win: the first inserts the row as
+    /// in progress with `content_hash` bound to it, and every later
+    /// caller observes the stored row. A later caller presenting a
+    /// different `content_hash` for the same operation id gets
+    /// `ClaimOutcome::PayloadMismatch`, even when the operation already
+    /// completed, so an operation id can never be replayed against a
+    /// different payload.
+    pub fn claim_operation(
+        &self,
+        op: &OperationId,
+        session: &SessionId,
+        content_hash: &str,
+    ) -> Result<ClaimOutcome, StoreError> {
+        let conn = self.lock();
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO operations \
+             (op_id, session, status, result_json, content_hash) \
+             VALUES (?1, ?2, 'in_progress', '{}', ?3)",
+            params![op.0, session.as_str(), content_hash],
+        )?;
+        if inserted == 1 {
+            prune_operations(&conn, session.as_str(), OPERATIONS_RETENTION)?;
+            return Ok(ClaimOutcome::Claimed);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT status, result_json, content_hash FROM operations \
+             WHERE op_id = ?1 AND session = ?2",
+        )?;
+        let mut rows = stmt.query_map(params![op.0, session.as_str()], |row| {
+            let status: String = row.get(0)?;
+            let result_json: String = row.get(1)?;
+            let stored_hash: String = row.get(2)?;
+            Ok((status, result_json, stored_hash))
+        })?;
+        let (status, result_json, stored_hash) = match rows.next() {
+            Some(row) => row?,
+            None => return Ok(ClaimOutcome::Claimed),
+        };
+        // Rows written before payload binding existed carry an empty
+        // hash. Only a failed row may bind to the presented hash: its
+        // retake path is the one case where no payload was ever
+        // delivered, so binding cannot bless a replay of a send whose
+        // payload is unknown. A sent row with an empty hash cannot be
+        // verified against the presented payload, so it is uncertain;
+        // in progress and uncertain rows keep their own outcomes.
+        if stored_hash.is_empty() {
+            return Ok(match status.as_str() {
+                "failed" => {
+                    conn.execute(
+                        "UPDATE operations SET content_hash = ?3 \
+                         WHERE op_id = ?1 AND session = ?2",
+                        params![op.0, session.as_str(), content_hash],
+                    )?;
+                    ClaimOutcome::Failed
+                }
+                "in_progress" => ClaimOutcome::InProgress,
+                _ => ClaimOutcome::Uncertain,
+            });
+        }
+        if stored_hash != content_hash {
+            return Ok(ClaimOutcome::PayloadMismatch);
+        }
+        Ok(match status.as_str() {
+            "sent" | "done" => ClaimOutcome::AlreadySent(result_json),
+            "in_progress" => ClaimOutcome::InProgress,
+            "uncertain" => ClaimOutcome::Uncertain,
+            _ => ClaimOutcome::Failed,
+        })
+    }
+
+    /// Retake an operation whose previous attempt failed cleanly: flip
+    /// its row back to in progress. Returns false when the row is not in
+    /// the failed state (another caller retook it first).
+    pub fn reset_operation_in_progress(
+        &self,
+        op: &OperationId,
+        session: &SessionId,
+    ) -> Result<bool, StoreError> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE operations SET status = 'in_progress', result_json = '{}' \
+             WHERE op_id = ?1 AND session = ?2 AND status = 'failed'",
+            params![op.0, session.as_str()],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Mark every operation still recorded as in progress as uncertain.
+    /// Called at daemon start: a row left in progress by a previous
+    /// process means the send may or may not have been delivered.
+    /// Returns how many rows were swept.
+    pub fn sweep_in_progress_to_uncertain(&self) -> Result<usize, StoreError> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE operations SET status = 'uncertain' WHERE status = 'in_progress'",
+            [],
+        )?;
+        Ok(changed)
+    }
+
+    pub fn get_meta(&self, session: &SessionId, key: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.lock();
+        let mut stmt =
+            conn.prepare("SELECT value FROM session_meta WHERE session = ?1 AND key = ?2")?;
+        let mut rows = stmt.query_map(params![session.as_str(), key], |row| {
+            let value: String = row.get(0)?;
+            Ok(value)
+        })?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn set_meta(&self, session: &SessionId, key: &str, value: &str) -> Result<(), StoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO session_meta (session, key, value) VALUES (?1, ?2, ?3) \
+             ON CONFLICT (session, key) DO UPDATE SET value = excluded.value",
+            params![session.as_str(), key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Last event sequence number persisted for a session, zero when the
+    /// session never published an event.
+    pub fn last_seq(&self, session: &SessionId) -> Result<u64, StoreError> {
+        match self.get_meta(session, "last_seq")? {
+            Some(raw) => Ok(raw.parse::<u64>().unwrap_or(0)),
+            None => Ok(0),
+        }
+    }
+
+    pub fn set_last_seq(&self, session: &SessionId, seq: u64) -> Result<(), StoreError> {
+        self.set_meta(session, "last_seq", &seq.to_string())
+    }
+
+    pub fn append_audit(&self, entry: &AuditEntry) -> Result<(), StoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO audit \
+             (ts_unix, caller, session, action, target, content_hash, decision, result, operation_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                entry.ts_unix,
+                entry.caller,
+                entry.session,
+                entry.action,
+                entry.target,
+                entry.content_hash,
+                entry.decision,
+                entry.result,
+                entry.operation_id,
+            ],
+        )?;
+        // Retention: keep only the newest 10000 audit rows per session.
+        conn.execute(
+            "DELETE FROM audit WHERE session = ?1 AND id NOT IN \
+             (SELECT id FROM audit WHERE session = ?1 ORDER BY id DESC LIMIT 10000)",
+            params![entry.session],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_audit(
+        &self,
+        session: Option<&SessionId>,
+        limit: usize,
+    ) -> Result<Vec<AuditEntry>, StoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, ts_unix, caller, session, action, target, content_hash, \
+             decision, result, operation_id FROM audit \
+             WHERE (?1 IS NULL OR session = ?1) ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                session.map(|s| s.as_str()),
+                i64::try_from(limit).unwrap_or(i64::MAX),
+            ],
+            |row| {
+                Ok(AuditEntry {
+                    id: row.get(0)?,
+                    ts_unix: row.get(1)?,
+                    caller: row.get(2)?,
+                    session: row.get(3)?,
+                    action: row.get(4)?,
+                    target: row.get(5)?,
+                    content_hash: row.get(6)?,
+                    decision: row.get(7)?,
+                    result: row.get(8)?,
+                    operation_id: row.get(9)?,
+                })
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use whandlr_core::MediaMeta;
+
+    fn msg(
+        id: &str,
+        chat: &Jid,
+        sender: &Jid,
+        ts: i64,
+        body: Option<&str>,
+        from_me: bool,
+    ) -> NormalizedMessage {
+        NormalizedMessage {
+            id: MessageId(id.to_owned()),
+            chat_jid: chat.clone(),
+            sender_jid: sender.clone(),
+            timestamp_unix: ts,
+            kind: MessageKind::Text,
+            body: body.map(|text| text.to_owned()),
+            media: None,
+            is_from_me: from_me,
+            quoted_id: None,
+        }
+    }
+
+    fn fixtures() -> Option<(Store, SessionId, Jid, Jid)> {
+        let store = Store::open_in_memory().ok()?;
+        let session = SessionId::new("alpha").ok()?;
+        let chat = Jid::parse("120207012345678901@g.us").ok()?;
+        let sender = Jid::parse("6281234567890@s.whatsapp.net").ok()?;
+        if store.register_session(&session, false).is_err() {
+            return None;
+        }
+        Some((store, session, chat, sender))
+    }
+
+    #[test]
+    fn store_migration_and_sessions() {
+        let opened = Store::open_in_memory();
+        assert!(opened.is_ok());
+        if let Ok(store) = opened {
+            let first = SessionId::new("alpha");
+            let second = SessionId::new("beta");
+            assert!(first.is_ok() && second.is_ok());
+            if let (Ok(first), Ok(second)) = (first, second) {
+                let created = store.register_session(&first, true);
+                assert!(created.is_ok());
+                if let Ok(record) = created {
+                    assert_eq!(record.state, "created");
+                    assert!(record.autostart);
+                    assert!(!record.writes_enabled);
+                    assert!(record.own_jid.is_none());
+                }
+                assert!(store.register_session(&second, false).is_ok());
+                let again = store.register_session(&first, false);
+                if let Ok(record) = again {
+                    assert!(record.autostart, "insert or ignore keeps first row");
+                }
+                if let Ok(list) = store.list_sessions() {
+                    assert_eq!(list.len(), 2);
+                } else {
+                    unreachable!("list_sessions failed");
+                }
+                let me = Jid::parse("628999888777@s.whatsapp.net");
+                assert!(me.is_ok());
+                if let Ok(me) = me {
+                    assert!(store.set_session_state(&first, "online", Some(&me)).is_ok());
+                    assert!(store.set_writes_enabled(&first, true).is_ok());
+                    if let Ok(Some(record)) = store.session(&first) {
+                        assert_eq!(record.state, "online");
+                        assert!(record.writes_enabled);
+                        assert_eq!(record.own_jid, Some(me));
+                    } else {
+                        unreachable!("session missing after update");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn store_register_session_strict_reports_insert_only_once() {
+        let opened = Store::open_in_memory();
+        assert!(opened.is_ok());
+        if let Ok(store) = opened {
+            let id = SessionId::new("alpha");
+            assert!(id.is_ok());
+            if let Ok(id) = id {
+                let first = store.register_session_strict(&id, false);
+                assert!(matches!(first, Ok(true)), "{first:?}");
+                let second = store.register_session_strict(&id, true);
+                assert!(matches!(second, Ok(false)), "{second:?}");
+                // The losing insert must not overwrite the first row.
+                if let Ok(Some(record)) = store.session(&id) {
+                    assert!(!record.autostart);
+                } else {
+                    unreachable!("session missing after strict register");
+                }
+                if let Ok(list) = store.list_sessions() {
+                    assert_eq!(list.len(), 1);
+                } else {
+                    unreachable!("list_sessions failed");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn store_register_session_with_limit_checks_cap_under_the_insert_lock() {
+        let opened = Store::open_in_memory();
+        assert!(opened.is_ok());
+        if let Ok(store) = opened {
+            let alpha = SessionId::new("alpha");
+            let beta = SessionId::new("beta");
+            assert!(alpha.is_ok() && beta.is_ok());
+            if let (Ok(alpha), Ok(beta)) = (alpha, beta) {
+                // Cap of one: the first new id inserts, a second new
+                // id is refused, and the existing id still reports
+                // AlreadyExists instead of the limit, because no new
+                // row would be inserted for it.
+                let first = store.register_session_with_limit(&alpha, false, 1);
+                assert!(matches!(first, Ok(RegisterOutcome::Inserted)), "{first:?}");
+                let second = store.register_session_with_limit(&beta, false, 1);
+                assert!(
+                    matches!(second, Ok(RegisterOutcome::LimitReached)),
+                    "{second:?}"
+                );
+                let again = store.register_session_with_limit(&alpha, true, 1);
+                assert!(
+                    matches!(again, Ok(RegisterOutcome::AlreadyExists)),
+                    "{again:?}"
+                );
+                if let Ok(list) = store.list_sessions() {
+                    assert_eq!(list.len(), 1);
+                } else {
+                    unreachable!("list_sessions failed");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn store_upsert_unread_grouping_and_mark_read() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, chat, sender)) = ready {
+            let m1 = msg("m1", &chat, &sender, 100, Some("first hello"), false);
+            let m2 = msg("m2", &chat, &sender, 200, Some("second hello"), false);
+            let mut m3 = msg("m3", &chat, &sender, 300, Some("my reply"), true);
+            m3.media = Some(MediaMeta {
+                kind: MessageKind::Image,
+                mime: Some("image/jpeg".to_owned()),
+                size_bytes: Some(42),
+                file_name: Some("photo.jpg".to_owned()),
+            });
+            m3.kind = MessageKind::Image;
+            assert!(store.upsert_message(&session, &m1).is_ok());
+            assert!(store.upsert_message(&session, &m2).is_ok());
+            assert!(store.upsert_message(&session, &m3).is_ok());
+            assert!(
+                store.upsert_message(&session, &m1).is_ok(),
+                "upsert is idempotent"
+            );
+            if let Ok(count) = store.unread_count(&session) {
+                assert_eq!(count, 2, "own messages are never unread");
+            } else {
+                unreachable!("unread_count failed");
+            }
+            if let Ok(groups) = store.unread(&session, 10, 10) {
+                assert_eq!(groups.len(), 1);
+                if let Some(group) = groups.first() {
+                    assert_eq!(group.chat.jid, chat);
+                    assert_eq!(group.chat.unread_count, 2);
+                    assert_eq!(group.messages.len(), 2);
+                }
+            } else {
+                unreachable!("unread failed");
+            }
+            if let Ok(chats) = store.list_chats(&session, 10, false, None) {
+                assert_eq!(chats.len(), 1);
+                if let Some(summary) = chats.first() {
+                    assert_eq!(summary.kind, ChatKind::Group);
+                    assert_eq!(summary.last_message_at, Some(300));
+                    assert_eq!(summary.last_preview.as_deref(), Some("my reply"));
+                }
+            } else {
+                unreachable!("list_chats failed");
+            }
+            if let Ok(messages) = store.list_messages(&session, &chat, 10, None) {
+                assert_eq!(messages.len(), 3);
+                if let Some(newest) = messages.first() {
+                    assert_eq!(newest.id.0, "m3");
+                    assert!(newest.media.is_some(), "media json round trips");
+                }
+            } else {
+                unreachable!("list_messages failed");
+            }
+            if let Ok(older) = store.list_messages(&session, &chat, 10, Some("m3")) {
+                assert_eq!(older.len(), 2, "before_id pages to older messages");
+            } else {
+                unreachable!("list_messages before_id failed");
+            }
+            let one = store.mark_read(&session, &chat, &[MessageId("m1".to_owned())]);
+            if let Ok(marked) = one {
+                assert_eq!(marked.len(), 1);
+            } else {
+                unreachable!("mark_read failed");
+            }
+            if let Ok(count) = store.unread_count(&session) {
+                assert_eq!(count, 1);
+            }
+            let rest = store.mark_read(&session, &chat, &[]);
+            if let Ok(marked) = rest {
+                assert_eq!(marked.len(), 1, "empty ids marks the rest");
+            } else {
+                unreachable!("mark_read all failed");
+            }
+            if let Ok(count) = store.unread_count(&session) {
+                assert_eq!(count, 0);
+            }
+            if let Ok(chats) = store.list_chats(&session, 10, true, None) {
+                assert!(chats.is_empty(), "only_unread hides read chats");
+            }
+        }
+    }
+
+    #[test]
+    fn store_search_fts_finds_word() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, chat, sender)) = ready {
+            let hit = msg(
+                "s1",
+                &chat,
+                &sender,
+                100,
+                Some("hello pumpkin world"),
+                false,
+            );
+            let miss = msg(
+                "s2",
+                &chat,
+                &sender,
+                200,
+                Some("totally different topic"),
+                false,
+            );
+            assert!(store.upsert_message(&session, &hit).is_ok());
+            assert!(store.upsert_message(&session, &miss).is_ok());
+            let found = store.search(&session, "pumpkin", None, None, None, None, 10);
+            if let Ok(results) = found {
+                assert_eq!(results.len(), 1);
+                if let Some(found_msg) = results.first() {
+                    assert_eq!(found_msg.id.0, "s1");
+                }
+            } else {
+                unreachable!("search failed");
+            }
+            let filtered = store.search(
+                &session,
+                "pumpkin",
+                Some(&chat),
+                Some(&sender),
+                Some(50),
+                Some(150),
+                10,
+            );
+            if let Ok(results) = filtered {
+                assert_eq!(results.len(), 1);
+            } else {
+                unreachable!("filtered search failed");
+            }
+            let wrong_sender = Jid::parse("628111222333@s.whatsapp.net");
+            assert!(wrong_sender.is_ok());
+            if let Ok(other) = wrong_sender {
+                let none_found =
+                    store.search(&session, "pumpkin", None, Some(&other), None, None, 10);
+                if let Ok(results) = none_found {
+                    assert!(results.is_empty());
+                } else {
+                    unreachable!("sender filtered search failed");
+                }
+            }
+            let hostile = store.search(&session, "pumpkin\" DROP", None, None, None, None, 10);
+            if let Ok(results) = hostile {
+                assert!(
+                    results.is_empty(),
+                    "quotes in query stay data, never syntax"
+                );
+            } else {
+                unreachable!("quoted query search failed");
+            }
+        }
+    }
+
+    #[test]
+    fn store_pagination_chats_order_tiebreak_and_exactly_once() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, _chat, sender)) = ready {
+            // Five chats: two share the newest timestamp (tie-break is
+            // JID ascending), the rest are older.
+            let seeds: [(&str, i64); 5] = [
+                ("6281111111111@s.whatsapp.net", 300),
+                ("6281000000000@s.whatsapp.net", 300),
+                ("6281222222222@s.whatsapp.net", 200),
+                ("6281333333333@s.whatsapp.net", 100),
+                ("6281444444444@s.whatsapp.net", 50),
+            ];
+            for (index, (raw, ts)) in seeds.iter().enumerate() {
+                let chat_jid = Jid::parse(raw);
+                assert!(chat_jid.is_ok());
+                if let Ok(chat_jid) = chat_jid {
+                    let m = msg(
+                        &format!("p{index}"),
+                        &chat_jid,
+                        &sender,
+                        *ts,
+                        Some("paging hello"),
+                        false,
+                    );
+                    assert!(store.upsert_message(&session, &m).is_ok());
+                }
+            }
+            let mut seen: Vec<String> = Vec::new();
+            let mut cursor: Option<String> = None;
+            loop {
+                let page = store.list_chats_page(&session, 2, false, None, cursor.as_deref());
+                let page = match page {
+                    Ok(page) => page,
+                    Err(_) => unreachable!("list_chats_page failed"),
+                };
+                assert!(page.items.len() <= 2);
+                for chat in &page.items {
+                    seen.push(chat.jid.as_str().to_owned());
+                }
+                match page.next_cursor {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            assert_eq!(
+                seen,
+                vec![
+                    "6281000000000@s.whatsapp.net",
+                    "6281111111111@s.whatsapp.net",
+                    "6281222222222@s.whatsapp.net",
+                    "6281333333333@s.whatsapp.net",
+                    "6281444444444@s.whatsapp.net",
+                ],
+                "descending last activity, JID ascending on ties, every chat exactly once"
+            );
+        }
+    }
+
+    #[test]
+    fn store_chats_pagination_survives_activity_between_pages() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, _chat, sender)) = ready {
+            let seeds: [(&str, i64); 3] = [
+                ("628111111111@s.whatsapp.net", 300),
+                ("628122222222@s.whatsapp.net", 200),
+                ("628133333333@s.whatsapp.net", 100),
+            ];
+            for (index, (raw, ts)) in seeds.iter().enumerate() {
+                let chat_jid = Jid::parse(raw);
+                assert!(chat_jid.is_ok());
+                if let Ok(chat_jid) = chat_jid {
+                    let m = msg(
+                        &format!("s{index}"),
+                        &chat_jid,
+                        &sender,
+                        *ts,
+                        Some("seed"),
+                        false,
+                    );
+                    assert!(store.upsert_message(&session, &m).is_ok());
+                }
+            }
+            let mut visited: Vec<String> = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut bumped = false;
+            loop {
+                let page = store.list_chats_page(&session, 1, false, None, cursor.as_deref());
+                let page = match page {
+                    Ok(page) => page,
+                    Err(_) => unreachable!("list_chats_page failed"),
+                };
+                assert!(page.items.len() <= 1);
+                for chat in &page.items {
+                    visited.push(chat.jid.as_str().to_owned());
+                }
+                if !bumped {
+                    bumped = true;
+                    // Activity lands on the middle chat between
+                    // pages: its last_ts jumps above the first chat.
+                    // With a keyset cursor over the mutable sort key
+                    // this chat would never appear on any later page;
+                    // the snapshot traversal must still visit it
+                    // exactly once, in the frozen order.
+                    let middle = Jid::parse("628122222222@s.whatsapp.net");
+                    assert!(middle.is_ok());
+                    if let Ok(middle) = middle {
+                        let bump = msg("bump", &middle, &sender, 400, Some("new"), false);
+                        assert!(store.upsert_message(&session, &bump).is_ok());
+                    }
+                }
+                match page.next_cursor {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            assert_eq!(
+                visited,
+                vec![
+                    "628111111111@s.whatsapp.net",
+                    "628122222222@s.whatsapp.net",
+                    "628133333333@s.whatsapp.net",
+                ],
+                "every chat exactly once, in the frozen order, despite mid-traversal activity"
+            );
+        }
+    }
+
+    #[test]
+    fn store_chats_snapshot_cursor_is_bound_to_its_session() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, chat, sender)) = ready {
+            let m1 = msg("bind1", &chat, &sender, 100, Some("hi"), false);
+            assert!(store.upsert_message(&session, &m1).is_ok());
+            let other_chat = Jid::parse("628199999999@s.whatsapp.net");
+            assert!(other_chat.is_ok());
+            if let Ok(other_chat) = other_chat {
+                let m2 = msg("bind2", &other_chat, &sender, 90, Some("hi"), false);
+                assert!(store.upsert_message(&session, &m2).is_ok());
+            }
+            let page1 = store.list_chats_page(&session, 1, false, None, None);
+            let page1 = match page1 {
+                Ok(page) => page,
+                Err(_) => unreachable!("list_chats_page failed"),
+            };
+            assert_eq!(page1.items.len(), 1);
+            let cursor = match page1.next_cursor {
+                Some(cursor) => cursor,
+                None => unreachable!("two chats at limit 1 must yield a cursor"),
+            };
+            // The same cursor presented for a different session must
+            // not serve the snapshot: empty page, no cursor.
+            let other = SessionId::new("beta");
+            assert!(other.is_ok());
+            if let Ok(other) = other {
+                assert!(store.register_session(&other, false).is_ok());
+                let foreign = store.list_chats_page(&other, 1, false, None, Some(&cursor));
+                if let Ok(foreign) = foreign {
+                    assert!(foreign.items.is_empty(), "foreign session gets no page");
+                    assert_eq!(foreign.next_cursor, None);
+                } else {
+                    unreachable!("foreign cursor must not error");
+                }
+            }
+            // And the owning session can still finish its traversal.
+            let page2 = store.list_chats_page(&session, 1, false, None, Some(&cursor));
+            if let Ok(page2) = page2 {
+                assert_eq!(page2.items.len(), 1);
+                assert_eq!(page2.next_cursor, None);
+            } else {
+                unreachable!("owner cursor must keep working");
+            }
+        }
+    }
+
+    #[test]
+    fn store_pagination_messages_and_search_exactly_once() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, chat, sender)) = ready {
+            for n in 0..7 {
+                let m = msg(
+                    &format!("pg{n}"),
+                    &chat,
+                    &sender,
+                    100 + i64::from(n % 3),
+                    Some("paging needle"),
+                    false,
+                );
+                assert!(store.upsert_message(&session, &m).is_ok());
+            }
+            let mut seen: Vec<String> = Vec::new();
+            let mut cursor: Option<String> = None;
+            loop {
+                let page = store.list_messages_page(&session, &chat, 3, cursor.as_deref());
+                let page = match page {
+                    Ok(page) => page,
+                    Err(_) => unreachable!("list_messages_page failed"),
+                };
+                for message in &page.items {
+                    seen.push(message.id.0.clone());
+                }
+                match page.next_cursor {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            // ts groups: 102 -> pg2, pg5; 101 -> pg1, pg4; 100 -> pg0, pg3, pg6
+            // with id ascending inside each timestamp.
+            assert_eq!(seen, vec!["pg2", "pg5", "pg1", "pg4", "pg0", "pg3", "pg6"]);
+            let mut found: Vec<String> = Vec::new();
+            let mut cursor: Option<String> = None;
+            loop {
+                let page = store.search_page(
+                    &session,
+                    "needle",
+                    None,
+                    None,
+                    None,
+                    None,
+                    3,
+                    cursor.as_deref(),
+                );
+                let page = match page {
+                    Ok(page) => page,
+                    Err(_) => unreachable!("search_page failed"),
+                };
+                for message in &page.items {
+                    found.push(message.id.0.clone());
+                }
+                match page.next_cursor {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            assert_eq!(found, seen, "search pages in the same order as messages");
+        }
+    }
+
+    #[test]
+    fn store_messages_cursor_exact_id_with_colon_and_forged_ts_form() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, chat, sender)) = ready {
+            // Order: ts desc, id asc. Inside the ts 300 group the
+            // colon shaped id sorts before "a-first" (digits precede
+            // letters), so its successors are a-first, older, oldest.
+            for (id, ts) in [
+                ("newest", 400),
+                ("a-first", 300),
+                ("1700000000:ABC", 300),
+                ("older", 200),
+                ("oldest", 100),
+            ] {
+                let m = msg(id, &chat, &sender, ts, Some("cursor"), false);
+                assert!(store.upsert_message(&session, &m).is_ok());
+            }
+            let page = store.list_messages_page(&session, &chat, 10, Some("1700000000:ABC"));
+            if let Ok(page) = page {
+                let ids: Vec<&str> = page.items.iter().map(|m| m.id.0.as_str()).collect();
+                assert_eq!(
+                    ids,
+                    vec!["a-first", "older", "oldest"],
+                    "exact id cursor successors"
+                );
+            } else {
+                unreachable!("list_messages_page failed");
+            }
+            // A ts-form cursor whose (ts, id) pair matches no row in
+            // this chat pages empty instead of guessing a position.
+            for forged in ["300:no-such-id", "999:a-first", "1700000000:ABC"] {
+                // Note: the last one is an exact id and is covered
+                // above; only forged ts forms are checked here.
+                if forged == "1700000000:ABC" {
+                    continue;
+                }
+                let page = store.list_messages_page(&session, &chat, 10, Some(forged));
+                if let Ok(page) = page {
+                    assert!(page.items.is_empty(), "forged cursor {forged}");
+                    assert_eq!(page.next_cursor, None);
+                } else {
+                    unreachable!("list_messages_page failed");
+                }
+            }
+            // A valid ts form still pages when its row exists.
+            let page = store.list_messages_page(&session, &chat, 10, Some("300:a-first"));
+            if let Ok(page) = page {
+                let ids: Vec<&str> = page.items.iter().map(|m| m.id.0.as_str()).collect();
+                assert_eq!(ids, vec!["older", "oldest"]);
+            } else {
+                unreachable!("list_messages_page failed");
+            }
+        }
+    }
+
+    #[test]
+    fn store_pagination_sessions_by_id() {
+        let opened = Store::open_in_memory();
+        assert!(opened.is_ok());
+        if let Ok(store) = opened {
+            for raw in ["gamma", "alpha", "beta"] {
+                let id = SessionId::new(raw);
+                assert!(id.is_ok());
+                if let Ok(id) = id {
+                    assert!(store.register_session(&id, false).is_ok());
+                }
+            }
+            let first = store.list_sessions_page(2, None);
+            if let Ok(page) = first {
+                let ids: Vec<String> = page
+                    .items
+                    .iter()
+                    .map(|r| r.id.as_str().to_owned())
+                    .collect();
+                assert_eq!(ids, vec!["alpha", "beta"]);
+                assert_eq!(page.next_cursor.as_deref(), Some("beta"));
+                let second = store.list_sessions_page(2, page.next_cursor.as_deref());
+                if let Ok(page) = second {
+                    assert_eq!(page.items.len(), 1);
+                    assert_eq!(page.next_cursor, None);
+                } else {
+                    unreachable!("second sessions page failed");
+                }
+            } else {
+                unreachable!("list_sessions_page failed");
+            }
+        }
+    }
+
+    #[test]
+    fn store_token_save_find_delete() {
+        let opened = Store::open_in_memory();
+        assert!(opened.is_ok());
+        if let Ok(store) = opened {
+            let session = SessionId::new("alpha");
+            assert!(session.is_ok());
+            if let Ok(session) = session {
+                assert!(store.register_session(&session, false).is_ok());
+                let admin_hash = hash_token("admin-secret");
+                let session_hash = hash_token("session-secret");
+                assert_eq!(admin_hash.len(), 64);
+                assert_ne!(admin_hash, session_hash);
+                assert_eq!(admin_hash, hash_token("admin-secret"), "hash is stable");
+                assert!(store.save_token(&admin_hash, "admin", None).is_ok());
+                assert!(store
+                    .save_token(&session_hash, "session", Some(&session))
+                    .is_ok());
+                if let Ok(Some(record)) = store.find_token(&admin_hash) {
+                    assert_eq!(record.caller, "admin");
+                    assert!(record.session.is_none());
+                } else {
+                    unreachable!("admin token missing");
+                }
+                if let Ok(Some(record)) = store.find_token(&session_hash) {
+                    assert_eq!(record.caller, "session");
+                    assert_eq!(record.session, Some(session.clone()));
+                } else {
+                    unreachable!("session token missing");
+                }
+                assert_eq!(store.delete_token(&admin_hash).ok(), Some(true));
+                if let Ok(found) = store.find_token(&admin_hash) {
+                    assert!(found.is_none());
+                } else {
+                    unreachable!("find after delete failed");
+                }
+                // Deleting again matches no row and must say so.
+                assert_eq!(store.delete_token(&admin_hash).ok(), Some(false));
+                assert_eq!(
+                    store.delete_token(&hash_token("never-existed")).ok(),
+                    Some(false)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn store_operation_replay() {
+        let opened = Store::open_in_memory();
+        assert!(opened.is_ok());
+        if let Ok(store) = opened {
+            let session = SessionId::new("alpha");
+            assert!(session.is_ok());
+            if let Ok(session) = session {
+                assert!(store.register_session(&session, false).is_ok());
+                let op = OperationId::new_random();
+                let missing = store.operation(&op, &session);
+                if let Ok(found) = missing {
+                    assert!(found.is_none());
+                } else {
+                    unreachable!("operation lookup failed");
+                }
+                let saved = store.save_operation(&op, &session, "done", "{\"message_id\":\"m1\"}");
+                assert!(saved.is_ok());
+                if let Ok(Some((status, result_json))) = store.operation(&op, &session) {
+                    assert_eq!(status, "done");
+                    assert_eq!(result_json, "{\"message_id\":\"m1\"}");
+                } else {
+                    unreachable!("operation not replayable");
+                }
+                let other = SessionId::new("beta");
+                assert!(other.is_ok());
+                if let Ok(other) = other {
+                    if let Ok(found) = store.operation(&op, &other) {
+                        assert!(found.is_none(), "operations are scoped per session");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn store_audit_append_list() {
+        let opened = Store::open_in_memory();
+        assert!(opened.is_ok());
+        if let Ok(store) = opened {
+            let entry = |action: &str, session: &str| AuditEntry {
+                id: 0,
+                ts_unix: 1_700_000_000,
+                caller: "admin".to_owned(),
+                session: session.to_owned(),
+                action: action.to_owned(),
+                target: "6281234567890@s.whatsapp.net".to_owned(),
+                content_hash: hash_token(action),
+                decision: "allow".to_owned(),
+                result: "ok".to_owned(),
+                operation_id: None,
+            };
+            assert!(store.append_audit(&entry("send_text", "alpha")).is_ok());
+            assert!(store.append_audit(&entry("mark_read", "alpha")).is_ok());
+            assert!(store.append_audit(&entry("send_text", "beta")).is_ok());
+            if let Ok(all) = store.list_audit(None, 10) {
+                assert_eq!(all.len(), 3);
+                if let Some(newest) = all.first() {
+                    assert_eq!(newest.session, "beta", "newest first");
+                    assert!(newest.id > 0);
+                }
+            } else {
+                unreachable!("list_audit failed");
+            }
+            let alpha = SessionId::new("alpha");
+            assert!(alpha.is_ok());
+            if let Ok(alpha) = alpha {
+                if let Ok(scoped) = store.list_audit(Some(&alpha), 10) {
+                    assert_eq!(scoped.len(), 2);
+                } else {
+                    unreachable!("scoped list_audit failed");
+                }
+                if let Ok(limited) = store.list_audit(Some(&alpha), 1) {
+                    assert_eq!(limited.len(), 1);
+                } else {
+                    unreachable!("limited list_audit failed");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn store_remove_session_cleans_messages() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, chat, sender)) = ready {
+            let m1 = msg("r1", &chat, &sender, 100, Some("to be removed"), false);
+            assert!(store.upsert_message(&session, &m1).is_ok());
+            let token_hash = hash_token("doomed-token");
+            assert!(store
+                .save_token(&token_hash, "session", Some(&session))
+                .is_ok());
+            let op = OperationId::new_random();
+            assert!(store.save_operation(&op, &session, "done", "{}").is_ok());
+            if let Ok(count) = store.unread_count(&session) {
+                assert_eq!(count, 1);
+            }
+            assert!(store.remove_session(&session).is_ok());
+            if let Ok(found) = store.session(&session) {
+                assert!(found.is_none());
+            } else {
+                unreachable!("session lookup after remove failed");
+            }
+            if let Ok(messages) = store.list_messages(&session, &chat, 10, None) {
+                assert!(messages.is_empty(), "messages removed with session");
+            } else {
+                unreachable!("list_messages after remove failed");
+            }
+            if let Ok(chats) = store.list_chats(&session, 10, false, None) {
+                assert!(chats.is_empty(), "chats removed with session");
+            }
+            if let Ok(found) = store.find_token(&token_hash) {
+                assert!(found.is_none(), "tokens removed with session");
+            }
+            if let Ok(found) = store.operation(&op, &session) {
+                assert!(found.is_none(), "operations removed with session");
+            }
+            if let Ok(results) = store.search(&session, "removed", None, None, None, None, 10) {
+                assert!(results.is_empty(), "fts rows removed with session");
+            }
+        }
+    }
+
+    #[test]
+    fn store_chat_name_and_query_filter() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, chat, sender)) = ready {
+            let m1 = msg("n1", &chat, &sender, 100, Some("hi"), false);
+            assert!(store.upsert_message(&session, &m1).is_ok());
+            assert!(store
+                .set_chat_name(&session, &chat, "Keluarga Besar")
+                .is_ok());
+            if let Ok(chats) = store.list_chats(&session, 10, false, Some("Keluarga")) {
+                assert_eq!(chats.len(), 1);
+                if let Some(summary) = chats.first() {
+                    assert_eq!(summary.name.as_deref(), Some("Keluarga Besar"));
+                }
+            } else {
+                unreachable!("query list_chats failed");
+            }
+            if let Ok(chats) = store.list_chats(&session, 10, false, Some("no-match")) {
+                assert!(chats.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn store_exp_get_message() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, chat, sender)) = ready {
+            let m1 = msg("e1", &chat, &sender, 100, Some("find me"), false);
+            assert!(store.upsert_message(&session, &m1).is_ok());
+            let found = store.get_message(&session, &chat, &MessageId("e1".to_owned()));
+            if let Ok(Some(found_msg)) = found {
+                assert_eq!(found_msg.id.0, "e1");
+                assert_eq!(found_msg.body.as_deref(), Some("find me"));
+            } else {
+                unreachable!("get_message did not return the message");
+            }
+            let missing = store.get_message(&session, &chat, &MessageId("nope".to_owned()));
+            if let Ok(found_msg) = missing {
+                assert!(found_msg.is_none());
+            } else {
+                unreachable!("get_message missing failed");
+            }
+        }
+    }
+
+    #[test]
+    fn store_exp_mark_chat_unread() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, chat, sender)) = ready {
+            let m1 = msg("u1", &chat, &sender, 100, Some("older"), false);
+            let m2 = msg("u2", &chat, &sender, 200, Some("newer"), false);
+            assert!(store.upsert_message(&session, &m1).is_ok());
+            assert!(store.upsert_message(&session, &m2).is_ok());
+            assert!(store.mark_read(&session, &chat, &[]).is_ok());
+            if let Ok(count) = store.unread_count(&session) {
+                assert_eq!(count, 0);
+            }
+            let changed = store.mark_chat_unread(&session, &chat);
+            if let Ok(n) = changed {
+                assert_eq!(n, 1);
+            } else {
+                unreachable!("mark_chat_unread failed");
+            }
+            if let Ok(count) = store.unread_count(&session) {
+                assert_eq!(count, 1, "only the newest incoming message is unread again");
+            }
+            if let Ok(groups) = store.unread(&session, 10, 10) {
+                assert_eq!(groups.len(), 1);
+                if let Some(group) = groups.first() {
+                    assert_eq!(group.messages.len(), 1);
+                    if let Some(m) = group.messages.first() {
+                        assert_eq!(m.id.0, "u2");
+                    }
+                }
+            } else {
+                unreachable!("unread after mark_chat_unread failed");
+            }
+        }
+    }
+
+    #[test]
+    fn store_exp_delete_chat() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, chat, sender)) = ready {
+            let m1 = msg("d1", &chat, &sender, 100, Some("delete pumpkin"), false);
+            assert!(store.upsert_message(&session, &m1).is_ok());
+            assert!(store.delete_chat(&session, &chat).is_ok());
+            if let Ok(messages) = store.list_messages(&session, &chat, 10, None) {
+                assert!(messages.is_empty());
+            } else {
+                unreachable!("list_messages after delete_chat failed");
+            }
+            if let Ok(chats) = store.list_chats(&session, 10, false, None) {
+                assert!(chats.is_empty(), "chat row removed");
+            }
+            if let Ok(results) = store.search(&session, "pumpkin", None, None, None, None, 10) {
+                assert!(results.is_empty(), "fts rows removed with chat");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_open_restricts_database_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("whandlr-store-perms-{}", std::process::id()));
+        let db = dir.join("whandlr.db");
+        let opened = Store::open(&db);
+        assert!(opened.is_ok());
+        if let Ok(metadata) = std::fs::metadata(&db) {
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        } else {
+            unreachable!("database file missing after open");
+        }
+        if let Ok(metadata) = std::fs::metadata(&dir) {
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        } else {
+            unreachable!("database dir missing after open");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_open_refuses_a_symlinked_database() {
+        let dir = std::env::temp_dir().join(format!("whandlr-store-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let victim = dir.join("victim.db");
+        assert!(std::os::unix::fs::symlink(&victim, dir.join("whandlr.db")).is_ok());
+        let opened = Store::open(&dir.join("whandlr.db"));
+        assert!(
+            opened.is_err(),
+            "opening the store through a symlink must fail"
+        );
+        assert!(
+            !victim.exists(),
+            "the link target must not be initialized as a database"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_open_refuses_a_hardlinked_database() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("whandlr-store-hardlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let victim = dir.join("victim.db");
+        assert!(std::fs::write(&victim, b"").is_ok());
+        assert!(std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).is_ok());
+        assert!(std::fs::hard_link(&victim, dir.join("whandlr.db")).is_ok());
+        let opened = Store::open(&dir.join("whandlr.db"));
+        assert!(
+            opened.is_err(),
+            "opening the store through a hardlink must fail"
+        );
+        assert_eq!(
+            std::fs::read(&victim).unwrap_or_default(),
+            b"",
+            "the hardlink target must not be initialized as a database"
+        );
+        if let Ok(metadata) = std::fs::metadata(&victim) {
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o644);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_claim_operation_race_semantics_and_payload_binding() {
+        let opened = Store::open_in_memory();
+        assert!(opened.is_ok());
+        if let Ok(store) = opened {
+            let session = SessionId::new("alpha");
+            assert!(session.is_ok());
+            if let Ok(session) = session {
+                assert!(store.register_session(&session, false).is_ok());
+                let op = OperationId::new_random();
+                let first = store.claim_operation(&op, &session, "hash-a");
+                assert_eq!(first.ok(), Some(ClaimOutcome::Claimed));
+                // A second claim while the first is in flight observes
+                // the in progress row instead of winning a second claim.
+                let second = store.claim_operation(&op, &session, "hash-a");
+                assert_eq!(second.ok(), Some(ClaimOutcome::InProgress));
+                // The same operation id with a different payload is a
+                // mismatch, never a replay.
+                let mismatch = store.claim_operation(&op, &session, "hash-b");
+                assert_eq!(mismatch.ok(), Some(ClaimOutcome::PayloadMismatch));
+                // After completion the stored payload replays.
+                assert!(store
+                    .save_operation(&op, &session, "sent", "{\"status\":\"sent\"}")
+                    .is_ok());
+                let replay = store.claim_operation(&op, &session, "hash-a");
+                assert_eq!(
+                    replay.ok(),
+                    Some(ClaimOutcome::AlreadySent(
+                        "{\"status\":\"sent\"}".to_owned()
+                    ))
+                );
+                let mismatch_after_sent = store.claim_operation(&op, &session, "hash-b");
+                assert_eq!(
+                    mismatch_after_sent.ok(),
+                    Some(ClaimOutcome::PayloadMismatch)
+                );
+                // A cleanly failed operation reports Failed and can be
+                // retaken exactly once.
+                let failed_op = OperationId::new_random();
+                assert_eq!(
+                    store.claim_operation(&failed_op, &session, "hash-a").ok(),
+                    Some(ClaimOutcome::Claimed)
+                );
+                assert!(store
+                    .save_operation(&failed_op, &session, "failed", "{}")
+                    .is_ok());
+                assert_eq!(
+                    store.claim_operation(&failed_op, &session, "hash-a").ok(),
+                    Some(ClaimOutcome::Failed)
+                );
+                assert_eq!(
+                    store.reset_operation_in_progress(&failed_op, &session).ok(),
+                    Some(true)
+                );
+                assert_eq!(
+                    store.claim_operation(&failed_op, &session, "hash-a").ok(),
+                    Some(ClaimOutcome::InProgress)
+                );
+                // Only failed rows can be retaken: a sent row and a
+                // done row stay exactly as they are.
+                assert_eq!(
+                    store.reset_operation_in_progress(&op, &session).ok(),
+                    Some(false)
+                );
+                let done_op = OperationId::new_random();
+                assert!(store
+                    .save_operation(&done_op, &session, "done", "{}")
+                    .is_ok());
+                assert_eq!(
+                    store.reset_operation_in_progress(&done_op, &session).ok(),
+                    Some(false)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn store_operations_prune_keeps_newest_and_other_sessions() {
+        let ready = Store::open_in_memory();
+        assert!(ready.is_ok());
+        if let Ok(store) = ready {
+            let alpha = SessionId::new("alpha")
+                .ok()
+                .unwrap_or_else(|| unreachable!("valid session id"));
+            let beta = SessionId::new("beta")
+                .ok()
+                .unwrap_or_else(|| unreachable!("valid session id"));
+            assert!(store.register_session(&alpha, false).is_ok());
+            assert!(store.register_session(&beta, false).is_ok());
+            let mut alpha_ops = Vec::new();
+            for _ in 0..12 {
+                let op = OperationId::new_random();
+                assert!(store.save_operation(&op, &alpha, "sent", "{}").is_ok());
+                alpha_ops.push(op);
+            }
+            let beta_op = OperationId::new_random();
+            assert!(store.save_operation(&beta_op, &beta, "sent", "{}").is_ok());
+            {
+                let conn = store.lock();
+                assert!(prune_operations(&conn, alpha.as_str(), 5).is_ok());
+            }
+            // The five newest alpha rows survive, in insertion order
+            // the last five; every older row is gone.
+            for (index, op) in alpha_ops.iter().enumerate() {
+                let row = store.operation(op, &alpha);
+                if index >= 7 {
+                    assert!(row.ok().flatten().is_some(), "newest row {index} kept");
+                } else {
+                    assert!(row.ok().flatten().is_none(), "old row {index} pruned");
+                }
+            }
+            assert!(store.operation(&beta_op, &beta).ok().flatten().is_some());
+            assert_eq!(OPERATIONS_RETENTION, 10_000);
+        }
+    }
+
+    #[test]
+    fn store_claim_operation_legacy_empty_hash_binds_only_when_failed() {
+        let ready = Store::open_in_memory();
+        assert!(ready.is_ok());
+        if let Ok(store) = ready {
+            let session = SessionId::new("alpha")
+                .ok()
+                .unwrap_or_else(|| unreachable!("valid session id"));
+            assert!(store.register_session(&session, false).is_ok());
+            // Legacy rows are written with save_operation, which leaves
+            // content_hash at its empty default.
+            for (status, want) in [
+                ("failed", ClaimOutcome::Failed),
+                ("sent", ClaimOutcome::Uncertain),
+                ("done", ClaimOutcome::Uncertain),
+                ("in_progress", ClaimOutcome::InProgress),
+                ("uncertain", ClaimOutcome::Uncertain),
+            ] {
+                let op = OperationId::new_random();
+                assert!(store.save_operation(&op, &session, status, "{}").is_ok());
+                let got = store.claim_operation(&op, &session, "hash-new");
+                assert_eq!(got.ok(), Some(want), "legacy status {status}");
+                let row = store.operation_with_hash(&op, &session);
+                if status == "failed" {
+                    // Only the failed retake path binds the hash.
+                    assert_eq!(
+                        row.ok().flatten().map(|(_, _, hash)| hash),
+                        Some("hash-new".to_owned())
+                    );
+                } else {
+                    assert_eq!(
+                        row.ok().flatten().map(|(_, _, hash)| hash),
+                        Some(String::new()),
+                        "legacy status {status} must not bind"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn store_sweep_marks_stale_in_progress_uncertain() {
+        let opened = Store::open_in_memory();
+        assert!(opened.is_ok());
+        if let Ok(store) = opened {
+            let session = SessionId::new("alpha");
+            assert!(session.is_ok());
+            if let Ok(session) = session {
+                assert!(store.register_session(&session, false).is_ok());
+                let stale = OperationId::new_random();
+                let done = OperationId::new_random();
+                assert_eq!(
+                    store.claim_operation(&stale, &session, "hash-a").ok(),
+                    Some(ClaimOutcome::Claimed)
+                );
+                assert!(store.save_operation(&done, &session, "sent", "{}").is_ok());
+                assert_eq!(store.sweep_in_progress_to_uncertain().ok(), Some(1));
+                assert_eq!(
+                    store.claim_operation(&stale, &session, "hash-a").ok(),
+                    Some(ClaimOutcome::Uncertain)
+                );
+                assert_eq!(store.sweep_in_progress_to_uncertain().ok(), Some(0));
+            }
+        }
+    }
+
+    #[test]
+    fn store_chats_by_jid_page_filters_orders_and_paginates() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, chat, sender)) = ready {
+            let dm = Jid::parse("628111222333@s.whatsapp.net");
+            let news = Jid::parse("120207011111111111@newsletter");
+            let group2 = Jid::parse("120207099999999999@g.us");
+            assert!(dm.is_ok() && news.is_ok() && group2.is_ok());
+            let (Ok(dm), Ok(news), Ok(group2)) = (dm, news, group2) else {
+                return;
+            };
+            for (i, target) in [&chat, &dm, &news, &group2].iter().enumerate() {
+                let seed = msg(
+                    &format!("seed-{i}"),
+                    target,
+                    &sender,
+                    100 + i as i64,
+                    Some("seed"),
+                    false,
+                );
+                assert!(store.upsert_message(&session, &seed).is_ok());
+            }
+            // Groups only, one per page, JID ascending.
+            let page1 = store.list_chats_by_jid_page(&session, Some(true), None, 1, None);
+            assert!(page1.is_ok());
+            let Ok(page1) = page1 else { return };
+            assert_eq!(page1.items.len(), 1);
+            assert_eq!(
+                page1.items.first().map(|c| c.jid.as_str()),
+                Some(chat.as_str())
+            );
+            assert!(page1.next_cursor.is_some());
+            let page2 = store.list_chats_by_jid_page(
+                &session,
+                Some(true),
+                None,
+                1,
+                page1.next_cursor.as_deref(),
+            );
+            assert!(page2.is_ok());
+            let Ok(page2) = page2 else { return };
+            assert_eq!(page2.items.len(), 1);
+            assert_eq!(
+                page2.items.first().map(|c| c.jid.as_str()),
+                Some(group2.as_str())
+            );
+            assert!(page2.next_cursor.is_none());
+            // Non-groups: the newsletter and the dm chat, JID ascending.
+            let contacts = store.list_chats_by_jid_page(&session, Some(false), None, 10, None);
+            assert!(contacts.is_ok());
+            if let Ok(contacts) = contacts {
+                let jids: Vec<&str> = contacts.items.iter().map(|c| c.jid.as_str()).collect();
+                assert_eq!(jids, [news.as_str(), dm.as_str()]);
+            }
+            // The query filter applies inside the filtered set.
+            let found =
+                store.list_chats_by_jid_page(&session, Some(false), Some("628111"), 10, None);
+            assert!(found.is_ok());
+            if let Ok(found) = found {
+                assert_eq!(found.items.len(), 1);
+                assert_eq!(
+                    found.items.first().map(|c| c.jid.as_str()),
+                    Some(dm.as_str())
+                );
+            }
+            // An unknown cursor yields an empty page, never a restart.
+            let stale = store.list_chats_by_jid_page(
+                &session,
+                Some(true),
+                None,
+                10,
+                Some("120207055555555555@g.us"),
+            );
+            assert!(stale.is_ok());
+            if let Ok(stale) = stale {
+                assert!(stale.items.is_empty());
+                assert!(stale.next_cursor.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn store_search_refuses_queries_over_the_evaluation_cap() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, chat, sender)) = ready {
+            let other_chat = Jid::parse("120207099999999999@g.us");
+            assert!(other_chat.is_ok());
+            let Ok(other_chat) = other_chat else { return };
+            // One chat holds SEARCH_EVAL_CAP + 1 matches, another holds 3.
+            for i in 0..=SEARCH_EVAL_CAP {
+                let bulk = msg(
+                    &format!("bulk-{i}"),
+                    &chat,
+                    &sender,
+                    1_000 + i,
+                    Some("lorem ipsum dolor"),
+                    false,
+                );
+                assert!(store.upsert_message(&session, &bulk).is_ok());
+            }
+            for i in 0..3 {
+                let few = msg(
+                    &format!("few-{i}"),
+                    &other_chat,
+                    &sender,
+                    5_000 + i,
+                    Some("lorem ipsum dolor"),
+                    false,
+                );
+                assert!(store.upsert_message(&session, &few).is_ok());
+            }
+            // The broad query exceeds the evaluation cap and is refused.
+            let broad = store.search_page(&session, "lorem", None, None, None, None, 10, None);
+            assert!(matches!(broad, Err(StoreError::TooBroad(_))));
+            if let Err(StoreError::TooBroad(message)) = &broad {
+                assert!(message.contains("evaluation limit"), "message: {message}");
+            }
+            // The same term narrowed to the small chat evaluates fine.
+            let page = store.search_page(
+                &session,
+                "lorem",
+                Some(&other_chat),
+                None,
+                None,
+                None,
+                10,
+                None,
+            );
+            assert!(page.is_ok());
+            if let Ok(page) = page {
+                assert_eq!(page.items.len(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn store_search_refuses_when_candidates_exceed_the_examine_limit() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, chat, sender)) = ready {
+            // Seed SEARCH_EXAMINE_LIMIT + 1 messages carrying the term,
+            // almost all from the fixture sender, directly over SQL:
+            // upserting one by one would take minutes.
+            let seeded = {
+                let mut conn = store.lock();
+                let tx = conn.transaction();
+                assert!(tx.is_ok());
+                let Ok(tx) = tx else { return };
+                let bulk = tx.execute_batch(&format!(
+                    "INSERT INTO chats (session, jid, kind, name, last_ts, last_preview) \
+                     VALUES ('alpha', '{}', 'group', NULL, 0, NULL)",
+                    chat.as_str()
+                ));
+                assert!(bulk.is_ok());
+                let insert_msg = tx.prepare(
+                    "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, \
+                     body, media_json, is_from_me, quoted_id, read_flag) \
+                     VALUES ('alpha', ?1, ?2, ?3, ?4, 'text', 'lorem ipsum', NULL, 0, NULL, 0)",
+                );
+                let insert_fts = tx.prepare(
+                    "INSERT INTO messages_fts (session, chat_jid, msg_id, body) \
+                     VALUES ('alpha', ?1, ?2, 'lorem ipsum')",
+                );
+                assert!(insert_msg.is_ok() && insert_fts.is_ok());
+                let (Ok(mut insert_msg), Ok(mut insert_fts)) = (insert_msg, insert_fts) else {
+                    return;
+                };
+                let mut ok = true;
+                for i in 0..=SEARCH_EXAMINE_LIMIT {
+                    let id = format!("x-{i}");
+                    let one =
+                        insert_msg
+                            .execute(params![chat.as_str(), id, sender.as_str(), 10_000 + i,]);
+                    let two = insert_fts.execute(params![chat.as_str(), id]);
+                    if one.is_err() || two.is_err() {
+                        ok = false;
+                        break;
+                    }
+                }
+                drop(insert_msg);
+                drop(insert_fts);
+                ok && tx.commit().is_ok()
+            };
+            assert!(seeded);
+            // Even filtered down to a sender with no messages at all,
+            // the candidate list itself is over the examine limit.
+            let other_sender = Jid::parse("628999888777@s.whatsapp.net");
+            assert!(other_sender.is_ok());
+            let Ok(other_sender) = other_sender else {
+                return;
+            };
+            let refused = store.search_page(
+                &session,
+                "lorem",
+                None,
+                Some(&other_sender),
+                None,
+                None,
+                10,
+                None,
+            );
+            assert!(matches!(refused, Err(StoreError::TooBroad(_))));
+            if let Err(StoreError::TooBroad(message)) = &refused {
+                assert!(message.contains("candidate"), "message: {message}");
+            }
+        }
+    }
+
+    #[test]
+    fn store_search_zero_token_queries_return_empty_page() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, chat, sender)) = ready {
+            let m1 = msg("z1", &chat, &sender, 100, Some("hello world"), false);
+            assert!(store.upsert_message(&session, &m1).is_ok());
+            for query in ["!!!", "*"] {
+                let page = store.search_page(&session, query, None, None, None, None, 10, None);
+                match page {
+                    Ok(page) => {
+                        assert!(page.items.is_empty(), "query {query} must be empty");
+                        assert_eq!(page.next_cursor, None);
+                    }
+                    Err(err) => unreachable!("query {query} must not error: {err}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn store_chats_bad_cursor_returns_empty_page() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, chat, sender)) = ready {
+            let m1 = msg("b1", &chat, &sender, 100, Some("hi"), false);
+            assert!(store.upsert_message(&session, &m1).is_ok());
+            for bad in [
+                "garbage",
+                "abc:120207012345678901@g.us",
+                "100:",
+                "100:999@s.whatsapp.net",
+            ] {
+                let page = store.list_chats_page(&session, 10, false, None, Some(bad));
+                if let Ok(page) = page {
+                    assert!(page.items.is_empty(), "cursor {bad} must page empty");
+                    assert_eq!(page.next_cursor, None);
+                } else {
+                    unreachable!("bad cursor must not error");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn store_chats_query_escapes_like_wildcards() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, chat, sender)) = ready {
+            let m1 = msg("w1", &chat, &sender, 100, Some("hi"), false);
+            assert!(store.upsert_message(&session, &m1).is_ok());
+            assert!(store.set_chat_name(&session, &chat, "100%_real").is_ok());
+            // A literal percent in the query matches the literal name.
+            if let Ok(chats) = store.list_chats(&session, 10, false, Some("100%")) {
+                assert_eq!(chats.len(), 1);
+            } else {
+                unreachable!("percent query failed");
+            }
+            // An underscore in the query must not act as a wildcard:
+            // "100_real" would match "100%_real" only via a wildcard.
+            if let Ok(chats) = store.list_chats(&session, 10, false, Some("100_real")) {
+                assert!(chats.is_empty(), "underscore must be escaped: {chats:?}");
+            } else {
+                unreachable!("underscore query failed");
+            }
+        }
+    }
+
+    #[test]
+    fn store_search_pagination_across_chats_sharing_id_and_ts() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, chat, sender)) = ready {
+            let other_chat = Jid::parse("6281999999999@s.whatsapp.net");
+            assert!(other_chat.is_ok());
+            if let Ok(other_chat) = other_chat {
+                // Both chats hold a message with the same id and the
+                // same timestamp; the keyset must still page each once.
+                let a = msg("dup", &chat, &sender, 500, Some("shared needle"), false);
+                let b = msg(
+                    "dup",
+                    &other_chat,
+                    &sender,
+                    500,
+                    Some("shared needle"),
+                    false,
+                );
+                let c = msg("solo", &chat, &sender, 400, Some("shared needle"), false);
+                assert!(store.upsert_message(&session, &a).is_ok());
+                assert!(store.upsert_message(&session, &b).is_ok());
+                assert!(store.upsert_message(&session, &c).is_ok());
+                let mut seen: Vec<(String, String)> = Vec::new();
+                let mut cursor: Option<String> = None;
+                loop {
+                    let page = store.search_page(
+                        &session,
+                        "needle",
+                        None,
+                        None,
+                        None,
+                        None,
+                        1,
+                        cursor.as_deref(),
+                    );
+                    let page = match page {
+                        Ok(page) => page,
+                        Err(_) => unreachable!("search_page failed"),
+                    };
+                    for message in &page.items {
+                        seen.push((message.chat_jid.as_str().to_owned(), message.id.0.clone()));
+                    }
+                    match page.next_cursor {
+                        Some(next) => cursor = Some(next),
+                        None => break,
+                    }
+                }
+                assert_eq!(
+                    seen,
+                    vec![
+                        ("120207012345678901@g.us".to_owned(), "dup".to_owned()),
+                        ("6281999999999@s.whatsapp.net".to_owned(), "dup".to_owned()),
+                        ("120207012345678901@g.us".to_owned(), "solo".to_owned()),
+                    ],
+                    "chat JID ascending breaks the ts and id tie, every hit exactly once"
+                );
+                // A cursor pointing at one chat must not resolve through
+                // the same id in another chat.
+                let forged = "500|6281999999999@s.whatsapp.net|dup";
+                let page = store.search_page(
+                    &session,
+                    "needle",
+                    None,
+                    None,
+                    None,
+                    None,
+                    10,
+                    Some("999|120207012345678901@g.us|dup"),
+                );
+                if let Ok(page) = page {
+                    assert!(page.items.is_empty(), "ts mismatch is unresolvable");
+                }
+                let page =
+                    store.search_page(&session, "needle", None, None, None, None, 10, Some(forged));
+                if let Ok(page) = page {
+                    assert_eq!(page.items.len(), 1);
+                    if let Some(first) = page.items.first() {
+                        assert_eq!(first.id.0, "solo");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn store_remove_session_deletes_audit_and_meta() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, _chat, _sender)) = ready {
+            let entry = AuditEntry {
+                id: 0,
+                ts_unix: 1_700_000_000,
+                caller: "admin".to_owned(),
+                session: session.as_str().to_owned(),
+                action: "send_text".to_owned(),
+                target: "6281234567890@s.whatsapp.net".to_owned(),
+                content_hash: hash_token("send_text"),
+                decision: "allow".to_owned(),
+                result: "ok".to_owned(),
+                operation_id: None,
+            };
+            assert!(store.append_audit(&entry).is_ok());
+            assert!(store.set_last_seq(&session, 41).is_ok());
+            assert_eq!(store.last_seq(&session).ok(), Some(41));
+            assert!(store.remove_session(&session).is_ok());
+            if let Ok(rows) = store.list_audit(Some(&session), 10) {
+                assert!(rows.is_empty(), "audit rows removed with session");
+            } else {
+                unreachable!("list_audit after remove failed");
+            }
+            assert_eq!(store.last_seq(&session).ok(), Some(0));
+        }
+    }
+
+    #[test]
+    fn store_exp_count_and_clear_chat() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, chat, sender)) = ready {
+            let m1 = msg("c1", &chat, &sender, 100, Some("one"), false);
+            let m2 = msg("c2", &chat, &sender, 200, Some("two"), false);
+            assert!(store.upsert_message(&session, &m1).is_ok());
+            assert!(store.upsert_message(&session, &m2).is_ok());
+            if let Ok(n) = store.count_messages(&session) {
+                assert_eq!(n, 2);
+            } else {
+                unreachable!("count_messages failed");
+            }
+            if let Ok(n) = store.count_chats(&session) {
+                assert_eq!(n, 1);
+            } else {
+                unreachable!("count_chats failed");
+            }
+            let cleared = store.clear_chat(&session, &chat);
+            if let Ok(n) = cleared {
+                assert_eq!(n, 2);
+            } else {
+                unreachable!("clear_chat failed");
+            }
+            if let Ok(n) = store.count_messages(&session) {
+                assert_eq!(n, 0);
+            }
+            if let Ok(n) = store.count_chats(&session) {
+                assert_eq!(n, 1, "clear_chat keeps the chat row");
+            }
+        }
+    }
+
+    #[test]
+    fn store_open_file_roundtrip_keeps_wal_sidecars_next_to_the_db() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-roundtrip-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("roundtrip");
+        assert!(session.is_ok());
+        if let Ok(session) = session {
+            let opened = Store::open(&db);
+            assert!(opened.is_ok());
+            if let Ok(store) = opened {
+                assert!(store.register_session(&session, false).is_ok());
+                assert!(
+                    dir.join("whandlr.db-wal").exists(),
+                    "the WAL sidecar must live next to the database file"
+                );
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    let names: Vec<String> = entries
+                        .filter_map(|entry| entry.ok())
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .collect();
+                    assert!(
+                        names.iter().all(|name| name.starts_with("whandlr.db")),
+                        "unexpected files next to the database: {names:?}"
+                    );
+                } else {
+                    unreachable!("reading the store dir failed");
+                }
+            }
+            let reopened = Store::open(&db);
+            assert!(reopened.is_ok());
+            if let Ok(store) = reopened {
+                assert!(matches!(store.session(&session), Ok(Some(_))));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_open_race_with_a_symlink_swapper_never_initializes_the_victim() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root =
+            std::path::PathBuf::from(format!("/tmp/whandlr-store-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // A deep parent path widens the check-then-open window the
+        // same way a cold daemon start does in the field: opening
+        // the store walks every parent component between the two.
+        let mut dir = root.clone();
+        let depth = 80;
+        for _ in 0..depth {
+            dir.push("d");
+        }
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let victim = dir.join("victim.db");
+        // The victim starts as an empty file: SQLite treats a zero
+        // byte file as an empty database and initializes it in
+        // place, which is exactly the escape being raced here.
+        assert!(std::fs::write(&victim, b"").is_ok());
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        // The link is present most of each cycle, with a brief
+        // absent blip: an open that starts inside the blip is the
+        // one the old check-then-open shape lost to the swap.
+        let blip = std::time::Duration::from_micros(30);
+        let hold = std::time::Duration::from_micros(600);
+        let swapper = {
+            let stop = std::sync::Arc::clone(&stop);
+            let db = db.clone();
+            let victim = victim.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let _ = std::fs::remove_file(&db);
+                    let start = std::time::Instant::now();
+                    while start.elapsed() < blip {
+                        std::hint::spin_loop();
+                    }
+                    let _ = std::os::unix::fs::symlink(&victim, &db);
+                    let start = std::time::Instant::now();
+                    while start.elapsed() < hold {
+                        std::hint::spin_loop();
+                    }
+                }
+            })
+        };
+        for _ in 0..300 {
+            if let Ok(store) = Store::open(&db) {
+                drop(store);
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = swapper.join();
+        assert_eq!(
+            std::fs::metadata(&victim).map(|meta| meta.len()).ok(),
+            Some(0),
+            "the swap race initialized the symlink target as the store"
+        );
+        assert!(
+            !dir.join("victim.db-wal").exists() && !dir.join("victim.db-shm").exists(),
+            "the swap race planted store sidecars next to the victim"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
