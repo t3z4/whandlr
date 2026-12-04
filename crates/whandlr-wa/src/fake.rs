@@ -265,6 +265,7 @@ pub struct FakeState {
     invite_counter: u64,
     quick_counter: u64,
     label_counter: u64,
+    pair_phone: Option<String>,
     pairing_hold: bool,
     pairing_pending: bool,
     pairing_counter: u64,
@@ -486,6 +487,10 @@ impl FakeHandle {
         lock_state(&self.inner).pairing_failure.clone()
     }
 
+    pub fn pair_phone(&self) -> Option<String> {
+        lock_state(&self.inner).pair_phone.clone()
+    }
+
     /// Change the account JID `own_info` reports, simulating a
     /// re-pair to a different WhatsApp account.
     pub fn set_own_jid(&self, jid: &Jid) {
@@ -567,6 +572,7 @@ impl FakeWaAdapter {
             invite_counter: 1,
             quick_counter: 2,
             label_counter: 3,
+            pair_phone: None,
             pairing_hold: false,
             pairing_pending: false,
             pairing_counter: 0,
@@ -751,6 +757,12 @@ impl WaPort for FakeWaAdapter {
             sink(connection);
             Ok(())
         }
+    }
+
+    fn set_pair_phone(&mut self, phone: Option<String>) {
+        // The fake mints its deterministic payloads either way; the
+        // number is only recorded so tests can observe the plumbing.
+        lock_state(&self.inner).pair_phone = phone;
     }
 
     fn shutdown<'a>(&'a mut self) -> impl Future<Output = Result<(), WaError>> + Send + 'a {

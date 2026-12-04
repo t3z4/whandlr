@@ -1084,7 +1084,7 @@ impl Daemon {
     /// Send a lifecycle command (Start or Pair) to a spawned actor,
     /// dropping a dead handle so a later call can retry.
     async fn lifecycle_command(&self, id: &SessionId, pair: bool) -> Result<(), SessionError> {
-        self.lifecycle_command_mode(id, pair, false).await
+        self.lifecycle_command_mode(id, pair, false, None).await
     }
 
     async fn lifecycle_command_mode(
@@ -1092,12 +1092,14 @@ impl Daemon {
         id: &SessionId,
         pair: bool,
         restart: bool,
+        phone: Option<String>,
     ) -> Result<(), SessionError> {
         let sent = if pair && restart {
-            self.send_command(id, |reply| Command::PairRestart { reply })
+            self.send_command(id, |reply| Command::PairRestart { phone, reply })
                 .await
         } else if pair {
-            self.send_command(id, |reply| Command::Pair { reply }).await
+            self.send_command(id, |reply| Command::Pair { phone, reply })
+                .await
         } else {
             self.send_command(id, |reply| Command::Start { reply })
                 .await
@@ -1347,7 +1349,7 @@ impl Daemon {
         caller: &Caller,
         id: &SessionId,
     ) -> Result<PairingStart, SessionError> {
-        self.pair_session_locked_mode(caller, id, false).await
+        self.pair_session_locked_mode(caller, id, false, None).await
     }
 
     async fn pair_session_locked_mode(
@@ -1355,6 +1357,7 @@ impl Daemon {
         caller: &Caller,
         id: &SessionId,
         restart: bool,
+        phone: Option<String>,
     ) -> Result<PairingStart, SessionError> {
         // Starting a pairing flow needs a local or admin caller, and
         // only those caller classes ever receive the pairing payload.
@@ -1375,7 +1378,7 @@ impl Daemon {
         // a logged out session, while Pair is the legal re-pair path
         // out of LoggedOut.
         self.ensure_actor(id)?;
-        self.lifecycle_command_mode(id, true, restart).await?;
+        self.lifecycle_command_mode(id, true, restart, phone).await?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         // The first moment the poll loop observes the session Online
         // with an empty pairing slot. The no-payload return below
@@ -1512,7 +1515,14 @@ impl Daemon {
         if let Some(handle) = self.actor_handle(id) {
             *lock(&handle.pairing) = PairingInfo::default();
         }
-        let start = self.pair_session_locked_mode(caller, id, restart).await?;
+        let pair_phone = if method == PairingMethod::Code {
+            phone.map(|raw| raw.chars().filter(|c| c.is_ascii_digit()).collect::<String>())
+        } else {
+            None
+        };
+        let start = self
+            .pair_session_locked_mode(caller, id, restart, pair_phone)
+            .await?;
         let now = now_unix();
         let (code, qr) = match (method, &start.pairing) {
             (PairingMethod::Code, Some(info)) => (info.code.clone(), None),
@@ -5202,6 +5212,10 @@ mod tests {
             .await?;
         assert_eq!(by_code.code.as_deref(), Some("FAKE1234"));
         assert!(by_code.qr.is_none());
+        // The phone number reached the adapter digits only, as the
+        // protocol pair code request expects.
+        let handle = daemon.fake_handle(&id).ok_or("fake handle missing")?;
+        assert_eq!(handle.pair_phone().as_deref(), Some("15550100001"));
         assert_eq!(by_code.view.expires_unix - by_code.view.started_unix, 120);
         let by_qr = daemon
             .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
@@ -5410,7 +5424,7 @@ mod tests {
         let join = tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
-                    actor::Command::Pair { reply } => {
+                    actor::Command::Pair { reply, .. } => {
                         *actor::lock(&stub_state) = SessionState::Online;
                         let _ = reply.send(Ok(()));
                     }
@@ -5464,7 +5478,7 @@ mod tests {
         let join = tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
-                    actor::Command::Pair { reply } => {
+                    actor::Command::Pair { reply, .. } => {
                         *actor::lock(&stub_state) = SessionState::Online;
                         let delayed_pairing = Arc::clone(&stub_pairing);
                         tokio::spawn(async move {
@@ -5526,7 +5540,7 @@ mod tests {
         let join = tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
-                    actor::Command::Pair { reply } => {
+                    actor::Command::Pair { reply, .. } => {
                         actor::lock(&stub_pairing).qr = Some("FAKE-QR-PAYLOAD".to_owned());
                         let delayed_pairing = Arc::clone(&stub_pairing);
                         tokio::spawn(async move {
@@ -7409,7 +7423,7 @@ mod tests {
                     actor::Command::Start { reply } => {
                         let _ = reply.send(Ok(()));
                     }
-                    actor::Command::Pair { reply } => {
+                    actor::Command::Pair { reply, .. } => {
                         let _ = reply.send(Ok(()));
                     }
                     _ => {}

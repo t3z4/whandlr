@@ -282,6 +282,7 @@ pub struct UpstreamAdapter {
     shared_state: Arc<Mutex<SessionState>>,
     client: Option<Arc<Client>>,
     handle: Option<BotHandle>,
+    pair_phone: Option<String>,
 }
 
 impl UpstreamAdapter {
@@ -291,6 +292,7 @@ impl UpstreamAdapter {
             shared_state: Arc::new(Mutex::new(SessionState::Created)),
             client: None,
             handle: None,
+            pair_phone: None,
         }
     }
 
@@ -359,8 +361,16 @@ impl WaPort for UpstreamAdapter {
             let message_sink = Arc::clone(&sink);
             let message_session = session_id.clone();
 
-            let bot = Bot::builder()
-                .with_backend(store)
+            let mut bot_builder = Bot::builder().with_backend(store);
+            if let Some(phone) = self.pair_phone.clone() {
+                bot_builder = bot_builder.with_pair_code(
+                    whatsapp_rust::pair_code::PairCodeOptions {
+                        phone_number: phone,
+                        ..Default::default()
+                    },
+                );
+            }
+            let bot = bot_builder
                 .with_event_delivery(EventDelivery::Ordered { capacity: 256 })
                 .on_qr_code(move |code, _timeout| {
                     let sink = Arc::clone(&qr_sink);
@@ -565,6 +575,10 @@ impl WaPort for UpstreamAdapter {
             self.handle = Some(handle);
             Ok(())
         }
+    }
+
+    fn set_pair_phone(&mut self, phone: Option<String>) {
+        self.pair_phone = phone;
     }
 
     fn shutdown<'a>(&'a mut self) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
