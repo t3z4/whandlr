@@ -23,10 +23,11 @@ use whandlr_core::{
     clamp_page_limit, effective_limit, now_unix, paginate_by_key, BusinessProfile, CatalogProduct,
     ChatSummary, Confirmation, ContactInfo, EventKind, GroupInfo, GroupParticipant, Jid, JidKind,
     LabelInfo, MediaDownload, MessageId, MessageKind, MessageTarget, NewsletterInfo,
-    NormalizedEvent, NormalizedMessage, OperationId, OwnInfo, Page, QuickReplyInfo, QuoteRef,
-    ReadGroup, RegisteredCheck, SendOutcome, SessionId, SessionState, WaError, MAX_MEDIA_BYTES,
-    MAX_PAGE_SIZE, MAX_TEXT_CHARS, PAGE_DEFAULT_CHATS, PAGE_DEFAULT_CONTACTS, PAGE_DEFAULT_GROUPS,
-    PAGE_DEFAULT_MESSAGES, PAGE_DEFAULT_SEARCH, PAGE_DEFAULT_SESSIONS,
+    NormalizedEvent, NormalizedMessage, OperationId, OwnInfo, Page, PresenceKind, QuickReplyInfo,
+    QuoteRef, ReadGroup, ReceiptKind, RegisteredCheck, SendOutcome, SessionId, SessionState,
+    WaError, MAX_MEDIA_BYTES, MAX_PAGE_SIZE, MAX_TEXT_CHARS, PAGE_DEFAULT_CHATS,
+    PAGE_DEFAULT_CONTACTS, PAGE_DEFAULT_GROUPS, PAGE_DEFAULT_MESSAGES, PAGE_DEFAULT_SEARCH,
+    PAGE_DEFAULT_SESSIONS,
 };
 
 pub use util::{CalcResult, DateTimeReport, UreqFetcher, WeatherFetcher, WeatherReport};
@@ -5235,6 +5236,114 @@ mod tests {
         };
         assert_eq!(pairing.qr.as_deref(), Some("FAKE-QR-PAYLOAD"));
         assert_eq!(pairing.code.as_deref(), Some("FAKE1234"));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_own_text_send_reaches_event_subscribers() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("own-send-event").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = prepare_writable(&daemon, &id).await?;
+        let waiter = {
+            let daemon = Arc::clone(&daemon);
+            let id = id.clone();
+            let dm = dm.clone();
+            tokio::spawn(async move {
+                daemon
+                    .wait_new_message(&Caller::Local, &id, Some(&dm), 10)
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let receipt = daemon
+            .send_text(
+                &Caller::Local,
+                &id,
+                &OperationId::new_random(),
+                &dm,
+                "own event probe",
+                true,
+            )
+            .await?;
+        let found = waiter.await??;
+        let message = found.expect("own send must reach event subscribers");
+        assert!(message.is_from_me);
+        assert_eq!(message.body.as_deref(), Some("own event probe"));
+        assert_eq!(message.id.0, receipt.message_id.expect("send receipt id"));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_stream_events_reach_subscribers() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("stream-events").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let mut receiver = match daemon.subscribe(&id) {
+            Some(receiver) => receiver,
+            None => unreachable!("session must be subscribable"),
+        };
+        while receiver.try_recv().is_ok() {}
+        let handle = match daemon.fake_handle(&id) {
+            Some(handle) => handle,
+            None => unreachable!("fake session must expose its handle"),
+        };
+        let dm = jid(DM_JID)?;
+        handle.inject_receipt(
+            &dm,
+            &dm,
+            vec![MessageId("FAKE-M1".to_owned())],
+            ReceiptKind::Read,
+        );
+        handle.inject_presence(&dm, PresenceKind::Available, None);
+        handle.inject_chat_presence(&dm, &dm, PresenceKind::Typing);
+        handle.inject_identity_change(&dm, None, false);
+
+        let mut receipt = None;
+        let mut global_presence = None;
+        let mut chat_presence = None;
+        let mut security = None;
+        let collect = async {
+            while receipt.is_none()
+                || global_presence.is_none()
+                || chat_presence.is_none()
+                || security.is_none()
+            {
+                match receiver.recv().await {
+                    Ok(event) => match event.kind {
+                        EventKind::Receipt => receipt = event.receipt,
+                        EventKind::Presence => match event.presence {
+                            Some(info) if info.chat_jid.is_some() => chat_presence = Some(info),
+                            Some(info) => global_presence = Some(info),
+                            None => {}
+                        },
+                        EventKind::Security => security = event.security,
+                        _ => {}
+                    },
+                    Err(_) => break,
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), collect).await;
+
+        let receipt = receipt.expect("receipt event must reach subscribers");
+        assert_eq!(receipt.chat_jid, dm);
+        assert_eq!(receipt.sender_jid, dm);
+        assert_eq!(receipt.message_ids, vec![MessageId("FAKE-M1".to_owned())]);
+        assert_eq!(receipt.kind, ReceiptKind::Read);
+        let global = global_presence.expect("presence event must reach subscribers");
+        assert_eq!(global.kind, PresenceKind::Available);
+        assert_eq!(global.chat_jid, None);
+        let chat = chat_presence.expect("chat presence event must reach subscribers");
+        assert_eq!(chat.kind, PresenceKind::Typing);
+        assert_eq!(chat.chat_jid.as_ref(), Some(&dm));
+        let security = security.expect("security event must reach subscribers");
+        assert_eq!(security.user_jid, dm);
+        assert!(!security.implicit);
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
