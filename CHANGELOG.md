@@ -3,6 +3,7 @@
 ## Unreleased
 
 + fix MCP state toggles reporting true for both directions: chat_archive, chat_pin, chat_mute, chat_lock, message_pin, message_star, and business_assign_label now report the state that was actually applied
++ fix doctor warning about a top-level session.db that the current layout never creates; only the per-session databases are checked
 
 ## 0.5.0
 
