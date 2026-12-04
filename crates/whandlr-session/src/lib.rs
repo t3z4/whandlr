@@ -4948,7 +4948,7 @@ mod tests {
             .find(|group| group.jid == info.jid)
             .expect("created group listed");
         assert_eq!(named.name.as_deref(), Some("Quiet Group"));
-        let chats = daemon.list_chats(&Caller::Local, &id)?;
+        let chats = daemon.list_chats(&Caller::Local, &id, 50, false, None)?;
         assert!(
             chats.iter().any(|chat| chat.jid == info.jid),
             "created group missing from chat list"
