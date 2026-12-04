@@ -1,6 +1,11 @@
 //! SQLite persistence for whandlr: sessions, chats, messages with FTS5
 //! search, bearer token hashes, idempotent operations, and the audit log.
 
+#![cfg_attr(
+    test,
+    allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)
+)]
+
 use rusqlite::{params, Connection};
 use sha2::{Digest, Sha256};
 use std::path::Path;
