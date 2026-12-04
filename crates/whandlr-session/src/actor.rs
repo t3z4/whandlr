@@ -613,11 +613,12 @@ impl SessionActor {
                 self.publish(event);
             }
             EventKind::Connection => {
-                if let Some(state) = event.state {
+                let reported = event.state;
+                if let Some(state) = reported {
                     self.set_state(state);
                 }
                 self.publish(event);
-                if event.state == Some(SessionState::Online)
+                if reported == Some(SessionState::Online)
                     && self.state == SessionState::Online
                     && self.pairing_in_flight
                 {
@@ -635,7 +636,7 @@ impl SessionActor {
                     self.publish(success);
                 }
                 if matches!(
-                    event.state,
+                    reported,
                     Some(SessionState::LoggedOut) | Some(SessionState::Stopped { .. })
                 ) {
                     // The attempt is over without linking; a later
@@ -1648,6 +1649,7 @@ mod tests {
             pairing_shared: Arc::new(Mutex::new(PairingInfo::default())),
             adapter: None,
             pair_phone: None,
+            pairing_in_flight: false,
             state: SessionState::Created,
             seq: 0,
             seq_high_water: Arc::new(Mutex::new(HashMap::new())),
