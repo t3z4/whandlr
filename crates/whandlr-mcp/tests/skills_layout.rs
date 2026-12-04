@@ -36,8 +36,7 @@ fn frontmatter(text: &str) -> Vec<(&str, &str)> {
 fn bundled_skills_follow_the_agentskills_layout() {
     let dir = skills_dir();
     let mut names = BTreeSet::new();
-    let entries =
-        std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
+    let entries = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
     for entry in entries {
         let entry = entry.expect("skills dir entry");
         let folder = entry.file_name().to_string_lossy().into_owned();
