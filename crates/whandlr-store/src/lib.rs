@@ -4220,4 +4220,215 @@ mod tests {
             "the outgoing message itself must be stored under the pn thread"
         );
     }
+
+    #[test]
+    fn merge_keeps_the_read_state_of_a_duplicated_message_id() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+
+        // The same message id stored in both threads, as a pre-merge
+        // build left it. The user reads the conversation in the lid
+        // thread, where incoming messages land.
+        store
+            .upsert_message(
+                &session,
+                &msg("dup1", &lid, &lid, 100, Some("hello dup"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("dup1", &pn, &pn, 100, Some("hello dup"), false),
+            )
+            .unwrap();
+        let marked = store.mark_read(&session, &lid, &[]).unwrap();
+        assert_eq!(marked.len(), 1);
+        assert_eq!(
+            store.unread_count(&session).unwrap(),
+            1,
+            "the pn copy of dup1 is still unread before the merge"
+        );
+
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+
+        let history = store.list_messages(&session, &pn, 50, None).unwrap();
+        assert_eq!(
+            history.len(),
+            2,
+            "the duplicated id must collapse to one copy: {history:?}"
+        );
+        assert_eq!(
+            store.unread_count(&session).unwrap(),
+            1,
+            "only the trigger message is unread; dup1 was already read in the lid thread"
+        );
+    }
+
+    #[test]
+    fn remove_session_forgets_the_lid_pn_mapping() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+
+        store
+            .upsert_message(
+                &session,
+                &msg("in1", &lid, &lid, 100, Some("hello one"), false),
+            )
+            .unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 200, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+
+        store.remove_session(&session).unwrap();
+        store.register_session(&session, false).unwrap();
+
+        // A new session reusing the same id: a lid addressed message
+        // with no alternate form must stay in the lid thread, because
+        // this session never learned a mapping.
+        store
+            .upsert_message(
+                &session,
+                &msg("fresh1", &lid, &lid, 100, Some("fresh body"), false),
+            )
+            .unwrap();
+        let via_lid = store.list_messages(&session, &lid, 50, None).unwrap();
+        let via_pn = store.list_messages(&session, &pn, 50, None).unwrap();
+        assert_eq!(via_lid.len(), 1, "the fresh session keeps the lid thread");
+        assert_eq!(
+            via_pn.len(),
+            0,
+            "a stale mapping leaked across remove_session: {via_pn:?}"
+        );
+        let chats = store.list_chats(&session, 50, false, None).unwrap();
+        assert!(
+            chats.iter().all(|chat| chat.jid == lid),
+            "fresh session chats must not contain the old pn thread: {chats:?}"
+        );
+    }
+
+    #[test]
+    fn search_by_lid_sender_finds_merged_messages() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+
+        store
+            .upsert_message(
+                &session,
+                &msg("in1", &lid, &lid, 100, Some("hello one"), false),
+            )
+            .unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 200, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+
+        let by_pn = store
+            .search(&session, "hello", None, Some(&pn), None, None, 50)
+            .unwrap();
+        assert_eq!(by_pn.len(), 1, "control: search by pn sender finds in1");
+        let by_lid = store
+            .search(&session, "hello", None, Some(&lid), None, None, 50)
+            .unwrap();
+        assert_eq!(
+            by_lid.len(),
+            1,
+            "search by lid sender must resolve to the same contact after the merge"
+        );
+    }
+
+    #[test]
+    fn search_by_pn_sender_finds_group_messages_sent_under_the_lid() {
+        let Some((store, session, group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+
+        // Learn the pairing through a direct message first.
+        store
+            .upsert_message(
+                &session,
+                &msg("in1", &lid, &lid, 100, Some("hello one"), false),
+            )
+            .unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 200, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+
+        // Group senders keep the form they arrived in, so the group
+        // message stays under the lid even though the pairing is known.
+        store
+            .upsert_message(
+                &session,
+                &msg("g1", &group, &lid, 300, Some("group hello"), false),
+            )
+            .unwrap();
+        let by_lid = store
+            .search(&session, "group", None, Some(&lid), None, None, 50)
+            .unwrap();
+        assert_eq!(by_lid.len(), 1, "control: search by lid sender finds g1");
+        let by_pn = store
+            .search(&session, "group", None, Some(&pn), None, None, 50)
+            .unwrap();
+        assert_eq!(
+            by_pn.len(),
+            1,
+            "search by pn sender must also match group messages sent under the lid"
+        );
+    }
+
+    #[test]
+    fn merge_moves_edit_id_aliases_to_the_pn_thread() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+
+        store
+            .upsert_message(
+                &session,
+                &msg("in1", &lid, &lid, 100, Some("hello one"), false),
+            )
+            .unwrap();
+        let edit_id = MessageId("edit1".to_owned());
+        let applied = store
+            .apply_edit(
+                &session,
+                &lid,
+                &MessageId("in1".to_owned()),
+                "hello edited",
+                Some(&edit_id),
+            )
+            .unwrap();
+        assert!(applied, "the edit must land on the stored message");
+        assert!(
+            store.get_message(&session, &lid, &edit_id).unwrap().is_some(),
+            "control: the edit id resolves before the merge"
+        );
+
+        let mut trigger = msg("in2", &lid, &lid, 200, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+
+        let fetched = store.get_message(&session, &pn, &edit_id).unwrap();
+        assert!(
+            fetched.is_some(),
+            "the edit id must still resolve after the merge"
+        );
+        if let Some(fetched) = fetched {
+            assert_eq!(fetched.id.0, "in1");
+            assert_eq!(fetched.body.as_deref(), Some("hello edited"));
+        }
+    }
 }
