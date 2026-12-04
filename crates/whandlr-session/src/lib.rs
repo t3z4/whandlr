@@ -3131,6 +3131,23 @@ impl Daemon {
         Ok(())
     }
 
+    async fn confirmed_value<T>(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        chat: &Jid,
+        confirmed: bool,
+        action: &str,
+        build: impl FnOnce(oneshot::Sender<Result<T, WaError>>) -> Command,
+    ) -> Result<T, SessionError> {
+        self.check_write_only(caller, id, chat, WriteClass::Confirmed, confirmed)?;
+        self.ensure_ready(id)?;
+        let hash = content_hash(&self.audit_key, action);
+        let value = self.call_value(id, build).await?;
+        self.audit(caller, id, action, chat, &hash, "done", None);
+        Ok(value)
+    }
+
     async fn global_confirmed_unit(
         &self,
         caller: &Caller,
@@ -3662,14 +3679,22 @@ impl Daemon {
         id: &SessionId,
         group: &Jid,
         participants: &[Jid],
+        confirmed: bool,
     ) -> Result<(), SessionError> {
         let group_owned = group.clone();
         let participants_owned = participants.to_vec();
-        self.light_unit(caller, id, group, |reply| Command::GroupAddParticipants {
-            group: group_owned,
-            participants: participants_owned,
-            reply,
-        })
+        self.confirmed_unit(
+            caller,
+            id,
+            group,
+            confirmed,
+            "group_add_participants",
+            |reply| Command::GroupAddParticipants {
+                group: group_owned,
+                participants: participants_owned,
+                reply,
+            },
+        )
         .await
     }
 
@@ -3680,14 +3705,22 @@ impl Daemon {
         group: &Jid,
         participants: &[Jid],
         admin: bool,
+        confirmed: bool,
     ) -> Result<(), SessionError> {
+        let action = if admin {
+            "group_promote_participants"
+        } else {
+            "group_demote_participants"
+        };
         let group_owned = group.clone();
         let participants_owned = participants.to_vec();
-        self.light_unit(caller, id, group, |reply| Command::GroupSetAdmin {
-            group: group_owned,
-            participants: participants_owned,
-            admin,
-            reply,
+        self.confirmed_unit(caller, id, group, confirmed, action, |reply| {
+            Command::GroupSetAdmin {
+                group: group_owned,
+                participants: participants_owned,
+                admin,
+                reply,
+            }
         })
         .await
     }
@@ -3737,13 +3770,21 @@ impl Daemon {
         id: &SessionId,
         group: &Jid,
         announce: bool,
+        confirmed: bool,
     ) -> Result<(), SessionError> {
         let group_owned = group.clone();
-        self.light_unit(caller, id, group, |reply| Command::GroupSetAnnounce {
-            group: group_owned,
-            announce,
-            reply,
-        })
+        self.confirmed_unit(
+            caller,
+            id,
+            group,
+            confirmed,
+            "group_set_announce",
+            |reply| Command::GroupSetAnnounce {
+                group: group_owned,
+                announce,
+                reply,
+            },
+        )
         .await
     }
 
@@ -3753,12 +3794,15 @@ impl Daemon {
         id: &SessionId,
         group: &Jid,
         locked: bool,
+        confirmed: bool,
     ) -> Result<(), SessionError> {
         let group_owned = group.clone();
-        self.light_unit(caller, id, group, |reply| Command::GroupSetLocked {
-            group: group_owned,
-            locked,
-            reply,
+        self.confirmed_unit(caller, id, group, confirmed, "group_set_locked", |reply| {
+            Command::GroupSetLocked {
+                group: group_owned,
+                locked,
+                reply,
+            }
         })
         .await
     }
@@ -3768,13 +3812,21 @@ impl Daemon {
         caller: &Caller,
         id: &SessionId,
         group: &Jid,
+        confirmed: bool,
     ) -> Result<String, SessionError> {
         let group_owned = group.clone();
-        self.light_value(caller, id, group, |reply| Command::GroupInviteLink {
-            group: group_owned,
-            revoke: true,
-            reply,
-        })
+        self.confirmed_value(
+            caller,
+            id,
+            group,
+            confirmed,
+            "group_revoke_invite_link",
+            |reply| Command::GroupInviteLink {
+                group: group_owned,
+                revoke: true,
+                reply,
+            },
+        )
         .await
     }
 
@@ -3783,6 +3835,7 @@ impl Daemon {
         caller: &Caller,
         id: &SessionId,
         target: &str,
+        confirmed: bool,
     ) -> Result<(), SessionError> {
         if target.trim().is_empty() {
             return Err(SessionError::Validation(
@@ -3791,10 +3844,10 @@ impl Daemon {
         }
         match Jid::parse(target) {
             Ok(parsed) => {
-                self.check_write_only(caller, id, &parsed, WriteClass::Light, false)?;
+                self.check_write_only(caller, id, &parsed, WriteClass::Confirmed, confirmed)?;
             }
             Err(_) => {
-                self.check_global_write(caller, id, WriteClass::Light, false)?;
+                self.check_global_write(caller, id, WriteClass::Confirmed, confirmed)?;
             }
         }
         self.ensure_ready(id)?;
@@ -3815,6 +3868,16 @@ impl Daemon {
                 tracing::warn!("recording a joined group failed: {err}");
             }
         }
+        let hash = content_hash(&self.audit_key, "group_join");
+        self.audit(
+            caller,
+            id,
+            "group_join",
+            &outcome.group,
+            &hash,
+            "done",
+            None,
+        );
         Ok(())
     }
 
@@ -5430,7 +5493,7 @@ mod tests {
         daemon.set_allowlist(&Caller::Local, &id, vec![joined.as_str().to_owned()])?;
         daemon.set_writes_enabled(&Caller::Local, &id, true)?;
         daemon
-            .group_join(&Caller::Local, &id, joined.as_str())
+            .group_join(&Caller::Local, &id, joined.as_str(), true)
             .await?;
         let groups = daemon.group_list(&Caller::Local, &id)?;
         assert!(
@@ -5439,6 +5502,123 @@ mod tests {
         );
         let messages = daemon.list_messages(&Caller::Local, &id, &joined, 10, None)?;
         assert!(messages.is_empty());
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_group_add_participants_requires_confirmation() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-add-confirm").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let member = prepare_writable(&daemon, &id).await?;
+        let info = daemon
+            .group_create(&Caller::Local, &id, "Confirm Add Group", &[member], true)
+            .await?;
+        daemon.set_allowlist(
+            &Caller::Local,
+            &id,
+            vec![
+                DM_JID.to_owned(),
+                GROUP_JID.to_owned(),
+                info.jid.as_str().to_owned(),
+            ],
+        )?;
+        let extra = jid(GROUP_SENDER_JID)?;
+        let extra_slice = std::slice::from_ref(&extra);
+        let denied = daemon
+            .group_add_participants(&Caller::Local, &id, &info.jid, extra_slice, false)
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::ConfirmationRequired)),
+            "add without confirmation must be refused: {denied:?}"
+        );
+        daemon
+            .group_add_participants(&Caller::Local, &id, &info.jid, extra_slice, true)
+            .await?;
+        // The other membership changing group writes share the class:
+        // promote, demote, announce, locked, and revoke invite link
+        // each refuse without confirmation and succeed with it.
+        let denied = daemon
+            .group_set_admin(&Caller::Local, &id, &info.jid, extra_slice, true, false)
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::ConfirmationRequired)),
+            "promote without confirmation must be refused: {denied:?}"
+        );
+        daemon
+            .group_set_admin(&Caller::Local, &id, &info.jid, extra_slice, true, true)
+            .await?;
+        let denied = daemon
+            .group_set_admin(&Caller::Local, &id, &info.jid, extra_slice, false, false)
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::ConfirmationRequired)),
+            "demote without confirmation must be refused: {denied:?}"
+        );
+        daemon
+            .group_set_admin(&Caller::Local, &id, &info.jid, extra_slice, false, true)
+            .await?;
+        let denied = daemon
+            .group_set_announce(&Caller::Local, &id, &info.jid, true, false)
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::ConfirmationRequired)),
+            "set announce without confirmation must be refused: {denied:?}"
+        );
+        daemon
+            .group_set_announce(&Caller::Local, &id, &info.jid, true, true)
+            .await?;
+        let denied = daemon
+            .group_set_locked(&Caller::Local, &id, &info.jid, true, false)
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::ConfirmationRequired)),
+            "set locked without confirmation must be refused: {denied:?}"
+        );
+        daemon
+            .group_set_locked(&Caller::Local, &id, &info.jid, true, true)
+            .await?;
+        let denied = daemon
+            .group_revoke_invite_link(&Caller::Local, &id, &info.jid, false)
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::ConfirmationRequired)),
+            "revoke invite link without confirmation must be refused: {denied:?}"
+        );
+        let link = daemon
+            .group_revoke_invite_link(&Caller::Local, &id, &info.jid, true)
+            .await?;
+        assert!(!link.is_empty(), "revoke returns the new invite link");
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_group_join_requires_confirmation() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-join-confirm").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let joined = jid("120207000000000077@g.us")?;
+        daemon.set_allowlist(&Caller::Local, &id, vec![joined.as_str().to_owned()])?;
+        daemon.set_writes_enabled(&Caller::Local, &id, true)?;
+        let denied = daemon
+            .group_join(&Caller::Local, &id, joined.as_str(), false)
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::ConfirmationRequired)),
+            "join without confirmation must be refused: {denied:?}"
+        );
+        daemon
+            .group_join(&Caller::Local, &id, joined.as_str(), true)
+            .await?;
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            groups.iter().any(|group| group.jid == joined),
+            "confirmed join must list the group: {groups:?}"
+        );
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
