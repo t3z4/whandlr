@@ -4406,14 +4406,7 @@ mod tests {
         // recipient_alt names the account's own number: pairing the
         // chat (the sender's LID) with it would merge the sender's
         // thread into the account's own number thread.
-        let mut incoming = msg(
-            "in1",
-            &contact_lid,
-            &contact_lid,
-            100,
-            Some("hi"),
-            false,
-        );
+        let mut incoming = msg("in1", &contact_lid, &contact_lid, 100, Some("hi"), false);
         incoming.recipient_alt = Some(own_pn.clone());
         store.upsert_message(&session, &incoming).unwrap();
 
