@@ -3272,7 +3272,6 @@ async fn cmd_doctor(cli: &Cli, rest: &Rest) -> CliResult<()> {
     #[cfg(unix)]
     {
         check_file_mode(&mut lines, "whandlr.db", &dir.join("whandlr.db"));
-        check_file_mode(&mut lines, "session.db", &dir.join("session.db"));
         check_cli_token_mode(&mut lines, &dir.join("cli.token"));
         let sessions_dir = dir.join("sessions");
         if let Ok(entries) = std::fs::read_dir(&sessions_dir) {
