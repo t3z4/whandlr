@@ -4111,10 +4111,16 @@ mod tests {
         // Stored as the pre-fix build left it: incoming under the LID
         // thread, outgoing under the phone number thread.
         store
-            .upsert_message(&session, &msg("in1", &lid, &lid, 100, Some("hello one"), false))
+            .upsert_message(
+                &session,
+                &msg("in1", &lid, &lid, 100, Some("hello one"), false),
+            )
             .unwrap();
         store
-            .upsert_message(&session, &msg("out1", &pn, &me, 200, Some("reply text"), true))
+            .upsert_message(
+                &session,
+                &msg("out1", &pn, &me, 200, Some("reply text"), true),
+            )
             .unwrap();
 
         // The next incoming message carries the alternate form, which
@@ -4129,19 +4135,35 @@ mod tests {
             .map(|chat| &chat.jid)
             .filter(|jid| **jid == pn || **jid == lid)
             .collect();
-        assert_eq!(dm_chats, vec![&pn], "split threads must merge into the pn thread");
+        assert_eq!(
+            dm_chats,
+            vec![&pn],
+            "split threads must merge into the pn thread"
+        );
 
         let history = store.list_messages(&session, &pn, 50, None).unwrap();
         let ids: Vec<&str> = history.iter().map(|item| item.id.0.as_str()).collect();
-        assert_eq!(ids, vec!["in2", "out1", "in1"], "merged history under the pn thread");
+        assert_eq!(
+            ids,
+            vec!["in2", "out1", "in1"],
+            "merged history under the pn thread"
+        );
 
         let via_lid = store.list_messages(&session, &lid, 50, None).unwrap();
-        assert_eq!(via_lid.len(), 3, "a lid argument must resolve to the pn thread");
+        assert_eq!(
+            via_lid.len(),
+            3,
+            "a lid argument must resolve to the pn thread"
+        );
 
         let found = store
             .search(&session, "hello", None, None, None, None, 50)
             .unwrap();
-        assert_eq!(found.len(), 2, "search must see both merged incoming messages");
+        assert_eq!(
+            found.len(),
+            2,
+            "search must see both merged incoming messages"
+        );
         assert!(
             found.iter().all(|item| item.chat_jid == pn),
             "search results must carry the pn chat jid"
@@ -4150,10 +4172,17 @@ mod tests {
         let fetched = store
             .get_message(&session, &lid, &MessageId("in1".to_owned()))
             .unwrap();
-        assert!(fetched.is_some(), "get_message must resolve a lid chat argument");
+        assert!(
+            fetched.is_some(),
+            "get_message must resolve a lid chat argument"
+        );
 
         let marked = store.mark_read(&session, &lid, &[]).unwrap();
-        assert_eq!(marked.len(), 2, "mark_read via the lid must clear both incoming");
+        assert_eq!(
+            marked.len(),
+            2,
+            "mark_read via the lid must clear both incoming"
+        );
         let unread = store.unread_count(&session).unwrap();
         assert_eq!(unread, 0);
     }
@@ -4168,7 +4197,10 @@ mod tests {
         let me = Jid::parse("6285822421144@s.whatsapp.net").unwrap();
 
         store
-            .upsert_message(&session, &msg("in1", &lid, &lid, 100, Some("hello one"), false))
+            .upsert_message(
+                &session,
+                &msg("in1", &lid, &lid, 100, Some("hello one"), false),
+            )
             .unwrap();
         // An outgoing message addressed to the LID whose recipient_alt
         // names the phone number teaches the same mapping.
@@ -4178,7 +4210,11 @@ mod tests {
 
         let history = store.list_messages(&session, &pn, 50, None).unwrap();
         let ids: Vec<&str> = history.iter().map(|item| item.id.0.as_str()).collect();
-        assert_eq!(ids, vec!["out1", "in1"], "both messages must land in the pn thread");
+        assert_eq!(
+            ids,
+            vec!["out1", "in1"],
+            "both messages must land in the pn thread"
+        );
         assert!(
             history.iter().all(|item| item.chat_jid == pn),
             "the outgoing message itself must be stored under the pn thread"
