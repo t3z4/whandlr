@@ -36,6 +36,10 @@ pub struct CreatedGroup {
     pub subject: String,
     pub participants: Vec<Jid>,
     pub admins: Vec<Jid>,
+    /// The group creator, who is its super admin. `None` for a group
+    /// registered by `group_join`: the account merely joined it, so
+    /// it is a plain participant there, not the super admin.
+    pub creator: Option<Jid>,
 }
 
 /// Name of the file inside the session data dir where the fake
@@ -65,6 +69,8 @@ struct PersistedCreatedGroup {
     subject: String,
     participants: Vec<String>,
     admins: Vec<String>,
+    #[serde(default)]
+    creator: Option<String>,
 }
 
 /// Why the chain around a session dir may not carry fake state, or
@@ -180,6 +186,7 @@ fn durable_snapshot(state: &FakeState) -> PersistedFakeState {
                     .map(|j| j.as_str().to_owned())
                     .collect(),
                 admins: group.admins.iter().map(|j| j.as_str().to_owned()).collect(),
+                creator: group.creator.as_ref().map(|j| j.as_str().to_owned()),
             })
             .collect(),
         group_participants: Some(
@@ -220,6 +227,10 @@ fn restore_durable(state: &mut FakeState, snapshot: PersistedFakeState) {
                         subject: group.subject,
                         participants: parse_jids(&group.participants),
                         admins: parse_jids(&group.admins),
+                        creator: group
+                            .creator
+                            .as_deref()
+                            .and_then(|raw| Jid::parse(raw).ok()),
                     },
                 )
             })
@@ -478,6 +489,10 @@ impl FakeWaAdapter {
                             subject: group.subject,
                             participants: parse_jids(&group.participants),
                             admins: parse_jids(&group.admins),
+                            creator: group
+                                .creator
+                                .as_deref()
+                                .and_then(|raw| Jid::parse(raw).ok()),
                         },
                     );
                 }
@@ -845,10 +860,18 @@ impl WaPort for FakeWaAdapter {
             };
             let member_jids: Vec<Jid> = member_jids.iter().map(&replace_initial).collect();
             let admin_jids: Vec<Jid> = admin_jids.iter().map(&replace_initial).collect();
+            // Only the creator is super admin: the fixture group and
+            // groups minted by group_create have the account as
+            // creator, while a group registered by group_join has no
+            // creator, so the account stays a plain participant there.
+            let creator: Option<Jid> = match &created {
+                Some(record) => record.creator.as_ref().map(&replace_initial),
+                None => Some(own.clone()),
+            };
             let participants: Vec<GroupParticipant> = member_jids
                 .into_iter()
                 .map(|jid| {
-                    let is_super_admin = jid == own;
+                    let is_super_admin = creator.as_ref() == Some(&jid);
                     GroupParticipant {
                         is_admin: is_super_admin || admin_jids.contains(&jid),
                         is_super_admin,
@@ -1466,6 +1489,7 @@ impl WaPort for FakeWaAdapter {
                             .filter(|m| m.is_admin)
                             .map(|m| m.jid.clone())
                             .collect(),
+                        creator: members.first().map(|m| m.jid.clone()),
                     },
                 );
                 self.persist_or_restore(&mut state, snapshot)?;
@@ -1694,6 +1718,7 @@ impl WaPort for FakeWaAdapter {
                         subject: String::new(),
                         participants: vec![own],
                         admins: Vec::new(),
+                        creator: None,
                     },
                 );
                 self.persist_or_restore(&mut state, snapshot)?;
@@ -2213,6 +2238,37 @@ mod tests {
         let info = adapter.group_info(&joined).await.unwrap();
         assert_eq!(info.jid, joined);
         assert_eq!(info.participants.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fake_joined_group_reports_own_as_plain_participant() {
+        let (mut adapter, _handle) = WaAdapter::fake(test_config());
+        let (sink, _events) = collecting_sink();
+        adapter.connect(sink).await.unwrap();
+        let joined = Jid::parse("120207000000000099@g.us").unwrap();
+        adapter.group_join(joined.as_str()).await.unwrap();
+        let info = adapter.group_info(&joined).await.unwrap();
+        assert_eq!(info.participants.len(), 1);
+        let own = &info.participants[0];
+        assert_eq!(own.jid.as_str(), FAKE_OWN_JID);
+        assert!(
+            !own.is_admin,
+            "a merely joined group must not make the account an admin"
+        );
+        assert!(
+            !own.is_super_admin,
+            "a merely joined group must not make the account the super admin"
+        );
+        // A group the account creates still reports it as super admin.
+        let created = adapter.group_create("Owned Group", &[]).await.unwrap();
+        let created_info = adapter.group_info(&created.jid).await.unwrap();
+        let creator = created_info
+            .participants
+            .iter()
+            .find(|p| p.jid.as_str() == FAKE_OWN_JID)
+            .expect("creator present in created group");
+        assert!(creator.is_admin);
+        assert!(creator.is_super_admin);
     }
 
     #[tokio::test]
