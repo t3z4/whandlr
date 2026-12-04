@@ -1673,6 +1673,25 @@ impl WaPort for FakeWaAdapter {
                 Ok(parsed) if parsed.kind() == JidKind::Group => parsed,
                 _ => Jid::parse(FAKE_GROUP_JID).map_err(|e| WaError::Validation(e.to_string()))?,
             };
+            // Register a group the fake has never seen so group_info
+            // and the participant operations agree that it exists,
+            // with the account itself as the only known member.
+            if group.as_str() != FAKE_GROUP_JID
+                && !state.created_groups.contains_key(group.as_str())
+            {
+                let snapshot = durable_snapshot(&state);
+                let own = Jid::parse(&state.own_jid)
+                    .map_err(|e| WaError::Validation(e.to_string()))?;
+                state.created_groups.insert(
+                    group.as_str().to_owned(),
+                    CreatedGroup {
+                        subject: String::new(),
+                        participants: vec![own],
+                        admins: Vec::new(),
+                    },
+                );
+                self.persist_or_restore(&mut state, snapshot)?;
+            }
             Ok(GroupJoinOutcome {
                 group,
                 pending_approval: false,
