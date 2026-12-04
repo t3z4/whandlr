@@ -61,7 +61,7 @@ whandlr session connect main
 whandlr messages unread --session main --json
 ```
 
-The first command pairs an account (keep your phone nearby to scan the QR code or type the pairing code) and creates the session in one flow; pairing only works while the daemon is stopped, which is why it comes first. `session connect` then brings the paired account online in the daemon so new messages sync. The daemon listens on `127.0.0.1:9741`.
+The first command pairs an account (keep your phone nearby to scan the QR code or type the pairing code) and creates the session in one flow; with the daemon stopped it pairs in-process, and with the daemon running it drives the daemon pairing endpoints instead. `session connect` then brings the paired account online in the daemon so new messages sync. The daemon listens on `127.0.0.1:9741`.
 
 ## Features
 

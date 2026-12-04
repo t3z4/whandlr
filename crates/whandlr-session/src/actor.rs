@@ -513,10 +513,11 @@ impl SessionActor {
             );
         }
         // Pairing payloads are secrets: they live only in the actor's
-        // pairing slot, which the daemon hands to local callers. The
-        // broadcast copy is redacted so hub subscribers (any token with
-        // session access, for example over the websocket) never receive
-        // a live QR payload or pairing code.
+        // pairing slot, which the daemon hands to local and admin
+        // callers in a pairing start response. The broadcast copy is
+        // redacted so hub subscribers (any token with session access,
+        // for example over the websocket) never receive a live QR
+        // payload or pairing code.
         let outbound = if matches!(event.kind, EventKind::PairingQr | EventKind::PairingCode) {
             let mut redacted = event.clone();
             redacted.text = None;

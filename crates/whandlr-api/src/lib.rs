@@ -36,7 +36,7 @@ use whandlr_core::{
     DEFAULT_PAGE_SIZE, DEFAULT_PER_CHAT_LIMIT, VERSION,
 };
 use whandlr_policy::Caller;
-use whandlr_session::{Daemon, SessionError};
+use whandlr_session::{Daemon, PairingAttemptView, PairingMethod, SessionError};
 
 #[derive(Clone)]
 pub struct ApiState {
@@ -363,6 +363,8 @@ pub fn router(daemon: Arc<Daemon>) -> Router {
         .route("/v1/sessions/{id}/stop", post(stop_session))
         .route("/v1/sessions/{id}/logout", post(logout_session))
         .route("/v1/sessions/{id}/pair", post(pair_session))
+        .route("/v1/sessions/{id}/pair/status", get(pair_status))
+        .route("/v1/sessions/{id}/pair/wait", get(pair_wait))
         .route("/v1/sessions/{id}/chats", get(list_chats))
         .route("/v1/sessions/{id}/messages", get(list_messages))
         .route("/v1/sessions/{id}/messages/unread", get(unread))
@@ -672,7 +674,9 @@ async fn openapi(State(state): State<ApiState>, req: axum::extract::Request) -> 
             "/v1/sessions/{id}/start": { "post": { "summary": "start a session" } },
             "/v1/sessions/{id}/stop": { "post": { "summary": "stop a session" } },
             "/v1/sessions/{id}/logout": { "post": { "summary": "log a session out" } },
-            "/v1/sessions/{id}/pair": { "post": { "summary": "begin pairing; the pairing payload is not returned over REST, complete pairing in the local CLI" } },
+            "/v1/sessions/{id}/pair": { "post": { "summary": "start a daemon pairing attempt (admin); body method code needs a phone number and returns the pairing code, method qr returns the QR payload" } },
+            "/v1/sessions/{id}/pair/status": { "get": { "summary": "pairing attempt status: pending, linked, expired, or failed; never returns a pairing payload" } },
+            "/v1/sessions/{id}/pair/wait": { "get": { "summary": "long poll the pairing attempt status until it is terminal or timeout_secs (1 to 120) passes" } },
             "/v1/sessions/{id}/chats": { "get": { "summary": "list chats" } },
             "/v1/sessions/{id}/messages": { "get": { "summary": "list messages in one chat" } },
             "/v1/sessions/{id}/messages/unread": { "get": { "summary": "unread messages grouped by chat" } },
@@ -923,6 +927,7 @@ fn operation_query_params(path: &str, method: &str) -> &'static [&'static str] {
         ("/v1/sessions/{id}/messages/{mid}", "get") => &["ChatRequired"],
         ("/v1/sessions/{id}/messages/{mid}/media", "get") => &["ChatRequired"],
         ("/v1/sessions/{id}/messages/wait-new", "get") => &["Chat", "TimeoutSecs"],
+        ("/v1/sessions/{id}/pair/wait", "get") => &["TimeoutSecs"],
         ("/v1/sessions/{id}/contacts", "get") => &["Query", "Limit", "Cursor"],
         ("/v1/sessions/{id}/groups", "get") => &["Limit", "Cursor"],
         ("/v1/sessions/{id}/audit", "get") => &["Limit"],
@@ -1066,11 +1071,33 @@ async fn remove_session(
     ok(json!({ "removed": id.as_str() }))
 }
 
+#[derive(Debug, Deserialize)]
+struct PairBody {
+    method: Option<String>,
+    phone: Option<String>,
+}
+
+fn pairing_attempt_json(view: &PairingAttemptView) -> Value {
+    json!({
+        "session": view.session.as_str(),
+        "method": view.method.name(),
+        "status": view.status.name(),
+        "failure_reason": view.failure_reason,
+        "started_unix": view.started_unix,
+        "expires_unix": view.expires_unix,
+    })
+}
+
+/// Start a pairing attempt in the running daemon. Admin only: the
+/// response carries the pairing code or QR payload, which are secrets
+/// on the same level as a token. They are returned only here, in the
+/// start response; status and wait never carry a payload, and nothing
+/// pairing related is written to the audit log.
 async fn pair_session(
     State(state): State<ApiState>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
-    _body: Option<ApiJson<Value>>,
+    body: Option<ApiJson<PairBody>>,
 ) -> ApiResult<Response> {
     let caller = authenticate(&state, &headers)?;
     if let Err(err) = require_admin(&caller) {
@@ -1078,17 +1105,56 @@ async fn pair_session(
         return Err(err);
     }
     let id = parse_session(&id)?;
-    let start = state.daemon.pair_session(&caller, &id).await?;
-    // The pairing payload (QR data or pairing code) is never returned
-    // over REST: the daemon only hands it to Caller::Local, and this
-    // route additionally strips it so no future daemon change can leak
-    // it to a token caller.
-    let state_value = serde_json::to_value(start.state)
-        .map_err(|e| ApiError::coded(500, "INTERNAL", format!("serialization failed: {e}")))?;
-    ok(json!({
-        "state": state_value,
-        "pairing": "started; complete it in the local CLI",
-    }))
+    let body = body.map(|ApiJson(body)| body);
+    let method = match body.as_ref().and_then(|b| b.method.as_deref()) {
+        None | Some("qr") => PairingMethod::Qr,
+        Some("code") => PairingMethod::Code,
+        Some(other) => {
+            return Err(ApiError::validation(format!(
+                "unknown pairing method: {other}; use code or qr"
+            )))
+        }
+    };
+    let phone = body.as_ref().and_then(|b| b.phone.as_deref());
+    let start = state
+        .daemon
+        .start_pairing(&caller, &id, method, phone)
+        .await?;
+    let mut data = pairing_attempt_json(&start.view);
+    data["code"] = json!(start.code);
+    data["qr"] = json!(start.qr);
+    ok(data)
+}
+
+async fn pair_status(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Response> {
+    let caller = authenticate(&state, &headers)?;
+    let id = parse_session(&id)?;
+    let view = state.daemon.pairing_status(&caller, &id)?;
+    ok(pairing_attempt_json(&view))
+}
+
+#[derive(Debug, Deserialize)]
+struct PairWaitQuery {
+    timeout_secs: Option<u64>,
+}
+
+async fn pair_wait(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    ApiQuery(query): ApiQuery<PairWaitQuery>,
+) -> ApiResult<Response> {
+    let caller = authenticate(&state, &headers)?;
+    let id = parse_session(&id)?;
+    let view = state
+        .daemon
+        .wait_pairing(&caller, &id, query.timeout_secs.unwrap_or(120))
+        .await?;
+    ok(pairing_attempt_json(&view))
 }
 
 #[derive(Debug, Deserialize)]

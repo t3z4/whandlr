@@ -29,6 +29,30 @@ something does not connect.
   whandlr token create --scope admin --json
   ```
 
+## Pairing a new account through the daemon
+
+Pairing runs in the daemon, so an agent with an admin token can drive
+it over REST while the daemon is running:
+
+1. Create the session: `POST /v1/sessions` with `{"id": "<name>"}`.
+2. Start an attempt: `POST /v1/sessions/<name>/pair` with
+   `{"method": "code", "phone": "<international format>"}` to get an
+   8 digit pairing code back, or `{"method": "qr"}` to get the QR
+   payload string. Show it to the user and have them complete the
+   link on their phone.
+3. Wait for the result: `GET /v1/sessions/<name>/pair/wait?timeout_secs=120`
+   blocks until the attempt is `linked`, `expired`, or `failed`;
+   `GET /v1/sessions/<name>/pair/status` is the non-blocking form.
+
+Rules that matter: one active attempt per session name, and starting
+a new attempt replaces the previous code at once. Attempts expire
+after 120 seconds. Pairing starts are rate limited per session.
+Pairing codes and QR payloads are secrets: they appear only in the
+start response, never in status responses, logs, or the audit log.
+Pairing is never an MCP tool. The interactive alternative is
+`whandlr session add <name>`, which drives the same daemon endpoints
+when the daemon is running and pairs in-process when it is stopped.
+
 ## Connect over MCP (HTTP only)
 
 The daemon serves MCP over HTTP only. Clients send requests to
@@ -91,7 +115,8 @@ confirms through MCP elicitation; without confirmation the daemon
 refuses. L4 (destructive class) tools need the highest-class elicitation
 with a second confirmation.
 Pairing is never an MCP tool, and token management is not one either;
-they stay on the local CLI. Logout and remove are the exception:
+pairing stays on the daemon REST surface (admin token) and the local
+CLI, token management on the local CLI. Logout and remove are the exception:
 `session_logout` and `session_remove` are MCP tools, guarded by the L4
 double elicitation.
 
