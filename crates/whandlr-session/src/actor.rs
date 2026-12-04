@@ -350,8 +350,8 @@ pub enum Command {
 
 /// Shared identity of the live pairing attempt, held by both the
 /// actor and the daemon. Every attempt the actor arms mints a new
-/// generation here; the daemon vetoes the current generation when
-/// it settles that attempt failed or expired. A link only publishes
+/// generation here; the daemon vetoes that specific generation
+/// when it settles that attempt failed or expired. A link only publishes
 /// `pairing_success` when its generation is still the live one, so
 /// a settled attempt can never be re-armed by a later command that
 /// does not mint a generation of its own, and a fresh attempt never
@@ -360,7 +360,6 @@ pub enum Command {
 pub struct PairingGate {
     next_generation: AtomicU64,
     live_generation: AtomicU64,
-    started_unix: AtomicI64,
 }
 
 impl PairingGate {
@@ -368,17 +367,25 @@ impl PairingGate {
         Self::default()
     }
 
-    /// Mint a new live generation starting at `started_unix`,
-    /// replacing any previous generation.
-    fn arm(&self, started_unix: i64) -> u64 {
+    /// Mint a new live generation, replacing any previous one.
+    fn arm(&self) -> u64 {
         let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        self.started_unix.store(started_unix, Ordering::SeqCst);
         self.live_generation.store(generation, Ordering::SeqCst);
         generation
     }
 
     fn is_live(&self, generation: u64) -> bool {
         generation != 0 && self.live_generation.load(Ordering::SeqCst) == generation
+    }
+
+    /// The generation that is live right now, or 0 when none is.
+    /// The daemon reads this right after an attempt's start returns
+    /// (the actor arms the attempt before answering its command, so
+    /// the live generation at that point is that attempt's) and
+    /// stores it on the attempt, so a later settle can veto exactly
+    /// that generation and no other.
+    pub fn live_generation(&self) -> u64 {
+        self.live_generation.load(Ordering::SeqCst)
     }
 
     /// Consume the live mark for `generation`: returns true when it
@@ -389,10 +396,20 @@ impl PairingGate {
             .is_ok()
     }
 
-    /// Veto whatever generation is currently live. Called by the
-    /// daemon when it settles the current attempt.
-    pub fn veto_current(&self) {
-        self.live_generation.store(0, Ordering::SeqCst);
+    /// Veto one specific generation: clear the live mark only when
+    /// `generation` is still the live one. Returns true when it was.
+    /// A veto that lands late, after a replacement attempt has armed
+    /// its own generation, finds a different live generation and is
+    /// a no-op, so a settle for a dead attempt can never kill the
+    /// fresh attempt that replaced it. Generation 0 is never live,
+    /// so vetoing it is always a no-op.
+    pub fn veto(&self, generation: u64) -> bool {
+        if generation == 0 {
+            return false;
+        }
+        self.live_generation
+            .compare_exchange(generation, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
     }
 }
 
@@ -574,7 +591,7 @@ impl SessionActor {
     /// when the caller holds one, binding both TTL clocks to it.
     fn arm_new_attempt(&mut self, started_unix: Option<i64>) {
         let started = started_unix.unwrap_or_else(now_unix);
-        self.pairing_generation = self.pairing_gate.arm(started);
+        self.pairing_generation = self.pairing_gate.arm();
         self.pairing_armed = true;
         self.pairing_started_at = Some(started);
         self.pairing_presented_at = None;
@@ -583,11 +600,12 @@ impl SessionActor {
     /// End the current attempt without linking, and veto its
     /// generation so a late link for it can never fire.
     fn end_attempt(&mut self) {
+        let generation = self.pairing_generation;
         self.pairing_armed = false;
         self.pairing_generation = 0;
         self.pairing_started_at = None;
         self.pairing_presented_at = None;
-        self.pairing_gate.veto_current();
+        self.pairing_gate.veto(generation);
     }
 
     fn set_state(&mut self, state: SessionState) {
@@ -2013,12 +2031,13 @@ mod tests {
         let mut actor = test_actor(store, id.clone());
         actor.state = SessionState::Connecting;
         *lock(&actor.state_shared) = SessionState::Connecting;
-        actor.pairing_generation = actor.pairing_gate.arm(now_unix());
+        actor.pairing_generation = actor.pairing_gate.arm();
         actor.pairing_armed = true;
         actor.pairing_started_at = Some(now_unix());
         actor.pairing_presented_at = Some(now_unix());
-        // The daemon settle vetoes the attempt.
-        actor.pairing_gate.veto_current();
+        // The daemon settle vetoes the attempt's own generation.
+        let generation = actor.pairing_generation;
+        assert!(actor.pairing_gate.veto(generation));
         let mut receiver = actor.hub.subscribe();
         let (reply_tx, reply_rx) = oneshot::channel();
         let exits = actor
@@ -2060,14 +2079,20 @@ mod tests {
         *lock(&actor.state_shared) = SessionState::Connecting;
         // Attempt 1 arms and presents.
         actor.arm_new_attempt(Some(now_unix()));
+        let first_generation = actor.pairing_generation;
         actor.pairing_presented_at = Some(now_unix());
         // The replacement attempt arms and presents.
         actor.arm_new_attempt(Some(now_unix()));
+        assert_ne!(actor.pairing_generation, first_generation);
         actor.pairing_presented_at = Some(now_unix());
         // Attempt 1's veto lands late, after the replacement is live.
-        // This is the call the daemon makes today when it settles
-        // attempt 1 in pairing_status_at.
-        actor.pairing_gate.veto_current();
+        // Scoped to attempt 1's generation, it must be a no-op: the
+        // live generation belongs to the replacement now.
+        assert!(
+            !actor.pairing_gate.veto(first_generation),
+            "a veto for a replaced generation must not clear the live one"
+        );
+        assert!(actor.pairing_gate.is_live(actor.pairing_generation));
         let mut receiver = actor.hub.subscribe();
         // The replacement links.
         let mut connection = NormalizedEvent::new(id.clone(), EventKind::Connection, now_unix());
@@ -2096,7 +2121,7 @@ mod tests {
         store.register_session(&id, false).unwrap();
         let mut actor = test_actor(store, id.clone());
         let stale = now_unix() - PAIRING_TTL_SECS - 60;
-        actor.pairing_generation = actor.pairing_gate.arm(stale);
+        actor.pairing_generation = actor.pairing_gate.arm();
         actor.pairing_armed = true;
         actor.pairing_started_at = Some(stale);
         actor.pairing_presented_at = Some(stale);
