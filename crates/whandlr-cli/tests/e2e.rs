@@ -209,12 +209,12 @@ async fn start_fixture_session(server: &TestServer) -> TestResult {
     )?;
     let pair_text = body.to_string();
     expect(
-        !pair_text.contains("FAKE1234") && !pair_text.contains("FAKE-QR-PAYLOAD"),
-        "rest pairing must never return the pairing code or qr payload",
+        pair_text.contains("FAKE-QR-PAYLOAD"),
+        "admin rest pairing must return the QR payload in the start response",
     )?;
     expect(
-        pair_text.contains("complete it in the local CLI"),
-        "pair response should point at the local cli completion path",
+        pair_text.contains("\"status\""),
+        "pair response should carry the attempt status",
     )?;
     let (status, body) = post_json_confirm(
         server,
@@ -271,6 +271,51 @@ async fn wait_unread_total(server: &TestServer, want: usize) -> Result<usize, Bo
 async fn audit_len(server: &TestServer) -> Result<usize, Box<dyn Error>> {
     let body = get_json(server, &format!("/v1/sessions/{SESSION}/audit?limit=200")).await?;
     Ok(find_array(&data_of(&body)).len())
+}
+
+#[tokio::test]
+async fn e2e_daemon_pairing_by_phone_code_and_wait() -> TestResult {
+    let server = start_server().await?;
+    let (status, body) = post_json(
+        &server,
+        "/v1/sessions",
+        json!({ "id": SESSION, "autostart": false }),
+    )
+    .await?;
+    expect(
+        status.is_success(),
+        &format!("create session returned {status}: {body}"),
+    )?;
+    let (status, body) = post_json(
+        &server,
+        &format!("/v1/sessions/{SESSION}/pair"),
+        json!({ "method": "code", "phone": "15550100001" }),
+    )
+    .await?;
+    expect(
+        status.is_success(),
+        &format!("pair by phone returned {status}: {body}"),
+    )?;
+    expect(
+        body.to_string().contains("FAKE1234"),
+        "pair by phone must return the pairing code to the admin caller",
+    )?;
+    let waited = get_json(
+        &server,
+        &format!("/v1/sessions/{SESSION}/pair/wait?timeout_secs=10"),
+    )
+    .await?;
+    expect(
+        data_of(&waited).to_string().contains("linked"),
+        "the wait form must report linked once the fake completes pairing",
+    )?;
+    let status_body = get_json(&server, &format!("/v1/sessions/{SESSION}/pair/status")).await?;
+    let status_text = status_body.to_string();
+    expect(
+        !status_text.contains("FAKE1234") && !status_text.contains("FAKE-QR-PAYLOAD"),
+        "pair status must never return a pairing payload",
+    )?;
+    Ok(())
 }
 
 #[tokio::test]
