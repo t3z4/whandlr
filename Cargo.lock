@@ -3196,6 +3196,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "flate2",
  "fs2",
  "futures-util",
  "libc",
