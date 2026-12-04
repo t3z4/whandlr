@@ -1122,8 +1122,10 @@ async fn pair_session(
         .start_pairing(&caller, &id, method, phone)
         .await?;
     let mut data = pairing_attempt_json(&start.view);
-    data["code"] = json!(start.code);
-    data["qr"] = json!(start.qr);
+    if let Some(object) = data.as_object_mut() {
+        object.insert("code".to_owned(), json!(start.code));
+        object.insert("qr".to_owned(), json!(start.qr));
+    }
     ok(data)
 }
 
