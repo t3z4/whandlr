@@ -2435,6 +2435,13 @@ impl Store {
         Ok(())
     }
 
+    /// List audit rows, newest first. A scoped listing returns the
+    /// rows for that session plus the daemon-level rows (stored
+    /// with an empty session, for events that are not about one
+    /// session, such as the admin token over MCP warning): without
+    /// them a per-session listing, which is the only audit surface
+    /// the REST API and the CLI expose, could never show those
+    /// rows. An unscoped listing returns every row.
     pub fn list_audit(
         &self,
         session: Option<&SessionId>,
@@ -2444,7 +2451,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT id, ts_unix, caller, session, action, target, content_hash, \
              decision, result, operation_id FROM audit \
-             WHERE (?1 IS NULL OR session = ?1) ORDER BY id DESC LIMIT ?2",
+             WHERE (?1 IS NULL OR session = ?1 OR session = '') ORDER BY id DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(
             params![

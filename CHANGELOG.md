@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
++ fix session logout accepting a session-scoped token for its own session: logout now requires an admin or local caller, like session remove
+
 ## 0.6.0
 
 + add daemon driven pairing: an admin token can start a pairing attempt over REST by phone number (returns the 8 digit pairing code) or by QR (returns the QR payload), with status and long poll wait routes; attempts expire after 120 seconds, a new attempt replaces the previous code, and starts are rate limited per session

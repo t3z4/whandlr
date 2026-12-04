@@ -23,11 +23,24 @@ something does not connect.
   `whandlr session connect <name>` once after the daemon starts.
   Stored reads work either way, but a stopped session does not sync
   new messages and live calls against it fail.
-- A bearer token for the client. Create one with:
+- A bearer token for the client. For an MCP or other agent client,
+  create a session-scoped token for the paired session (replace
+  `<name>` with that session name):
 
   ```sh
-  whandlr token create --scope admin --json
+  whandlr token create --scope session --session <name> --json
   ```
+
+  A session-scoped token can only use that one session, so a leaked
+  client config cannot control other sessions or mint new tokens.
+  Admin tokens can do all of that, so they stay local to the CLI
+  (created with `whandlr token create --scope admin --save-cli`) and
+  must not be used for MCP. The first time a given admin token is
+  used over MCP, the daemon logs a warning and writes one audit row
+  for that token (once per token per daemon lifetime, not on every
+  use). The row is daemon-level, carries the token fingerprint, and
+  shows up in the per-session audit listing
+  (`whandlr audit list <name>`) for any session.
 
 ## Pairing a new account through the daemon
 
@@ -94,7 +107,8 @@ Generic MCP config, using the server name `whandlr`:
 }
 ```
 
-Replace `<token>` with a real token, then restart the harness. On a
+Replace `<token>` with a real session-scoped token (see
+Prerequisites), then restart the harness. On a
 successful connect the server lists 86 tools. Tool names have no prefix:
 they are registered exactly as `message_send_text`, `chat_list`,
 `group_get_info`, and so on. The full catalog, grouped by category with
@@ -134,7 +148,9 @@ Pairing is never an MCP tool, and token management is not one either;
 pairing stays on the daemon REST surface (admin token) and the local
 CLI, token management on the local CLI. Logout and remove are the exception:
 `session_logout` and `session_remove` are MCP tools, guarded by the L4
-double elicitation.
+double elicitation, and the daemon runs them only for admin or local
+callers: a session-scoped token is refused for both, even for its own
+session.
 
 One limit to know about elicitation: the daemon cannot verify that a
 human actually answered. It trusts the MCP client's answer, so the
@@ -195,7 +211,8 @@ chat history before replying.
   Start the daemon with `whandlr daemon serve`, then run
   `whandlr doctor` and check that the health checks pass.
 - 401 responses: the token is missing, wrong, or revoked. Create a fresh
-  token with `whandlr token create --scope admin --json`, put it in the
+  session-scoped token with
+  `whandlr token create --scope session --session <name> --json`, put it in the
   `Authorization: Bearer <token>` header exactly as issued, and restart
   the harness so it reloads the config.
 - MCP disabled in settings: the daemon is up and REST works, but the
