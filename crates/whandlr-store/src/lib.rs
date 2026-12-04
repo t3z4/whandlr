@@ -169,6 +169,12 @@ CREATE TABLE IF NOT EXISTS session_meta (
     value TEXT NOT NULL,
     PRIMARY KEY (session, key)
 );
+CREATE TABLE IF NOT EXISTS lid_pn_map (
+    session TEXT NOT NULL,
+    lid TEXT NOT NULL,
+    pn TEXT NOT NULL,
+    PRIMARY KEY (session, lid)
+);
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts_unix INTEGER NOT NULL,
@@ -256,6 +262,96 @@ fn chat_kind_of(jid: &Jid) -> ChatKind {
         JidKind::Newsletter => ChatKind::Newsletter,
         _ => ChatKind::Dm,
     }
+}
+
+/// One (lid, pn) pair out of a JID and its alternate form, when one
+/// side is a LID and the other is a phone number JID. Any other
+/// combination teaches nothing.
+fn lid_pn_pair(a: &Jid, b: &Jid) -> Option<(String, String)> {
+    match (a.kind(), b.kind()) {
+        (JidKind::Lid, JidKind::User) => Some((a.as_str().to_owned(), b.as_str().to_owned())),
+        (JidKind::User, JidKind::Lid) => Some((b.as_str().to_owned(), a.as_str().to_owned())),
+        _ => None,
+    }
+}
+
+/// The canonical form of a direct chat JID given a connection: the
+/// phone number form when this LID is a known alternate of one,
+/// otherwise the JID unchanged.
+fn canonical_chat_conn(conn: &Connection, session: &str, chat: &Jid) -> Jid {
+    if chat.kind() != JidKind::Lid {
+        return chat.clone();
+    }
+    let found: Option<String> = conn
+        .query_row(
+            "SELECT pn FROM lid_pn_map WHERE session = ?1 AND lid = ?2",
+            params![session, chat.as_str()],
+            |row| row.get(0),
+        )
+        .ok();
+    match found.and_then(|raw| Jid::parse(&raw).ok()) {
+        Some(pn) => pn,
+        None => chat.clone(),
+    }
+}
+
+/// Move every stored row of a LID thread into its phone number
+/// thread: messages (rewriting the sender of direct messages the
+/// contact sent under the LID), full text rows, and the chat row.
+/// Rows that already exist in the phone number thread win; the LID
+/// copies of them are dropped.
+fn merge_lid_thread(
+    conn: &Connection,
+    session: &str,
+    lid: &str,
+    pn: &str,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE messages SET sender_jid = ?3 \
+         WHERE session = ?1 AND chat_jid = ?2 AND sender_jid = ?2",
+        params![session, lid, pn],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO messages \
+         (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
+          is_from_me, quoted_id, read_flag) \
+         SELECT session, ?3, id, sender_jid, ts, kind, body, media_json, \
+          is_from_me, quoted_id, read_flag \
+         FROM messages WHERE session = ?1 AND chat_jid = ?2",
+        params![session, lid, pn],
+    )?;
+    conn.execute(
+        "DELETE FROM messages WHERE session = ?1 AND chat_jid = ?2",
+        params![session, lid],
+    )?;
+    conn.execute(
+        "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?2 \
+         AND msg_id IN (SELECT msg_id FROM messages_fts \
+                        WHERE session = ?1 AND chat_jid = ?3)",
+        params![session, lid, pn],
+    )?;
+    conn.execute(
+        "UPDATE messages_fts SET chat_jid = ?3 \
+         WHERE session = ?1 AND chat_jid = ?2",
+        params![session, lid, pn],
+    )?;
+    conn.execute(
+        "INSERT INTO chats (session, jid, kind, name, last_ts, last_preview) \
+         SELECT session, ?3, kind, name, last_ts, last_preview \
+         FROM chats WHERE session = ?1 AND jid = ?2 \
+         ON CONFLICT (session, jid) DO UPDATE SET \
+          name = COALESCE(chats.name, excluded.name), \
+          last_ts = CASE WHEN COALESCE(chats.last_ts, -1) <= COALESCE(excluded.last_ts, -1) \
+                         THEN excluded.last_ts ELSE chats.last_ts END, \
+          last_preview = CASE WHEN COALESCE(chats.last_ts, -1) <= COALESCE(excluded.last_ts, -1) \
+                         THEN excluded.last_preview ELSE chats.last_preview END",
+        params![session, lid, pn],
+    )?;
+    conn.execute(
+        "DELETE FROM chats WHERE session = ?1 AND jid = ?2",
+        params![session, lid],
+    )?;
+    Ok(())
 }
 
 fn parse_jid(raw: Option<String>) -> Option<Jid> {
@@ -611,6 +707,52 @@ impl Store {
         })
     }
 
+    /// The canonical form of a direct chat JID: the phone number
+    /// form when this LID is a known alternate of one, otherwise the
+    /// JID unchanged. Non-LID JIDs are returned as they are.
+    fn canonical_chat(&self, session: &SessionId, chat: &Jid) -> Jid {
+        if chat.kind() != JidKind::Lid {
+            return chat.clone();
+        }
+        let conn = self.lock();
+        canonical_chat_conn(&conn, session.as_str(), chat)
+    }
+
+    /// Record the LID and phone number pairings a message carries,
+    /// and merge the stored LID thread into the phone number thread
+    /// for each pairing learned for the first time.
+    fn learn_lid_pn_pairs(
+        &self,
+        conn: &Connection,
+        session: &SessionId,
+        msg: &NormalizedMessage,
+    ) -> Result<(), StoreError> {
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        if let Some(alt) = &msg.sender_alt {
+            if let Some(pair) = lid_pn_pair(&msg.sender_jid, alt) {
+                candidates.push(pair);
+            }
+            if let Some(pair) = lid_pn_pair(&msg.chat_jid, alt) {
+                candidates.push(pair);
+            }
+        }
+        if let Some(alt) = &msg.recipient_alt {
+            if let Some(pair) = lid_pn_pair(&msg.chat_jid, alt) {
+                candidates.push(pair);
+            }
+        }
+        for (lid, pn) in candidates {
+            let inserted = conn.execute(
+                "INSERT OR IGNORE INTO lid_pn_map (session, lid, pn) VALUES (?1, ?2, ?3)",
+                params![session.as_str(), lid, pn],
+            )?;
+            if inserted > 0 {
+                merge_lid_thread(conn, session.as_str(), &lid, &pn)?;
+            }
+        }
+        Ok(())
+    }
+
     fn lock_snapshots(&self) -> MutexGuard<'_, std::collections::HashMap<String, ChatSnapshot>> {
         self.chat_snapshots
             .lock()
@@ -857,6 +999,8 @@ impl Store {
         chat: &Jid,
         name: &str,
     ) -> Result<(), StoreError> {
+        let resolved = self.canonical_chat(session, chat);
+        let chat = &resolved;
         let conn = self.lock();
         conn.execute(
             "INSERT INTO chats (session, jid, kind, name, last_ts, last_preview) \
@@ -887,6 +1031,13 @@ impl Store {
             .map(|body| body.chars().take(120).collect());
         let read_flag: i64 = i64::from(msg.is_from_me);
         let conn = self.lock();
+        self.learn_lid_pn_pairs(&conn, session, msg)?;
+        let chat_jid = canonical_chat_conn(&conn, session.as_str(), &msg.chat_jid);
+        let sender_jid = if chat_kind_of(&msg.chat_jid) == ChatKind::Dm {
+            canonical_chat_conn(&conn, session.as_str(), &msg.sender_jid)
+        } else {
+            msg.sender_jid.clone()
+        };
         conn.execute(
             "INSERT INTO messages \
              (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
@@ -900,9 +1051,9 @@ impl Store {
               read_flag = MAX(messages.read_flag, excluded.read_flag)",
             params![
                 session.as_str(),
-                msg.chat_jid.as_str(),
+                chat_jid.as_str(),
                 msg.id.0,
-                msg.sender_jid.as_str(),
+                sender_jid.as_str(),
                 msg.timestamp_unix,
                 kind_str(msg.kind),
                 msg.body,
@@ -923,22 +1074,22 @@ impl Store {
                             THEN excluded.last_preview ELSE chats.last_preview END",
             params![
                 session.as_str(),
-                msg.chat_jid.as_str(),
-                chat_kind_str(chat_kind_of(&msg.chat_jid)),
+                chat_jid.as_str(),
+                chat_kind_str(chat_kind_of(&chat_jid)),
                 msg.timestamp_unix,
                 preview,
             ],
         )?;
         conn.execute(
             "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
-            params![session.as_str(), msg.chat_jid.as_str(), msg.id.0],
+            params![session.as_str(), chat_jid.as_str(), msg.id.0],
         )?;
         if let Some(body) = &msg.body {
             if !body.is_empty() {
                 conn.execute(
                     "INSERT INTO messages_fts (session, chat_jid, msg_id, body) \
                      VALUES (?1, ?2, ?3, ?4)",
-                    params![session.as_str(), msg.chat_jid.as_str(), msg.id.0, body],
+                    params![session.as_str(), chat_jid.as_str(), msg.id.0, body],
                 )?;
             }
         }
@@ -1331,6 +1482,8 @@ impl Store {
         limit: usize,
         cursor: Option<&str>,
     ) -> Result<Page<NormalizedMessage>, StoreError> {
+        let resolved = self.canonical_chat(session, chat);
+        let chat = &resolved;
         let lookup_ts = |raw_id: &str| -> Result<Option<i64>, StoreError> {
             let conn = self.lock();
             let mut stmt = conn.prepare(
@@ -1480,6 +1633,8 @@ impl Store {
         limit: usize,
         cursor: Option<&str>,
     ) -> Result<Page<NormalizedMessage>, StoreError> {
+        let resolved_chat = chat.map(|jid| self.canonical_chat(session, jid));
+        let chat = resolved_chat.as_ref();
         let fts_query: String = query
             .split_whitespace()
             .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
@@ -1671,6 +1826,8 @@ impl Store {
         chat: &Jid,
         ids: &[MessageId],
     ) -> Result<Vec<MessageId>, StoreError> {
+        let resolved = self.canonical_chat(session, chat);
+        let chat = &resolved;
         let conn = self.lock();
         let marked: Vec<MessageId> = if ids.is_empty() {
             let mut stmt = conn.prepare(
@@ -1730,6 +1887,8 @@ impl Store {
         session: &SessionId,
         chat: &Jid,
     ) -> Result<Vec<MessageId>, StoreError> {
+        let resolved = self.canonical_chat(session, chat);
+        let chat = &resolved;
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT id FROM messages WHERE session = ?1 AND chat_jid = ?2 \
@@ -1752,6 +1911,8 @@ impl Store {
         chat: &Jid,
         id: &MessageId,
     ) -> Result<Option<NormalizedMessage>, StoreError> {
+        let resolved = self.canonical_chat(session, chat);
+        let chat = &resolved;
         let sql = format!(
             "SELECT {MESSAGE_COLUMNS} FROM messages \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3"
@@ -1790,6 +1951,8 @@ impl Store {
     }
 
     pub fn mark_chat_unread(&self, session: &SessionId, chat: &Jid) -> Result<usize, StoreError> {
+        let resolved = self.canonical_chat(session, chat);
+        let chat = &resolved;
         let conn = self.lock();
         let changed = conn.execute(
             "UPDATE messages SET read_flag = 0 \
@@ -1803,6 +1966,8 @@ impl Store {
     }
 
     pub fn delete_chat(&self, session: &SessionId, chat: &Jid) -> Result<(), StoreError> {
+        let resolved = self.canonical_chat(session, chat);
+        let chat = &resolved;
         let conn = self.lock();
         conn.execute(
             "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?2",
@@ -1824,6 +1989,8 @@ impl Store {
     }
 
     pub fn clear_chat(&self, session: &SessionId, chat: &Jid) -> Result<usize, StoreError> {
+        let resolved = self.canonical_chat(session, chat);
+        let chat = &resolved;
         let conn = self.lock();
         conn.execute(
             "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?2",
