@@ -3198,6 +3198,7 @@ dependencies = [
  "clap",
  "fs2",
  "futures-util",
+ "libc",
  "qrcode",
  "rcgen",
  "reqwest",
@@ -3283,6 +3284,7 @@ dependencies = [
 name = "whandlr-store"
 version = "0.5.0"
 dependencies = [
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",
