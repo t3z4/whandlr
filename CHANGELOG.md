@@ -6,6 +6,8 @@
 + fix missing message and chat lookups reporting SESSION_NOT_FOUND: they now return MESSAGE_NOT_FOUND and CHAT_NOT_FOUND, so a bad message or chat id is no longer indistinguishable from a bad session id
 + fix MCP state toggles reporting true for both directions: chat_archive, chat_pin, chat_mute, chat_lock, message_pin, message_star, and business_assign_label now report the state that was actually applied
 + fix doctor warning about a top-level session.db that the current layout never creates; only the per-session databases are checked
++ fix message edits not reaching the local store: an edited message now shows its edited body in history and search, and the edit id resolves to the message
++ fix websocket subscribers missing most event kinds: receipts, presence, and security events and the session's own text sends now reach subscribers
 
 ## 0.5.0
 
