@@ -32,17 +32,32 @@ something does not connect.
 ## Pairing a new account through the daemon
 
 Pairing runs in the daemon, so an agent with an admin token can drive
-it over REST while the daemon is running:
+it over REST while the daemon is running. The user never opens a
+terminal: the agent does every step below, and the user's only action
+is approving the link on their phone.
 
 1. Create the session: `POST /v1/sessions` with `{"id": "<name>"}`.
 2. Start an attempt: `POST /v1/sessions/<name>/pair` with
+   `{"method": "qr"}` to get the QR payload string, or
    `{"method": "code", "phone": "<international format>"}` to get an
-   8 digit pairing code back, or `{"method": "qr"}` to get the QR
-   payload string. Show it to the user and have them complete the
-   link on their phone.
-3. Wait for the result: `GET /v1/sessions/<name>/pair/wait?timeout_secs=120`
+   8 digit pairing code back.
+3. Show it to the user:
+   - QR: the payload is a standard QR string. Render it into a QR
+     image with any QR encoder (a qrcode library, the `qrencode`
+     tool, or an equivalent) and show the user the image, for
+     example in chat. The user scans it with WhatsApp: Settings,
+     Linked devices, Link a device.
+   - Code: relay the 8 digit code and tell the user to open
+     WhatsApp, go to Settings, Linked devices, Link a device, tap
+     "Link with phone number instead", and type the code there.
+4. Wait for the result: `GET /v1/sessions/<name>/pair/wait?timeout_secs=120`
    blocks until the attempt is `linked`, `expired`, or `failed`;
    `GET /v1/sessions/<name>/pair/status` is the non-blocking form.
+   On `expired`, start a fresh attempt and show the new code or QR;
+   the previous one stops working at once.
+5. On `linked`, connect the session (`whandlr session connect <name>`,
+   or `POST /v1/sessions/<name>/start`) and confirm the session state
+   is `online`.
 
 Rules that matter: one active attempt per session name, and starting
 a new attempt replaces the previous code at once. Attempts expire
