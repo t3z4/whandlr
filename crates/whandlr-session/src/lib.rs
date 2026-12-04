@@ -2560,10 +2560,19 @@ impl Daemon {
             })
             .await?;
         let info = result.map_err(SessionError::from)?;
-        // A successful live fetch proves the group exists for this
-        // session: record it, so group and chat lists include it
-        // even when no message was ever stored in it.
-        self.record_group_chat(id, &info);
+        // A successful fetch proves the group exists, but only
+        // membership proves it belongs in this session's lists: record
+        // it only when the account's own jid is among the participants,
+        // so a read-only lookup of a foreign group does not list it.
+        let own_jid = self
+            .session_record(id)
+            .ok()
+            .and_then(|record| record.own_jid);
+        if let Some(own) = own_jid {
+            if info.participants.iter().any(|p| p.jid == own) {
+                self.record_group_chat(id, &info);
+            }
+        }
         Ok(info)
     }
 
@@ -3667,7 +3676,11 @@ impl Daemon {
                 reply,
             }
         })
-        .await
+        .await?;
+        // A successful leave ends membership, so the recorded chat
+        // row that listed the group must go as well.
+        self.store.delete_chat(id, group)?;
+        Ok(())
     }
 
     pub async fn group_set_picture(
@@ -4977,6 +4990,151 @@ mod tests {
         );
         let messages = daemon.list_messages(&Caller::Local, &id, &joined, 10, None)?;
         assert!(messages.is_empty());
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_left_group_is_not_listed() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-leave-listing").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let member = prepare_writable(&daemon, &id).await?;
+        let info = daemon
+            .group_create(&Caller::Local, &id, "Leave Me Group", &[member], true)
+            .await?;
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            groups.iter().any(|group| group.jid == info.jid),
+            "created group missing from group_list before leave: {groups:?}"
+        );
+        daemon.set_allowlist(
+            &Caller::Local,
+            &id,
+            vec![
+                DM_JID.to_owned(),
+                GROUP_JID.to_owned(),
+                info.jid.as_str().to_owned(),
+            ],
+        )?;
+        daemon
+            .group_leave(
+                &Caller::Local,
+                &id,
+                &info.jid,
+                Confirmation::InteractiveLocal,
+            )
+            .await?;
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            !groups.iter().any(|group| group.jid == info.jid),
+            "left group still in group_list: {groups:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_group_info_for_non_member_group_does_not_list_it() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-info-non-member").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let member = prepare_writable(&daemon, &id).await?;
+        let info = daemon
+            .group_create(&Caller::Local, &id, "Foreign Group", &[member], true)
+            .await?;
+        daemon.set_allowlist(
+            &Caller::Local,
+            &id,
+            vec![
+                DM_JID.to_owned(),
+                GROUP_JID.to_owned(),
+                info.jid.as_str().to_owned(),
+            ],
+        )?;
+        // Remove the account itself, so the group is no longer one it
+        // belongs to, then clear the recorded row so only the info
+        // fetch below could bring it back.
+        let own = jid("15550100001@s.whatsapp.net")?;
+        daemon
+            .group_remove_participants(
+                &Caller::Local,
+                &id,
+                &info.jid,
+                std::slice::from_ref(&own),
+                Confirmation::InteractiveLocal,
+            )
+            .await?;
+        daemon
+            .chat_delete(
+                &Caller::Local,
+                &id,
+                &info.jid,
+                Confirmation::InteractiveLocal,
+            )
+            .await?;
+        assert!(!daemon
+            .group_list(&Caller::Local, &id)?
+            .iter()
+            .any(|group| group.jid == info.jid));
+        let fetched = daemon.group_info(&Caller::Local, &id, &info.jid).await?;
+        assert!(
+            !fetched.participants.iter().any(|p| p.jid == own),
+            "test setup must yield a non-member group: {fetched:?}"
+        );
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            !groups.iter().any(|group| group.jid == info.jid),
+            "non-member group listed after group_info: {groups:?}"
+        );
+        let chats = daemon.list_chats(&Caller::Local, &id, 50, false, None)?;
+        assert!(
+            !chats.iter().any(|chat| chat.jid == info.jid),
+            "non-member group listed as a chat after group_info"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_group_info_for_member_group_lists_it() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-info-member").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let member = prepare_writable(&daemon, &id).await?;
+        let info = daemon
+            .group_create(&Caller::Local, &id, "Member Group", &[member], true)
+            .await?;
+        daemon.set_allowlist(
+            &Caller::Local,
+            &id,
+            vec![
+                DM_JID.to_owned(),
+                GROUP_JID.to_owned(),
+                info.jid.as_str().to_owned(),
+            ],
+        )?;
+        daemon
+            .chat_delete(
+                &Caller::Local,
+                &id,
+                &info.jid,
+                Confirmation::InteractiveLocal,
+            )
+            .await?;
+        assert!(!daemon
+            .group_list(&Caller::Local, &id)?
+            .iter()
+            .any(|group| group.jid == info.jid));
+        daemon.group_info(&Caller::Local, &id, &info.jid).await?;
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            groups.iter().any(|group| group.jid == info.jid),
+            "member group missing from group_list after group_info: {groups:?}"
+        );
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
