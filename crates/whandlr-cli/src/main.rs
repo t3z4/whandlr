@@ -33,10 +33,10 @@ use whandlr_session::{AdapterMode, Daemon, DaemonConfig, PairingMethod};
 use whandlr_store::{hash_token, Store};
 
 mod menu;
-mod update;
 mod spinner;
 mod style;
 mod tls;
+mod update;
 mod wizard;
 
 const EXIT_GENERAL: i32 = 1;

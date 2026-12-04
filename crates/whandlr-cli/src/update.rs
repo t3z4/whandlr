@@ -29,7 +29,7 @@ const SUMS_NAME: &str = "SHA256SUMS";
 
 /// A typed update failure. Every variant is reported to the user as is;
 /// none of them mutate the installed binary.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum UpdateError {
     /// The current platform has no release artifact.
     UnsupportedPlatform { os: String, arch: String },
@@ -231,12 +231,17 @@ pub(crate) fn extract_binary(archive: &[u8]) -> UpdateResult<Vec<u8>> {
         .map_err(|e| UpdateError::BadReleaseData(format!("gzip archive: {e}")))?;
     let mut offset: usize = 0;
     while offset + 512 <= tar_bytes.len() {
-        let header = &tar_bytes[offset..offset + 512];
+        let header = tar_bytes
+            .get(offset..offset + 512)
+            .ok_or_else(|| UpdateError::BadReleaseData("tar header out of range".to_owned()))?;
         if header.iter().all(|byte| *byte == 0) {
             break;
         }
         let name = tar_name(header);
-        let size = tar_size(&header[124..136])?;
+        let size_field = header
+            .get(124..136)
+            .ok_or_else(|| UpdateError::BadReleaseData("tar size field".to_owned()))?;
+        let size = tar_size(size_field)?;
         let data_start = offset + 512;
         let data_end = data_start.saturating_add(size);
         if data_end > tar_bytes.len() {
@@ -244,11 +249,14 @@ pub(crate) fn extract_binary(archive: &[u8]) -> UpdateResult<Vec<u8>> {
                 "tar entry extends past the archive".to_owned(),
             ));
         }
-        let typeflag = header[156];
+        let typeflag = header.get(156).copied().unwrap_or(0);
         let is_file = typeflag == b'0' || typeflag == 0;
         let clean = name.trim_start_matches("./");
         if is_file && clean == "whandlr" {
-            return Ok(tar_bytes[data_start..data_end].to_vec());
+            let data = tar_bytes
+                .get(data_start..data_end)
+                .ok_or_else(|| UpdateError::BadReleaseData("tar data out of range".to_owned()))?;
+            return Ok(data.to_vec());
         }
         let padded = size.div_ceil(512) * 512;
         offset = data_start
@@ -261,9 +269,10 @@ pub(crate) fn extract_binary(archive: &[u8]) -> UpdateResult<Vec<u8>> {
 }
 
 fn tar_name(header: &[u8]) -> String {
-    let raw = &header[0..100];
+    let raw = header.get(0..100).unwrap_or(&[]);
     let end = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
-    String::from_utf8_lossy(&raw[..end]).into_owned()
+    let slice = raw.get(0..end).unwrap_or(&[]);
+    String::from_utf8_lossy(slice).into_owned()
 }
 
 fn tar_size(field: &[u8]) -> UpdateResult<usize> {
@@ -554,8 +563,11 @@ cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  whandlr-v0.6.0
     fn sums_parsing_handles_binary_markers_and_blank_lines() {
         let entries = parse_sums(SUMS);
         assert_eq!(entries.len(), 3);
-        assert_eq!(entries[1].name, "whandlr-v0.6.0-linux-aarch64.tar.gz");
-        assert_eq!(entries[1].hash.len(), 64);
+        assert_eq!(
+            entries.get(1).map(|entry| entry.name.as_str()),
+            Some("whandlr-v0.6.0-linux-aarch64.tar.gz")
+        );
+        assert_eq!(entries.get(1).map(|entry| entry.hash.len()), Some(64));
     }
 
     #[test]
@@ -613,10 +625,7 @@ cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  whandlr-v0.6.0
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let written = encoder.write_all(&tar);
         assert!(written.is_ok());
-        match encoder.finish() {
-            Ok(bytes) => bytes,
-            Err(_) => Vec::new(),
-        }
+        encoder.finish().unwrap_or_default()
     }
 
     #[test]
@@ -634,12 +643,12 @@ cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  whandlr-v0.6.0
         let target = dir.join("whandlr");
         assert!(std::fs::write(&target, b"old").is_ok());
         assert_eq!(replace_binary(&target, b"new"), Ok(()));
-        assert_eq!(std::fs::read(&target), Ok(b"new".to_vec()));
+        assert_eq!(std::fs::read(&target).ok(), Some(b"new".to_vec()));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             let mode = std::fs::metadata(&target).map(|meta| meta.permissions().mode() & 0o111);
-            assert_eq!(mode, Ok(0o111));
+            assert_eq!(mode.ok(), Some(0o111));
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
