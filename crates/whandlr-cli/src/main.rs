@@ -2264,7 +2264,9 @@ enum WaitOutcome {
     Cancelled,
 }
 
-/// Poll a session until it is online or the timeout passes.
+/// Poll a session until it is online or the timeout passes. The
+/// second return value is the last state a poll observed, so a caller
+/// timing out can name what it waited for and what it last saw.
 ///
 /// This helper deliberately has no Ctrl-C handling of its own. Its only
 /// caller is the pairing wizard (`complete_pairing`), whose global Ctrl-C
@@ -2279,18 +2281,99 @@ async fn wait_online(
     sid: &SessionId,
     interval: Duration,
     timeout: Duration,
-) -> WaitOutcome {
+) -> (WaitOutcome, Option<String>) {
     let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_state: Option<String> = None;
     loop {
         if let Ok((state, _)) = backend.status(sid).await {
             if state == "online" {
-                return WaitOutcome::Online;
+                return (WaitOutcome::Online, Some(state));
             }
+            last_state = Some(state);
         }
         if tokio::time::Instant::now() >= deadline {
-            return WaitOutcome::TimedOut;
+            return (WaitOutcome::TimedOut, last_state);
         }
         tokio::time::sleep(interval).await;
+    }
+}
+
+/// How many answers the save confirmation reads before giving up. A
+/// first answer that is not an exact `yes` no longer aborts the
+/// wizard: a stray empty line (an Enter pressed during the link wait,
+/// or a driving harness that sends a newline ahead of the answer) is
+/// asked again instead of throwing away a session whose device has
+/// already linked.
+const SAVE_CONFIRM_ATTEMPTS: u32 = 3;
+
+/// How long the save step re-polls the session state after the typed
+/// `yes`, riding out a brief reconnect flap before it saves.
+const SAVE_VERIFY_INTERVAL: Duration = Duration::from_millis(500);
+const SAVE_VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn not_saved_suffix(is_add: bool) -> &'static str {
+    if is_add {
+        ", nothing was saved"
+    } else {
+        ""
+    }
+}
+
+/// The step 3 save gate: read the typed confirmation, then re-check
+/// the linked state by polling before the caller saves the session.
+///
+/// Every failure names what actually happened: the input ending
+/// before an answer, the bounded answers running out (with the last
+/// answer shown, debug escaped so whitespace is visible), or the
+/// state never polling back to online (with the last state seen).
+/// The bare "session not confirmed" this replaces hid all three,
+/// including the case where the device had linked fine and only the
+/// confirmation read went wrong.
+async fn confirm_session_save(
+    backend: &PairBackend,
+    sid: &SessionId,
+    is_add: bool,
+    input: &mut impl std::io::BufRead,
+    verify_interval: Duration,
+    verify_timeout: Duration,
+) -> CliResult<()> {
+    let mut attempt = 0_u32;
+    loop {
+        attempt += 1;
+        let answer = prompt_line_from(input, "Type yes to save this session: ")?;
+        if answer.is_empty() {
+            // Zero bytes read: the input ended before an answer
+            // arrived on this attempt (a real empty line reads as
+            // "\n", not as an empty string).
+            return Err(CliError::rejected(format!(
+                "session not confirmed: the input ended before 'yes' was typed{}",
+                not_saved_suffix(is_add)
+            )));
+        }
+        if wizard::confirm_typed_yes(&answer) {
+            break;
+        }
+        if attempt >= SAVE_CONFIRM_ATTEMPTS {
+            let last = answer.trim_end_matches(['\n', '\r']);
+            let last: String = last.chars().take(40).collect();
+            return Err(CliError::rejected(format!(
+                "session not confirmed: no exact 'yes' after {SAVE_CONFIRM_ATTEMPTS} \
+                 attempts (last answer: {last:?}){}",
+                not_saved_suffix(is_add)
+            )));
+        }
+        println!("That answer was not an exact 'yes'. Type exactly: yes");
+    }
+    let (outcome, last_state) = wait_online(backend, sid, verify_interval, verify_timeout).await;
+    match outcome {
+        WaitOutcome::Online => Ok(()),
+        WaitOutcome::TimedOut | WaitOutcome::Cancelled => Err(CliError::rejected(format!(
+            "session not confirmed: waited {}s for the session to be online after \
+             the 'yes' (last seen state: '{}'){}",
+            verify_timeout.as_secs(),
+            last_state.as_deref().unwrap_or("unknown"),
+            not_saved_suffix(is_add)
+        ))),
     }
 }
 
@@ -2322,6 +2405,7 @@ async fn complete_pairing(
         Duration::from_secs(120),
     )
     .await
+    .0
     {
         WaitOutcome::Online => {}
         WaitOutcome::TimedOut => {
@@ -2367,14 +2451,15 @@ async fn complete_pairing(
     } else {
         println!("Name: {name}");
     }
-    let answer = prompt_line_from(input, "Type yes to save this session: ")?;
-    if !wizard::confirm_typed_yes(&answer) {
-        return Err(CliError::rejected(if is_add {
-            "session not confirmed, nothing was saved"
-        } else {
-            "session not confirmed"
-        }));
-    }
+    confirm_session_save(
+        backend,
+        sid,
+        is_add,
+        input,
+        SAVE_VERIFY_INTERVAL,
+        SAVE_VERIFY_TIMEOUT,
+    )
+    .await?;
     set_session_db_private(cli, sid);
     println!("Session saved: {sid}");
     println!("Number: {number}");
@@ -4670,7 +4755,7 @@ mod tests {
         let online_fake = Arc::new(FakeRest::new(None, "online"));
         let base = spawn_fake_rest(&online_fake).await?;
         let backend = PairBackend::Rest(rest_at(base));
-        let outcome = wait_online(
+        let (outcome, last_state) = wait_online(
             &backend,
             &sid,
             Duration::from_millis(5),
@@ -4678,11 +4763,12 @@ mod tests {
         )
         .await;
         assert!(matches!(outcome, WaitOutcome::Online));
+        assert_eq!(last_state.as_deref(), Some("online"));
 
         let pairing_fake = Arc::new(FakeRest::new(None, "pairing"));
         let base = spawn_fake_rest(&pairing_fake).await?;
         let backend = PairBackend::Rest(rest_at(base));
-        let outcome = wait_online(
+        let (outcome, last_state) = wait_online(
             &backend,
             &sid,
             Duration::from_millis(5),
@@ -4690,7 +4776,77 @@ mod tests {
         )
         .await;
         assert!(matches!(outcome, WaitOutcome::TimedOut));
+        assert_eq!(last_state.as_deref(), Some("pairing"));
         assert!(pairing_fake.session_gets.load(Ordering::SeqCst) > 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_save_reports_the_last_state_when_the_session_stays_offline() -> TestResult {
+        // The yes landed, but the session never polls back to online
+        // inside the verify window. The error must name the last
+        // state seen, not claim the user failed to confirm.
+        let fake = Arc::new(FakeRest::new(None, "connecting"));
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        let mut input = std::io::Cursor::new(b"yes\n".to_vec());
+        let err = match confirm_session_save(
+            &backend,
+            &sid,
+            true,
+            &mut input,
+            Duration::from_millis(5),
+            Duration::from_millis(60),
+        )
+        .await
+        {
+            Ok(()) => return Err("an offline session passed the save gate".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert!(
+            err.message.contains("last seen state: 'connecting'"),
+            "the error must name the last state seen: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("nothing was saved"),
+            "the error must keep the not saved consequence: {}",
+            err.message
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_save_eof_after_a_wrong_answer_still_names_the_input_end() -> TestResult {
+        // One wrong answer earns a reprompt; the input ending at the
+        // reprompt is reported as the end of input, not as another
+        // wrong answer.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        let mut input = std::io::Cursor::new(b"no\n".to_vec());
+        let err = match confirm_session_save(
+            &backend,
+            &sid,
+            true,
+            &mut input,
+            Duration::from_millis(5),
+            Duration::from_secs(5),
+        )
+        .await
+        {
+            Ok(()) => return Err("an unanswered confirmation saved the session".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert!(
+            err.message.contains("input ended"),
+            "the error must name the end of input: {}",
+            err.message
+        );
         Ok(())
     }
 

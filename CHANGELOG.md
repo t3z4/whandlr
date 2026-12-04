@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
++ fix the pairing wizard discarding a linked session when the save confirmation read a stray empty line or the input ended: it asks again for an exact `yes` (up to three answers), re-checks the session is online before saving, and its errors name what was read or last seen instead of a bare "session not confirmed"
+
 ## 0.5.0
 
 + add multi-session daemon with one actor per WhatsApp session
