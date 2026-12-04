@@ -2174,11 +2174,18 @@ impl Daemon {
     /// Admin tokens are meant to stay local to the CLI: over MCP
     /// they give one leaked client config control of every session.
     /// The use is still allowed, but it leaves a log line and an
-    /// audit row (with no session, because the warning is about the
-    /// token class, not one session) so the misuse is visible. A
+    /// audit row so the misuse is visible. The row is daemon-level
+    /// (empty session, because the warning is about the token, not
+    /// one session); `Store::list_audit` includes daemon-level rows
+    /// in every per-session listing, which is the surface the REST
+    /// audit endpoint and the CLI audit command expose, so an
+    /// operator listing any session they operate sees the row. The
+    /// row carries the token fingerprint in its content hash, so
+    /// the exact token stays identifiable without storing it. The
+    /// MCP layer calls this once per token per daemon lifetime. A
     /// failure to write the row is only logged, like `audit_deny`.
     /// Non-admin callers write nothing.
-    pub fn record_mcp_admin_token_warning(&self, caller: &Caller) {
+    pub fn record_mcp_admin_token_warning(&self, caller: &Caller, token_fingerprint: &str) {
         if !matches!(caller, Caller::Admin) {
             return;
         }
@@ -2192,7 +2199,7 @@ impl Daemon {
             session: String::new(),
             action: "mcp_admin_token".to_owned(),
             target: String::new(),
-            content_hash: String::new(),
+            content_hash: token_fingerprint.to_owned(),
             decision: "allow".to_owned(),
             result: "admin_token_over_mcp".to_owned(),
             operation_id: None,
@@ -7166,6 +7173,44 @@ mod tests {
             audit.iter().all(|entry| entry.decision != "deny"),
             "a nonexistent session writes no deny row: {audit:?}"
         );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mcp_admin_token_warning_is_visible_in_per_session_audit_list() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("mcp-admin-warning-visible").await?;
+        daemon.record_mcp_admin_token_warning(&Caller::Admin, "0123456789abcdef");
+        // The warning row exists globally.
+        let global = daemon.audit_list(&Caller::Local, None, 100)?;
+        assert!(
+            global.iter().any(|entry| entry.action == "mcp_admin_token"),
+            "the warning row must exist in the global audit list: {global:?}"
+        );
+        // And it must be visible through the shipped per-session
+        // surface (Daemon::audit_list with a session, the path the
+        // REST audit endpoint and the CLI audit command use), so an
+        // operator listing the audit log for a session they operate
+        // can see that an admin token was used over MCP.
+        let scoped = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        let rows: Vec<&AuditEntry> = scoped
+            .iter()
+            .filter(|entry| entry.action == "mcp_admin_token")
+            .collect();
+        assert_eq!(
+            rows.len(),
+            1,
+            "the warning row must appear in the per-session audit list: {scoped:?}"
+        );
+        if let Some(row) = rows.first() {
+            assert_eq!(row.caller, "admin");
+            assert_eq!(row.result, "admin_token_over_mcp");
+            assert_eq!(
+                row.content_hash, "0123456789abcdef",
+                "the warning row must carry the token fingerprint"
+            );
+        }
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())

@@ -77,7 +77,7 @@ Create a dedicated token for MCP, scoped to the paired session (replace `<name>`
 whandlr token create --scope session --session <name> --json
 ```
 
-A session-scoped token can only use that one session, so a leaked MCP config cannot control other sessions or mint new tokens. An admin token can do all of that, which is why admin tokens stay local to the CLI (step 3) and must not be used for MCP; the daemon logs a warning and writes an audit row when an admin token is used over MCP.
+A session-scoped token can only use that one session, so a leaked MCP config cannot control other sessions or mint new tokens. An admin token can do all of that, which is why admin tokens stay local to the CLI (step 3) and must not be used for MCP. The first time a given admin token is used over MCP, the daemon logs a warning and writes one audit row for that token (once per token per daemon lifetime, not on every use). The row is daemon-level, carries the token fingerprint, and shows up in the per-session audit listing (`whandlr audit list <name>`) for any session.
 
 Add this server to your harness MCP config, replacing `<token>` with the value from the command above:
 

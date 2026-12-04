@@ -35,8 +35,12 @@ something does not connect.
   client config cannot control other sessions or mint new tokens.
   Admin tokens can do all of that, so they stay local to the CLI
   (created with `whandlr token create --scope admin --save-cli`) and
-  must not be used for MCP; the daemon logs a warning and writes an
-  audit row when an admin token is used over MCP.
+  must not be used for MCP. The first time a given admin token is
+  used over MCP, the daemon logs a warning and writes one audit row
+  for that token (once per token per daemon lifetime, not on every
+  use). The row is daemon-level, carries the token fingerprint, and
+  shows up in the per-session audit listing
+  (`whandlr audit list <name>`) for any session.
 
 ## Pairing a new account through the daemon
 

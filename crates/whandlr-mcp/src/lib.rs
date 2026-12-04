@@ -173,8 +173,9 @@ fn prune_idle_sessions(sessions: &mut HashMap<String, Arc<McpSession>>) {
 
 /// Fingerprint of a presented Bearer token: the first 16 hex chars of
 /// its SHA-256 digest. The raw token is never stored or logged, and
-/// neither is the full digest; the truncated fingerprint only ever
-/// lives inside in-memory ownership keys.
+/// neither is the full digest; the truncated fingerprint lives in
+/// in-memory ownership keys and, for an admin token used over MCP,
+/// in that warning's audit row so the token stays identifiable.
 fn token_fingerprint(raw_token: &str) -> String {
     let digest = Sha256::digest(raw_token.as_bytes());
     let mut out = String::with_capacity(16);
@@ -360,7 +361,13 @@ fn warn_admin_over_mcp_once(shared: &Shared, caller: &Caller, owner: &str) {
         warned.insert(owner.to_owned())
     };
     if first_use {
-        shared.daemon.record_mcp_admin_token_warning(caller);
+        // The owner key is "<caller label>:<token fingerprint>";
+        // pass the fingerprint on so the audit row identifies the
+        // exact token without storing it.
+        let fingerprint = owner.rsplit(':').next().unwrap_or_default();
+        shared
+            .daemon
+            .record_mcp_admin_token_warning(caller, fingerprint);
     }
 }
 
@@ -1076,6 +1083,16 @@ mod tests {
             .unwrap();
         assert_eq!(row.caller, "admin");
         assert_eq!(row.result, "admin_token_over_mcp");
+        assert_eq!(row.content_hash, token_fingerprint(&admin_raw));
+        // The row is daemon-level, but a per-session listing (the
+        // REST and CLI audit surface) must show it too.
+        let scoped = daemon
+            .audit_list(&Caller::Local, Some(&session_id), 100)
+            .unwrap();
+        assert!(
+            scoped.iter().any(|entry| entry.action == "mcp_admin_token"),
+            "the warning row must appear in the per-session audit list: {scoped:?}"
+        );
         let _ = authenticate(&shared, &bearer_headers(&admin_raw));
         assert_eq!(admin_warning_rows(&daemon), 1);
         let _ = std::fs::remove_dir_all(&dir);
