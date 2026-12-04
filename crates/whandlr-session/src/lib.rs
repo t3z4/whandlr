@@ -5269,6 +5269,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_edit_message_updates_the_store_and_aliases_the_edit_id() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("edit-store").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = prepare_writable(&daemon, &id).await?;
+        let original = MessageId("FAKE-M1".to_owned());
+        let before = daemon.message_get(&Caller::Local, &id, &dm, &original)?;
+        assert_eq!(before.body.as_deref(), Some("Hi, is the invoice ready?"));
+        let receipt = daemon
+            .edit_message(
+                &Caller::Local,
+                &id,
+                &OperationId::new_random(),
+                &dm,
+                &original,
+                "the invoice is ready now",
+                true,
+            )
+            .await?;
+        assert_eq!(receipt.status, "sent");
+        let edit_id = receipt
+            .message_id
+            .clone()
+            .expect("edit receipt carries the edit message id");
+        // The stored message shows the edited body under its original id.
+        let after = daemon.message_get(&Caller::Local, &id, &dm, &original)?;
+        assert_eq!(after.body.as_deref(), Some("the invoice is ready now"));
+        // The id the edit returned resolves to the same stored message.
+        let by_edit_id = daemon.message_get(
+            &Caller::Local,
+            &id,
+            &dm,
+            &MessageId(edit_id),
+        )?;
+        assert_eq!(by_edit_id.id, original);
+        assert_eq!(by_edit_id.body.as_deref(), Some("the invoice is ready now"));
+        // Search follows the edited body, not the replaced one.
+        let hits = daemon.search(
+            &Caller::Local,
+            &id,
+            "invoice is ready now",
+            None,
+            None,
+            None,
+            None,
+            10,
+        )?;
+        assert!(hits.iter().any(|hit| hit.id == original));
+        let stale = daemon.search(
+            &Caller::Local,
+            &id,
+            "is the invoice ready",
+            None,
+            None,
+            None,
+            None,
+            10,
+        )?;
+        assert!(stale.iter().all(|hit| hit.id != original));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn session_send_reply_carries_quote_to_adapter_and_store() -> TestResult {
         let (daemon, cfg, id) = daemon_with_session("send-reply-quote").await?;
         daemon.start_session(&Caller::Local, &id).await?;
