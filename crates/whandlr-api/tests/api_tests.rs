@@ -560,9 +560,11 @@ async fn api_identity_reports_configured_owner() {
 
 #[tokio::test]
 async fn api_identity_reports_invalid_owner_without_the_raw_value() {
-    let daemon =
-        fake_daemon_with_owner("identity-owner-invalid", OwnerConfig::from_env_value(Some("bogus")))
-            .await;
+    let daemon = fake_daemon_with_owner(
+        "identity-owner-invalid",
+        OwnerConfig::from_env_value(Some("bogus")),
+    )
+    .await;
     started_session(&daemon, "alpha").await;
     let token = admin_token(&daemon).await;
     let app = router(Arc::clone(&daemon));

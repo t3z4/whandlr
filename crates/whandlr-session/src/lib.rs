@@ -24,10 +24,9 @@ use whandlr_core::{
     ChatSummary, Confirmation, ContactInfo, EventKind, GroupInfo, GroupParticipant, Jid, JidKind,
     LabelInfo, MediaDownload, MessageId, MessageKind, MessageTarget, NewsletterInfo,
     NormalizedEvent, NormalizedMessage, OperationId, OwnInfo, OwnerConfig, Page, QuickReplyInfo,
-    QuoteRef,
-    ReadGroup, RegisteredCheck, SendOutcome, SessionId, SessionState, WaError, MAX_MEDIA_BYTES,
-    MAX_PAGE_SIZE, MAX_TEXT_CHARS, PAGE_DEFAULT_CHATS, PAGE_DEFAULT_CONTACTS, PAGE_DEFAULT_GROUPS,
-    PAGE_DEFAULT_MESSAGES, PAGE_DEFAULT_SEARCH, PAGE_DEFAULT_SESSIONS,
+    QuoteRef, ReadGroup, RegisteredCheck, SendOutcome, SessionId, SessionState, WaError,
+    MAX_MEDIA_BYTES, MAX_PAGE_SIZE, MAX_TEXT_CHARS, PAGE_DEFAULT_CHATS, PAGE_DEFAULT_CONTACTS,
+    PAGE_DEFAULT_GROUPS, PAGE_DEFAULT_MESSAGES, PAGE_DEFAULT_SEARCH, PAGE_DEFAULT_SESSIONS,
 };
 
 pub use util::{CalcResult, DateTimeReport, UreqFetcher, WeatherFetcher, WeatherReport};
@@ -3261,9 +3260,9 @@ impl Daemon {
     ) -> Result<IdentityContext, SessionError> {
         let own = self.own_info(caller, id).await?;
         let owner = self.cfg.owner.clone();
-        let own_is_configured_owner = owner
-            .jid()
-            .map(|_| owner.is_owner(&own.jid) || own.lid.as_ref().is_some_and(|lid| owner.is_owner(lid)));
+        let own_is_configured_owner = owner.jid().map(|_| {
+            owner.is_owner(&own.jid) || own.lid.as_ref().is_some_and(|lid| owner.is_owner(lid))
+        });
         Ok(IdentityContext {
             jid: own.jid,
             lid: own.lid,
@@ -6632,7 +6631,9 @@ mod tests {
         daemon.start_session(&Caller::Local, &id).await?;
         assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
         let group = jid(GROUP_JID)?;
-        let participants = daemon.group_participants(&Caller::Local, &id, &group).await?;
+        let participants = daemon
+            .group_participants(&Caller::Local, &id, &group)
+            .await?;
         assert_eq!(participants.len(), 3);
         let admins = daemon.group_admins(&Caller::Local, &id, &group).await?;
         assert_eq!(admins.len(), 1);

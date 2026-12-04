@@ -1424,7 +1424,10 @@ mod tests {
 
     #[test]
     fn core_owner_config_from_env_value() {
-        assert_eq!(OwnerConfig::from_env_value(None), OwnerConfig::NotConfigured);
+        assert_eq!(
+            OwnerConfig::from_env_value(None),
+            OwnerConfig::NotConfigured
+        );
         assert_eq!(
             OwnerConfig::from_env_value(Some("  ")),
             OwnerConfig::NotConfigured

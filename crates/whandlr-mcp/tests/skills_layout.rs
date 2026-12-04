@@ -14,7 +14,11 @@ fn skills_dir() -> PathBuf {
 
 fn frontmatter(text: &str) -> Vec<(&str, &str)> {
     let mut lines = text.lines();
-    assert_eq!(lines.next(), Some("---"), "skill must open with frontmatter");
+    assert_eq!(
+        lines.next(),
+        Some("---"),
+        "skill must open with frontmatter"
+    );
     let mut fields = Vec::new();
     for line in lines {
         if line == "---" {
@@ -32,8 +36,8 @@ fn frontmatter(text: &str) -> Vec<(&str, &str)> {
 fn bundled_skills_follow_the_agentskills_layout() {
     let dir = skills_dir();
     let mut names = BTreeSet::new();
-    let entries = std::fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
+    let entries =
+        std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
     for entry in entries {
         let entry = entry.expect("skills dir entry");
         let folder = entry.file_name().to_string_lossy().into_owned();
@@ -48,7 +52,10 @@ fn bundled_skills_follow_the_agentskills_layout() {
         );
         let name = fields[0].1;
         assert_eq!(name, folder, "folder name must match the frontmatter name");
-        assert!(!fields[1].1.is_empty(), "{folder}: description must not be empty");
+        assert!(
+            !fields[1].1.is_empty(),
+            "{folder}: description must not be empty"
+        );
         names.insert(name.to_owned());
     }
     assert!(
