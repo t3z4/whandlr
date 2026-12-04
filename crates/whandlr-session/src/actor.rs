@@ -371,6 +371,11 @@ pub struct PairingGate {
 }
 
 impl PairingGate {
+    /// A gate with its own private counter. Only tests build one
+    /// of these: production gates always share the daemon counter
+    /// through `with_shared_counter`, so their generations can
+    /// never restart at an actor respawn.
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
     }
@@ -529,6 +534,7 @@ pub fn initial_state_from_persisted(persisted: Option<&str>) -> SessionState {
 }
 
 impl SessionActor {
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         id: SessionId,
         mode: AdapterMode,
