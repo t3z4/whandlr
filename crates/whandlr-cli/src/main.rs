@@ -263,6 +263,8 @@ enum SessionCommand {
     },
     /// Show one session.
     Status { id: String },
+    /// Show the session identity and the configured owner.
+    Identity { id: String },
 }
 
 #[derive(Subcommand)]
@@ -311,6 +313,16 @@ enum GroupsCommand {
         limit: usize,
         #[arg(long)]
         cursor: Option<String>,
+    },
+    /// List the participants of one group, with their admin flags.
+    Participants {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        group: String,
+        /// Only list the group admins.
+        #[arg(long)]
+        admins_only: bool,
     },
 }
 
@@ -1541,6 +1553,9 @@ fn daemon_config(cli: &Cli, adapter: Adapter) -> DaemonConfig {
         media_root: dir.join("media"),
         max_sessions: whandlr_core::DEFAULT_MAX_SESSIONS,
         adapter_mode: adapter.to_mode(),
+        owner: whandlr_core::OwnerConfig::from_env_value(
+            std::env::var("WHANDLR_OWNER_JID").ok().as_deref(),
+        ),
     }
 }
 
@@ -2819,6 +2834,15 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 }
             }
         }
+        SessionCommand::Identity { id } => {
+            let sid = parse_session(id)?;
+            rest.require_daemon().await?;
+            let value = rest
+                .get(&format!("/v1/sessions/{}/identity", sid.as_str()))
+                .await?;
+            print_value(cli, &value, render_generic);
+            Ok(())
+        }
         SessionCommand::Start { id } => {
             let sid = parse_session(id)?;
             rest.require_daemon().await?;
@@ -2992,6 +3016,25 @@ async fn cmd_groups(cli: &Cli, rest: &Rest, action: &GroupsCommand) -> CliResult
             }
             let value = rest.get(&path).await?;
             print_value(cli, &value, render_chats);
+            Ok(())
+        }
+        GroupsCommand::Participants {
+            session,
+            group,
+            admins_only,
+        } => {
+            let sid = parse_session(session)?;
+            let jid = parse_jid(group)?;
+            let mut path = format!(
+                "/v1/sessions/{}/groups/{}/participants",
+                sid.as_str(),
+                url_encode(jid.as_str())
+            );
+            if *admins_only {
+                path.push_str("?admins_only=true");
+            }
+            let value = rest.get(&path).await?;
+            print_value(cli, &value, render_generic);
             Ok(())
         }
     }

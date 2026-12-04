@@ -63,6 +63,7 @@ async fn start_server() -> Result<TestServer, Box<dyn Error>> {
         media_root: data_dir.join("media"),
         max_sessions: whandlr_core::DEFAULT_MAX_SESSIONS,
         adapter_mode: AdapterMode::Fake,
+        owner: whandlr_core::OwnerConfig::NotConfigured,
     })
     .await
     .map_err(bx)?;
