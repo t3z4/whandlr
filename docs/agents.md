@@ -88,7 +88,7 @@ The daemon serves MCP over HTTP only. Clients send requests to
 `POST http://127.0.0.1:9741/mcp` with an
 `Authorization: Bearer <token>` header.
 
-There is no stdio mode in 0.6.0. The daemon is the MCP server; do not
+There is no stdio mode in 0.6.1. The daemon is the MCP server; do not
 configure your harness to launch a whandlr command as a stdio server. A
 stdio shim is a roadmap item, not a feature of this release.
 
