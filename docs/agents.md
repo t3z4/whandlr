@@ -23,11 +23,20 @@ something does not connect.
   `whandlr session connect <name>` once after the daemon starts.
   Stored reads work either way, but a stopped session does not sync
   new messages and live calls against it fail.
-- A bearer token for the client. Create one with:
+- A bearer token for the client. For an MCP or other agent client,
+  create a session-scoped token for the paired session (replace
+  `<name>` with that session name):
 
   ```sh
-  whandlr token create --scope admin --json
+  whandlr token create --scope session --session <name> --json
   ```
+
+  A session-scoped token can only use that one session, so a leaked
+  client config cannot control other sessions or mint new tokens.
+  Admin tokens can do all of that, so they stay local to the CLI
+  (created with `whandlr token create --scope admin --save-cli`) and
+  must not be used for MCP; the daemon logs a warning and writes an
+  audit row when an admin token is used over MCP.
 
 ## Pairing a new account through the daemon
 
@@ -94,7 +103,8 @@ Generic MCP config, using the server name `whandlr`:
 }
 ```
 
-Replace `<token>` with a real token, then restart the harness. On a
+Replace `<token>` with a real session-scoped token (see
+Prerequisites), then restart the harness. On a
 successful connect the server lists 86 tools. Tool names have no prefix:
 they are registered exactly as `message_send_text`, `chat_list`,
 `group_get_info`, and so on. The full catalog, grouped by category with
@@ -195,7 +205,8 @@ chat history before replying.
   Start the daemon with `whandlr daemon serve`, then run
   `whandlr doctor` and check that the health checks pass.
 - 401 responses: the token is missing, wrong, or revoked. Create a fresh
-  token with `whandlr token create --scope admin --json`, put it in the
+  session-scoped token with
+  `whandlr token create --scope session --session <name> --json`, put it in the
   `Authorization: Bearer <token>` header exactly as issued, and restart
   the harness so it reloads the config.
 - MCP disabled in settings: the daemon is up and REST works, but the

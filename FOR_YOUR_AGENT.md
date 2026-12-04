@@ -33,13 +33,13 @@ Run `whandlr daemon serve` in the background. It binds to 127.0.0.1:9741 only.
 
 Check: `curl http://127.0.0.1:9741/v1/health` answers with `"ok": true`.
 
-## 3. Create the tokens
+## 3. Create the CLI token
 
 ```sh
 whandlr token create --scope admin --save-cli
 ```
 
-This stores the admin token the local CLI uses. Pairing through the daemon needs an admin token: keep the value from `whandlr token create --scope admin --json` (or the saved CLI token) for the pairing calls in the next step. Treat it like a password.
+This stores the admin token the local CLI uses. Pairing through the daemon needs an admin token: keep the value from `whandlr token create --scope admin --json` (or the saved CLI token) for the pairing calls in the next step. Treat it like a password. Keep admin tokens local to this machine only: an admin token can control every session, so it must never go into an MCP config or any other agent client config. Step 5 mints a separate session-scoped token for MCP instead.
 
 ## 4. Pair a WhatsApp account (the user only touches their phone)
 
@@ -71,11 +71,13 @@ Check: the wait answers `"status": "linked"`, and `whandlr session list --json` 
 
 ## 5. Register the MCP server in your own config
 
-Create a dedicated token for MCP:
+Create a dedicated token for MCP, scoped to the paired session (replace `<name>` with that session name, from step 4 or, on an update run, the existing session):
 
 ```sh
-whandlr token create --scope admin --json
+whandlr token create --scope session --session <name> --json
 ```
+
+A session-scoped token can only use that one session, so a leaked MCP config cannot control other sessions or mint new tokens. An admin token can do all of that, which is why admin tokens stay local to the CLI (step 3) and must not be used for MCP; the daemon logs a warning and writes an audit row when an admin token is used over MCP.
 
 Add this server to your harness MCP config, replacing `<token>` with the value from the command above:
 
