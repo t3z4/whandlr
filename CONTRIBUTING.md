@@ -105,8 +105,11 @@ GitHub Actions runs automatically, with no manual trigger needed:
   workflow artifacts. A branch push does not publish a GitHub Release.
 - A push of a version tag (`v*`) runs the same build, then the publish
   job builds `SHA256SUMS` and creates the GitHub Release for that tag.
-  Before anything is published, the publish job asserts the resolved
-  tag matches the `v*` shape and fails the job otherwise.
+  For a tag push or a dispatch, the build job asserts the resolved tag
+  matches the `v*` shape and fails before building otherwise, and the
+  publish job asserts the same shape again before anything is
+  published. A push to `main` is a branch push, not a release tag, so
+  the `v*` assertion does not apply to it.
 - `workflow_dispatch` stays available for both workflows. Dispatching
   the release workflow takes an explicit tag and publishes the same
   way a tag push does, under the same `v*` assertion.
