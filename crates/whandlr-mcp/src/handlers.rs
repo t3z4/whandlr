@@ -485,23 +485,27 @@ pub(crate) async fn call_tool(
             }
             "chat_archive" => {
                 let (account, chat) = args.account_chat()?;
-                daemon.chat_archive(caller, &account, &chat, args.bool_or("archived", true)?).await?;
-                Ok(ok_flag("archived"))
+                let archived = args.bool_or("archived", true)?;
+                daemon.chat_archive(caller, &account, &chat, archived).await?;
+                Ok(json!({ "archived": archived }))
             }
             "chat_pin" => {
                 let (account, chat) = args.account_chat()?;
-                daemon.chat_pin(caller, &account, &chat, args.bool_or("pinned", true)?).await?;
-                Ok(ok_flag("pinned"))
+                let pinned = args.bool_or("pinned", true)?;
+                daemon.chat_pin(caller, &account, &chat, pinned).await?;
+                Ok(json!({ "pinned": pinned }))
             }
             "chat_mute" => {
                 let (account, chat) = args.account_chat()?;
-                daemon.chat_mute(caller, &account, &chat, args.bool_or("muted", true)?, args.i64_optional("until_unix_ms")?).await?;
-                Ok(ok_flag("muted"))
+                let muted = args.bool_or("muted", true)?;
+                daemon.chat_mute(caller, &account, &chat, muted, args.i64_optional("until_unix_ms")?).await?;
+                Ok(json!({ "muted": muted }))
             }
             "chat_lock" => {
                 let (account, chat) = args.account_chat()?;
-                daemon.chat_lock(caller, &account, &chat, args.bool_or("locked", true)?).await?;
-                Ok(ok_flag("locked"))
+                let locked = args.bool_or("locked", true)?;
+                daemon.chat_lock(caller, &account, &chat, locked).await?;
+                Ok(json!({ "locked": locked }))
             }
             "chat_mark_unread" => {
                 let (account, chat) = args.account_chat()?;
@@ -713,8 +717,9 @@ pub(crate) async fn call_tool(
             "message_pin" => {
                 let (account, chat) = args.account_chat()?;
                 let message_id = args.message_id("message_id")?;
-                daemon.pin_message(caller, &account, &chat, &message_id, args.bool_or("pinned", true)?, args.u32_optional("duration_days")?).await?;
-                Ok(ok_flag("pinned"))
+                let pinned = args.bool_or("pinned", true)?;
+                daemon.pin_message(caller, &account, &chat, &message_id, pinned, args.u32_optional("duration_days")?).await?;
+                Ok(json!({ "pinned": pinned }))
             }
             "message_forward" => {
                 let account = args.account()?;
@@ -730,8 +735,9 @@ pub(crate) async fn call_tool(
             "message_star" => {
                 let (account, chat) = args.account_chat()?;
                 let message_id = args.message_id("message_id")?;
-                daemon.star_message(caller, &account, &chat, &message_id, args.bool_or("starred", true)?).await?;
-                Ok(ok_flag("starred"))
+                let starred = args.bool_or("starred", true)?;
+                daemon.star_message(caller, &account, &chat, &message_id, starred).await?;
+                Ok(json!({ "starred": starred }))
             }
             // ---- contacts and identity ------------------------------------
             "contact_search" => {
@@ -1063,8 +1069,9 @@ pub(crate) async fn call_tool(
             "business_assign_label" => {
                 let (account, chat) = args.account_chat()?;
                 let label_id = args.str_required("label_id")?;
-                daemon.label_assign(caller, &account, &label_id, &chat, args.bool_or("assigned", true)?).await?;
-                Ok(ok_flag("assigned"))
+                let assigned = args.bool_or("assigned", true)?;
+                daemon.label_assign(caller, &account, &label_id, &chat, assigned).await?;
+                Ok(json!({ "assigned": assigned }))
             }
             // ---- status ------------------------------------------------------
             "status_post_text" => {
