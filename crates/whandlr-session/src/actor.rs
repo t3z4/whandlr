@@ -637,9 +637,7 @@ impl SessionActor {
                     self.set_state(state);
                 }
                 self.publish(event);
-                if reported == Some(SessionState::Online)
-                    && self.state == SessionState::Online
-                {
+                if reported == Some(SessionState::Online) && self.state == SessionState::Online {
                     // The connect that presented a payload for a
                     // daemon pairing attempt has linked. Publish
                     // exactly one pairing_success, and only inside
@@ -654,8 +652,7 @@ impl SessionActor {
                     let live = self.pairing_live.swap(false, Ordering::SeqCst);
                     if armed
                         && live
-                        && presented_at
-                            .is_some_and(|at| now_unix() - at <= PAIRING_TTL_SECS)
+                        && presented_at.is_some_and(|at| now_unix() - at <= PAIRING_TTL_SECS)
                     {
                         let success = NormalizedEvent::new(
                             self.id.clone(),
