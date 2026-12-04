@@ -102,7 +102,7 @@ Check: the `whandlr` MCP server connects and lists its tools (plain names such a
 npx skills add t3z4/whandlr --all
 ```
 
-Check: the skills CLI reports these skills installed: `check-inbox`, `draft-reply`, `daily-summary`, `search-messages`.
+Check: the skills CLI reports these skills installed: `check-inbox`, `draft-reply`, `daily-summary`, `search-messages`, `load-context`.
 
 Then read all four skills before you finish: open the `SKILL.md` of each installed skill (`check-inbox`, `draft-reply`, `daily-summary`, `search-messages`, wherever your harness installed them) and learn what each one does and when to use it. Setup is not complete until you have read them.
 
@@ -116,3 +116,7 @@ whandlr session list --json
 Then make one read-only MCP call (for example `message_list_unread` on the paired session) to prove the full path works.
 
 Report back to the user, briefly: the installed version, the session name, the daemon address, how many MCP tools you can see, the doctor result, which skills were installed and read, and anything that failed with its exact error message. If a step failed, stop there and report it instead of working around it silently.
+
+## 8. Optional: configure the account owner
+
+If the human wants the agent to know who the account owner is, they set the owner's own JID in the daemon environment before starting the daemon (step 2), for example `WHANDLR_OWNER_JID=15550100001@s.whatsapp.net`. Restart the daemon after changing it. Check: `identity_get_own_info` over MCP (or `whandlr session identity <name>`) returns `configured_owner.status` as `configured`. When it reports `not_configured`, the variable was not set; when it reports `invalid`, the value is not a valid user JID. Never guess an owner when it is not configured.

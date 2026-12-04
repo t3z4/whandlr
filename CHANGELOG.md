@@ -14,6 +14,9 @@
 + fix doctor warning about a top-level session.db that the current layout never creates; only the per-session databases are checked
 + fix message edits not reaching the local store: an edited message now shows its edited body in history and search, and the edit id resolves to the message
 + fix websocket subscribers missing most event kinds: receipts, presence, and security events and the session's own text sends now reach subscribers
++ add configured owner on the identity surface: set WHANDLR_OWNER_JID before starting the daemon and identity_get_own_info, the REST identity route, and whandlr session identity report it as configured, not_configured, or invalid
++ add admins_only filter to group participants on REST, MCP, and a new whandlr groups participants CLI command
++ add load-context agent Skill: load own identity and configured owner, group participants and admins, and recent history before replying
 
 ## 0.5.0
 

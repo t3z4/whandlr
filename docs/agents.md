@@ -164,7 +164,30 @@ npx skills add t3z4/whandlr@check-inbox
 ```
 
 The bundled skills are `check-inbox`, `draft-reply`,
-`daily-summary`, and `search-messages`.
+`daily-summary`, `search-messages`, and `load-context`.
+
+## Tell the agent who the owner is
+
+An agent that replies in chats should know whose account it is acting
+for. Set the account owner's own JID in the daemon environment before
+starting it:
+
+```sh
+WHANDLR_OWNER_JID=15550100001@s.whatsapp.net whandlr daemon serve
+```
+
+Use the owner's user JID (number at `s.whatsapp.net`). The daemon
+reads the variable once at startup and reports it on the identity
+surface: the MCP tool `identity_get_own_info`, the REST route
+`GET /v1/sessions/{id}/identity`, and `whandlr session identity <id>`
+all return `configured_owner` (status `configured`, `not_configured`,
+or `invalid`, plus the JID when configured) and
+`own_is_configured_owner`. When the variable is unset the status is
+`not_configured` and the daemon never guesses an owner; when the
+value is not a valid user JID the status is `invalid` and the raw
+value is not echoed anywhere. The `load-context` skill teaches the
+agent to read this, the group participants and admins, and the recent
+chat history before replying.
 
 ## Troubleshooting
 
