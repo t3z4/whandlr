@@ -1426,8 +1426,14 @@ impl WaPort for FakeWaAdapter {
                     return Err(WaError::LoggedOut);
                 }
                 let snapshot = durable_snapshot(&state);
-                let n = state.group_counter;
-                state.group_counter += 1;
+                let mut n = state.group_counter;
+                while state
+                    .created_groups
+                    .contains_key(&format!("1202070000000000{n:02}@g.us"))
+                {
+                    n += 1;
+                }
+                state.group_counter = n + 1;
                 let jid = Jid::parse(&format!("1202070000000000{n:02}@g.us"))
                     .map_err(|e| WaError::Validation(e.to_string()))?;
                 (jid, state.own_jid.clone(), snapshot)
@@ -2191,6 +2197,22 @@ mod tests {
         assert_eq!(info.participants[0].jid.as_str(), FAKE_OWN_JID);
         let unknown = Jid::parse("120207000000000099@g.us").unwrap();
         assert!(adapter.group_info(&unknown).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn fake_group_create_skips_a_joined_groups_jid() {
+        let (mut adapter, _handle) = WaAdapter::fake(test_config());
+        let (sink, _events) = collecting_sink();
+        adapter.connect(sink).await.unwrap();
+        // The first JID group_create would allocate on a fresh adapter:
+        // joining it first must not let a later create take it over.
+        let joined = Jid::parse("120207000000000010@g.us").unwrap();
+        adapter.group_join(&joined).await.unwrap();
+        let created = adapter.group_create("Project Test", &[]).await.unwrap();
+        assert_ne!(created.jid, joined);
+        let info = adapter.group_info(&joined).await.unwrap();
+        assert_eq!(info.jid, joined);
+        assert_eq!(info.participants.len(), 1);
     }
 
     #[tokio::test]
