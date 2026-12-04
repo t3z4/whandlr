@@ -65,7 +65,7 @@ curl -s "http://127.0.0.1:9741/v1/sessions/<name>/pair/wait?timeout_secs=120" -H
 
 The wait returns a status of `linked`, `expired`, or `failed` (with a reason). On `expired`, start a fresh attempt and show the new code or QR. On `linked`, run `whandlr session connect <name>` and confirm the session state is `online`, then tell the user the account is linked. `GET /v1/sessions/<name>/pair/status` is the non-blocking form of the same status and never returns a payload. Pairing is never an MCP tool; do not look for it in the MCP catalog.
 
-The interactive wizard is the fallback for a human at a terminal: `whandlr session add <name>` works with the daemon running (it drives the same daemon endpoints) and with the daemon stopped (it pairs in-process in the local CLI).
+The interactive wizard is the fallback for a human at a terminal: `whandlr session add <name>` works with the daemon running (it drives the same daemon endpoints) and with the daemon stopped (it pairs in-process in the local CLI). At the end the wizard asks the user to type `yes` to save the session; an answer that is not an exact `yes` is asked again (up to three answers), so a stray Enter does not throw away a completed link, and the wizard re-checks that the session is online before it saves. It ends with `Session saved: <name>`.
 
 Check: the wait answers `"status": "linked"`, and `whandlr session list --json` lists the session with state `online`.
 

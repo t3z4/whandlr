@@ -2580,6 +2580,8 @@ impl Daemon {
             media: None,
             is_from_me: true,
             quoted_id: quote.map(|quote| quote.message_id.clone()),
+            sender_alt: None,
+            recipient_alt: None,
         };
         if let Err(err) = self.store.upsert_message(id, &message) {
             tracing::warn!("persisting a sent message failed: {err}");
@@ -2931,7 +2933,33 @@ impl Daemon {
                 reply,
             })
             .await?;
-        result.map_err(SessionError::from)
+        let info = result.map_err(SessionError::from)?;
+        // A successful fetch proves the group exists, but only
+        // membership proves it belongs in this session's lists: record
+        // it only when the account's own jid is among the participants,
+        // so a read-only lookup of a foreign group does not list it.
+        let own_jid = self
+            .session_record(id)
+            .ok()
+            .and_then(|record| record.own_jid);
+        if let Some(own) = own_jid {
+            if info.participants.iter().any(|p| p.jid == own) {
+                self.record_group_chat(id, &info);
+            }
+        }
+        Ok(info)
+    }
+
+    /// Record a fetched or created group in the store, with its
+    /// subject as the chat name when the fetch reported one.
+    fn record_group_chat(&self, id: &SessionId, info: &GroupInfo) {
+        let recorded = match &info.subject {
+            Some(subject) => self.store.set_chat_name(id, &info.jid, subject),
+            None => self.store.ensure_chat(id, &info.jid),
+        };
+        if let Err(err) = recorded {
+            tracing::warn!("recording a group chat failed: {err}");
+        }
     }
 
     pub fn audit_list(
@@ -3718,11 +3746,23 @@ impl Daemon {
         }
         self.ensure_ready(id)?;
         let target_owned = target.to_owned();
-        self.call_value(id, |reply| Command::GroupJoin {
-            target: target_owned,
-            reply,
-        })
-        .await
+        let outcome = self
+            .call_value(id, |reply| Command::GroupJoin {
+                target: target_owned,
+                reply,
+            })
+            .await?;
+        // Membership is the listing source: a joined group is
+        // recorded at join time, before any message exists in it.
+        // A join still waiting for admin approval is not membership
+        // yet, so it is only recorded once a later fetch or message
+        // proves it.
+        if !outcome.pending_approval {
+            if let Err(err) = self.store.ensure_chat(id, &outcome.group) {
+                tracing::warn!("recording a joined group failed: {err}");
+            }
+        }
+        Ok(())
     }
 
     pub async fn presence_set(
@@ -4010,7 +4050,13 @@ impl Daemon {
                 reply,
             }
         })
-        .await
+        .await?;
+        // A successful leave ends membership, so the recorded chat
+        // row that listed the group must go as well. Only the listing
+        // row goes: leaving a group does not delete its stored
+        // message history, unlike the separate chat_delete operation.
+        self.store.remove_chat_listing(id, group)?;
+        Ok(())
     }
 
     pub async fn group_set_picture(
@@ -4141,6 +4187,7 @@ impl Daemon {
             "done",
             None,
         );
+        self.record_group_chat(id, &info);
         Ok(info)
     }
 
@@ -4264,23 +4311,39 @@ impl Daemon {
         let chat_owned = chat.clone();
         let message_owned = message_id.clone();
         let text_owned = text.to_owned();
-        self.confirmed_send(
-            caller,
-            id,
-            op,
-            Some(chat),
-            chat,
-            confirmed,
-            "edit_message",
-            &hash,
-            |reply| Command::EditMessage {
-                chat: chat_owned,
-                message_id: message_owned,
-                text: text_owned,
-                reply,
-            },
-        )
-        .await
+        let receipt = self
+            .confirmed_send(
+                caller,
+                id,
+                op,
+                Some(chat),
+                chat,
+                confirmed,
+                "edit_message",
+                &hash,
+                |reply| Command::EditMessage {
+                    chat: chat_owned,
+                    message_id: message_owned,
+                    text: text_owned,
+                    reply,
+                },
+            )
+            .await?;
+        // Reflect the edit in the store: without this the stored
+        // message kept its pre-edit body forever and the id the edit
+        // returned fetched nothing. A replayed receipt re-applies the
+        // same edit, which is a no-op the second time.
+        let edit_id = receipt
+            .message_id
+            .as_ref()
+            .map(|raw| MessageId(raw.clone()));
+        if let Err(err) = self
+            .store
+            .apply_edit(id, chat, message_id, text, edit_id.as_ref())
+        {
+            tracing::warn!("persisting a message edit failed: {err}");
+        }
+        Ok(receipt)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4658,6 +4721,7 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use whandlr_core::{PresenceKind, ReceiptKind};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -5136,6 +5200,8 @@ mod tests {
                 media: None,
                 is_from_me: false,
                 quoted_id: None,
+                sender_alt: None,
+                recipient_alt: None,
             },
         )?;
         Ok(())
@@ -5264,6 +5330,269 @@ mod tests {
         let contacts = daemon.contact_search_page(&Caller::Local, &id, None, Some(10), None)?;
         assert_eq!(contacts.items.len(), 1);
         assert_eq!(contacts.items[0].jid.as_str(), DM_JID);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_created_group_is_listed_without_any_messages() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-listing").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        prepare_writable(&daemon, &id).await?;
+        let member = jid(DM_JID)?;
+        let info = daemon
+            .group_create(&Caller::Local, &id, "Quiet Group", &[member], true)
+            .await?;
+        // No message was ever stored in the new group, yet membership
+        // alone must list it as a group and as a chat.
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            groups.iter().any(|group| group.jid == info.jid),
+            "created group missing from group_list: {groups:?}"
+        );
+        let named = groups
+            .iter()
+            .find(|group| group.jid == info.jid)
+            .expect("created group listed");
+        assert_eq!(named.name.as_deref(), Some("Quiet Group"));
+        let chats = daemon.list_chats(&Caller::Local, &id, 50, false, None)?;
+        assert!(
+            chats.iter().any(|chat| chat.jid == info.jid),
+            "created group missing from chat list"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_joined_group_is_listed_without_any_messages() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-join-listing").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let joined = jid("120207000000000099@g.us")?;
+        daemon.set_allowlist(&Caller::Local, &id, vec![joined.as_str().to_owned()])?;
+        daemon.set_writes_enabled(&Caller::Local, &id, true)?;
+        daemon
+            .group_join(&Caller::Local, &id, joined.as_str())
+            .await?;
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            groups.iter().any(|group| group.jid == joined),
+            "joined group missing from group_list: {groups:?}"
+        );
+        let messages = daemon.list_messages(&Caller::Local, &id, &joined, 10, None)?;
+        assert!(messages.is_empty());
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_left_group_is_not_listed() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-leave-listing").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let member = prepare_writable(&daemon, &id).await?;
+        let info = daemon
+            .group_create(&Caller::Local, &id, "Leave Me Group", &[member], true)
+            .await?;
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            groups.iter().any(|group| group.jid == info.jid),
+            "created group missing from group_list before leave: {groups:?}"
+        );
+        daemon.set_allowlist(
+            &Caller::Local,
+            &id,
+            vec![
+                DM_JID.to_owned(),
+                GROUP_JID.to_owned(),
+                info.jid.as_str().to_owned(),
+            ],
+        )?;
+        daemon
+            .group_leave(
+                &Caller::Local,
+                &id,
+                &info.jid,
+                Confirmation::InteractiveLocal,
+            )
+            .await?;
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            !groups.iter().any(|group| group.jid == info.jid),
+            "left group still in group_list: {groups:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_left_group_keeps_message_history() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-leave-history").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let member = prepare_writable(&daemon, &id).await?;
+        let info = daemon
+            .group_create(&Caller::Local, &id, "Leave History Group", &[member], true)
+            .await?;
+        daemon.set_allowlist(
+            &Caller::Local,
+            &id,
+            vec![
+                DM_JID.to_owned(),
+                GROUP_JID.to_owned(),
+                info.jid.as_str().to_owned(),
+            ],
+        )?;
+        daemon
+            .send_text(
+                &Caller::Local,
+                &id,
+                &OperationId::new_random(),
+                &info.jid,
+                "history must survive leaving",
+                true,
+            )
+            .await?;
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            groups.iter().any(|group| group.jid == info.jid),
+            "created group missing from group_list before leave: {groups:?}"
+        );
+        let messages = daemon.list_messages(&Caller::Local, &id, &info.jid, 10, None)?;
+        assert_eq!(
+            messages.len(),
+            1,
+            "sent message must be stored: {messages:?}"
+        );
+        daemon
+            .group_leave(
+                &Caller::Local,
+                &id,
+                &info.jid,
+                Confirmation::InteractiveLocal,
+            )
+            .await?;
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            !groups.iter().any(|group| group.jid == info.jid),
+            "left group still in group_list: {groups:?}"
+        );
+        let messages = daemon.list_messages(&Caller::Local, &id, &info.jid, 10, None)?;
+        assert_eq!(
+            messages.len(),
+            1,
+            "leaving a group must not delete its stored messages: {messages:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_group_info_for_non_member_group_does_not_list_it() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-info-non-member").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let member = prepare_writable(&daemon, &id).await?;
+        let info = daemon
+            .group_create(&Caller::Local, &id, "Foreign Group", &[member], true)
+            .await?;
+        daemon.set_allowlist(
+            &Caller::Local,
+            &id,
+            vec![
+                DM_JID.to_owned(),
+                GROUP_JID.to_owned(),
+                info.jid.as_str().to_owned(),
+            ],
+        )?;
+        // Remove the account itself, so the group is no longer one it
+        // belongs to, then clear the recorded row so only the info
+        // fetch below could bring it back.
+        let own = jid("15550100001@s.whatsapp.net")?;
+        daemon
+            .group_remove_participants(
+                &Caller::Local,
+                &id,
+                &info.jid,
+                std::slice::from_ref(&own),
+                Confirmation::InteractiveLocal,
+            )
+            .await?;
+        daemon
+            .chat_delete(
+                &Caller::Local,
+                &id,
+                &info.jid,
+                Confirmation::InteractiveLocal,
+            )
+            .await?;
+        assert!(!daemon
+            .group_list(&Caller::Local, &id)?
+            .iter()
+            .any(|group| group.jid == info.jid));
+        let fetched = daemon.group_info(&Caller::Local, &id, &info.jid).await?;
+        assert!(
+            !fetched.participants.iter().any(|p| p.jid == own),
+            "test setup must yield a non-member group: {fetched:?}"
+        );
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            !groups.iter().any(|group| group.jid == info.jid),
+            "non-member group listed after group_info: {groups:?}"
+        );
+        let chats = daemon.list_chats(&Caller::Local, &id, 50, false, None)?;
+        assert!(
+            !chats.iter().any(|chat| chat.jid == info.jid),
+            "non-member group listed as a chat after group_info"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_group_info_for_member_group_lists_it() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-info-member").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let member = prepare_writable(&daemon, &id).await?;
+        let info = daemon
+            .group_create(&Caller::Local, &id, "Member Group", &[member], true)
+            .await?;
+        daemon.set_allowlist(
+            &Caller::Local,
+            &id,
+            vec![
+                DM_JID.to_owned(),
+                GROUP_JID.to_owned(),
+                info.jid.as_str().to_owned(),
+            ],
+        )?;
+        daemon
+            .chat_delete(
+                &Caller::Local,
+                &id,
+                &info.jid,
+                Confirmation::InteractiveLocal,
+            )
+            .await?;
+        assert!(!daemon
+            .group_list(&Caller::Local, &id)?
+            .iter()
+            .any(|group| group.jid == info.jid));
+        daemon.group_info(&Caller::Local, &id, &info.jid).await?;
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            groups.iter().any(|group| group.jid == info.jid),
+            "member group missing from group_list after group_info: {groups:?}"
+        );
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
@@ -5890,6 +6219,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_own_text_send_reaches_event_subscribers() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("own-send-event").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = prepare_writable(&daemon, &id).await?;
+        let waiter = {
+            let daemon = Arc::clone(&daemon);
+            let id = id.clone();
+            let dm = dm.clone();
+            tokio::spawn(async move {
+                daemon
+                    .wait_new_message(&Caller::Local, &id, Some(&dm), 10)
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let receipt = daemon
+            .send_text(
+                &Caller::Local,
+                &id,
+                &OperationId::new_random(),
+                &dm,
+                "own event probe",
+                true,
+            )
+            .await?;
+        let found = waiter.await??;
+        let message = found.expect("own send must reach event subscribers");
+        assert!(message.is_from_me);
+        assert_eq!(message.body.as_deref(), Some("own event probe"));
+        assert_eq!(message.id.0, receipt.message_id.expect("send receipt id"));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_stream_events_reach_subscribers() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("stream-events").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let mut receiver = match daemon.subscribe(&id) {
+            Some(receiver) => receiver,
+            None => unreachable!("session must be subscribable"),
+        };
+        while receiver.try_recv().is_ok() {}
+        let handle = match daemon.fake_handle(&id) {
+            Some(handle) => handle,
+            None => unreachable!("fake session must expose its handle"),
+        };
+        let dm = jid(DM_JID)?;
+        handle.inject_receipt(
+            &dm,
+            &dm,
+            vec![MessageId("FAKE-M1".to_owned())],
+            ReceiptKind::Read,
+        );
+        handle.inject_presence(&dm, PresenceKind::Available, None);
+        handle.inject_chat_presence(&dm, &dm, PresenceKind::Typing);
+        handle.inject_identity_change(&dm, None, false);
+
+        let mut receipt = None;
+        let mut global_presence = None;
+        let mut chat_presence = None;
+        let mut security = None;
+        let collect = async {
+            while receipt.is_none()
+                || global_presence.is_none()
+                || chat_presence.is_none()
+                || security.is_none()
+            {
+                match receiver.recv().await {
+                    Ok(event) => match event.kind {
+                        EventKind::Receipt => receipt = event.receipt,
+                        EventKind::Presence => match event.presence {
+                            Some(info) if info.chat_jid.is_some() => chat_presence = Some(info),
+                            Some(info) => global_presence = Some(info),
+                            None => {}
+                        },
+                        EventKind::Security => security = event.security,
+                        _ => {}
+                    },
+                    Err(_) => break,
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), collect).await;
+
+        let receipt = receipt.expect("receipt event must reach subscribers");
+        assert_eq!(receipt.chat_jid, dm);
+        assert_eq!(receipt.sender_jid, dm);
+        assert_eq!(receipt.message_ids, vec![MessageId("FAKE-M1".to_owned())]);
+        assert_eq!(receipt.kind, ReceiptKind::Read);
+        let global = global_presence.expect("presence event must reach subscribers");
+        assert_eq!(global.kind, PresenceKind::Available);
+        assert_eq!(global.chat_jid, None);
+        let chat = chat_presence.expect("chat presence event must reach subscribers");
+        assert_eq!(chat.kind, PresenceKind::Typing);
+        assert_eq!(chat.chat_jid.as_ref(), Some(&dm));
+        let security = security.expect("security event must reach subscribers");
+        assert_eq!(security.user_jid, dm);
+        assert!(!security.implicit);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn session_unread_from_fake_fixtures() -> TestResult {
         let (daemon, cfg, id) = daemon_with_session("unread").await?;
         daemon.start_session(&Caller::Local, &id).await?;
@@ -5935,6 +6372,60 @@ mod tests {
             Some(handle) => assert_eq!(handle.sent_log().len(), 1),
             None => unreachable!("fake handle missing"),
         }
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_edit_message_updates_the_store_and_aliases_the_edit_id() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("edit-store").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = prepare_writable(&daemon, &id).await?;
+        let original = MessageId("FAKE-M1".to_owned());
+        let before = daemon.message_get(&Caller::Local, &id, &dm, &original)?;
+        assert_eq!(before.body.as_deref(), Some("Hi, is the invoice ready?"));
+        let receipt = daemon
+            .edit_message(
+                &Caller::Local,
+                &id,
+                &OperationId::new_random(),
+                &dm,
+                &original,
+                "the payment has been sent",
+                true,
+            )
+            .await?;
+        assert_eq!(receipt.status, "sent");
+        let edit_id = receipt
+            .message_id
+            .clone()
+            .expect("edit receipt carries the edit message id");
+        // The stored message shows the edited body under its original id.
+        let after = daemon.message_get(&Caller::Local, &id, &dm, &original)?;
+        assert_eq!(after.body.as_deref(), Some("the payment has been sent"));
+        // The id the edit returned resolves to the same stored message.
+        let by_edit_id = daemon.message_get(&Caller::Local, &id, &dm, &MessageId(edit_id))?;
+        assert_eq!(by_edit_id.id, original);
+        assert_eq!(
+            by_edit_id.body.as_deref(),
+            Some("the payment has been sent")
+        );
+        // Search follows the edited body, not the replaced one.
+        let hits = daemon.search(
+            &Caller::Local,
+            &id,
+            "payment has been sent",
+            None,
+            None,
+            None,
+            None,
+            10,
+        )?;
+        assert!(hits.iter().any(|hit| hit.id == original));
+        let stale = daemon.search(&Caller::Local, &id, "invoice", None, None, None, None, 10)?;
+        assert!(stale.iter().all(|hit| hit.id != original));
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())

@@ -141,7 +141,7 @@ exposed as MCP tools. Use the CLI for those.
 | `message_list_in_chat` | List recent messages in one chat | read |
 | `message_list_unread` | Unread messages grouped by chat | read |
 | `message_search` | Full text search over stored messages | read |
-| `message_get` | One stored message by chat and message id | read |
+| `message_get` | One stored message by chat and message id (the id an edit returned also works) | read |
 | `message_download_media` | Download info for the media attached to a message | read |
 | `message_wait_new` | Wait for the next new message, with a timeout (standby pattern) | read |
 | `message_send_text` | Send a text message | confirmed |
@@ -152,7 +152,7 @@ exposed as MCP tools. Use the CLI for those.
 | `message_send_contact` | Send a contact card | confirmed |
 | `message_send_sticker` | Send a sticker file | confirmed |
 | `message_mark_read` | Mark messages in a chat as read | write |
-| `message_edit` | Edit a message you sent | confirmed |
+| `message_edit` | Edit a message you sent; the stored copy is updated in place and keeps its original id | confirmed |
 | `message_revoke` | Revoke (delete for everyone) a message you sent | confirmed |
 | `message_forward` | Forward a message to another chat | confirmed |
 | `message_pin` | Pin or unpin a message inside its chat | write |
