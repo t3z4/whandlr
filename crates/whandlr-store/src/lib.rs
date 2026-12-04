@@ -305,6 +305,8 @@ fn row_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<NormalizedMessage> {
         media,
         is_from_me: row.get::<_, i64>(8)? != 0,
         quoted_id: quoted_raw.map(MessageId),
+        sender_alt: None,
+        recipient_alt: None,
     })
 }
 
@@ -2195,6 +2197,8 @@ mod tests {
             media: None,
             is_from_me: from_me,
             quoted_id: None,
+            sender_alt: None,
+            recipient_alt: None,
         }
     }
 
@@ -3926,5 +3930,91 @@ mod tests {
             "the swap race planted store sidecars next to the victim"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lid_and_pn_forms_of_one_contact_merge_into_the_pn_thread() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let me = Jid::parse("6285822421144@s.whatsapp.net").unwrap();
+
+        // Stored as the pre-fix build left it: incoming under the LID
+        // thread, outgoing under the phone number thread.
+        store
+            .upsert_message(&session, &msg("in1", &lid, &lid, 100, Some("hello one"), false))
+            .unwrap();
+        store
+            .upsert_message(&session, &msg("out1", &pn, &me, 200, Some("reply text"), true))
+            .unwrap();
+
+        // The next incoming message carries the alternate form, which
+        // is how the store learns the two JIDs are one contact.
+        let mut second = msg("in2", &lid, &lid, 300, Some("hello two"), false);
+        second.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &second).unwrap();
+
+        let chats = store.list_chats(&session, 50, false, None).unwrap();
+        let dm_chats: Vec<&Jid> = chats
+            .iter()
+            .map(|chat| &chat.jid)
+            .filter(|jid| **jid == pn || **jid == lid)
+            .collect();
+        assert_eq!(dm_chats, vec![&pn], "split threads must merge into the pn thread");
+
+        let history = store.list_messages(&session, &pn, 50, None).unwrap();
+        let ids: Vec<&str> = history.iter().map(|item| item.id.0.as_str()).collect();
+        assert_eq!(ids, vec!["in2", "out1", "in1"], "merged history under the pn thread");
+
+        let via_lid = store.list_messages(&session, &lid, 50, None).unwrap();
+        assert_eq!(via_lid.len(), 3, "a lid argument must resolve to the pn thread");
+
+        let found = store
+            .search(&session, "hello", None, None, None, None, 50)
+            .unwrap();
+        assert_eq!(found.len(), 2, "search must see both merged incoming messages");
+        assert!(
+            found.iter().all(|item| item.chat_jid == pn),
+            "search results must carry the pn chat jid"
+        );
+
+        let fetched = store
+            .get_message(&session, &lid, &MessageId("in1".to_owned()))
+            .unwrap();
+        assert!(fetched.is_some(), "get_message must resolve a lid chat argument");
+
+        let marked = store.mark_read(&session, &lid, &[]).unwrap();
+        assert_eq!(marked.len(), 2, "mark_read via the lid must clear both incoming");
+        let unread = store.unread_count(&session).unwrap();
+        assert_eq!(unread, 0);
+    }
+
+    #[test]
+    fn outgoing_message_recipient_alt_also_merges_the_threads() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let me = Jid::parse("6285822421144@s.whatsapp.net").unwrap();
+
+        store
+            .upsert_message(&session, &msg("in1", &lid, &lid, 100, Some("hello one"), false))
+            .unwrap();
+        // An outgoing message addressed to the LID whose recipient_alt
+        // names the phone number teaches the same mapping.
+        let mut sent = msg("out1", &lid, &me, 200, Some("reply text"), true);
+        sent.recipient_alt = Some(pn.clone());
+        store.upsert_message(&session, &sent).unwrap();
+
+        let history = store.list_messages(&session, &pn, 50, None).unwrap();
+        let ids: Vec<&str> = history.iter().map(|item| item.id.0.as_str()).collect();
+        assert_eq!(ids, vec!["out1", "in1"], "both messages must land in the pn thread");
+        assert!(
+            history.iter().all(|item| item.chat_jid == pn),
+            "the outgoing message itself must be stored under the pn thread"
+        );
     }
 }

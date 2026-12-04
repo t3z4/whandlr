@@ -534,6 +534,18 @@ impl WaPort for UpstreamAdapter {
                         let Ok(sender_jid) = Jid::parse(&ctx.info.source.sender.to_string()) else {
                             return;
                         };
+                        let sender_alt = ctx
+                            .info
+                            .source
+                            .sender_alt
+                            .as_ref()
+                            .and_then(|alt| Jid::parse(&alt.to_string()).ok());
+                        let recipient_alt = ctx
+                            .info
+                            .source
+                            .recipient_alt
+                            .as_ref()
+                            .and_then(|alt| Jid::parse(&alt.to_string()).ok());
                         let message = NormalizedMessage {
                             id: MessageId(ctx.info.id.to_string()),
                             chat_jid,
@@ -544,6 +556,8 @@ impl WaPort for UpstreamAdapter {
                             media,
                             is_from_me: ctx.info.source.is_from_me,
                             quoted_id,
+                            sender_alt,
+                            recipient_alt,
                         };
                         let mut event = NormalizedEvent::new(
                             session_id,
