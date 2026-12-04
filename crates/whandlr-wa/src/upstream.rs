@@ -4,10 +4,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use whandlr_core::{
     now_unix, BusinessProfile, CatalogProduct, ContactInfo, EventKind, EventSink, GroupInfo,
-    GroupParticipant, Jid, LabelInfo, MediaDownload, MediaMeta, MessageId, MessageKind,
-    MessageTarget, NewsletterInfo, NormalizedEvent, NormalizedMessage, OwnInfo, PresenceInfo,
-    PresenceKind, QuickReplyInfo, QuoteRef, ReadGroup, ReceiptInfo, ReceiptKind, RegisteredCheck,
-    SecurityInfo, SendOutcome, SessionState, StopReason, WaError, WaPort,
+    GroupJoinOutcome, GroupParticipant, Jid, JidKind, LabelInfo, MediaDownload, MediaMeta,
+    MessageId, MessageKind, MessageTarget, NewsletterInfo, NormalizedEvent, NormalizedMessage,
+    OwnInfo, PresenceInfo, PresenceKind, QuickReplyInfo, QuoteRef, ReadGroup, ReceiptInfo,
+    ReceiptKind, RegisteredCheck, SecurityInfo, SendOutcome, SessionState, StopReason, WaError,
+    WaPort,
 };
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::types::events::{Event as WaEvent, EventKind as WaEventKind};
@@ -17,8 +18,8 @@ use whatsapp_rust::wacore::types::presence::{
 };
 use whatsapp_rust::{
     BusinessProfileUpdate, CatalogOptions, EditRequest, GroupCreateOptions, GroupDescription,
-    GroupParticipantOptions, GroupSubject, PinDuration, PreviousDescription, ProfilePictureRequest,
-    ProfilePictureTarget, ProfilePictureType, RevokeType,
+    GroupParticipantOptions, GroupSubject, JoinGroupResult, PinDuration, PreviousDescription,
+    ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType, RevokeType,
 };
 
 use crate::AdapterConfig;
@@ -215,6 +216,56 @@ fn verify_session_db_after_open(
         )),
         _ => Ok(()),
     }
+}
+
+/// Server error code for "already a member" in the group join code
+/// space (wacore's `GroupJoinError::AlreadyMember`).
+const GROUP_ERROR_ALREADY_MEMBER: u16 = 304;
+
+/// Map a group join failure: the already a member case is a typed
+/// validation error, everything else stays an upstream error.
+fn map_group_join_error(err: whatsapp_rust::GroupError) -> WaError {
+    if let whatsapp_rust::GroupError::Iq(whatsapp_rust::IqError::ServerError { code, .. }) = &err {
+        if *code == GROUP_ERROR_ALREADY_MEMBER {
+            return WaError::Validation("already a member of this group".to_owned());
+        }
+    }
+    WaError::Upstream(format!("group_join failed: {err}"))
+}
+
+/// Decide the outcome of a participant add from the per-participant
+/// results: `(jid, error code)` for each failed add. A 304 failure
+/// means that participant is already a member. When at least one
+/// add succeeded, already-member failures are the goal state and do
+/// not fail the call; when nothing was added and every failure is a
+/// 304, the call reports the typed already-member error. Any other
+/// failure is reported, never silently dropped.
+fn participant_add_error(failures: &[(String, Option<String>)], any_ok: bool) -> Option<WaError> {
+    if failures.is_empty() {
+        return None;
+    }
+    let mut already: Vec<&str> = Vec::new();
+    let mut other: Vec<String> = Vec::new();
+    for (jid, error) in failures {
+        match error.as_deref() {
+            Some("304") => already.push(jid.as_str()),
+            Some(code) => other.push(format!("{jid} (error {code})")),
+            None => other.push(format!("{jid} (unknown error)")),
+        }
+    }
+    if !other.is_empty() {
+        return Some(WaError::Upstream(format!(
+            "group_add_participants failed for: {}",
+            other.join(", ")
+        )));
+    }
+    if any_ok {
+        return None;
+    }
+    Some(WaError::Validation(format!(
+        "already a member: {}",
+        already.join(", ")
+    )))
 }
 
 fn connection_event(session_id: &whandlr_core::SessionId, state: SessionState) -> NormalizedEvent {
@@ -1475,12 +1526,24 @@ impl WaPort for UpstreamAdapter {
             let client = self.live_client()?;
             let target = up_jid(group)?;
             let members = up_jid_list(participants)?;
-            client
+            let results = client
                 .groups()
                 .add_participants(target, &members)
                 .await
                 .map_err(|e| WaError::Upstream(format!("group_add_participants failed: {e}")))?;
-            Ok(())
+            // The upstream call reports per-participant results: a
+            // failed add is not an IQ failure, so without this check
+            // a refused add looked exactly like a successful one.
+            let any_ok = results.iter().any(|result| result.is_ok());
+            let failures: Vec<(String, Option<String>)> = results
+                .iter()
+                .filter(|result| !result.is_ok())
+                .map(|result| (result.jid.to_string(), result.error.clone()))
+                .collect();
+            match participant_add_error(&failures, any_ok) {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
         }
     }
 
@@ -1609,15 +1672,21 @@ impl WaPort for UpstreamAdapter {
     fn group_join<'a>(
         &'a mut self,
         target: &'a str,
-    ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
+    ) -> impl Future<Output = Result<GroupJoinOutcome, WaError>> + Send + 'a {
         async move {
             let client = self.live_client()?;
-            client
+            let result = client
                 .groups()
                 .join_with_invite_code(target)
                 .await
-                .map_err(|e| WaError::Upstream(format!("group_join failed: {e}")))?;
-            Ok(())
+                .map_err(map_group_join_error)?;
+            let group = core_jid(&result.group_jid().to_string()).ok_or_else(|| {
+                WaError::Upstream("group_join returned an invalid group jid".to_owned())
+            })?;
+            Ok(GroupJoinOutcome {
+                group,
+                pending_approval: matches!(result, JoinGroupResult::PendingApproval(_)),
+            })
         }
     }
 
@@ -2039,19 +2108,7 @@ fn group_info_from_metadata(
     let participants = metadata
         .participants
         .iter()
-        .filter_map(|participant| {
-            let parsed = core_jid(&participant.jid.to_string()).or_else(|| {
-                participant
-                    .phone_number
-                    .as_ref()
-                    .and_then(|pn| core_jid(&pn.to_string()))
-            })?;
-            Some(GroupParticipant {
-                jid: parsed,
-                is_admin: participant.is_admin(),
-                is_super_admin: participant.is_super_admin(),
-            })
-        })
+        .filter_map(group_participant_from_upstream)
         .collect();
     GroupInfo {
         jid,
@@ -2059,6 +2116,38 @@ fn group_info_from_metadata(
         description: metadata.description.clone(),
         participants,
     }
+}
+
+/// Convert one upstream group participant to the core form.
+///
+/// In LID-addressed groups the participant JID is the `@lid` form,
+/// while the session's stored own JID is the PN form only, so a
+/// verbatim `@lid` JID can never match the own JID in the session
+/// membership check and the group would never be recorded. When a
+/// participant is LID-addressed and a phone number is available,
+/// surface the PN form as the participant JID instead, consistent
+/// with the PN-canonical thread model used elsewhere. Admin flags
+/// are carried over from the same upstream participant, so the
+/// canonicalized participant keeps its role. A PN-addressed
+/// participant is passed through unchanged.
+fn group_participant_from_upstream(
+    participant: &whatsapp_rust::GroupParticipant,
+) -> Option<GroupParticipant> {
+    let phone_number = participant
+        .phone_number
+        .as_ref()
+        .and_then(|pn| core_jid(&pn.to_string()));
+    let parsed = core_jid(&participant.jid.to_string()).or_else(|| phone_number.clone())?;
+    let jid = if parsed.kind() == JidKind::Lid {
+        phone_number.unwrap_or(parsed)
+    } else {
+        parsed
+    };
+    Some(GroupParticipant {
+        jid,
+        is_admin: participant.is_admin(),
+        is_super_admin: participant.is_super_admin(),
+    })
 }
 
 fn catalog_product_from(product: &whatsapp_rust::Product) -> CatalogProduct {
@@ -2320,5 +2409,78 @@ mod session_db_guard_tests {
             "the upstream store must create session.db in the session dir"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failure(jid: &str, code: Option<&str>) -> (String, Option<String>) {
+        (jid.to_owned(), code.map(str::to_owned))
+    }
+
+    #[test]
+    fn participant_add_all_members_is_a_typed_error() {
+        let failures = vec![failure("123@s.whatsapp.net", Some("304"))];
+        let err = participant_add_error(&failures, false).expect("typed error");
+        assert!(matches!(err, WaError::Validation(_)));
+        assert!(err.to_string().contains("already a member"));
+    }
+
+    #[test]
+    fn participant_add_member_failure_with_a_success_is_ok() {
+        let failures = vec![failure("123@s.whatsapp.net", Some("304"))];
+        assert!(participant_add_error(&failures, true).is_none());
+    }
+
+    #[test]
+    fn participant_add_other_failures_are_reported() {
+        let failures = vec![failure("123@s.whatsapp.net", Some("403"))];
+        let err = participant_add_error(&failures, true).expect("reported error");
+        assert!(matches!(err, WaError::Upstream(_)));
+        assert!(err.to_string().contains("123@s.whatsapp.net"));
+    }
+
+    #[test]
+    fn participant_add_without_failures_is_ok() {
+        assert!(participant_add_error(&[], false).is_none());
+    }
+
+    #[test]
+    fn lid_participant_with_phone_number_converts_to_pn_jid() {
+        let mut participant = whatsapp_rust::GroupParticipant::new(
+            "111222333444@lid".parse().expect("lid jid parses"),
+        );
+        participant.phone_number =
+            Some("15550100001@s.whatsapp.net".parse().expect("pn jid parses"));
+        participant.participant_type = whatsapp_rust::ParticipantType::Admin;
+        let converted = group_participant_from_upstream(&participant)
+            .expect("lid participant with a phone number converts");
+        assert_eq!(converted.jid.as_str(), "15550100001@s.whatsapp.net");
+        assert!(converted.is_admin, "admin flag must survive conversion");
+        assert!(!converted.is_super_admin);
+    }
+
+    #[test]
+    fn pn_participant_converts_unchanged() {
+        let participant = whatsapp_rust::GroupParticipant::new(
+            "15550100002@s.whatsapp.net".parse().expect("pn jid parses"),
+        );
+        let converted =
+            group_participant_from_upstream(&participant).expect("pn participant converts");
+        assert_eq!(converted.jid.as_str(), "15550100002@s.whatsapp.net");
+        assert!(!converted.is_admin);
+        assert!(!converted.is_super_admin);
+    }
+
+    #[test]
+    fn lid_participant_without_phone_number_stays_lid() {
+        let participant = whatsapp_rust::GroupParticipant::new(
+            "111222333444@lid".parse().expect("lid jid parses"),
+        );
+        let converted =
+            group_participant_from_upstream(&participant).expect("lid participant converts");
+        assert_eq!(converted.jid.as_str(), "111222333444@lid");
     }
 }

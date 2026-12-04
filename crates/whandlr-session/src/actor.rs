@@ -10,10 +10,10 @@ use fs2::FileExt;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use whandlr_core::{
     now_unix, BackoffReason, BusinessProfile, CatalogProduct, ContactInfo, EventKind, EventSink,
-    GroupInfo, Jid, LabelInfo, MediaDownload, MessageId, MessageKind, MessageTarget,
-    NewsletterInfo, NormalizedEvent, NormalizedMessage, OwnInfo, QuickReplyInfo, QuoteRef,
-    ReadGroup, RegisteredCheck, SendOutcome, Seq, SessionId, SessionState, StopReason, WaError,
-    WaPort,
+    GroupInfo, GroupJoinOutcome, Jid, LabelInfo, MediaDownload, MessageId, MessageKind,
+    MessageTarget, NewsletterInfo, NormalizedEvent, NormalizedMessage, OwnInfo, QuickReplyInfo,
+    QuoteRef, ReadGroup, RegisteredCheck, SendOutcome, Seq, SessionId, SessionState, StopReason,
+    WaError, WaPort,
 };
 use whandlr_store::Store;
 use whandlr_wa::{AdapterConfig, FakeHandle, WaAdapter};
@@ -242,7 +242,7 @@ pub enum Command {
     },
     GroupJoin {
         target: String,
-        reply: oneshot::Sender<Result<(), WaError>>,
+        reply: oneshot::Sender<Result<GroupJoinOutcome, WaError>>,
     },
     GroupLeave {
         group: Jid,

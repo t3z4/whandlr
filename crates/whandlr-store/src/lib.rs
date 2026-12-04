@@ -1086,6 +1086,25 @@ impl Store {
         Ok(())
     }
 
+    /// Record a chat the session is known to take part in, without
+    /// touching an existing row: group membership is learned from
+    /// joins, creates, and info fetches long before (or without)
+    /// any message being stored in the chat.
+    pub fn ensure_chat(&self, session: &SessionId, chat: &Jid) -> Result<(), StoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO chats (session, jid, kind, name, last_ts, last_preview) \
+             VALUES (?1, ?2, ?3, NULL, NULL, NULL) \
+             ON CONFLICT (session, jid) DO NOTHING",
+            params![
+                session.as_str(),
+                chat.as_str(),
+                chat_kind_str(chat_kind_of(chat)),
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn upsert_message(
         &self,
         session: &SessionId,
@@ -2063,6 +2082,20 @@ impl Store {
             "DELETE FROM messages WHERE session = ?1 AND chat_jid = ?2",
             params![session.as_str(), chat.as_str()],
         )?;
+        conn.execute(
+            "DELETE FROM chats WHERE session = ?1 AND jid = ?2",
+            params![session.as_str(), chat.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Remove only the chat listing row for (session, chat), leaving
+    /// the stored messages and their full text index untouched. This
+    /// is the unlisting used when membership in a group ends: leaving
+    /// a group must not erase its message history the way
+    /// `delete_chat` does.
+    pub fn remove_chat_listing(&self, session: &SessionId, chat: &Jid) -> Result<(), StoreError> {
+        let conn = self.lock();
         conn.execute(
             "DELETE FROM chats WHERE session = ?1 AND jid = ?2",
             params![session.as_str(), chat.as_str()],
@@ -3391,6 +3424,32 @@ mod tests {
             }
             if let Ok(results) = store.search(&session, "pumpkin", None, None, None, None, 10) {
                 assert!(results.is_empty(), "fts rows removed with chat");
+            }
+        }
+    }
+
+    #[test]
+    fn store_exp_remove_chat_listing_keeps_messages() {
+        let ready = fixtures();
+        assert!(ready.is_some());
+        if let Some((store, session, chat, sender)) = ready {
+            let m1 = msg("r1", &chat, &sender, 100, Some("listing pumpkin"), false);
+            assert!(store.upsert_message(&session, &m1).is_ok());
+            assert!(store.remove_chat_listing(&session, &chat).is_ok());
+            if let Ok(chats) = store.list_chats(&session, 10, false, None) {
+                assert!(chats.is_empty(), "chat row removed");
+            } else {
+                unreachable!("list_chats after remove_chat_listing failed");
+            }
+            if let Ok(messages) = store.list_messages(&session, &chat, 10, None) {
+                assert_eq!(messages.len(), 1, "messages survive unlisting");
+            } else {
+                unreachable!("list_messages after remove_chat_listing failed");
+            }
+            if let Ok(results) = store.search(&session, "pumpkin", None, None, None, None, 10) {
+                assert_eq!(results.len(), 1, "fts rows survive unlisting");
+            } else {
+                unreachable!("search after remove_chat_listing failed");
             }
         }
     }

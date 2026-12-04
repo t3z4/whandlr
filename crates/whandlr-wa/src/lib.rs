@@ -24,9 +24,10 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 
 use whandlr_core::{
-    BusinessProfile, CatalogProduct, ContactInfo, EventSink, GroupInfo, Jid, LabelInfo,
-    MediaDownload, MessageId, MessageKind, MessageTarget, NewsletterInfo, OwnInfo, QuickReplyInfo,
-    QuoteRef, ReadGroup, RegisteredCheck, SendOutcome, SessionId, SessionState, WaError, WaPort,
+    BusinessProfile, CatalogProduct, ContactInfo, EventSink, GroupInfo, GroupJoinOutcome, Jid,
+    LabelInfo, MediaDownload, MessageId, MessageKind, MessageTarget, NewsletterInfo, OwnInfo,
+    QuickReplyInfo, QuoteRef, ReadGroup, RegisteredCheck, SendOutcome, SessionId, SessionState,
+    WaError, WaPort,
 };
 
 pub use fake::{FakeHandle, FakeWaAdapter};
@@ -630,7 +631,7 @@ impl WaPort for WaAdapter {
     fn group_join<'a>(
         &'a mut self,
         target: &'a str,
-    ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
+    ) -> impl Future<Output = Result<GroupJoinOutcome, WaError>> + Send + 'a {
         async move {
             match self {
                 Self::Fake(adapter) => adapter.group_join(target).await,
