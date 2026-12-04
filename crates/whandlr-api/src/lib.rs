@@ -710,7 +710,7 @@ async fn openapi(State(state): State<ApiState>, req: axum::extract::Request) -> 
             "/v1/util/datetime": { "get": { "summary": "current date and time, optionally in a timezone" } },
             "/v1/util/calculate": { "post": { "summary": "evaluate an arithmetic expression" } },
             "/v1/sessions/{id}/health": { "get": { "summary": "session health: adapter state and stored counts" } },
-            "/v1/sessions/{id}/identity": { "get": { "summary": "the session own account info" } },
+            "/v1/sessions/{id}/identity": { "get": { "summary": "the session own account info plus the configured owner" } },
             "/v1/sessions/{id}/contacts": { "get": { "summary": "list contacts" } },
             "/v1/sessions/{id}/contacts/check": { "post": { "summary": "check whether a phone number is registered" } },
             "/v1/sessions/{id}/contacts/{jid}": { "get": { "summary": "contact info" } },
@@ -743,7 +743,7 @@ async fn openapi(State(state): State<ApiState>, req: axum::extract::Request) -> 
             },
             "/v1/sessions/{id}/groups/join": { "post": { "summary": "join a group by invite link or code" } },
             "/v1/sessions/{id}/groups/{jid}/participants": {
-                "get": { "summary": "list group participants" },
+                "get": { "summary": "list group participants, admins only with admins_only=true" },
                 "post": { "summary": "add group participants" }
             },
             "/v1/sessions/{id}/groups/{jid}/participants/remove": { "post": { "summary": "remove group participants (confirmed)" } },
@@ -1897,7 +1897,7 @@ async fn session_identity_route(
 ) -> ApiResult<Response> {
     let caller = authenticate(&state, &headers)?;
     let id = parse_session(&id)?;
-    let info = state.daemon.own_info(&caller, &id).await?;
+    let info = state.daemon.identity_context(&caller, &id).await?;
     ok(info)
 }
 
@@ -2447,16 +2447,27 @@ async fn group_create_route(
     ok(info)
 }
 
+#[derive(Debug, Deserialize)]
+struct ParticipantsQuery {
+    #[serde(default)]
+    admins_only: bool,
+}
+
 async fn group_participants_route(
     State(state): State<ApiState>,
     headers: HeaderMap,
     AxumPath((id, jid)): AxumPath<(String, String)>,
+    ApiQuery(query): ApiQuery<ParticipantsQuery>,
 ) -> ApiResult<Response> {
     let caller = authenticate(&state, &headers)?;
     let id = parse_session(&id)?;
     let jid = parse_jid(&jid)?;
     require_group(&jid)?;
-    let participants = state.daemon.group_participants(&caller, &id, &jid).await?;
+    let participants = if query.admins_only {
+        state.daemon.group_admins(&caller, &id, &jid).await?
+    } else {
+        state.daemon.group_participants(&caller, &id, &jid).await?
+    };
     ok(participants)
 }
 
