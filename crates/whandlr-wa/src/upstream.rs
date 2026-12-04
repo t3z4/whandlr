@@ -5,8 +5,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use whandlr_core::{
     now_unix, BusinessProfile, CatalogProduct, ContactInfo, EventKind, EventSink, GroupInfo,
     GroupParticipant, Jid, LabelInfo, MediaDownload, MediaMeta, MessageId, MessageKind,
-    MessageTarget, NewsletterInfo, NormalizedEvent, NormalizedMessage, OwnInfo, QuickReplyInfo,
-    QuoteRef, ReadGroup, RegisteredCheck, SendOutcome, SessionState, StopReason, WaError, WaPort,
+    MessageTarget, NewsletterInfo, NormalizedEvent, NormalizedMessage, OwnInfo, PresenceInfo,
+    PresenceKind, QuickReplyInfo, QuoteRef, ReadGroup, ReceiptInfo, ReceiptKind, RegisteredCheck,
+    SecurityInfo, SendOutcome, SessionState, StopReason, WaError, WaPort,
+};
+use whatsapp_rust::wacore::types::events::{
+    ChatActivity as WaChatActivity, Event as WaEvent, EventKind as WaEventKind,
+    PresenceStatus as WaPresenceStatus, ReceiptType as WaReceiptType,
 };
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::{
@@ -217,6 +222,107 @@ fn connection_event(session_id: &whandlr_core::SessionId, state: SessionState) -
     event
 }
 
+/// Normalize the upstream stream events the bot-level handlers do
+/// not cover: receipts, global and per-chat presence, and identity
+/// changes. Anything else returns `None`. Identity keys themselves
+/// are never copied onto the event stream; only the fact of the
+/// change and the contact it concerns.
+fn normalize_stream_event(
+    session_id: &whandlr_core::SessionId,
+    event: &WaEvent,
+) -> Option<NormalizedEvent> {
+    match event {
+        WaEvent::Receipt(receipt) => {
+            let chat_jid = core_jid(&receipt.source.chat.to_string())?;
+            let sender_jid = core_jid(&receipt.source.sender.to_string())?;
+            let (kind, raw_kind) = match &receipt.r#type {
+                WaReceiptType::Delivered => (ReceiptKind::Delivered, None),
+                WaReceiptType::Sent => (ReceiptKind::Sent, None),
+                WaReceiptType::Sender => (ReceiptKind::Sender, None),
+                WaReceiptType::Retry => (ReceiptKind::Retry, None),
+                WaReceiptType::EncRekeyRetry => (ReceiptKind::EncRekeyRetry, None),
+                WaReceiptType::Read => (ReceiptKind::Read, None),
+                WaReceiptType::ReadSelf => (ReceiptKind::ReadSelf, None),
+                WaReceiptType::Played => (ReceiptKind::Played, None),
+                WaReceiptType::PlayedSelf => (ReceiptKind::PlayedSelf, None),
+                WaReceiptType::ServerError => (ReceiptKind::ServerError, None),
+                WaReceiptType::Inactive => (ReceiptKind::Inactive, None),
+                WaReceiptType::PeerMsg => (ReceiptKind::PeerMsg, None),
+                WaReceiptType::HistorySync => (ReceiptKind::HistorySync, None),
+                WaReceiptType::Other(raw) => (ReceiptKind::Other, Some(raw.clone())),
+                _ => (ReceiptKind::Other, None),
+            };
+            let mut normalized = NormalizedEvent::new(
+                session_id.clone(),
+                EventKind::Receipt,
+                receipt.timestamp.as_secs(),
+            );
+            normalized.receipt = Some(ReceiptInfo {
+                chat_jid,
+                sender_jid,
+                message_ids: receipt
+                    .message_ids
+                    .iter()
+                    .map(|id| MessageId(id.to_string()))
+                    .collect(),
+                kind,
+                raw_kind,
+                offline: receipt.offline,
+            });
+            Some(normalized)
+        }
+        WaEvent::Presence(presence) => {
+            let sender_jid = core_jid(&presence.from.to_string())?;
+            let kind = match presence.status {
+                WaPresenceStatus::Available => PresenceKind::Available,
+                _ => PresenceKind::Unavailable,
+            };
+            let mut normalized =
+                NormalizedEvent::new(session_id.clone(), EventKind::Presence, now_unix());
+            normalized.presence = Some(PresenceInfo {
+                chat_jid: None,
+                sender_jid,
+                kind,
+                last_seen_unix: presence.last_seen.map(|seen| seen.as_secs()),
+            });
+            Some(normalized)
+        }
+        WaEvent::ChatPresence(chat_presence) => {
+            let chat_jid = core_jid(&chat_presence.source.chat.to_string())?;
+            let sender_jid = core_jid(&chat_presence.source.sender.to_string())?;
+            let kind = match chat_presence.state {
+                WaChatActivity::Typing => PresenceKind::Typing,
+                WaChatActivity::RecordingAudio => PresenceKind::RecordingAudio,
+                _ => PresenceKind::Idle,
+            };
+            let mut normalized =
+                NormalizedEvent::new(session_id.clone(), EventKind::Presence, now_unix());
+            normalized.presence = Some(PresenceInfo {
+                chat_jid: Some(chat_jid),
+                sender_jid,
+                kind,
+                last_seen_unix: None,
+            });
+            Some(normalized)
+        }
+        WaEvent::IdentityChange(change) => {
+            let user_jid = core_jid(&change.user.to_string())?;
+            let mut normalized =
+                NormalizedEvent::new(session_id.clone(), EventKind::Security, now_unix());
+            normalized.security = Some(SecurityInfo {
+                user_jid,
+                lid_jid: change
+                    .lid_user
+                    .as_ref()
+                    .and_then(|lid| core_jid(&lid.to_string())),
+                implicit: change.implicit,
+            });
+            Some(normalized)
+        }
+        _ => None,
+    }
+}
+
 fn up_jid(jid: &Jid) -> Result<whatsapp_rust::Jid, WaError> {
     jid.as_str()
         .parse()
@@ -358,6 +464,8 @@ impl WaPort for UpstreamAdapter {
             let logged_out_state = Arc::clone(&self.shared_state);
             let message_sink = Arc::clone(&sink);
             let message_session = session_id.clone();
+            let stream_sink = Arc::clone(&sink);
+            let stream_session = session_id.clone();
 
             let bot = Bot::builder()
                 .with_backend(store)
@@ -400,6 +508,24 @@ impl WaPort for UpstreamAdapter {
                         sink(connection_event(&session_id, SessionState::LoggedOut));
                     }
                 })
+                .on_event_for(
+                    &[
+                        WaEventKind::Receipt,
+                        WaEventKind::Presence,
+                        WaEventKind::ChatPresence,
+                        WaEventKind::IdentityChange,
+                    ],
+                    move |event, _client| {
+                        let sink = Arc::clone(&stream_sink);
+                        let session_id = stream_session.clone();
+                        async move {
+                            if let Some(normalized) = normalize_stream_event(&session_id, &event)
+                            {
+                                sink(normalized);
+                            }
+                        }
+                    },
+                )
                 .on_message(move |ctx| {
                     let sink = Arc::clone(&message_sink);
                     let session_id = message_session.clone();
