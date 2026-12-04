@@ -5294,7 +5294,7 @@ mod tests {
                 &OperationId::new_random(),
                 &dm,
                 &original,
-                "the invoice is ready now",
+                "the payment has been sent",
                 true,
             )
             .await?;
@@ -5305,7 +5305,7 @@ mod tests {
             .expect("edit receipt carries the edit message id");
         // The stored message shows the edited body under its original id.
         let after = daemon.message_get(&Caller::Local, &id, &dm, &original)?;
-        assert_eq!(after.body.as_deref(), Some("the invoice is ready now"));
+        assert_eq!(after.body.as_deref(), Some("the payment has been sent"));
         // The id the edit returned resolves to the same stored message.
         let by_edit_id = daemon.message_get(
             &Caller::Local,
@@ -5314,12 +5314,12 @@ mod tests {
             &MessageId(edit_id),
         )?;
         assert_eq!(by_edit_id.id, original);
-        assert_eq!(by_edit_id.body.as_deref(), Some("the invoice is ready now"));
+        assert_eq!(by_edit_id.body.as_deref(), Some("the payment has been sent"));
         // Search follows the edited body, not the replaced one.
         let hits = daemon.search(
             &Caller::Local,
             &id,
-            "invoice is ready now",
+            "payment has been sent",
             None,
             None,
             None,
@@ -5330,7 +5330,7 @@ mod tests {
         let stale = daemon.search(
             &Caller::Local,
             &id,
-            "is the invoice ready",
+            "invoice",
             None,
             None,
             None,
