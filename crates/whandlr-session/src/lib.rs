@@ -235,6 +235,11 @@ struct PairingAttempt {
     failure_reason: Option<String>,
     started_unix: i64,
     expires_unix: i64,
+    /// True while the start that published this attempt is still in
+    /// flight (a replacement placeholder). Status reads report the
+    /// stored status for a starting attempt instead of deriving a
+    /// terminal state from the previous connection state.
+    starting: bool,
 }
 
 /// Status of a pairing attempt, safe to hand to any caller that may
@@ -1540,24 +1545,33 @@ impl Daemon {
                 SessionState::Connecting | SessionState::Backoff { .. } | SessionState::Pairing
             ),
         };
+        // One generation and start time for the whole replacement:
+        // the placeholder below and the finished attempt share them,
+        // so a status caller never sees the attempt identity change
+        // mid-start.
+        let generation = {
+            let mut counter = lock(&self.pairing_generation);
+            *counter += 1;
+            *counter
+        };
+        let started = now_unix();
         if let Some(mut previous) = previous {
             // Keep payload-free metadata for the previous attempt
             // while the replacement starts, so status and wait
             // callers keep seeing a pending attempt instead of a
             // spurious missing one. The new attempt overwrites it
-            // below; a failed start marks it failed instead.
+            // below; a failed start marks it failed instead. The
+            // starting flag keeps status reads from deriving a
+            // terminal state out of the previous connection state
+            // while this start is still in flight.
             previous.payload = PairingInfo::default();
             previous.status = PairingAttemptStatus::Pending;
             previous.failure_reason = None;
             previous.method = method;
-            previous.generation = {
-                let mut counter = lock(&self.pairing_generation);
-                *counter += 1;
-                *counter
-            };
-            let now = now_unix();
-            previous.started_unix = now;
-            previous.expires_unix = now + PAIRING_TTL_SECS;
+            previous.generation = generation;
+            previous.started_unix = started;
+            previous.expires_unix = started + PAIRING_TTL_SECS;
+            previous.starting = true;
             lock(&self.pairing_attempts).insert(id.clone(), previous);
         }
         if let Some(handle) = self.actor_handle(id) {
@@ -1582,7 +1596,6 @@ impl Daemon {
                 return Err(err);
             }
         };
-        let now = now_unix();
         let (code, qr) = match (method, &start.pairing) {
             (PairingMethod::Code, Some(info)) => (info.code.clone(), None),
             (PairingMethod::Qr, Some(info)) => (None, info.qr.clone()),
@@ -1595,11 +1608,6 @@ impl Daemon {
             ))));
         }
         let linked = start.state == SessionState::Online && start.pairing.is_none();
-        let generation = {
-            let mut counter = lock(&self.pairing_generation);
-            *counter += 1;
-            *counter
-        };
         let attempt = PairingAttempt {
             generation,
             method,
@@ -1610,8 +1618,9 @@ impl Daemon {
                 PairingAttemptStatus::Pending
             },
             failure_reason: None,
-            started_unix: now,
-            expires_unix: now + PAIRING_TTL_SECS,
+            started_unix: started,
+            expires_unix: started + PAIRING_TTL_SECS,
+            starting: false,
         };
         let view = attempt_view(id, &attempt);
         lock(&self.pairing_attempts).insert(id.clone(), attempt);
@@ -1650,7 +1659,7 @@ impl Daemon {
         self.check_read(caller, id)?;
         let mut attempts = lock(&self.pairing_attempts);
         let attempt = attempts.get_mut(id).ok_or(SessionError::NoPairingAttempt)?;
-        if attempt.status == PairingAttemptStatus::Pending {
+        if attempt.status == PairingAttemptStatus::Pending && !attempt.starting {
             let failure = self
                 .fake_handle(id)
                 .and_then(|handle| handle.pairing_failure());
