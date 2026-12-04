@@ -1512,7 +1512,7 @@ impl Daemon {
         // what makes the old code stop working upstream.
         let _guard = self.lifecycle.lock().await;
         let restart = match lock(&self.pairing_attempts).remove(id) {
-            Some(previous) => previous.status == PairingAttemptStatus::Pending,
+            Some(previous) => previous.status != PairingAttemptStatus::Linked,
             None => false,
         };
         if let Some(handle) = self.actor_handle(id) {
@@ -5224,8 +5224,12 @@ mod tests {
         let handle = daemon.fake_handle(&id).ok_or("fake handle missing")?;
         assert_eq!(handle.pair_phone().as_deref(), Some("15550100001"));
         assert_eq!(by_code.view.expires_unix - by_code.view.started_unix, 120);
+        // A linked session cannot pair again, so the QR method runs
+        // against a second fresh session.
+        let beta = sid("beta")?;
+        daemon.create_session(&Caller::Local, beta.clone(), false)?;
         let by_qr = daemon
-            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .start_pairing(&Caller::Admin, &beta, PairingMethod::Qr, None)
             .await?;
         assert_eq!(by_qr.qr.as_deref(), Some("FAKE-QR-PAYLOAD"));
         assert!(by_qr.code.is_none());
