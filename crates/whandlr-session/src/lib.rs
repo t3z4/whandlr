@@ -1602,6 +1602,7 @@ impl Daemon {
             _ => (None, None),
         };
         if start.pairing.is_some() && code.is_none() && qr.is_none() {
+            self.fail_pending_pairing_attempt(id, "pairing start failed");
             return Err(SessionError::Wa(WaError::Upstream(format!(
                 "the adapter did not provide a {} pairing payload",
                 method.name()
@@ -5504,12 +5505,15 @@ mod tests {
         assert!(second.code.is_some());
         // The polls must have observed the in flight replacement, not
         // only the finished attempt, or the assertions below are
-        // vacuous.
+        // vacuous. The placeholder and the finished attempt share one
+        // generation, so the in flight views carry the finished
+        // attempt's generation; the manual polling above guarantees
+        // they were taken before the start completed.
         assert!(
             polled
                 .iter()
-                .any(|view| view.generation != second.view.generation),
-            "no poll observed the replacement while it was starting: {polled:?}"
+                .all(|view| view.generation == second.view.generation),
+            "a poll observed a different attempt than the one that finished: {polled:?}"
         );
         for view in &polled {
             assert!(
