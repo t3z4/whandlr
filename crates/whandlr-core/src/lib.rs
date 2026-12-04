@@ -539,7 +539,6 @@ pub struct GroupParticipant {
     pub is_super_admin: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 /// Outcome of a successful group join: the group that was joined,
 /// and whether membership is still waiting for admin approval (in
 /// that case the session is not a member yet).
@@ -549,6 +548,7 @@ pub struct GroupJoinOutcome {
     pub pending_approval: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GroupInfo {
     pub jid: Jid,
     pub subject: Option<String>,
