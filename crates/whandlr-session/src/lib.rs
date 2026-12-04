@@ -1097,7 +1097,8 @@ impl Daemon {
     /// Send a lifecycle command (Start or Pair) to a spawned actor,
     /// dropping a dead handle so a later call can retry.
     async fn lifecycle_command(&self, id: &SessionId, pair: bool) -> Result<(), SessionError> {
-        self.lifecycle_command_mode(id, pair, false, None, None).await
+        self.lifecycle_command_mode(id, pair, false, None, None)
+            .await
     }
 
     async fn lifecycle_command_mode(
@@ -6007,7 +6008,11 @@ mod tests {
             .iter()
             .filter(|event| event.kind == EventKind::PairingSuccess)
             .collect();
-        assert_eq!(successes.len(), 1, "exactly one pairing_success: {events:?}");
+        assert_eq!(
+            successes.len(),
+            1,
+            "exactly one pairing_success: {events:?}"
+        );
         let success = successes[0];
         let connection = events
             .iter()

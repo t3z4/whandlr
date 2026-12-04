@@ -1054,8 +1054,7 @@ impl SessionActor {
                 let result = match self.state {
                     SessionState::Online => Ok(()),
                     SessionState::Connecting => {
-                        if self.pairing_armed
-                            && self.pairing_gate.is_live(self.pairing_generation)
+                        if self.pairing_armed && self.pairing_gate.is_live(self.pairing_generation)
                         {
                             // Re-entrant Pair for the live in-flight
                             // attempt: same generation, and the
@@ -2031,8 +2030,7 @@ mod tests {
             .await;
         assert!(!exits);
         assert!(matches!(reply_rx.await, Ok(Ok(()))));
-        let mut connection =
-            NormalizedEvent::new(id.clone(), EventKind::Connection, now_unix());
+        let mut connection = NormalizedEvent::new(id.clone(), EventKind::Connection, now_unix());
         connection.state = Some(SessionState::Online);
         actor.handle_event(connection);
         let mut successes = 0;
