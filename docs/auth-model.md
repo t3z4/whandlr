@@ -1,0 +1,115 @@
+# Auth model
+
+This document describes how whandlr decides who may do what, as
+implemented in the current code. It covers the caller classes, the
+sensitivity levels, the trusted owner principal bound at pairing
+time, and the audit log. It only describes behavior that exists;
+planned work is marked as planned and is not part of the model yet.
+
+## Caller classes
+
+Every daemon call carries one of three caller classes:
+
+| Caller | How it is obtained | Reach |
+|---|---|---|
+| `Local` | In-process only: the CLI running against its own data dir. It is never issued over the network. | All sessions, plus local-only operations |
+| `Admin` | A bearer token whose stored caller is `admin` | All sessions, plus admin-only routes |
+| `Session(id)` | A bearer token bound to one session id | Only its own session; other sessions answer as if they did not exist |
+
+Tokens are stored only as SHA-256 hashes. The raw value is shown
+once at creation.
+
+## Sensitivity levels
+
+Actions are classified L0 to L4:
+
+- L0: reads.
+- L1: light writes (reactions, pins, archive, typing, and similar).
+- L2: sends and other confirmed writes.
+- L3: session sensitive actions (pairing, session create, start,
+  connect).
+- L4: destructive actions (session logout and remove, chat delete
+  and clear, message revoke, group leave and participant removal,
+  and `owner_change`, the trusted owner change described below).
+
+Write gates combine the caller class, the per-session
+`writes_enabled` switch, the session allowlist of recipient chats,
+per-session rate limits, and, for confirmed and destructive
+actions, a confirmation: the local interactive step (`Local`
+callers only), a double elicitation on MCP, or a typed exact value
+on REST that must equal the target identifier. The legacy value
+`true` never satisfies an L4 confirmation.
+
+## The trusted owner principal
+
+Pairing proves that this daemon controls a WhatsApp account. Since
+0.7.2 it also binds a trusted owner principal to the session:
+
+- When pairing completes, the daemon records `owner_jid` in the
+  session metadata. The default owner is the paired account itself,
+  stored in phone number (PN) form, with the account LID recorded
+  alongside it in the `lid_pn_map` table and in the `owner_lid`
+  metadata key.
+- The binding is first-bind-wins. Reconnects and re-pairing never
+  move an already bound owner on their own. A session paired before
+  0.7.2 is bound from its stored account JID the next time the
+  daemon starts or the session reconnects.
+- The pairing wizard states the trusted owner plainly at its save
+  step, showing the number, before the operator types `yes`.
+- `whandlr session owner <name>` shows the bound owner. Session
+  status responses carry it as `owner_jid`.
+- The configured owner from `WHANDLR_OWNER_JID` still exists as a
+  reporting surface on the identity endpoints. It is separate from
+  the bound principal: the bound principal is recorded by pairing
+  itself, not typed into the environment, and the identity surface
+  keeps reporting the configured value exactly as before.
+
+### Changing the trusted owner
+
+A different trusted number (for example a second phone the owner
+wants to treat as trusted) can only be set locally:
+
+- The daemon gate accepts an owner change only from a `Local`
+  caller, and only with an L4 confirmation. Token callers (admin
+  and session) are refused, and the refusal is audited.
+- `whandlr session owner-set <name> <number>` is the local path. It
+  runs in an interactive terminal with the daemon stopped, shows
+  the new number, and requires typing the number back exactly
+  before it calls the daemon gate as `Local`.
+- An owner change replaces the recorded LID with the new owner's
+  known LID, or clears it when none is known, so a previous owner's
+  LID is never mistaken for the new owner's.
+
+## Audit log
+
+The audit log records successful writes and every denial, on every
+surface. Since 0.7.2 it also records, with the caller principal, the
+target, and the result:
+
+- `owner_bind`: a session's trusted owner was bound at pairing
+  completion (target is the masked owner number, result `bound`).
+- `owner_change`: a local owner change succeeded (result `done`),
+  and every refused non-local attempt (a denial row).
+- `token_create`: a token mint succeeded on the daemon path. The
+  raw token and its hash never enter the log.
+- `set_allowlist` and `set_writes_enabled`: a successful change to
+  either policy switch (result `done`).
+
+Successful reads are not recorded. Pairing payloads and phone
+numbers used for code pairing are never written to the log.
+
+## What is not implemented yet
+
+Planned, and not part of the current model:
+
+- An owner approval channel for dangerous operations by non-local
+  callers. The design calls for a daemon-issued one-time challenge
+  that the owner confirms from the owner number itself, by sending
+  a WhatsApp message containing the challenge code to the paired
+  account, watched for by the daemon, as a new confirmation source
+  in the existing confirmation machinery. Until that lands, L3 and
+  L4 actions and policy changes by token callers keep using the
+  caller classes and confirmations described above, and owner
+  changes stay local-only as described in this document.
+- Token expiry, labels, and a token list. Tokens still live until
+  they are revoked by presenting the raw value.

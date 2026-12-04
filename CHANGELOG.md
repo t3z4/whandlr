@@ -2,6 +2,9 @@
 
 ## Unreleased
 
++ add trusted owner principal: pairing now binds the paired account itself as the session owner (phone number form, LID recorded alongside), the wizard states the trusted owner before the typed yes, and session status reports it as owner_jid
++ add `whandlr session owner` to show the bound owner and `whandlr session owner-set` to change it: an L4, local-only change that token callers cannot make, with the change and every refusal audited
++ audit successful token mints, allowlist changes, and writes_enabled changes with the caller principal, target, and result (denials were already audited)
 + fix session logout accepting a session-scoped token for its own session: logout now requires an admin or local caller, like session remove
 
 ## 0.6.0

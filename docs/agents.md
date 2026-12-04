@@ -184,9 +184,17 @@ The bundled skills are `check-inbox`, `draft-reply`,
 
 ## Tell the agent who the owner is
 
-An agent that replies in chats should know whose account it is acting
-for. Set the account owner's own JID in the daemon environment before
-starting it:
+Pairing binds the session's trusted owner principal: by default the
+paired account itself, recorded in phone number form with its LID
+alongside. Read it with `whandlr session owner <id>`, or from the
+`owner_jid` field of the session status. Only a local user can
+change it, with `whandlr session owner-set <id> <number>` in an
+interactive terminal while the daemon is stopped; token callers are
+refused. The full model is in [auth-model.md](auth-model.md).
+
+Separately, an agent that replies in chats should know whose account
+it is acting for on the identity surface. Set the account owner's own
+JID in the daemon environment before starting it:
 
 ```sh
 WHANDLR_OWNER_JID=15550100001@s.whatsapp.net whandlr daemon serve
