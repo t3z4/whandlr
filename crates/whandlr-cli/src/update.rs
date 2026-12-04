@@ -1,0 +1,646 @@
+//! Self update for the whandlr binary (`whandlr update`).
+//!
+//! Mirrors the semantics of `install.sh`: resolve the latest GitHub
+//! release of `t3z4/whandlr`, pick the artifact for the current Linux
+//! platform, verify it against the release `SHA256SUMS`, and only then
+//! replace the running binary. Any failure before the final rename
+//! leaves the current binary untouched.
+//!
+//! Release artifacts are named `whandlr-v<version>-linux-<arch>.tar.gz`
+//! with `<arch>` one of `x86_64` or `aarch64`. Only Linux artifacts
+//! exist, so other platforms fail with a clear unsupported error.
+//!
+//! Environment overrides, mirroring `install.sh`:
+//! - `WHANDLR_REPO`: GitHub repo slug (default `t3z4/whandlr`).
+//! - `WHANDLR_DOWNLOAD_BASE`: base URL that directly serves the release
+//!   assets (`SHA256SUMS` and the artifact). Used by tests and mirrors;
+//!   when set, the GitHub API is not contacted.
+
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::{Cli, CliError, CliResult};
+
+const DEFAULT_REPO: &str = "t3z4/whandlr";
+const SUMS_NAME: &str = "SHA256SUMS";
+
+/// A typed update failure. Every variant is reported to the user as is;
+/// none of them mutate the installed binary.
+#[derive(Debug)]
+pub(crate) enum UpdateError {
+    /// The current platform has no release artifact.
+    UnsupportedPlatform { os: String, arch: String },
+    /// A version string could not be parsed as dotted numbers.
+    BadVersion(String),
+    /// The release response or `SHA256SUMS` did not have the expected shape.
+    BadReleaseData(String),
+    /// A network or HTTP failure while talking to the release host.
+    Network(String),
+    /// The release has no asset this platform can use.
+    MissingAsset(String),
+    /// The artifact bytes do not match the `SHA256SUMS` entry.
+    ChecksumMismatch { expected: String, actual: String },
+    /// A local filesystem failure.
+    Io(String),
+}
+
+impl std::fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnsupportedPlatform { os, arch } => write!(
+                f,
+                "self update is not available for {os}-{arch}: releases ship Linux builds (x86_64 and aarch64) only"
+            ),
+            Self::BadVersion(v) => write!(f, "could not parse version: {v}"),
+            Self::BadReleaseData(what) => write!(f, "unexpected release data: {what}"),
+            Self::Network(what) => write!(f, "network error: {what}"),
+            Self::MissingAsset(what) => write!(f, "release is missing an asset: {what}"),
+            Self::ChecksumMismatch { expected, actual } => write!(
+                f,
+                "checksum mismatch: expected {expected}, got {actual}; the current binary was not changed"
+            ),
+            Self::Io(what) => write!(f, "local error: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for UpdateError {}
+
+type UpdateResult<T> = Result<T, UpdateError>;
+
+impl From<UpdateError> for CliError {
+    fn from(err: UpdateError) -> Self {
+        CliError::general(err.to_string())
+    }
+}
+
+/// Parse a version like `0.6.0` or `v0.6.0` into numeric components.
+/// A pre-release or build suffix (`-rc.1`, `+build`) is ignored, the
+/// same way a plain tag comparison would treat the numeric core.
+pub(crate) fn parse_version(raw: &str) -> UpdateResult<Vec<u64>> {
+    let trimmed = raw.trim();
+    let core = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let core = core
+        .split(['-', '+'])
+        .next()
+        .ok_or_else(|| UpdateError::BadVersion(raw.to_owned()))?;
+    if core.is_empty() {
+        return Err(UpdateError::BadVersion(raw.to_owned()));
+    }
+    let mut parts = Vec::new();
+    for piece in core.split('.') {
+        let value: u64 = piece
+            .parse()
+            .map_err(|_| UpdateError::BadVersion(raw.to_owned()))?;
+        parts.push(value);
+    }
+    Ok(parts)
+}
+
+/// True when `latest` is strictly newer than `current`.
+pub(crate) fn is_newer(current: &str, latest: &str) -> UpdateResult<bool> {
+    let current_parts = parse_version(current)?;
+    let latest_parts = parse_version(latest)?;
+    let len = current_parts.len().max(latest_parts.len());
+    for idx in 0..len {
+        let c = current_parts.get(idx).copied().unwrap_or(0);
+        let l = latest_parts.get(idx).copied().unwrap_or(0);
+        if l != c {
+            return Ok(l > c);
+        }
+    }
+    Ok(false)
+}
+
+/// The artifact file name for a release tag and a Rust `ARCH` value, or
+/// an unsupported platform error for anything releases do not ship.
+pub(crate) fn artifact_name(tag: &str, os: &str, arch: &str) -> UpdateResult<String> {
+    if os != "linux" || !matches!(arch, "x86_64" | "aarch64") {
+        return Err(UpdateError::UnsupportedPlatform {
+            os: os.to_owned(),
+            arch: arch.to_owned(),
+        });
+    }
+    Ok(format!("whandlr-{tag}-linux-{arch}.tar.gz"))
+}
+
+/// One parsed `SHA256SUMS` line.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SumEntry {
+    pub hash: String,
+    pub name: String,
+}
+
+/// Parse `SHA256SUMS` text in the `sha256sum` format install.sh reads:
+/// `<hex>  <name>` or `<hex> *<name>` per line. Blank lines are skipped.
+pub(crate) fn parse_sums(text: &str) -> Vec<SumEntry> {
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let (Some(hash), Some(name)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        entries.push(SumEntry {
+            hash: hash.to_ascii_lowercase(),
+            name: name.strip_prefix('*').unwrap_or(name).to_owned(),
+        });
+    }
+    entries
+}
+
+/// Find the artifact in `SHA256SUMS` for a platform suffix such as
+/// `-linux-x86_64.tar.gz`. This mirrors how install.sh resolves the
+/// "latest" asset name from the sums file.
+pub(crate) fn select_artifact_from_sums(sums: &str, os: &str, arch: &str) -> UpdateResult<String> {
+    if os != "linux" || !matches!(arch, "x86_64" | "aarch64") {
+        return Err(UpdateError::UnsupportedPlatform {
+            os: os.to_owned(),
+            arch: arch.to_owned(),
+        });
+    }
+    let suffix = format!("-linux-{arch}.tar.gz");
+    for entry in parse_sums(sums) {
+        if entry.name.starts_with("whandlr-") && entry.name.ends_with(&suffix) {
+            return Ok(entry.name);
+        }
+    }
+    Err(UpdateError::MissingAsset(format!(
+        "no whandlr build for linux-{arch} in {SUMS_NAME}"
+    )))
+}
+
+/// Extract the version from an artifact name such as
+/// `whandlr-v0.6.0-linux-x86_64.tar.gz`.
+pub(crate) fn version_from_artifact(name: &str, arch: &str) -> UpdateResult<String> {
+    let suffix = format!("-linux-{arch}.tar.gz");
+    let middle = name
+        .strip_prefix("whandlr-")
+        .and_then(|rest| rest.strip_suffix(&suffix))
+        .ok_or_else(|| UpdateError::BadReleaseData(format!("artifact name {name}")))?;
+    let version = middle.strip_prefix('v').unwrap_or(middle).to_owned();
+    // Validate now so a malformed name fails before any download.
+    parse_version(&version)?;
+    Ok(version)
+}
+
+/// The hex SHA-256 of `bytes`.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// Verify `bytes` against the `SHA256SUMS` entry for `artifact`.
+/// Fails closed: a missing entry or a different hash is an error.
+pub(crate) fn verify_checksum(sums: &str, artifact: &str, bytes: &[u8]) -> UpdateResult<()> {
+    let expected = parse_sums(sums)
+        .into_iter()
+        .find(|entry| entry.name == artifact)
+        .map(|entry| entry.hash)
+        .ok_or_else(|| {
+            UpdateError::MissingAsset(format!("no checksum entry for {artifact} in {SUMS_NAME}"))
+        })?;
+    let actual = sha256_hex(bytes);
+    if actual != expected {
+        return Err(UpdateError::ChecksumMismatch { expected, actual });
+    }
+    Ok(())
+}
+
+/// Extract the `whandlr` binary from a gzipped tar archive.
+///
+/// The tar reader is intentionally minimal: it walks 512 byte headers
+/// and returns the first regular file whose name is `whandlr` (with or
+/// without a leading `./`). Archive members are never written to disk
+/// here, so a hostile archive cannot escape through paths.
+pub(crate) fn extract_binary(archive: &[u8]) -> UpdateResult<Vec<u8>> {
+    let mut decoder = flate2::read::GzDecoder::new(archive);
+    let mut tar_bytes = Vec::new();
+    decoder
+        .read_to_end(&mut tar_bytes)
+        .map_err(|e| UpdateError::BadReleaseData(format!("gzip archive: {e}")))?;
+    let mut offset: usize = 0;
+    while offset + 512 <= tar_bytes.len() {
+        let header = &tar_bytes[offset..offset + 512];
+        if header.iter().all(|byte| *byte == 0) {
+            break;
+        }
+        let name = tar_name(header);
+        let size = tar_size(&header[124..136])?;
+        let data_start = offset + 512;
+        let data_end = data_start.saturating_add(size);
+        if data_end > tar_bytes.len() {
+            return Err(UpdateError::BadReleaseData(
+                "tar entry extends past the archive".to_owned(),
+            ));
+        }
+        let typeflag = header[156];
+        let is_file = typeflag == b'0' || typeflag == 0;
+        let clean = name.trim_start_matches("./");
+        if is_file && clean == "whandlr" {
+            return Ok(tar_bytes[data_start..data_end].to_vec());
+        }
+        let padded = size.div_ceil(512) * 512;
+        offset = data_start
+            .checked_add(padded)
+            .ok_or_else(|| UpdateError::BadReleaseData("tar offset overflow".to_owned()))?;
+    }
+    Err(UpdateError::BadReleaseData(
+        "the archive does not contain a whandlr binary".to_owned(),
+    ))
+}
+
+fn tar_name(header: &[u8]) -> String {
+    let raw = &header[0..100];
+    let end = raw.iter().position(|byte| *byte == 0).unwrap_or(raw.len());
+    String::from_utf8_lossy(&raw[..end]).into_owned()
+}
+
+fn tar_size(field: &[u8]) -> UpdateResult<usize> {
+    let text = String::from_utf8_lossy(field);
+    let trimmed = text.trim_matches(['\0', ' ']);
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    usize::from_str_radix(trimmed, 8)
+        .map_err(|_| UpdateError::BadReleaseData("tar size field".to_owned()))
+}
+
+/// Replace `target` with `new_binary` by writing a sibling temp file,
+/// marking it executable, and renaming it over the target. The rename
+/// is on the same filesystem, so it is atomic and the old binary stays
+/// intact until the new one is fully written.
+pub(crate) fn replace_binary(target: &Path, new_binary: &[u8]) -> UpdateResult<()> {
+    let dir = target
+        .parent()
+        .ok_or_else(|| UpdateError::Io(format!("no parent directory for {}", target.display())))?;
+    let tmp = dir.join(format!(".whandlr-update-{}", std::process::id()));
+    std::fs::write(&tmp, new_binary)
+        .map_err(|e| UpdateError::Io(format!("writing {}: {e}", tmp.display())))?;
+    let outcome = set_executable(&tmp).and_then(|()| {
+        std::fs::rename(&tmp, target)
+            .map_err(|e| UpdateError::Io(format!("replacing {}: {e}", target.display())))
+    });
+    if outcome.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    outcome
+}
+
+#[cfg(unix)]
+fn set_executable(path: &Path) -> UpdateResult<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| UpdateError::Io(format!("chmod {}: {e}", path.display())))
+}
+
+#[cfg(not(unix))]
+fn set_executable(_path: &Path) -> UpdateResult<()> {
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct ReleaseInfo {
+    tag_name: String,
+    #[serde(default)]
+    assets: Vec<ReleaseAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReleaseAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+struct ResolvedRelease {
+    /// Version without the leading `v`, for example `0.6.0`.
+    version: String,
+    artifact: String,
+    artifact_url: String,
+    sums_url: String,
+}
+
+fn http_client() -> UpdateResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(concat!("whandlr/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| UpdateError::Network(format!("building the HTTP client: {e}")))
+}
+
+async fn get_bytes(client: &reqwest::Client, url: &str) -> UpdateResult<Vec<u8>> {
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| UpdateError::Network(format!("GET {url}: {e}")))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(UpdateError::Network(format!("GET {url}: HTTP {status}")));
+    }
+    response
+        .bytes()
+        .await
+        .map(|bytes| bytes.to_vec())
+        .map_err(|e| UpdateError::Network(format!("reading {url}: {e}")))
+}
+
+async fn get_text(client: &reqwest::Client, url: &str) -> UpdateResult<String> {
+    let bytes = get_bytes(client, url).await?;
+    String::from_utf8(bytes)
+        .map_err(|_| UpdateError::BadReleaseData(format!("{url} is not UTF-8 text")))
+}
+
+/// Resolve the latest release either through the GitHub API or, when
+/// `WHANDLR_DOWNLOAD_BASE` is set, straight from that base URL (the
+/// artifact name in `SHA256SUMS` carries the version, like install.sh).
+async fn resolve_latest(
+    client: &reqwest::Client,
+    repo: &str,
+    download_base: Option<&str>,
+    os: &str,
+    arch: &str,
+) -> UpdateResult<ResolvedRelease> {
+    if let Some(base) = download_base {
+        let base = base.trim_end_matches('/');
+        let sums_url = format!("{base}/{SUMS_NAME}");
+        let sums = get_text(client, &sums_url).await?;
+        let artifact = select_artifact_from_sums(&sums, os, arch)?;
+        let version = version_from_artifact(&artifact, arch)?;
+        return Ok(ResolvedRelease {
+            artifact_url: format!("{base}/{artifact}"),
+            version,
+            artifact,
+            sums_url,
+        });
+    }
+    let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let response = client
+        .get(&api_url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| UpdateError::Network(format!("GET {api_url}: {e}")))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(UpdateError::Network(format!(
+            "GET {api_url}: HTTP {status}"
+        )));
+    }
+    let release: ReleaseInfo = response
+        .json()
+        .await
+        .map_err(|e| UpdateError::BadReleaseData(format!("release JSON: {e}")))?;
+    let artifact = artifact_name(&release.tag_name, os, arch)?;
+    let version = release
+        .tag_name
+        .strip_prefix('v')
+        .unwrap_or(&release.tag_name)
+        .to_owned();
+    parse_version(&version)?;
+    let find_url = |name: &str| {
+        release
+            .assets
+            .iter()
+            .find(|asset| asset.name == name)
+            .map(|asset| asset.browser_download_url.clone())
+            .ok_or_else(|| UpdateError::MissingAsset(name.to_owned()))
+    };
+    Ok(ResolvedRelease {
+        version,
+        artifact_url: find_url(&artifact)?,
+        sums_url: find_url(SUMS_NAME)?,
+        artifact,
+    })
+}
+
+/// Run `whandlr update`: check, download, verify, replace.
+pub(crate) async fn cmd_update(cli: &Cli) -> CliResult<()> {
+    let current = whandlr_core::VERSION;
+    let repo =
+        std::env::var("WHANDLR_REPO").unwrap_or_else(|_| DEFAULT_REPO.to_owned());
+    let download_base = std::env::var("WHANDLR_DOWNLOAD_BASE").ok();
+    let client = http_client()?;
+    let release = resolve_latest(
+        &client,
+        &repo,
+        download_base.as_deref(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+    .await?;
+
+    if !is_newer(current, &release.version)? {
+        if cli.json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "current": current,
+                    "latest": release.version,
+                    "updated": false,
+                })
+            );
+        } else {
+            println!("whandlr {current} is already the latest version.");
+        }
+        return Ok(());
+    }
+
+    let sums = get_text(&client, &release.sums_url).await?;
+    let artifact_bytes = get_bytes(&client, &release.artifact_url).await?;
+    // Fail closed: nothing below runs unless the checksum matches.
+    verify_checksum(&sums, &release.artifact, &artifact_bytes)?;
+    let new_binary = extract_binary(&artifact_bytes)?;
+
+    let target: PathBuf = std::env::current_exe()
+        .map_err(|e| UpdateError::Io(format!("locating the running binary: {e}")))?;
+    replace_binary(&target, &new_binary)?;
+
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "current": release.version,
+                "previous": current,
+                "latest": release.version,
+                "updated": true,
+                "path": target.display().to_string(),
+            })
+        );
+    } else {
+        println!("updated whandlr {current} -> {}", release.version);
+        println!("new binary: {}", target.display());
+        println!("if the daemon is running, restart it so it uses the new binary: whandlr daemon stop, then start it again");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        artifact_name, extract_binary, is_newer, parse_sums, replace_binary,
+        select_artifact_from_sums, sha256_hex, verify_checksum, version_from_artifact,
+    };
+    use std::io::Write as _;
+
+    const SUMS: &str = "\
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  whandlr-v0.6.0-linux-x86_64.tar.gz
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *whandlr-v0.6.0-linux-aarch64.tar.gz
+cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  whandlr-v0.6.0-checksums.txt
+";
+
+    #[test]
+    fn newer_versions_compare_by_numeric_parts() {
+        assert_eq!(is_newer("0.5.0", "0.6.0"), Ok(true));
+        assert_eq!(is_newer("0.6.0", "0.6.0"), Ok(false));
+        assert_eq!(is_newer("0.6.1", "0.6.0"), Ok(false));
+        assert_eq!(is_newer("0.9.9", "0.10.0"), Ok(true));
+        assert_eq!(is_newer("1.0", "1.0.0"), Ok(false));
+        assert_eq!(is_newer("0.5.0", "v0.5.1"), Ok(true));
+        assert!(is_newer("0.5.0", "not-a-version").is_err());
+        assert!(is_newer("x.y", "0.6.0").is_err());
+    }
+
+    #[test]
+    fn artifact_names_match_the_release_scheme() {
+        assert_eq!(
+            artifact_name("v0.6.0", "linux", "x86_64"),
+            Ok("whandlr-v0.6.0-linux-x86_64.tar.gz".to_owned())
+        );
+        assert_eq!(
+            artifact_name("v0.6.0", "linux", "aarch64"),
+            Ok("whandlr-v0.6.0-linux-aarch64.tar.gz".to_owned())
+        );
+        assert!(artifact_name("v0.6.0", "macos", "aarch64").is_err());
+        assert!(artifact_name("v0.6.0", "windows", "x86_64").is_err());
+        assert!(artifact_name("v0.6.0", "linux", "arm").is_err());
+    }
+
+    #[test]
+    fn artifact_selection_uses_the_platform_suffix() {
+        assert_eq!(
+            select_artifact_from_sums(SUMS, "linux", "x86_64"),
+            Ok("whandlr-v0.6.0-linux-x86_64.tar.gz".to_owned())
+        );
+        assert_eq!(
+            select_artifact_from_sums(SUMS, "linux", "aarch64"),
+            Ok("whandlr-v0.6.0-linux-aarch64.tar.gz".to_owned())
+        );
+        assert!(select_artifact_from_sums(SUMS, "macos", "aarch64").is_err());
+        let linux_only = "aaaa  whandlr-v0.6.0-linux-x86_64.tar.gz\n";
+        assert!(select_artifact_from_sums(linux_only, "linux", "aarch64").is_err());
+    }
+
+    #[test]
+    fn version_comes_out_of_the_artifact_name() {
+        assert_eq!(
+            version_from_artifact("whandlr-v0.6.0-linux-x86_64.tar.gz", "x86_64"),
+            Ok("0.6.0".to_owned())
+        );
+        assert!(version_from_artifact("whandlr-v0.6.0-linux-aarch64.tar.gz", "x86_64").is_err());
+        assert!(version_from_artifact("other.tar.gz", "x86_64").is_err());
+    }
+
+    #[test]
+    fn sums_parsing_handles_binary_markers_and_blank_lines() {
+        let entries = parse_sums(SUMS);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[1].name, "whandlr-v0.6.0-linux-aarch64.tar.gz");
+        assert_eq!(entries[1].hash.len(), 64);
+    }
+
+    #[test]
+    fn checksum_verification_accepts_a_matching_entry() {
+        let bytes = b"fake artifact bytes";
+        let sums = format!("{}  whandlr-v0.6.0-linux-x86_64.tar.gz\n", sha256_hex(bytes));
+        assert_eq!(
+            verify_checksum(&sums, "whandlr-v0.6.0-linux-x86_64.tar.gz", bytes),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn checksum_verification_rejects_a_mismatch() {
+        let sums = format!(
+            "{}  whandlr-v0.6.0-linux-x86_64.tar.gz\n",
+            sha256_hex(b"different bytes")
+        );
+        let result = verify_checksum(&sums, "whandlr-v0.6.0-linux-x86_64.tar.gz", b"artifact");
+        assert!(matches!(
+            result,
+            Err(super::UpdateError::ChecksumMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn checksum_verification_fails_without_an_entry() {
+        let result = verify_checksum(SUMS, "whandlr-v9.9.9-linux-x86_64.tar.gz", b"artifact");
+        assert!(matches!(result, Err(super::UpdateError::MissingAsset(_))));
+    }
+
+    /// Build a one file tar.gz in memory the way a release archive
+    /// looks: a single `whandlr` member.
+    fn build_archive(binary: &[u8]) -> Vec<u8> {
+        let mut tar = Vec::new();
+        let mut header = [0u8; 512];
+        header[..7].copy_from_slice(b"whandlr");
+        // Mode, uid, gid in octal, as GNU tar writes them.
+        header[100..108].copy_from_slice(b"0000755\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let size_field = format!("{:011o}\0", binary.len());
+        header[124..136].copy_from_slice(size_field.as_bytes());
+        header[148..156].copy_from_slice(b"        ");
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        let checksum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+        let checksum_field = format!("{checksum:06o}\0 ");
+        header[148..156].copy_from_slice(checksum_field.as_bytes());
+        tar.extend_from_slice(&header);
+        tar.extend_from_slice(binary);
+        let padding = (512 - (binary.len() % 512)) % 512;
+        tar.extend(std::iter::repeat_n(0u8, padding));
+        tar.extend(std::iter::repeat_n(0u8, 1024));
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let written = encoder.write_all(&tar);
+        assert!(written.is_ok());
+        match encoder.finish() {
+            Ok(bytes) => bytes,
+            Err(_) => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn extraction_returns_the_binary_member() {
+        let archive = build_archive(b"new binary bytes");
+        assert_eq!(extract_binary(&archive), Ok(b"new binary bytes".to_vec()));
+        assert!(extract_binary(b"not gzip data").is_err());
+        assert!(extract_binary(&build_archive(b"")).is_ok());
+    }
+
+    #[test]
+    fn replace_binary_swaps_contents_and_keeps_the_target() {
+        let dir = std::env::temp_dir().join(format!("whandlr-update-test-{}", std::process::id()));
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let target = dir.join("whandlr");
+        assert!(std::fs::write(&target, b"old").is_ok());
+        assert_eq!(replace_binary(&target, b"new"), Ok(()));
+        assert_eq!(std::fs::read(&target), Ok(b"new".to_vec()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&target).map(|meta| meta.permissions().mode() & 0o111);
+            assert_eq!(mode, Ok(0o111));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
