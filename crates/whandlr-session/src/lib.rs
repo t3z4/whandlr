@@ -86,6 +86,8 @@ pub enum SessionError {
     AlreadyExists,
     #[error("session needs repair by re-pairing")]
     NeedsRepair,
+    #[error("no pairing attempt exists for this session")]
+    NoPairingAttempt,
     #[error("caller may not access this session")]
     Forbidden,
     #[error("util error: {0}")]
@@ -114,6 +116,7 @@ impl SessionError {
             Self::Timeout => ("TIMEOUT", 504),
             Self::AlreadyExists => ("SESSION_EXISTS", 409),
             Self::NeedsRepair => ("SESSION_NEEDS_REPAIR", 409),
+            Self::NoPairingAttempt => ("PAIRING_NOT_FOUND", 404),
             Self::Forbidden => ("FORBIDDEN", 403),
             Self::Util(_) => ("UTIL_ERROR", 502),
             Self::Store(StoreError::TooBroad(_)) => ("VALIDATION_ERROR", 400),
@@ -162,13 +165,102 @@ pub struct PairingInfo {
     pub code: Option<String>,
 }
 
-/// Result of starting a pairing flow. The pairing payload is only
-/// handed to local callers; token callers start the flow but never see
-/// the QR code or pairing code.
+/// Result of starting a pairing flow. The pairing payload is handed
+/// to local and admin callers only; a session scoped caller can never
+/// start pairing and never sees a payload.
 #[derive(Clone, Debug, Serialize)]
 pub struct PairingStart {
     pub state: SessionState,
     pub pairing: Option<PairingInfo>,
+}
+
+pub const PAIRING_TTL_SECS: i64 = 120;
+pub const PAIRING_WAIT_MAX_SECS: u64 = 120;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingMethod {
+    Code,
+    Qr,
+}
+
+impl PairingMethod {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Qr => "qr",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingAttemptStatus {
+    Pending,
+    Linked,
+    Expired,
+    Failed,
+}
+
+impl PairingAttemptStatus {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Linked => "linked",
+            Self::Expired => "expired",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        !matches!(self, Self::Pending)
+    }
+}
+
+/// One daemon held pairing attempt. The payload lives only in this
+/// struct and in the start response: it is never logged, audited, or
+/// included in a status view.
+#[derive(Clone, Debug)]
+struct PairingAttempt {
+    generation: u64,
+    method: PairingMethod,
+    payload: PairingInfo,
+    status: PairingAttemptStatus,
+    failure_reason: Option<String>,
+    started_unix: i64,
+    expires_unix: i64,
+}
+
+/// Status of a pairing attempt, safe to hand to any caller that may
+/// read the session: it carries no pairing payload.
+#[derive(Clone, Debug, Serialize)]
+pub struct PairingAttemptView {
+    pub session: SessionId,
+    pub method: PairingMethod,
+    pub status: PairingAttemptStatus,
+    pub failure_reason: Option<String>,
+    pub started_unix: i64,
+    pub expires_unix: i64,
+}
+
+fn attempt_view(id: &SessionId, attempt: &PairingAttempt) -> PairingAttemptView {
+    PairingAttemptView {
+        session: id.clone(),
+        method: attempt.method,
+        status: attempt.status,
+        failure_reason: attempt.failure_reason.clone(),
+        started_unix: attempt.started_unix,
+        expires_unix: attempt.expires_unix,
+    }
+}
+
+/// Result of `Daemon::start_pairing`: the attempt view plus the one
+/// payload half the chosen method needs.
+#[derive(Clone, Debug, Serialize)]
+pub struct PairingAttemptStart {
+    pub view: PairingAttemptView,
+    pub code: Option<String>,
+    pub qr: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -495,6 +587,8 @@ pub struct Daemon {
     /// and the registry lock is never held across an await.
     registry_lock: Mutex<()>,
     hub: Mutex<HashMap<SessionId, broadcast::Sender<NormalizedEvent>>>,
+    pairing_attempts: Mutex<HashMap<SessionId, PairingAttempt>>,
+    pairing_generation: Mutex<u64>,
     fake_handles: Arc<Mutex<HashMap<SessionId, FakeHandle>>>,
     seq_high_water: Arc<Mutex<HashMap<SessionId, u64>>>,
     daemon_lock_file: std::fs::File,
@@ -579,6 +673,8 @@ impl Daemon {
             lifecycle: tokio::sync::Mutex::new(()),
             registry_lock: Mutex::new(()),
             hub: Mutex::new(HashMap::new()),
+            pairing_attempts: Mutex::new(HashMap::new()),
+            pairing_generation: Mutex::new(0),
             fake_handles: Arc::new(Mutex::new(HashMap::new())),
             seq_high_water: Arc::new(Mutex::new(HashMap::new())),
             daemon_lock_file: lock_file,
@@ -988,7 +1084,19 @@ impl Daemon {
     /// Send a lifecycle command (Start or Pair) to a spawned actor,
     /// dropping a dead handle so a later call can retry.
     async fn lifecycle_command(&self, id: &SessionId, pair: bool) -> Result<(), SessionError> {
-        let sent = if pair {
+        self.lifecycle_command_mode(id, pair, false).await
+    }
+
+    async fn lifecycle_command_mode(
+        &self,
+        id: &SessionId,
+        pair: bool,
+        restart: bool,
+    ) -> Result<(), SessionError> {
+        let sent = if pair && restart {
+            self.send_command(id, |reply| Command::PairRestart { reply })
+                .await
+        } else if pair {
             self.send_command(id, |reply| Command::Pair { reply }).await
         } else {
             self.send_command(id, |reply| Command::Start { reply })
@@ -1209,6 +1317,7 @@ impl Daemon {
             }
         }
         self.store.remove_session(id)?;
+        lock(&self.pairing_attempts).remove(id);
         lock(&self.policies).remove(id);
         lock(&self.hub).remove(id);
         lock(&self.fake_handles).remove(id);
@@ -1238,8 +1347,17 @@ impl Daemon {
         caller: &Caller,
         id: &SessionId,
     ) -> Result<PairingStart, SessionError> {
-        // Starting a pairing flow needs a local or admin caller; the
-        // pairing payload itself is only ever returned to local callers.
+        self.pair_session_locked_mode(caller, id, false).await
+    }
+
+    async fn pair_session_locked_mode(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        restart: bool,
+    ) -> Result<PairingStart, SessionError> {
+        // Starting a pairing flow needs a local or admin caller, and
+        // only those caller classes ever receive the pairing payload.
         if !matches!(caller, Caller::Admin | Caller::Local) {
             return Err(self.forbidden(caller, id, "session_pair", ""));
         }
@@ -1257,13 +1375,7 @@ impl Daemon {
         // a logged out session, while Pair is the legal re-pair path
         // out of LoggedOut.
         self.ensure_actor(id)?;
-        self.lifecycle_command(id, true).await?;
-        if !matches!(caller, Caller::Local) {
-            return Ok(PairingStart {
-                state: self.session_view(id)?.state,
-                pairing: None,
-            });
-        }
+        self.lifecycle_command_mode(id, true, restart).await?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         // The first moment the poll loop observes the session Online
         // with an empty pairing slot. The no-payload return below
@@ -1344,6 +1456,174 @@ impl Daemon {
                 });
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Start a daemon held pairing attempt for an existing session.
+    /// Admin and local callers only. Starting an attempt replaces any
+    /// previous attempt for the session at once, so the old payload
+    /// stops being the live one immediately. The phone number is only
+    /// used to validate the code method request; it is never stored,
+    /// logged, or audited.
+    pub async fn start_pairing(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        method: PairingMethod,
+        phone: Option<&str>,
+    ) -> Result<PairingAttemptStart, SessionError> {
+        if !matches!(caller, Caller::Admin | Caller::Local) {
+            return Err(self.forbidden(caller, id, "session_pair", ""));
+        }
+        self.session_record(id)?;
+        if method == PairingMethod::Code {
+            let phone = phone.ok_or_else(|| {
+                SessionError::Validation(
+                    "the code pairing method needs a phone number".to_owned(),
+                )
+            })?;
+            let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
+            let shape_ok = phone
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '+' || c == ' ' || c == '-')
+                && (7..=15).contains(&digits.len());
+            if !shape_ok {
+                return Err(SessionError::Validation(
+                    "phone number must be 7 to 15 digits in international format".to_owned(),
+                ));
+            }
+        }
+        {
+            let mut policies = lock(&self.policies);
+            let policy = policies.entry(id.clone()).or_default();
+            if !policy.allow_pairing_start(now_unix()) {
+                let err = SessionError::RateLimited;
+                self.audit_deny(caller, id, "session_pair", "", err.code());
+                return Err(err);
+            }
+        }
+        // Invalidate the previous attempt before the new flow starts,
+        // so its payload can never be read as current again. A still
+        // pending attempt also restarts the actor connect, which is
+        // what makes the old code stop working upstream.
+        let _guard = self.lifecycle.lock().await;
+        let restart = match lock(&self.pairing_attempts).remove(id) {
+            Some(previous) => previous.status == PairingAttemptStatus::Pending,
+            None => false,
+        };
+        if let Some(handle) = self.actor_handle(id) {
+            *lock(&handle.pairing) = PairingInfo::default();
+        }
+        let start = self.pair_session_locked_mode(caller, id, restart).await?;
+        let now = now_unix();
+        let (code, qr) = match (method, &start.pairing) {
+            (PairingMethod::Code, Some(info)) => (info.code.clone(), None),
+            (PairingMethod::Qr, Some(info)) => (None, info.qr.clone()),
+            _ => (None, None),
+        };
+        if start.pairing.is_some() && code.is_none() && qr.is_none() {
+            return Err(SessionError::Wa(WaError::Upstream(format!(
+                "the adapter did not provide a {} pairing payload",
+                method.name()
+            ))));
+        }
+        let linked = start.state == SessionState::Online && start.pairing.is_none();
+        let generation = {
+            let mut counter = lock(&self.pairing_generation);
+            *counter += 1;
+            *counter
+        };
+        let attempt = PairingAttempt {
+            generation,
+            method,
+            payload: start.pairing.clone().unwrap_or_default(),
+            status: if linked {
+                PairingAttemptStatus::Linked
+            } else {
+                PairingAttemptStatus::Pending
+            },
+            failure_reason: None,
+            started_unix: now,
+            expires_unix: now + PAIRING_TTL_SECS,
+        };
+        let view = attempt_view(id, &attempt);
+        lock(&self.pairing_attempts).insert(id.clone(), attempt);
+        Ok(PairingAttemptStart { view, code, qr })
+    }
+
+    pub fn pairing_status(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+    ) -> Result<PairingAttemptView, SessionError> {
+        self.pairing_status_at(caller, id, now_unix())
+    }
+
+    fn pairing_status_at(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        now: i64,
+    ) -> Result<PairingAttemptView, SessionError> {
+        self.check_read(caller, id)?;
+        let mut attempts = lock(&self.pairing_attempts);
+        let attempt = attempts.get_mut(id).ok_or(SessionError::NoPairingAttempt)?;
+        if attempt.status == PairingAttemptStatus::Pending {
+            let failure = self
+                .fake_handle(id)
+                .and_then(|handle| handle.pairing_failure());
+            if let Some(reason) = failure {
+                attempt.status = PairingAttemptStatus::Failed;
+                attempt.failure_reason = Some(reason);
+                attempt.payload = PairingInfo::default();
+            } else if self.session_view(id)?.state == SessionState::Online {
+                attempt.status = PairingAttemptStatus::Linked;
+                attempt.payload = PairingInfo::default();
+            } else if now >= attempt.expires_unix {
+                attempt.status = PairingAttemptStatus::Expired;
+                attempt.payload = PairingInfo::default();
+            } else {
+                match self.session_view(id)?.state {
+                    SessionState::LoggedOut => {
+                        attempt.status = PairingAttemptStatus::Failed;
+                        attempt.failure_reason =
+                            Some("session is logged out and needs human re-pairing".to_owned());
+                        attempt.payload = PairingInfo::default();
+                    }
+                    SessionState::Stopped { .. } => {
+                        attempt.status = PairingAttemptStatus::Failed;
+                        attempt.failure_reason = Some("session stopped during pairing".to_owned());
+                        attempt.payload = PairingInfo::default();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(attempt_view(id, attempt))
+    }
+
+    /// Long poll form of `pairing_status`: blocks until the attempt
+    /// reaches a terminal status or the bounded timeout passes, then
+    /// returns the current view either way.
+    pub async fn wait_pairing(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        timeout_secs: u64,
+    ) -> Result<PairingAttemptView, SessionError> {
+        if timeout_secs == 0 || timeout_secs > PAIRING_WAIT_MAX_SECS {
+            return Err(SessionError::Validation(format!(
+                "timeout_secs must be between 1 and {PAIRING_WAIT_MAX_SECS}"
+            )));
+        }
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+        loop {
+            let view = self.pairing_status(caller, id)?;
+            if view.status.is_terminal() || std::time::Instant::now() >= deadline {
+                return Ok(view);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
 
@@ -4907,6 +5187,182 @@ mod tests {
         };
         assert_eq!(pairing.qr.as_deref(), Some("FAKE-QR-PAYLOAD"));
         assert_eq!(pairing.code.as_deref(), Some("FAKE1234"));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_start_pairing_by_code_and_qr_returns_one_payload_half() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pair-start").await?;
+        let by_code = daemon
+            .start_pairing(
+                &Caller::Admin,
+                &id,
+                PairingMethod::Code,
+                Some("+1 555 010 0001"),
+            )
+            .await?;
+        assert_eq!(by_code.code.as_deref(), Some("FAKE1234"));
+        assert!(by_code.qr.is_none());
+        assert_eq!(by_code.view.expires_unix - by_code.view.started_unix, 120);
+        let by_qr = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(by_qr.qr.as_deref(), Some("FAKE-QR-PAYLOAD"));
+        assert!(by_qr.code.is_none());
+        // A session scoped caller can never start pairing.
+        let scoped = Caller::Session(id.clone());
+        assert!(matches!(
+            daemon
+                .start_pairing(&scoped, &id, PairingMethod::Qr, None)
+                .await,
+            Err(SessionError::Forbidden)
+        ));
+        // The code method validates the phone shape without storing it.
+        assert!(matches!(
+            daemon
+                .start_pairing(&Caller::Admin, &id, PairingMethod::Code, Some("12"))
+                .await,
+            Err(SessionError::Validation(_))
+        ));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pairing_attempt_pending_then_linked_via_fake() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pair-held").await?;
+        // Spawn the actor first so the test can hold the fake adapter
+        // before the pairing connect runs.
+        daemon.ensure_actor(&id)?;
+        let handle = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after actor spawn")?;
+        handle.hold_pairing();
+        let start = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(start.view.status, PairingAttemptStatus::Pending);
+        assert_eq!(start.qr.as_deref(), Some("FAKE-QR-PAYLOAD-1"));
+        let status = daemon.pairing_status(&Caller::Admin, &id)?;
+        assert_eq!(status.status, PairingAttemptStatus::Pending);
+        handle.complete_pairing();
+        let view = daemon.wait_pairing(&Caller::Admin, &id, 10).await?;
+        assert_eq!(view.status, PairingAttemptStatus::Linked);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pairing_attempt_failed_carries_fake_reason() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pair-fail").await?;
+        daemon.ensure_actor(&id)?;
+        let handle = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after actor spawn")?;
+        handle.hold_pairing();
+        let start = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(start.view.status, PairingAttemptStatus::Pending);
+        handle.fail_pairing("link rejected by phone");
+        let view = daemon.wait_pairing(&Caller::Admin, &id, 10).await?;
+        assert_eq!(view.status, PairingAttemptStatus::Failed);
+        assert_eq!(
+            view.failure_reason.as_deref(),
+            Some("link rejected by phone")
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pairing_attempt_expires_and_new_attempt_invalidates_old() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pair-expire").await?;
+        daemon.ensure_actor(&id)?;
+        let handle = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after actor spawn")?;
+        handle.hold_pairing();
+        let first = daemon
+            .start_pairing(
+                &Caller::Admin,
+                &id,
+                PairingMethod::Code,
+                Some("15550100001"),
+            )
+            .await?;
+        assert_eq!(first.code.as_deref(), Some("12340001"));
+        // Expiry is computed from the attempt timestamps, so the test
+        // fast forwards the clock instead of sleeping 120 seconds.
+        let expired = daemon.pairing_status_at(&Caller::Admin, &id, first.view.expires_unix)?;
+        assert_eq!(expired.status, PairingAttemptStatus::Expired);
+        let second = daemon
+            .start_pairing(
+                &Caller::Admin,
+                &id,
+                PairingMethod::Code,
+                Some("15550100001"),
+            )
+            .await?;
+        assert_eq!(second.code.as_deref(), Some("12340002"));
+        assert_ne!(first.code, second.code);
+        let status = daemon.pairing_status(&Caller::Admin, &id)?;
+        assert_eq!(status.status, PairingAttemptStatus::Pending);
+        assert_eq!(status.started_unix, second.view.started_unix);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pairing_starts_are_rate_limited() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pair-rate").await?;
+        for _ in 0..whandlr_policy::PAIRING_START_LIMIT_PER_MINUTE {
+            daemon
+                .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+                .await?;
+        }
+        assert!(matches!(
+            daemon
+                .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+                .await,
+            Err(SessionError::RateLimited)
+        ));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pairing_secrets_never_reach_audit_log() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pair-redact").await?;
+        let start = daemon
+            .start_pairing(
+                &Caller::Admin,
+                &id,
+                PairingMethod::Code,
+                Some("15550100001"),
+            )
+            .await?;
+        let code = start.code.clone().unwrap_or_default();
+        assert_eq!(code, "FAKE1234");
+        let _ = daemon.pairing_status(&Caller::Admin, &id)?;
+        let rows = daemon.store().audit_for_session(&id)?;
+        let blob = format!("{rows:?}");
+        assert!(!blob.contains(&code), "pairing code leaked into audit");
+        assert!(
+            !blob.contains("FAKE-QR-PAYLOAD"),
+            "QR payload leaked into audit"
+        );
+        assert!(
+            !blob.contains("15550100001"),
+            "full phone number leaked into audit"
+        );
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())

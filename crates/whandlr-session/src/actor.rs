@@ -32,6 +32,9 @@ pub enum Command {
     Pair {
         reply: oneshot::Sender<Result<(), WaError>>,
     },
+    PairRestart {
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
     Stop {
         reply: oneshot::Sender<Result<(), WaError>>,
     },
@@ -445,8 +448,14 @@ impl SessionActor {
             event_rx,
             cmd_rx,
         };
+        // Build the fake adapter eagerly so its handle is available
+        // for test controls (such as holding a pairing attempt)
+        // before the first connect runs.
+        let mut actor = actor;
+        if mode == AdapterMode::Fake {
+            actor.ensure_adapter();
+        }
         let join = tokio::spawn(async move {
-            let mut actor = actor;
             actor.run().await;
         });
         ActorHandle {
@@ -780,6 +789,17 @@ impl SessionActor {
                 } else {
                     self.try_connect().await
                 };
+                let _ = reply.send(result);
+                false
+            }
+            Command::PairRestart { reply } => {
+                // A fresh attempt replaces the previous one: shut the
+                // in-flight connect down and run a new one so the
+                // adapter mints new pairing payloads and the old code
+                // stops working at once.
+                self.shutdown_adapter().await;
+                *lock(&self.pairing_shared) = PairingInfo::default();
+                let result = self.try_connect().await;
                 let _ = reply.send(result);
                 false
             }
