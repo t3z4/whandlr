@@ -51,6 +51,30 @@ Follow it exactly, step by step, and run every check it lists. Setup is read-onl
 
 Full agent setup details, including how write confirmations work, are in [docs/agents.md](docs/agents.md).
 
+## See it in action
+
+Real sessions, captured from a live account. Phone numbers are masked; everything else is unedited.
+
+Inbox:
+
+![An agent checking the WhatsApp inbox with whandlr](docs/assets/shot-inbox.png)
+
+Search:
+
+![An agent searching WhatsApp messages with whandlr](docs/assets/shot-search.png)
+
+Daily summary:
+
+![An agent summarizing the day's WhatsApp activity with whandlr](docs/assets/shot-summary.png)
+
+Draft reply:
+
+![An agent drafting a WhatsApp reply with whandlr](docs/assets/shot-draft.png)
+
+Session status:
+
+![An agent checking the whandlr session status](docs/assets/shot-status.png)
+
 ## Quick start
 
 ```sh
