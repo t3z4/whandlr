@@ -766,9 +766,7 @@ impl Store {
             forms.push(canonical.as_str().to_owned());
         }
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT lid FROM lid_pn_map WHERE session = ?1 AND pn = ?2",
-        )?;
+        let mut stmt = conn.prepare("SELECT lid FROM lid_pn_map WHERE session = ?1 AND pn = ?2")?;
         let rows = stmt.query_map(params![session.as_str(), canonical.as_str()], |row| {
             row.get::<_, String>(0)
         })?;
@@ -4490,7 +4488,10 @@ mod tests {
             .unwrap();
         assert!(applied, "the edit must land on the stored message");
         assert!(
-            store.get_message(&session, &lid, &edit_id).unwrap().is_some(),
+            store
+                .get_message(&session, &lid, &edit_id)
+                .unwrap()
+                .is_some(),
             "control: the edit id resolves before the merge"
         );
 
