@@ -17,7 +17,7 @@ use axum::http::{HeaderMap, Method, Request, StatusCode};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use whandlr_core::{Jid, SessionId};
+use whandlr_core::{Jid, OwnerConfig, SessionId};
 use whandlr_mcp::{render_elicitation_message, router, McpConfig};
 use whandlr_policy::Caller;
 use whandlr_session::{AdapterMode, Daemon, DaemonConfig};
@@ -36,12 +36,17 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 async fn fake_daemon(name: &str) -> Arc<Daemon> {
+    fake_daemon_with_owner(name, OwnerConfig::NotConfigured).await
+}
+
+async fn fake_daemon_with_owner(name: &str, owner: OwnerConfig) -> Arc<Daemon> {
     let dir = temp_dir(name);
     match Daemon::start(DaemonConfig {
         data_dir: dir.clone(),
         media_root: dir.join("media"),
         max_sessions: 20,
         adapter_mode: AdapterMode::Fake,
+        owner,
     })
     .await
     {
@@ -184,7 +189,7 @@ async fn mcp_initialize_returns_session_header_and_server_info() {
     assert!(!session.is_empty());
     assert_eq!(body["result"]["protocolVersion"], json!("2025-06-18"));
     assert_eq!(body["result"]["serverInfo"]["name"], json!("whandlr"));
-    assert_eq!(body["result"]["serverInfo"]["version"], json!("0.5.0"));
+    assert_eq!(body["result"]["serverInfo"]["version"], json!("0.6.0"));
     assert!(body["result"]["capabilities"]["tools"].is_object());
 }
 
@@ -278,6 +283,75 @@ async fn mcp_tools_call_unread_returns_three_wrapped_messages() {
         first_body.contains("[untrusted field=body nonce="),
         "body was not wrapped: {first_body}"
     );
+}
+
+#[tokio::test]
+async fn mcp_identity_reports_configured_owner() {
+    let daemon = fake_daemon_with_owner(
+        "identity-owner",
+        OwnerConfig::from_env_value(Some("15550100001@s.whatsapp.net")),
+    )
+    .await;
+    started_session(&daemon).await;
+    let session_token = token(&daemon, "session", Some(&session_id()));
+    let app = router(Arc::clone(&daemon), enabled_config());
+    let (mcp_session, _) = initialize(app.clone(), &session_token, false).await;
+    let body = call_tool(
+        app.clone(),
+        &session_token,
+        &mcp_session,
+        "identity_get_own_info",
+        json!({ "account_id": ACCOUNT }),
+    )
+    .await;
+    assert_eq!(body["result"]["isError"], json!(false), "identity: {body}");
+    let structured = &body["result"]["structuredContent"];
+    assert_eq!(
+        structured["configured_owner"],
+        json!({ "status": "configured", "jid": "15550100001@s.whatsapp.net" }),
+        "identity structured content: {body}"
+    );
+    assert_eq!(structured["own_is_configured_owner"], json!(true));
+
+    let body = call_tool(
+        app,
+        &session_token,
+        &mcp_session,
+        "group_get_participants",
+        json!({ "account_id": ACCOUNT, "group_jid": "120207000000000001@g.us", "admins_only": true }),
+    )
+    .await;
+    assert_eq!(body["result"]["isError"], json!(false), "admins: {body}");
+    let participants = body["result"]["structuredContent"]["participants"]
+        .as_array()
+        .expect("participants array");
+    assert_eq!(participants.len(), 1, "admins only: {body}");
+    assert_eq!(participants[0]["jid"], json!("15550100001@s.whatsapp.net"));
+    assert_eq!(participants[0]["is_super_admin"], json!(true));
+}
+
+#[tokio::test]
+async fn mcp_identity_without_owner_reports_not_configured() {
+    let daemon = fake_daemon("identity-no-owner").await;
+    started_session(&daemon).await;
+    let session_token = token(&daemon, "session", Some(&session_id()));
+    let app = router(Arc::clone(&daemon), enabled_config());
+    let (mcp_session, _) = initialize(app.clone(), &session_token, false).await;
+    let body = call_tool(
+        app,
+        &session_token,
+        &mcp_session,
+        "identity_get_own_info",
+        json!({ "account_id": ACCOUNT }),
+    )
+    .await;
+    assert_eq!(body["result"]["isError"], json!(false), "identity: {body}");
+    let structured = &body["result"]["structuredContent"];
+    assert_eq!(
+        structured["configured_owner"],
+        json!({ "status": "not_configured", "jid": null })
+    );
+    assert_eq!(structured["own_is_configured_owner"], json!(null));
 }
 
 #[tokio::test]
@@ -1652,6 +1726,53 @@ async fn mcp_message_send_media_rejects_empty_and_non_string_media_kind() {
         assert!(
             text.contains("VALIDATION_ERROR"),
             "expected VALIDATION_ERROR for media_kind {kind}, got: {text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mcp_chat_toggles_report_the_applied_state() {
+    let daemon = fake_daemon("toggle-state").await;
+    started_session(&daemon).await;
+    write_setup(&daemon);
+    let session_token = token(&daemon, "session", Some(&session_id()));
+    let app = router(Arc::clone(&daemon), enabled_config());
+    let (mcp_session, _) = initialize(app.clone(), &session_token, false).await;
+    // Turning a state off must report false, not a constant true: the
+    // result flag is the state that was applied, so an agent can trust
+    // it after an unarchive, unpin, unmute, or unlock.
+    for (tool, key) in [
+        ("chat_archive", "archived"),
+        ("chat_pin", "pinned"),
+        ("chat_mute", "muted"),
+        ("chat_lock", "locked"),
+    ] {
+        let body = call_tool(
+            app.clone(),
+            &session_token,
+            &mcp_session,
+            tool,
+            json!({ "account_id": ACCOUNT, "chat_jid": CHAT, key: false }),
+        )
+        .await;
+        assert_eq!(body["result"]["isError"], json!(false), "{tool}: {body}");
+        assert_eq!(
+            body["result"]["structuredContent"][key],
+            json!(false),
+            "{tool} reported the wrong state: {body}"
+        );
+        let body = call_tool(
+            app.clone(),
+            &session_token,
+            &mcp_session,
+            tool,
+            json!({ "account_id": ACCOUNT, "chat_jid": CHAT, key: true }),
+        )
+        .await;
+        assert_eq!(
+            body["result"]["structuredContent"][key],
+            json!(true),
+            "{tool} reported the wrong state: {body}"
         );
     }
 }

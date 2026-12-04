@@ -10,9 +10,10 @@ use fs2::FileExt;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use whandlr_core::{
     now_unix, BackoffReason, BusinessProfile, CatalogProduct, ContactInfo, EventKind, EventSink,
-    GroupInfo, Jid, LabelInfo, MediaDownload, MessageId, MessageKind, MessageTarget,
-    NewsletterInfo, NormalizedEvent, OwnInfo, QuickReplyInfo, QuoteRef, ReadGroup, RegisteredCheck,
-    SendOutcome, Seq, SessionId, SessionState, StopReason, WaError, WaPort,
+    GroupInfo, GroupJoinOutcome, Jid, LabelInfo, MediaDownload, MessageId, MessageKind,
+    MessageTarget, NewsletterInfo, NormalizedEvent, NormalizedMessage, OwnInfo, QuickReplyInfo,
+    QuoteRef, ReadGroup, RegisteredCheck, SendOutcome, Seq, SessionId, SessionState, StopReason,
+    WaError, WaPort,
 };
 use whandlr_store::Store;
 use whandlr_wa::{AdapterConfig, FakeHandle, WaAdapter};
@@ -30,6 +31,11 @@ pub enum Command {
         reply: oneshot::Sender<Result<(), WaError>>,
     },
     Pair {
+        phone: Option<String>,
+        reply: oneshot::Sender<Result<(), WaError>>,
+    },
+    PairRestart {
+        phone: Option<String>,
         reply: oneshot::Sender<Result<(), WaError>>,
     },
     Stop {
@@ -241,7 +247,7 @@ pub enum Command {
     },
     GroupJoin {
         target: String,
-        reply: oneshot::Sender<Result<(), WaError>>,
+        reply: oneshot::Sender<Result<GroupJoinOutcome, WaError>>,
     },
     GroupLeave {
         group: Jid,
@@ -366,6 +372,7 @@ pub struct SessionActor {
     state_shared: Arc<Mutex<SessionState>>,
     pairing_shared: Arc<Mutex<PairingInfo>>,
     adapter: Option<WaAdapter>,
+    pair_phone: Option<String>,
     state: SessionState,
     seq: u64,
     seq_high_water: Arc<Mutex<HashMap<SessionId, u64>>>,
@@ -437,6 +444,7 @@ impl SessionActor {
             state_shared: Arc::clone(&state_shared),
             pairing_shared: Arc::clone(&pairing_shared),
             adapter: None,
+            pair_phone: None,
             state: initial_state,
             seq,
             seq_high_water,
@@ -445,8 +453,14 @@ impl SessionActor {
             event_rx,
             cmd_rx,
         };
+        // Build the fake adapter eagerly so its handle is available
+        // for test controls (such as holding a pairing attempt)
+        // before the first connect runs.
+        let mut actor = actor;
+        if mode == AdapterMode::Fake {
+            actor.ensure_adapter();
+        }
         let join = tokio::spawn(async move {
-            let mut actor = actor;
             actor.run().await;
         });
         ActorHandle {
@@ -484,6 +498,53 @@ impl SessionActor {
         self.publish(event);
     }
 
+    /// Publish a just-sent text as a `message_new` event, so event
+    /// subscribers and `wait_new_message` callers see own sends the
+    /// same way they see incoming messages. The event goes through
+    /// the normal path (store first, then publish). Without a known
+    /// own JID there is no truthful sender for the record, so
+    /// nothing is published, mirroring the daemon's stored record
+    /// of a send.
+    fn publish_own_text(
+        &mut self,
+        chat: &Jid,
+        text: &str,
+        quote: Option<&QuoteRef>,
+        outcome: &SendOutcome,
+    ) {
+        let own_jid = match self.store.session(&self.id) {
+            Ok(Some(record)) => record.own_jid,
+            _ => None,
+        };
+        let Some(sender_jid) = own_jid else {
+            tracing::warn!(
+                session = %self.id,
+                "skipping the event for a sent message: own jid unknown"
+            );
+            return;
+        };
+        let message = NormalizedMessage {
+            id: outcome.message_id.clone(),
+            chat_jid: chat.clone(),
+            sender_jid,
+            timestamp_unix: outcome.timestamp_unix,
+            kind: MessageKind::Text,
+            body: Some(text.to_owned()),
+            media: None,
+            is_from_me: true,
+            quoted_id: quote.map(|quote| quote.message_id.clone()),
+            sender_alt: None,
+            recipient_alt: None,
+        };
+        let mut event = NormalizedEvent::new(
+            self.id.clone(),
+            EventKind::MessageNew,
+            message.timestamp_unix,
+        );
+        event.message = Some(message);
+        self.handle_event(event);
+    }
+
     fn publish(&mut self, mut event: NormalizedEvent) {
         self.seq += 1;
         event.seq = Seq(self.seq);
@@ -504,10 +565,11 @@ impl SessionActor {
             );
         }
         // Pairing payloads are secrets: they live only in the actor's
-        // pairing slot, which the daemon hands to local callers. The
-        // broadcast copy is redacted so hub subscribers (any token with
-        // session access, for example over the websocket) never receive
-        // a live QR payload or pairing code.
+        // pairing slot, which the daemon hands to local and admin
+        // callers in a pairing start response. The broadcast copy is
+        // redacted so hub subscribers (any token with session access,
+        // for example over the websocket) never receive a live QR
+        // payload or pairing code.
         let outbound = if matches!(event.kind, EventKind::PairingQr | EventKind::PairingCode) {
             let mut redacted = event.clone();
             redacted.text = None;
@@ -584,6 +646,9 @@ impl SessionActor {
 
     async fn try_connect(&mut self) -> Result<(), WaError> {
         self.ensure_adapter();
+        if let Some(adapter) = self.adapter.as_mut() {
+            adapter.set_pair_phone(self.pair_phone.clone());
+        }
         self.attempt = self.attempt.saturating_add(1);
         let attempt = self.attempt;
         self.set_state(SessionState::Connecting);
@@ -783,7 +848,27 @@ impl SessionActor {
                 let _ = reply.send(result);
                 false
             }
-            Command::Pair { reply } => {
+            Command::PairRestart { phone, reply } => {
+                self.pair_phone = phone;
+                // A fresh attempt replaces the previous one: shut the
+                // in-flight connect down and run a new one so the
+                // adapter mints new pairing payloads and the old code
+                // stops working at once.
+                self.shutdown_adapter().await;
+                *lock(&self.pairing_shared) = PairingInfo::default();
+                if self.state == SessionState::LoggedOut {
+                    // The only legal exit from LoggedOut is into
+                    // Pairing; a direct move to Connecting is rejected
+                    // by the state machine, so take the same step the
+                    // Pair command takes before connecting.
+                    self.set_state(SessionState::Pairing);
+                }
+                let result = self.try_connect().await;
+                let _ = reply.send(result);
+                false
+            }
+            Command::Pair { phone, reply } => {
+                self.pair_phone = phone;
                 let result = match self.state {
                     SessionState::Online => Ok(()),
                     SessionState::Connecting => {
@@ -837,6 +922,9 @@ impl SessionActor {
                     Some(adapter) => adapter.send_text(&chat, &text, quote.as_ref()).await,
                     None => Err(WaError::NotConnected),
                 };
+                if let Ok(outcome) = &result {
+                    self.publish_own_text(&chat, &text, quote.as_ref(), outcome);
+                }
                 let _ = reply.send(result);
                 false
             }
@@ -1522,6 +1610,7 @@ mod tests {
             state_shared: Arc::new(Mutex::new(SessionState::Created)),
             pairing_shared: Arc::new(Mutex::new(PairingInfo::default())),
             adapter: None,
+            pair_phone: None,
             state: SessionState::Created,
             seq: 0,
             seq_high_water: Arc::new(Mutex::new(HashMap::new())),
@@ -1674,7 +1763,10 @@ mod tests {
 
         let (reply_tx, reply_rx) = oneshot::channel();
         let exits = actor
-            .handle_command(Command::Pair { reply: reply_tx })
+            .handle_command(Command::Pair {
+                phone: None,
+                reply: reply_tx,
+            })
             .await;
         assert!(!exits);
         assert!(matches!(reply_rx.await, Ok(Ok(()))));

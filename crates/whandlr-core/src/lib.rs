@@ -11,7 +11,7 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 
-pub const VERSION: &str = "0.5.0";
+pub const VERSION: &str = "0.6.0";
 pub const DEFAULT_MAX_SESSIONS: usize = 20;
 pub const DEFAULT_PAGE_SIZE: usize = 50;
 pub const MAX_PAGE_SIZE: usize = 500;
@@ -405,6 +405,13 @@ pub struct NormalizedMessage {
     pub media: Option<MediaMeta>,
     pub is_from_me: bool,
     pub quoted_id: Option<MessageId>,
+    /// Alternate form of the sender JID reported by the protocol:
+    /// for a direct chat the phone number form when the sender is a
+    /// LID, or the LID when the sender is a phone number.
+    pub sender_alt: Option<Jid>,
+    /// Alternate form of the recipient JID, same pairing as
+    /// `sender_alt`, for messages the account sent.
+    pub recipient_alt: Option<Jid>,
 }
 
 /// Reference to the message a reply quotes: its id, its author, and
@@ -462,6 +469,80 @@ pub enum EventKind {
     Security,
 }
 
+/// Delivery state a receipt reports for the messages it covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptKind {
+    Delivered,
+    Sent,
+    Sender,
+    Retry,
+    EncRekeyRetry,
+    Read,
+    ReadSelf,
+    Played,
+    PlayedSelf,
+    ServerError,
+    Inactive,
+    PeerMsg,
+    HistorySync,
+    Other,
+}
+
+/// Payload of a `receipt` event: one receipt, reported by
+/// `sender_jid` in `chat_jid`, covering every id in `message_ids`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptInfo {
+    pub chat_jid: Jid,
+    pub sender_jid: Jid,
+    pub message_ids: Vec<MessageId>,
+    pub kind: ReceiptKind,
+    /// The upstream receipt type string, kept when `kind` is `Other`.
+    pub raw_kind: Option<String>,
+    /// True when the receipt was drained from the server's offline
+    /// queue on reconnect instead of arriving live.
+    pub offline: bool,
+}
+
+/// Presence state a `presence` event reports: global availability of
+/// a contact, or activity inside one chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresenceKind {
+    Available,
+    Unavailable,
+    Typing,
+    RecordingAudio,
+    Idle,
+}
+
+/// Payload of a `presence` event. Global availability updates carry
+/// `chat_jid: None` and a kind of `available` or `unavailable`; chat
+/// activity updates carry the chat and a kind of `typing`,
+/// `recording_audio`, or `idle`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceInfo {
+    pub chat_jid: Option<Jid>,
+    pub sender_jid: Jid,
+    pub kind: PresenceKind,
+    /// Last-seen time for global availability updates, when the
+    /// server reported one.
+    pub last_seen_unix: Option<i64>,
+}
+
+/// Payload of a `security` event: a contact's identity key changed,
+/// so their safety number changed with it. The keys themselves are
+/// never carried on the event stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityInfo {
+    pub user_jid: Jid,
+    /// The contact's LID-form JID, when known.
+    pub lid_jid: Option<Jid>,
+    /// True when the change was detected locally while decrypting a
+    /// message, false when the server announced it.
+    pub implicit: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NormalizedEvent {
     pub seq: Seq,
@@ -471,6 +552,9 @@ pub struct NormalizedEvent {
     pub message: Option<NormalizedMessage>,
     pub state: Option<SessionState>,
     pub text: Option<String>,
+    pub receipt: Option<ReceiptInfo>,
+    pub presence: Option<PresenceInfo>,
+    pub security: Option<SecurityInfo>,
 }
 
 impl NormalizedEvent {
@@ -483,6 +567,9 @@ impl NormalizedEvent {
             message: None,
             state: None,
             text: None,
+            receipt: None,
+            presence: None,
+            security: None,
         }
     }
 }
@@ -539,6 +626,15 @@ pub struct GroupParticipant {
     pub is_super_admin: bool,
 }
 
+/// Outcome of a successful group join: the group that was joined,
+/// and whether membership is still waiting for admin approval (in
+/// that case the session is not a member yet).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupJoinOutcome {
+    pub group: Jid,
+    pub pending_approval: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GroupInfo {
     pub jid: Jid,
@@ -567,6 +663,69 @@ pub struct OwnInfo {
     pub lid: Option<Jid>,
     pub name: Option<String>,
     pub phone: Option<String>,
+}
+
+/// The account owner as configured by the operator through the
+/// WHANDLR_OWNER_JID environment variable. The daemon never guesses an
+/// owner: an unset or blank value is NotConfigured, and a value that is
+/// not a valid user JID is Invalid. The raw invalid value is never
+/// stored, so it cannot leak into logs or API responses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnerConfig {
+    NotConfigured,
+    Configured(Jid),
+    Invalid,
+}
+
+impl OwnerConfig {
+    pub fn from_env_value(raw: Option<&str>) -> Self {
+        let Some(value) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Self::NotConfigured;
+        };
+        match Jid::parse(value) {
+            Ok(jid) if jid.kind() == JidKind::User => Self::Configured(jid),
+            _ => Self::Invalid,
+        }
+    }
+
+    pub fn status(&self) -> &'static str {
+        match self {
+            Self::NotConfigured => "not_configured",
+            Self::Configured(_) => "configured",
+            Self::Invalid => "invalid",
+        }
+    }
+
+    pub fn jid(&self) -> Option<&Jid> {
+        match self {
+            Self::Configured(jid) => Some(jid),
+            _ => None,
+        }
+    }
+
+    /// True when `jid` names the configured owner. Device suffixes on
+    /// either side are ignored, because the same account appears with
+    /// and without one depending on the surface.
+    pub fn is_owner(&self, jid: &Jid) -> bool {
+        match self.jid() {
+            Some(owner) => {
+                owner.kind() == jid.kind()
+                    && owner.user_part().split(':').next() == jid.user_part().split(':').next()
+                    && owner.as_str().split('@').nth(1) == jid.as_str().split('@').nth(1)
+            }
+            None => false,
+        }
+    }
+}
+
+impl Serialize for OwnerConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("status", self.status())?;
+        map.serialize_entry("jid", &self.jid())?;
+        map.end()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -609,6 +768,12 @@ pub trait WaPort: Send {
         &'a mut self,
         sink: EventSink,
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a;
+    /// Set the phone number the next connect asks the protocol to
+    /// mint a pairing code for (digits only, international format).
+    /// `None` clears it, leaving the QR flow as the only pairing
+    /// path. Adapters that cannot request a code for a number keep
+    /// the default no-op.
+    fn set_pair_phone(&mut self, _phone: Option<String>) {}
     fn shutdown<'a>(&'a mut self) -> impl Future<Output = Result<(), WaError>> + Send + 'a;
     fn send_text<'a>(
         &'a mut self,
@@ -663,7 +828,7 @@ pub trait WaPort: Send {
     fn own_info<'a>(&'a mut self) -> impl Future<Output = Result<OwnInfo, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "own_info is not wired in the live adapter in 0.5.0".to_owned(),
+                "own_info is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -673,7 +838,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<RegisteredCheck, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "contact_check is not wired in the live adapter in 0.5.0".to_owned(),
+                "contact_check is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -683,7 +848,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<ContactInfo, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "contact_info is not wired in the live adapter in 0.5.0".to_owned(),
+                "contact_info is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -693,7 +858,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<Option<String>, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "contact_about is not wired in the live adapter in 0.5.0".to_owned(),
+                "contact_about is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -703,7 +868,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<Option<String>, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "contact_picture is not wired in the live adapter in 0.5.0".to_owned(),
+                "contact_picture is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -713,7 +878,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<Vec<Jid>, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "contact_devices is not wired in the live adapter in 0.5.0".to_owned(),
+                "contact_devices is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -724,7 +889,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "chat_archive is not wired in the live adapter in 0.5.0".to_owned(),
+                "chat_archive is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -735,7 +900,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "chat_pin_chat is not wired in the live adapter in 0.5.0".to_owned(),
+                "chat_pin_chat is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -747,7 +912,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "chat_mute is not wired in the live adapter in 0.5.0".to_owned(),
+                "chat_mute is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -758,7 +923,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "chat_lock is not wired in the live adapter in 0.5.0".to_owned(),
+                "chat_lock is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -768,7 +933,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "chat_delete is not wired in the live adapter in 0.5.0".to_owned(),
+                "chat_delete is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -778,7 +943,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "chat_clear is not wired in the live adapter in 0.5.0".to_owned(),
+                "chat_clear is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -789,7 +954,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "chat_set_ephemeral is not wired in the live adapter in 0.5.0".to_owned(),
+                "chat_set_ephemeral is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -800,7 +965,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "chat_set_read_state is not wired in the live adapter in 0.5.0".to_owned(),
+                "chat_set_read_state is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -813,7 +978,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<SendOutcome, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "send_location is not wired in the live adapter in 0.5.0".to_owned(),
+                "send_location is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -825,7 +990,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<SendOutcome, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "send_contact_card is not wired in the live adapter in 0.5.0".to_owned(),
+                "send_contact_card is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -837,7 +1002,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<SendOutcome, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "edit_message is not wired in the live adapter in 0.5.0".to_owned(),
+                "edit_message is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -848,7 +1013,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "revoke_message is not wired in the live adapter in 0.5.0".to_owned(),
+                "revoke_message is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -862,7 +1027,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "pin_message is not wired in the live adapter in 0.5.0".to_owned(),
+                "pin_message is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -874,7 +1039,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<SendOutcome, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "forward_message is not wired in the live adapter in 0.5.0".to_owned(),
+                "forward_message is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -887,7 +1052,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "star_message is not wired in the live adapter in 0.5.0".to_owned(),
+                "star_message is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -898,7 +1063,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<MediaDownload, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "download_media is not wired in the live adapter in 0.5.0".to_owned(),
+                "download_media is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -909,7 +1074,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<GroupInfo, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_create is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_create is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -920,7 +1085,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_add_participants is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_add_participants is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -931,7 +1096,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_remove_participants is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_remove_participants is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -943,7 +1108,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_set_admin is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_set_admin is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -954,7 +1119,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_set_subject is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_set_subject is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -965,7 +1130,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_set_description is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_set_description is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -976,7 +1141,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_set_picture is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_set_picture is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -987,17 +1152,17 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<String, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_invite_link is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_invite_link is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
     fn group_join<'a>(
         &'a mut self,
         _target: &'a str,
-    ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
+    ) -> impl Future<Output = Result<GroupJoinOutcome, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_join is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_join is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1007,7 +1172,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_leave is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_leave is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1018,7 +1183,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_set_announce is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_set_announce is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1029,7 +1194,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "group_set_locked is not wired in the live adapter in 0.5.0".to_owned(),
+                "group_set_locked is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1039,7 +1204,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "presence_set is not wired in the live adapter in 0.5.0".to_owned(),
+                "presence_set is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1049,7 +1214,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "presence_subscribe is not wired in the live adapter in 0.5.0".to_owned(),
+                "presence_subscribe is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1060,7 +1225,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "send_recording is not wired in the live adapter in 0.5.0".to_owned(),
+                "send_recording is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1074,7 +1239,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "business_update_profile is not wired in the live adapter in 0.5.0".to_owned(),
+                "business_update_profile is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1085,7 +1250,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<CatalogProduct, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "catalog_product is not wired in the live adapter in 0.5.0".to_owned(),
+                "catalog_product is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1097,7 +1262,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<QuickReplyInfo, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "quick_reply_save is not wired in the live adapter in 0.5.0".to_owned(),
+                "quick_reply_save is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1107,7 +1272,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "quick_reply_delete is not wired in the live adapter in 0.5.0".to_owned(),
+                "quick_reply_delete is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1119,7 +1284,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<LabelInfo, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "label_save is not wired in the live adapter in 0.5.0".to_owned(),
+                "label_save is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1129,7 +1294,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "label_delete is not wired in the live adapter in 0.5.0".to_owned(),
+                "label_delete is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1141,7 +1306,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "label_assign is not wired in the live adapter in 0.5.0".to_owned(),
+                "label_assign is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1151,7 +1316,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<SendOutcome, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "status_post_text is not wired in the live adapter in 0.5.0".to_owned(),
+                "status_post_text is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1162,7 +1327,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<SendOutcome, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "status_post_media is not wired in the live adapter in 0.5.0".to_owned(),
+                "status_post_media is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1171,7 +1336,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<Vec<NewsletterInfo>, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "newsletter_list is not wired in the live adapter in 0.5.0".to_owned(),
+                "newsletter_list is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1181,7 +1346,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<NewsletterInfo, WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "newsletter_info is not wired in the live adapter in 0.5.0".to_owned(),
+                "newsletter_info is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1191,7 +1356,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "newsletter_subscribe is not wired in the live adapter in 0.5.0".to_owned(),
+                "newsletter_subscribe is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1201,7 +1366,7 @@ pub trait WaPort: Send {
     ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
         async {
             Err(WaError::Upstream(
-                "newsletter_unsubscribe is not wired in the live adapter in 0.5.0".to_owned(),
+                "newsletter_unsubscribe is not wired in the live adapter in 0.6.0".to_owned(),
             ))
         }
     }
@@ -1255,6 +1420,44 @@ mod tests {
         assert!(Jid::parse("120207|1@g.us").is_err());
         assert!(Jid::parse("nope@example.com").is_err());
         assert!(Jid::parse("no-at-sign").is_err());
+    }
+
+    #[test]
+    fn core_owner_config_from_env_value() {
+        assert_eq!(
+            OwnerConfig::from_env_value(None),
+            OwnerConfig::NotConfigured
+        );
+        assert_eq!(
+            OwnerConfig::from_env_value(Some("  ")),
+            OwnerConfig::NotConfigured
+        );
+        let configured = OwnerConfig::from_env_value(Some("15550100001@s.whatsapp.net"));
+        assert_eq!(configured.status(), "configured");
+        assert_eq!(
+            configured.jid().map(Jid::as_str),
+            Some("15550100001@s.whatsapp.net")
+        );
+        assert_eq!(
+            OwnerConfig::from_env_value(Some("not-a-jid")),
+            OwnerConfig::Invalid
+        );
+        assert_eq!(
+            OwnerConfig::from_env_value(Some("120207000000000001@g.us")),
+            OwnerConfig::Invalid,
+            "a group jid is not an owner"
+        );
+        let own = Jid::parse("15550100001:4@s.whatsapp.net").unwrap();
+        assert!(configured.is_owner(&own), "device suffix must not matter");
+        let other = Jid::parse("15550100002@s.whatsapp.net").unwrap();
+        assert!(!configured.is_owner(&other));
+        assert!(!OwnerConfig::NotConfigured.is_owner(&other));
+        let serialized = serde_json::to_value(&configured).unwrap();
+        assert_eq!(serialized["status"], "configured");
+        assert_eq!(serialized["jid"], "15550100001@s.whatsapp.net");
+        let serialized = serde_json::to_value(&OwnerConfig::Invalid).unwrap();
+        assert_eq!(serialized["status"], "invalid");
+        assert_eq!(serialized["jid"], serde_json::Value::Null);
     }
 
     #[test]
@@ -1328,6 +1531,8 @@ mod tests {
             media: None,
             is_from_me: false,
             quoted_id: None,
+            sender_alt: None,
+            recipient_alt: None,
         };
         let target = MessageTarget::from_message(&message, &group);
         assert_eq!(target.sender, Some(sender.clone()));

@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use whandlr_core::{
     now_unix, BusinessProfile, CatalogProduct, ContactInfo, EventKind, EventSink, GroupInfo,
-    GroupParticipant, Jid, JidKind, LabelInfo, MediaDownload, MessageId, MessageKind,
-    MessageTarget, NewsletterInfo, NormalizedEvent, NormalizedMessage, OwnInfo, QuickReplyInfo,
-    QuoteRef, ReadGroup, RegisteredCheck, SendOutcome, SessionId, SessionState, WaError, WaPort,
+    GroupJoinOutcome, GroupParticipant, Jid, JidKind, LabelInfo, MediaDownload, MessageId,
+    MessageKind, MessageTarget, NewsletterInfo, NormalizedEvent, NormalizedMessage, OwnInfo,
+    PresenceInfo, PresenceKind, QuickReplyInfo, QuoteRef, ReadGroup, ReceiptInfo, ReceiptKind,
+    RegisteredCheck, SecurityInfo, SendOutcome, SessionId, SessionState, WaError, WaPort,
 };
 
 use crate::AdapterConfig;
@@ -35,6 +36,10 @@ pub struct CreatedGroup {
     pub subject: String,
     pub participants: Vec<Jid>,
     pub admins: Vec<Jid>,
+    /// The group creator, who is its super admin. `None` for a group
+    /// registered by `group_join`: the account merely joined it, so
+    /// it is a plain participant there, not the super admin.
+    pub creator: Option<Jid>,
 }
 
 /// Name of the file inside the session data dir where the fake
@@ -64,6 +69,8 @@ struct PersistedCreatedGroup {
     subject: String,
     participants: Vec<String>,
     admins: Vec<String>,
+    #[serde(default)]
+    creator: Option<String>,
 }
 
 /// Why the chain around a session dir may not carry fake state, or
@@ -179,6 +186,7 @@ fn durable_snapshot(state: &FakeState) -> PersistedFakeState {
                     .map(|j| j.as_str().to_owned())
                     .collect(),
                 admins: group.admins.iter().map(|j| j.as_str().to_owned()).collect(),
+                creator: group.creator.as_ref().map(|j| j.as_str().to_owned()),
             })
             .collect(),
         group_participants: Some(
@@ -219,6 +227,10 @@ fn restore_durable(state: &mut FakeState, snapshot: PersistedFakeState) {
                         subject: group.subject,
                         participants: parse_jids(&group.participants),
                         admins: parse_jids(&group.admins),
+                        creator: group
+                            .creator
+                            .as_deref()
+                            .and_then(|raw| Jid::parse(raw).ok()),
                     },
                 )
             })
@@ -265,6 +277,11 @@ pub struct FakeState {
     invite_counter: u64,
     quick_counter: u64,
     label_counter: u64,
+    pair_phone: Option<String>,
+    pairing_hold: bool,
+    pairing_pending: bool,
+    pairing_counter: u64,
+    pairing_failure: Option<String>,
 }
 
 fn lock_state(state: &Arc<Mutex<FakeState>>) -> MutexGuard<'_, FakeState> {
@@ -305,6 +322,8 @@ fn try_fixture_messages(now: i64) -> Option<Vec<NormalizedMessage>> {
             media: None,
             is_from_me: false,
             quoted_id: None,
+            sender_alt: None,
+            recipient_alt: None,
         },
         NormalizedMessage {
             id: MessageId("FAKE-M2".to_owned()),
@@ -316,6 +335,8 @@ fn try_fixture_messages(now: i64) -> Option<Vec<NormalizedMessage>> {
             media: None,
             is_from_me: false,
             quoted_id: None,
+            sender_alt: None,
+            recipient_alt: None,
         },
         NormalizedMessage {
             id: MessageId("FAKE-M3".to_owned()),
@@ -327,6 +348,8 @@ fn try_fixture_messages(now: i64) -> Option<Vec<NormalizedMessage>> {
             media: None,
             is_from_me: false,
             quoted_id: None,
+            sender_alt: None,
+            recipient_alt: None,
         },
     ])
 }
@@ -405,6 +428,8 @@ impl FakeHandle {
                 media: None,
                 is_from_me: false,
                 quoted_id: None,
+                sender_alt: None,
+                recipient_alt: None,
             };
             let event = message_event(&state.session_id.clone(), message);
             (state.sink.clone(), event)
@@ -426,6 +451,66 @@ impl FakeHandle {
         lock_state(&self.inner).logged_out = logged_out;
     }
 
+    /// Hold the next connect in the pairing state: it emits fresh
+    /// pairing payloads but never links until `complete_pairing` or
+    /// `fail_pairing` is called. Each held connect mints new payloads,
+    /// so a restarted attempt never reuses the previous code.
+    pub fn hold_pairing(&self) {
+        let mut state = lock_state(&self.inner);
+        state.pairing_hold = true;
+        state.pairing_failure = None;
+    }
+
+    /// Complete a held pairing attempt: the account links and the
+    /// session comes online through the sink, as a real link would.
+    pub fn complete_pairing(&self) {
+        let (sink, session_id) = {
+            let mut state = lock_state(&self.inner);
+            state.pairing_hold = false;
+            state.pairing_pending = false;
+            (state.sink.clone(), state.session_id.clone())
+        };
+        if let Some(sink) = sink {
+            sink(NormalizedEvent::new(
+                session_id.clone(),
+                EventKind::PairingSuccess,
+                now_unix(),
+            ));
+            let mut event = NormalizedEvent::new(session_id, EventKind::Connection, now_unix());
+            event.state = Some(SessionState::Online);
+            sink(event);
+        }
+    }
+
+    /// Fail a held pairing attempt with `reason`, as an upstream
+    /// rejection would. The reason stays readable via
+    /// `pairing_failure` so the daemon can report it verbatim.
+    pub fn fail_pairing(&self, reason: &str) {
+        let (sink, session_id) = {
+            let mut state = lock_state(&self.inner);
+            state.pairing_hold = false;
+            state.pairing_pending = false;
+            state.pairing_failure = Some(reason.to_owned());
+            (state.sink.clone(), state.session_id.clone())
+        };
+        if let Some(sink) = sink {
+            let mut event = NormalizedEvent::new(session_id, EventKind::Connection, now_unix());
+            event.state = Some(SessionState::Backoff {
+                attempt: 1,
+                reason: whandlr_core::BackoffReason::Network,
+            });
+            sink(event);
+        }
+    }
+
+    pub fn pairing_failure(&self) -> Option<String> {
+        lock_state(&self.inner).pairing_failure.clone()
+    }
+
+    pub fn pair_phone(&self) -> Option<String> {
+        lock_state(&self.inner).pair_phone.clone()
+    }
+
     /// Change the account JID `own_info` reports, simulating a
     /// re-pair to a different WhatsApp account.
     pub fn set_own_jid(&self, jid: &Jid) {
@@ -440,6 +525,94 @@ impl FakeHandle {
             let mut event =
                 NormalizedEvent::new(state.session_id.clone(), EventKind::Connection, now_unix());
             event.state = Some(SessionState::Online);
+            (state.sink.clone(), event)
+        };
+        if let Some(sink) = sink {
+            sink(event);
+        }
+    }
+
+    /// Emit a receipt event through the sink, as the live adapter
+    /// does when a receipt stanza arrives.
+    pub fn inject_receipt(
+        &self,
+        chat: &Jid,
+        sender: &Jid,
+        message_ids: Vec<MessageId>,
+        kind: ReceiptKind,
+    ) {
+        let (sink, event) = {
+            let state = lock_state(&self.inner);
+            let mut event =
+                NormalizedEvent::new(state.session_id.clone(), EventKind::Receipt, now_unix());
+            event.receipt = Some(ReceiptInfo {
+                chat_jid: chat.clone(),
+                sender_jid: sender.clone(),
+                message_ids,
+                kind,
+                raw_kind: None,
+                offline: false,
+            });
+            (state.sink.clone(), event)
+        };
+        if let Some(sink) = sink {
+            sink(event);
+        }
+    }
+
+    /// Emit a global presence event through the sink, as the live
+    /// adapter does when a contact's availability changes.
+    pub fn inject_presence(&self, sender: &Jid, kind: PresenceKind, last_seen_unix: Option<i64>) {
+        let (sink, event) = {
+            let state = lock_state(&self.inner);
+            let mut event =
+                NormalizedEvent::new(state.session_id.clone(), EventKind::Presence, now_unix());
+            event.presence = Some(PresenceInfo {
+                chat_jid: None,
+                sender_jid: sender.clone(),
+                kind,
+                last_seen_unix,
+            });
+            (state.sink.clone(), event)
+        };
+        if let Some(sink) = sink {
+            sink(event);
+        }
+    }
+
+    /// Emit a chat presence event through the sink, as the live
+    /// adapter does when a participant starts or stops an activity
+    /// (typing, recording) inside a chat.
+    pub fn inject_chat_presence(&self, chat: &Jid, sender: &Jid, kind: PresenceKind) {
+        let (sink, event) = {
+            let state = lock_state(&self.inner);
+            let mut event =
+                NormalizedEvent::new(state.session_id.clone(), EventKind::Presence, now_unix());
+            event.presence = Some(PresenceInfo {
+                chat_jid: Some(chat.clone()),
+                sender_jid: sender.clone(),
+                kind,
+                last_seen_unix: None,
+            });
+            (state.sink.clone(), event)
+        };
+        if let Some(sink) = sink {
+            sink(event);
+        }
+    }
+
+    /// Emit a security event through the sink, as the live adapter
+    /// does when a contact's identity key changes.
+    pub fn inject_identity_change(&self, user: &Jid, lid: Option<&Jid>, implicit: bool) {
+        let (sink, event) = {
+            let state = lock_state(&self.inner);
+            let mut event =
+                NormalizedEvent::new(state.session_id.clone(), EventKind::Security, now_unix());
+            event.security = Some(SecurityInfo {
+                user_jid: user.clone(),
+                lid_jid: lid.cloned(),
+                implicit,
+            });
             (state.sink.clone(), event)
         };
         if let Some(sink) = sink {
@@ -477,6 +650,10 @@ impl FakeWaAdapter {
                             subject: group.subject,
                             participants: parse_jids(&group.participants),
                             admins: parse_jids(&group.admins),
+                            creator: group
+                                .creator
+                                .as_deref()
+                                .and_then(|raw| Jid::parse(raw).ok()),
                         },
                     );
                 }
@@ -507,6 +684,11 @@ impl FakeWaAdapter {
             invite_counter: 1,
             quick_counter: 2,
             label_counter: 3,
+            pair_phone: None,
+            pairing_hold: false,
+            pairing_pending: false,
+            pairing_counter: 0,
+            pairing_failure: None,
         }));
         Self { cfg, inner }
     }
@@ -649,17 +831,35 @@ impl WaPort for FakeWaAdapter {
         async move {
             let now = now_unix();
             let session_id = self.cfg.session_id.clone();
-            {
+            let held = {
                 let mut state = lock_state(&self.inner);
                 state.connected = true;
                 state.sink = Some(Arc::clone(&sink));
-            }
+                if state.pairing_hold {
+                    state.pairing_counter += 1;
+                    state.pairing_pending = true;
+                    state.pairing_failure = None;
+                    Some(state.pairing_counter)
+                } else {
+                    None
+                }
+            };
+            let (qr_payload, code_payload) = match held {
+                Some(counter) => (
+                    format!("FAKE-QR-PAYLOAD-{counter}"),
+                    format!("{:08}", 12_340_000 + counter),
+                ),
+                None => ("FAKE-QR-PAYLOAD".to_owned(), "FAKE1234".to_owned()),
+            };
             let mut qr = NormalizedEvent::new(session_id.clone(), EventKind::PairingQr, now);
-            qr.text = Some("FAKE-QR-PAYLOAD".to_owned());
+            qr.text = Some(qr_payload);
             sink(qr);
             let mut code = NormalizedEvent::new(session_id.clone(), EventKind::PairingCode, now);
-            code.text = Some("FAKE1234".to_owned());
+            code.text = Some(code_payload);
             sink(code);
+            if held.is_some() {
+                return Ok(());
+            }
             for message in fixture_messages(now) {
                 sink(message_event(&session_id, message));
             }
@@ -669,6 +869,12 @@ impl WaPort for FakeWaAdapter {
             sink(connection);
             Ok(())
         }
+    }
+
+    fn set_pair_phone(&mut self, phone: Option<String>) {
+        // The fake mints its deterministic payloads either way; the
+        // number is only recorded so tests can observe the plumbing.
+        lock_state(&self.inner).pair_phone = phone;
     }
 
     fn shutdown<'a>(&'a mut self) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
@@ -844,10 +1050,18 @@ impl WaPort for FakeWaAdapter {
             };
             let member_jids: Vec<Jid> = member_jids.iter().map(&replace_initial).collect();
             let admin_jids: Vec<Jid> = admin_jids.iter().map(&replace_initial).collect();
+            // Only the creator is super admin: the fixture group and
+            // groups minted by group_create have the account as
+            // creator, while a group registered by group_join has no
+            // creator, so the account stays a plain participant there.
+            let creator: Option<Jid> = match &created {
+                Some(record) => record.creator.as_ref().map(&replace_initial),
+                None => Some(own.clone()),
+            };
             let participants: Vec<GroupParticipant> = member_jids
                 .into_iter()
                 .map(|jid| {
-                    let is_super_admin = jid == own;
+                    let is_super_admin = creator.as_ref() == Some(&jid);
                     GroupParticipant {
                         is_admin: is_super_admin || admin_jids.contains(&jid),
                         is_super_admin,
@@ -1425,8 +1639,14 @@ impl WaPort for FakeWaAdapter {
                     return Err(WaError::LoggedOut);
                 }
                 let snapshot = durable_snapshot(&state);
-                let n = state.group_counter;
-                state.group_counter += 1;
+                let mut n = state.group_counter;
+                while state
+                    .created_groups
+                    .contains_key(&format!("1202070000000000{n:02}@g.us"))
+                {
+                    n += 1;
+                }
+                state.group_counter = n + 1;
                 let jid = Jid::parse(&format!("1202070000000000{n:02}@g.us"))
                     .map_err(|e| WaError::Validation(e.to_string()))?;
                 (jid, state.own_jid.clone(), snapshot)
@@ -1459,6 +1679,7 @@ impl WaPort for FakeWaAdapter {
                             .filter(|m| m.is_admin)
                             .map(|m| m.jid.clone())
                             .collect(),
+                        creator: members.first().map(|m| m.jid.clone()),
                     },
                 );
                 self.persist_or_restore(&mut state, snapshot)?;
@@ -1658,14 +1879,44 @@ impl WaPort for FakeWaAdapter {
     fn group_join<'a>(
         &'a mut self,
         target: &'a str,
-    ) -> impl Future<Output = Result<(), WaError>> + Send + 'a {
+    ) -> impl Future<Output = Result<GroupJoinOutcome, WaError>> + Send + 'a {
         async move {
             let mut state = lock_state(&self.inner);
             if state.logged_out {
                 return Err(WaError::LoggedOut);
             }
             push_capped(&mut state.action_log, format!("group_join:{target}"));
-            Ok(())
+            // A target that is a group JID joins that group; an
+            // invite code joins the seeded fake group, mirroring how
+            // the live adapter resolves a code to a group.
+            let group = match Jid::parse(target) {
+                Ok(parsed) if parsed.kind() == JidKind::Group => parsed,
+                _ => Jid::parse(FAKE_GROUP_JID).map_err(|e| WaError::Validation(e.to_string()))?,
+            };
+            // Register a group the fake has never seen so group_info
+            // and the participant operations agree that it exists,
+            // with the account itself as the only known member.
+            if group.as_str() != FAKE_GROUP_JID
+                && !state.created_groups.contains_key(group.as_str())
+            {
+                let snapshot = durable_snapshot(&state);
+                let own =
+                    Jid::parse(&state.own_jid).map_err(|e| WaError::Validation(e.to_string()))?;
+                state.created_groups.insert(
+                    group.as_str().to_owned(),
+                    CreatedGroup {
+                        subject: String::new(),
+                        participants: vec![own],
+                        admins: Vec::new(),
+                        creator: None,
+                    },
+                );
+                self.persist_or_restore(&mut state, snapshot)?;
+            }
+            Ok(GroupJoinOutcome {
+                group,
+                pending_approval: false,
+            })
         }
     }
 
@@ -2054,6 +2305,13 @@ impl WaPort for FakeWaAdapter {
         let state = lock_state(&self.inner);
         if state.logged_out {
             SessionState::LoggedOut
+        } else if state.pairing_pending {
+            SessionState::Pairing
+        } else if state.pairing_failure.is_some() {
+            SessionState::Backoff {
+                attempt: 1,
+                reason: whandlr_core::BackoffReason::Network,
+            }
         } else if state.connected {
             SessionState::Online
         } else {
@@ -2089,6 +2347,37 @@ mod tests {
             captured.lock().unwrap().push(event);
         });
         (sink, events)
+    }
+
+    #[tokio::test]
+    async fn fake_held_pairing_completes_and_fails_on_demand() {
+        let (mut adapter, handle) = WaAdapter::fake(test_config());
+        handle.hold_pairing();
+        let (sink, events) = collecting_sink();
+        adapter.connect(sink).await.unwrap();
+        assert_eq!(adapter.adapter_state(), SessionState::Pairing);
+        {
+            let events = events.lock().unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[1].text.as_deref(), Some("12340001"));
+        }
+        handle.complete_pairing();
+        assert_eq!(adapter.adapter_state(), SessionState::Online);
+        {
+            let events = events.lock().unwrap();
+            assert!(events.iter().any(|e| e.kind == EventKind::PairingSuccess));
+        }
+
+        let (mut adapter, handle) = WaAdapter::fake(test_config());
+        handle.hold_pairing();
+        let (sink, _events) = collecting_sink();
+        adapter.connect(sink).await.unwrap();
+        handle.fail_pairing("link rejected by phone");
+        assert_eq!(
+            handle.pairing_failure().as_deref(),
+            Some("link rejected by phone")
+        );
+        assert_ne!(adapter.adapter_state(), SessionState::Online);
     }
 
     #[tokio::test]
@@ -2161,6 +2450,53 @@ mod tests {
         assert_eq!(info.participants[0].jid.as_str(), FAKE_OWN_JID);
         let unknown = Jid::parse("120207000000000099@g.us").unwrap();
         assert!(adapter.group_info(&unknown).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn fake_group_create_skips_a_joined_groups_jid() {
+        let (mut adapter, _handle) = WaAdapter::fake(test_config());
+        let (sink, _events) = collecting_sink();
+        adapter.connect(sink).await.unwrap();
+        // The first JID group_create would allocate on a fresh adapter:
+        // joining it first must not let a later create take it over.
+        let joined = Jid::parse("120207000000000010@g.us").unwrap();
+        adapter.group_join(joined.as_str()).await.unwrap();
+        let created = adapter.group_create("Project Test", &[]).await.unwrap();
+        assert_ne!(created.jid, joined);
+        let info = adapter.group_info(&joined).await.unwrap();
+        assert_eq!(info.jid, joined);
+        assert_eq!(info.participants.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fake_joined_group_reports_own_as_plain_participant() {
+        let (mut adapter, _handle) = WaAdapter::fake(test_config());
+        let (sink, _events) = collecting_sink();
+        adapter.connect(sink).await.unwrap();
+        let joined = Jid::parse("120207000000000099@g.us").unwrap();
+        adapter.group_join(joined.as_str()).await.unwrap();
+        let info = adapter.group_info(&joined).await.unwrap();
+        assert_eq!(info.participants.len(), 1);
+        let own = &info.participants[0];
+        assert_eq!(own.jid.as_str(), FAKE_OWN_JID);
+        assert!(
+            !own.is_admin,
+            "a merely joined group must not make the account an admin"
+        );
+        assert!(
+            !own.is_super_admin,
+            "a merely joined group must not make the account the super admin"
+        );
+        // A group the account creates still reports it as super admin.
+        let created = adapter.group_create("Owned Group", &[]).await.unwrap();
+        let created_info = adapter.group_info(&created.jid).await.unwrap();
+        let creator = created_info
+            .participants
+            .iter()
+            .find(|p| p.jid.as_str() == FAKE_OWN_JID)
+            .expect("creator present in created group");
+        assert!(creator.is_admin);
+        assert!(creator.is_super_admin);
     }
 
     #[tokio::test]
