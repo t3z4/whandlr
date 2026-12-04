@@ -2170,6 +2170,38 @@ impl Daemon {
         self.record_denial_coded(caller, id, action, SessionError::Forbidden.code());
     }
 
+    /// Warn that an admin-scoped token is being used over MCP.
+    /// Admin tokens are meant to stay local to the CLI: over MCP
+    /// they give one leaked client config control of every session.
+    /// The use is still allowed, but it leaves a log line and an
+    /// audit row (with no session, because the warning is about the
+    /// token class, not one session) so the misuse is visible. A
+    /// failure to write the row is only logged, like `audit_deny`.
+    /// Non-admin callers write nothing.
+    pub fn record_mcp_admin_token_warning(&self, caller: &Caller) {
+        if !matches!(caller, Caller::Admin) {
+            return;
+        }
+        tracing::warn!(
+            "an admin-scoped token is being used over MCP; MCP clients should use a session-scoped token instead, admin tokens should stay local to the CLI"
+        );
+        let entry = AuditEntry {
+            id: 0,
+            ts_unix: now_unix(),
+            caller: caller.label(),
+            session: String::new(),
+            action: "mcp_admin_token".to_owned(),
+            target: String::new(),
+            content_hash: String::new(),
+            decision: "allow".to_owned(),
+            result: "admin_token_over_mcp".to_owned(),
+            operation_id: None,
+        };
+        if let Err(err) = self.store.append_audit(&entry) {
+            tracing::warn!("writing the admin token over MCP warning audit entry failed: {err}");
+        }
+    }
+
     /// Record a policy denial in the audit log, next to the allow
     /// rows written by `audit_target`. The gate helpers pass the
     /// generic action "write" (or "read" for a read probe) because
