@@ -1680,8 +1680,8 @@ impl WaPort for FakeWaAdapter {
                 && !state.created_groups.contains_key(group.as_str())
             {
                 let snapshot = durable_snapshot(&state);
-                let own = Jid::parse(&state.own_jid)
-                    .map_err(|e| WaError::Validation(e.to_string()))?;
+                let own =
+                    Jid::parse(&state.own_jid).map_err(|e| WaError::Validation(e.to_string()))?;
                 state.created_groups.insert(
                     group.as_str().to_owned(),
                     CreatedGroup {
