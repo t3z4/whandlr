@@ -37,7 +37,7 @@ Ask the user for a session name (for example `main`), then run this in an intera
 whandlr session add <name>
 ```
 
-The wizard asks the user to choose a link method: `1` for a pairing code or `2` for a QR code rendered in the terminal. The user completes the link on their phone (for the code: WhatsApp, Settings, Linked devices, Link a device, Link with phone number instead). The wizard waits up to 120 seconds for the link, shows the account it linked, and finally asks the user to type `yes` to save the session. Stay with the user through all of it; do not invent a session or skip this.
+The wizard asks the user to choose a link method: `1` for a pairing code or `2` for a QR code rendered in the terminal. The user completes the link on their phone (for the code: WhatsApp, Settings, Linked devices, Link a device, Link with phone number instead). The wizard waits up to 120 seconds for the link, shows the account it linked, and finally asks the user to type `yes` to save the session. An answer that is not an exact `yes` is asked again (up to three answers), so a stray Enter does not throw away a completed link, and the wizard re-checks that the session is online before it saves. Stay with the user through all of it; do not invent a session or skip this.
 
 Check: the wizard ends with `Session saved: <name>`.
 
