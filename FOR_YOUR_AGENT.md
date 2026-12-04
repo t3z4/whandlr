@@ -41,24 +41,31 @@ whandlr token create --scope admin --save-cli
 
 This stores the admin token the local CLI uses. Pairing through the daemon needs an admin token: keep the value from `whandlr token create --scope admin --json` (or the saved CLI token) for the pairing calls in the next step. Treat it like a password.
 
-## 4. Pair a WhatsApp account (needs the human, daemon running)
+## 4. Pair a WhatsApp account (the user only touches their phone)
 
-Pairing runs in the daemon, so an agent can drive it end to end over REST. Ask the user for a session name (for example `main`), then create the session and start a pairing attempt. Two methods: by phone number, which returns an 8 digit pairing code, or by QR, which returns the QR payload string. Show the code or QR to the user and have them complete the link on their phone (for the code: WhatsApp, Settings, Linked devices, Link a device, Link with phone number instead). Pairing codes and QR payloads are secrets: never log them, paste them anywhere else, or repeat them back after the link completes.
+Pairing runs in the daemon, so you drive it end to end over REST. The user never opens a terminal: your only ask of them is to approve the link on their phone. Ask the user for a session name (for example `main`), then create the session and start a pairing attempt:
 
 ```sh
 curl -s -X POST http://127.0.0.1:9741/v1/sessions -H "Authorization: Bearer <admin-token>" -H "Content-Type: application/json" -d '{"id": "<name>"}'
-curl -s -X POST http://127.0.0.1:9741/v1/sessions/<name>/pair -H "Authorization: Bearer <admin-token>" -H "Content-Type: application/json" -d '{"method": "code", "phone": "<user phone, international format>"}'
+curl -s -X POST http://127.0.0.1:9741/v1/sessions/<name>/pair -H "Authorization: Bearer <admin-token>" -H "Content-Type: application/json" -d '{"method": "qr"}'
 ```
 
-For the QR method, send `{"method": "qr"}` instead and render or show the returned `qr` payload to the user. An attempt expires after 120 seconds, and starting a new attempt replaces the previous code at once. Then block until the attempt finishes:
+Two methods:
+
+- QR (default): the start response carries the `qr` payload. The payload is a standard QR string: render it into a QR image with any QR encoder (a qrcode library, the `qrencode` tool, or an equivalent) and show the image to the user, for example in chat. The user scans it with WhatsApp: Settings, Linked devices, Link a device.
+- Code: send `{"method": "code", "phone": "<user phone, international format>"}` instead. The start response carries an 8 digit `code`. Relay the code to the user and tell them to open WhatsApp, go to Settings, Linked devices, Link a device, tap "Link with phone number instead", and type the code there.
+
+An attempt expires after 120 seconds, and starting a new attempt replaces the previous code or QR at once (the old one stops working). Pairing codes and QR payloads are secrets: they appear only in the start response, so never log them, paste them anywhere else, or repeat them back after the link completes.
+
+Then block until the attempt finishes:
 
 ```sh
 curl -s "http://127.0.0.1:9741/v1/sessions/<name>/pair/wait?timeout_secs=120" -H "Authorization: Bearer <admin-token>"
 ```
 
-The wait returns a status of `linked`, `expired`, or `failed` (with a reason). On `expired`, start a fresh attempt and show the new code. On `linked`, report success to the user. `GET /v1/sessions/<name>/pair/status` is the non-blocking form of the same status. Pairing is never an MCP tool; do not look for it in the MCP catalog.
+The wait returns a status of `linked`, `expired`, or `failed` (with a reason). On `expired`, start a fresh attempt and show the new code or QR. On `linked`, run `whandlr session connect <name>` and confirm the session state is `online`, then tell the user the account is linked. `GET /v1/sessions/<name>/pair/status` is the non-blocking form of the same status and never returns a payload. Pairing is never an MCP tool; do not look for it in the MCP catalog.
 
-The interactive wizard is the alternative when a human sits at the terminal: `whandlr session add <name>` works with the daemon running (it drives the same daemon endpoints) and with the daemon stopped (it pairs in-process in the local CLI).
+The interactive wizard is the fallback for a human at a terminal: `whandlr session add <name>` works with the daemon running (it drives the same daemon endpoints) and with the daemon stopped (it pairs in-process in the local CLI).
 
 Check: the wait answers `"status": "linked"`, and `whandlr session list --json` lists the session with state `online`.
 
