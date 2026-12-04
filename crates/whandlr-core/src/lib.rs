@@ -405,6 +405,13 @@ pub struct NormalizedMessage {
     pub media: Option<MediaMeta>,
     pub is_from_me: bool,
     pub quoted_id: Option<MessageId>,
+    /// Alternate form of the sender JID reported by the protocol:
+    /// for a direct chat the phone number form when the sender is a
+    /// LID, or the LID when the sender is a phone number.
+    pub sender_alt: Option<Jid>,
+    /// Alternate form of the recipient JID, same pairing as
+    /// `sender_alt`, for messages the account sent.
+    pub recipient_alt: Option<Jid>,
 }
 
 /// Reference to the message a reply quotes: its id, its author, and
@@ -462,6 +469,80 @@ pub enum EventKind {
     Security,
 }
 
+/// Delivery state a receipt reports for the messages it covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptKind {
+    Delivered,
+    Sent,
+    Sender,
+    Retry,
+    EncRekeyRetry,
+    Read,
+    ReadSelf,
+    Played,
+    PlayedSelf,
+    ServerError,
+    Inactive,
+    PeerMsg,
+    HistorySync,
+    Other,
+}
+
+/// Payload of a `receipt` event: one receipt, reported by
+/// `sender_jid` in `chat_jid`, covering every id in `message_ids`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptInfo {
+    pub chat_jid: Jid,
+    pub sender_jid: Jid,
+    pub message_ids: Vec<MessageId>,
+    pub kind: ReceiptKind,
+    /// The upstream receipt type string, kept when `kind` is `Other`.
+    pub raw_kind: Option<String>,
+    /// True when the receipt was drained from the server's offline
+    /// queue on reconnect instead of arriving live.
+    pub offline: bool,
+}
+
+/// Presence state a `presence` event reports: global availability of
+/// a contact, or activity inside one chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresenceKind {
+    Available,
+    Unavailable,
+    Typing,
+    RecordingAudio,
+    Idle,
+}
+
+/// Payload of a `presence` event. Global availability updates carry
+/// `chat_jid: None` and a kind of `available` or `unavailable`; chat
+/// activity updates carry the chat and a kind of `typing`,
+/// `recording_audio`, or `idle`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceInfo {
+    pub chat_jid: Option<Jid>,
+    pub sender_jid: Jid,
+    pub kind: PresenceKind,
+    /// Last-seen time for global availability updates, when the
+    /// server reported one.
+    pub last_seen_unix: Option<i64>,
+}
+
+/// Payload of a `security` event: a contact's identity key changed,
+/// so their safety number changed with it. The keys themselves are
+/// never carried on the event stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityInfo {
+    pub user_jid: Jid,
+    /// The contact's LID-form JID, when known.
+    pub lid_jid: Option<Jid>,
+    /// True when the change was detected locally while decrypting a
+    /// message, false when the server announced it.
+    pub implicit: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NormalizedEvent {
     pub seq: Seq,
@@ -471,6 +552,9 @@ pub struct NormalizedEvent {
     pub message: Option<NormalizedMessage>,
     pub state: Option<SessionState>,
     pub text: Option<String>,
+    pub receipt: Option<ReceiptInfo>,
+    pub presence: Option<PresenceInfo>,
+    pub security: Option<SecurityInfo>,
 }
 
 impl NormalizedEvent {
@@ -483,6 +567,9 @@ impl NormalizedEvent {
             message: None,
             state: None,
             text: None,
+            receipt: None,
+            presence: None,
+            security: None,
         }
     }
 }
@@ -1337,6 +1424,8 @@ mod tests {
             media: None,
             is_from_me: false,
             quoted_id: None,
+            sender_alt: None,
+            recipient_alt: None,
         };
         let target = MessageTarget::from_message(&message, &group);
         assert_eq!(target.sender, Some(sender.clone()));

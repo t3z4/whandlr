@@ -5,6 +5,13 @@
 + remove a group from the group list after the account leaves it, without deleting its stored message history
 + stop listing a group after a group info fetch when the account is not a participant
 + record member groups addressed by LID by matching participants on their phone number form
++ merge a contact's lid and phone number threads into the phone number thread once the pairing is learned: read state survives the merge, edit ids keep resolving, search by either sender form finds the messages, and removing a session forgets the pairing
++ fix the pairing wizard discarding a linked session when the save confirmation read a stray empty line or the input ended: it asks again for an exact `yes` (up to three answers), re-checks the session is online before saving, and its errors name what was read or last seen instead of a bare "session not confirmed"
++ fix missing message and chat lookups reporting SESSION_NOT_FOUND: they now return MESSAGE_NOT_FOUND and CHAT_NOT_FOUND, so a bad message or chat id is no longer indistinguishable from a bad session id
++ fix MCP state toggles reporting true for both directions: chat_archive, chat_pin, chat_mute, chat_lock, message_pin, message_star, and business_assign_label now report the state that was actually applied
++ fix doctor warning about a top-level session.db that the current layout never creates; only the per-session databases are checked
++ fix message edits not reaching the local store: an edited message now shows its edited body in history and search, and the edit id resolves to the message
++ fix websocket subscribers missing most event kinds: receipts, presence, and security events and the session's own text sends now reach subscribers
 
 ## 0.5.0
 

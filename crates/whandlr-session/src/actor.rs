@@ -11,8 +11,9 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use whandlr_core::{
     now_unix, BackoffReason, BusinessProfile, CatalogProduct, ContactInfo, EventKind, EventSink,
     GroupInfo, GroupJoinOutcome, Jid, LabelInfo, MediaDownload, MessageId, MessageKind,
-    MessageTarget, NewsletterInfo, NormalizedEvent, OwnInfo, QuickReplyInfo, QuoteRef, ReadGroup,
-    RegisteredCheck, SendOutcome, Seq, SessionId, SessionState, StopReason, WaError, WaPort,
+    MessageTarget, NewsletterInfo, NormalizedEvent, NormalizedMessage, OwnInfo, QuickReplyInfo,
+    QuoteRef, ReadGroup, RegisteredCheck, SendOutcome, Seq, SessionId, SessionState, StopReason,
+    WaError, WaPort,
 };
 use whandlr_store::Store;
 use whandlr_wa::{AdapterConfig, FakeHandle, WaAdapter};
@@ -484,6 +485,53 @@ impl SessionActor {
         self.publish(event);
     }
 
+    /// Publish a just-sent text as a `message_new` event, so event
+    /// subscribers and `wait_new_message` callers see own sends the
+    /// same way they see incoming messages. The event goes through
+    /// the normal path (store first, then publish). Without a known
+    /// own JID there is no truthful sender for the record, so
+    /// nothing is published, mirroring the daemon's stored record
+    /// of a send.
+    fn publish_own_text(
+        &mut self,
+        chat: &Jid,
+        text: &str,
+        quote: Option<&QuoteRef>,
+        outcome: &SendOutcome,
+    ) {
+        let own_jid = match self.store.session(&self.id) {
+            Ok(Some(record)) => record.own_jid,
+            _ => None,
+        };
+        let Some(sender_jid) = own_jid else {
+            tracing::warn!(
+                session = %self.id,
+                "skipping the event for a sent message: own jid unknown"
+            );
+            return;
+        };
+        let message = NormalizedMessage {
+            id: outcome.message_id.clone(),
+            chat_jid: chat.clone(),
+            sender_jid,
+            timestamp_unix: outcome.timestamp_unix,
+            kind: MessageKind::Text,
+            body: Some(text.to_owned()),
+            media: None,
+            is_from_me: true,
+            quoted_id: quote.map(|quote| quote.message_id.clone()),
+            sender_alt: None,
+            recipient_alt: None,
+        };
+        let mut event = NormalizedEvent::new(
+            self.id.clone(),
+            EventKind::MessageNew,
+            message.timestamp_unix,
+        );
+        event.message = Some(message);
+        self.handle_event(event);
+    }
+
     fn publish(&mut self, mut event: NormalizedEvent) {
         self.seq += 1;
         event.seq = Seq(self.seq);
@@ -837,6 +885,9 @@ impl SessionActor {
                     Some(adapter) => adapter.send_text(&chat, &text, quote.as_ref()).await,
                     None => Err(WaError::NotConnected),
                 };
+                if let Ok(outcome) = &result {
+                    self.publish_own_text(&chat, &text, quote.as_ref(), outcome);
+                }
                 let _ = reply.send(result);
                 false
             }

@@ -1655,3 +1655,50 @@ async fn mcp_message_send_media_rejects_empty_and_non_string_media_kind() {
         );
     }
 }
+
+#[tokio::test]
+async fn mcp_chat_toggles_report_the_applied_state() {
+    let daemon = fake_daemon("toggle-state").await;
+    started_session(&daemon).await;
+    write_setup(&daemon);
+    let session_token = token(&daemon, "session", Some(&session_id()));
+    let app = router(Arc::clone(&daemon), enabled_config());
+    let (mcp_session, _) = initialize(app.clone(), &session_token, false).await;
+    // Turning a state off must report false, not a constant true: the
+    // result flag is the state that was applied, so an agent can trust
+    // it after an unarchive, unpin, unmute, or unlock.
+    for (tool, key) in [
+        ("chat_archive", "archived"),
+        ("chat_pin", "pinned"),
+        ("chat_mute", "muted"),
+        ("chat_lock", "locked"),
+    ] {
+        let body = call_tool(
+            app.clone(),
+            &session_token,
+            &mcp_session,
+            tool,
+            json!({ "account_id": ACCOUNT, "chat_jid": CHAT, key: false }),
+        )
+        .await;
+        assert_eq!(body["result"]["isError"], json!(false), "{tool}: {body}");
+        assert_eq!(
+            body["result"]["structuredContent"][key],
+            json!(false),
+            "{tool} reported the wrong state: {body}"
+        );
+        let body = call_tool(
+            app.clone(),
+            &session_token,
+            &mcp_session,
+            tool,
+            json!({ "account_id": ACCOUNT, "chat_jid": CHAT, key: true }),
+        )
+        .await;
+        assert_eq!(
+            body["result"]["structuredContent"][key],
+            json!(true),
+            "{tool} reported the wrong state: {body}"
+        );
+    }
+}
