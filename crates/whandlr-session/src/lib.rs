@@ -1380,7 +1380,8 @@ impl Daemon {
         // a logged out session, while Pair is the legal re-pair path
         // out of LoggedOut.
         self.ensure_actor(id)?;
-        self.lifecycle_command_mode(id, true, restart, phone).await?;
+        self.lifecycle_command_mode(id, true, restart, phone)
+            .await?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         // The first moment the poll loop observes the session Online
         // with an empty pairing slot. The no-payload return below
@@ -1518,7 +1519,11 @@ impl Daemon {
             *lock(&handle.pairing) = PairingInfo::default();
         }
         let pair_phone = if method == PairingMethod::Code {
-            phone.map(|raw| raw.chars().filter(|c| c.is_ascii_digit()).collect::<String>())
+            phone.map(|raw| {
+                raw.chars()
+                    .filter(|c| c.is_ascii_digit())
+                    .collect::<String>()
+            })
         } else {
             None
         };

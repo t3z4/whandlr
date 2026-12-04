@@ -363,12 +363,11 @@ impl WaPort for UpstreamAdapter {
 
             let mut bot_builder = Bot::builder().with_backend(store);
             if let Some(phone) = self.pair_phone.clone() {
-                bot_builder = bot_builder.with_pair_code(
-                    whatsapp_rust::pair_code::PairCodeOptions {
+                bot_builder =
+                    bot_builder.with_pair_code(whatsapp_rust::pair_code::PairCodeOptions {
                         phone_number: phone,
                         ..Default::default()
-                    },
-                );
+                    });
             }
             let bot = bot_builder
                 .with_event_delivery(EventDelivery::Ordered { capacity: 256 })
