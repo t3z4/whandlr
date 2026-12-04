@@ -5218,6 +5218,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_own_text_send_reaches_event_subscribers() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("own-send-event").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = prepare_writable(&daemon, &id).await?;
+        let waiter = {
+            let daemon = Arc::clone(&daemon);
+            let id = id.clone();
+            let dm = dm.clone();
+            tokio::spawn(async move {
+                daemon
+                    .wait_new_message(&Caller::Local, &id, Some(&dm), 10)
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let receipt = daemon
+            .send_text(
+                &Caller::Local,
+                &id,
+                &OperationId::new_random(),
+                &dm,
+                "own event probe",
+                true,
+            )
+            .await?;
+        let found = waiter.await??;
+        let message = found.expect("own send must reach event subscribers");
+        assert!(message.is_from_me);
+        assert_eq!(message.body.as_deref(), Some("own event probe"));
+        assert_eq!(
+            message.id.0,
+            receipt.message_id.expect("send receipt id")
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn session_unread_from_fake_fixtures() -> TestResult {
         let (daemon, cfg, id) = daemon_with_session("unread").await?;
         daemon.start_session(&Caller::Local, &id).await?;
