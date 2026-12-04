@@ -49,7 +49,24 @@ name matches the frontmatter `name`, and the frontmatter contains only
   snapshot of its name, description, schema, and annotations.
 - Never log message bodies, tokens, credentials, or full phone numbers.
 
-## 3. Commits and pull requests
+## 3. Branch flow
+
+Three long-lived branches, one direction:
+
+- `nightly` is the first integration target. Every feature branch opens
+  its pull request into `nightly`.
+- `beta` receives merges from `nightly` only, after the work has passed
+  review and the gate on `nightly`.
+- `main` is stable, released code only. It receives merges from `beta`
+  only, and releases are tagged from `main`.
+
+Feature branch -> `nightly` -> `beta` -> `main`. Never open a feature
+pull request against `beta` or `main`, and never merge a lower branch
+backwards. CodeRabbit reviews at all three gates: the pull request into
+`nightly` is the first check, the one into `beta` is the second check,
+and the one into `main` is the final check.
+
+## 4. Commits and pull requests
 
 - Conventional Commits: `type(scope): lowercase imperative summary`, no
   trailing period. One logical step per commit.
@@ -67,7 +84,7 @@ sh scripts/check-public-text.sh
   change to a public contract (REST error codes, MCP tool schemas, CLI
   output shapes) must call itself out as a contract change.
 
-## 4. Testing notes
+## 5. Testing notes
 
 Most of the suite runs against the deterministic fake adapter and needs
 no WhatsApp account. Live tests are marked `#[ignore]`, run manually,
