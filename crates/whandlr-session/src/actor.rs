@@ -2043,6 +2043,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn critic_late_veto_for_replaced_attempt_must_not_kill_fresh_link() {
+        // Attempt 1 arms and presents. A replacement attempt arms
+        // and presents. Only then does attempt 1's settle veto land:
+        // the daemon settled attempt 1 (for example a status read
+        // found it expired) without holding anything that blocks the
+        // replacement start, so its veto can arrive after the fresh
+        // attempt is already live. The veto is for attempt 1 only:
+        // the fresh attempt's genuine link must still emit exactly
+        // one pairing_success.
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(store, id.clone());
+        actor.state = SessionState::Connecting;
+        *lock(&actor.state_shared) = SessionState::Connecting;
+        // Attempt 1 arms and presents.
+        actor.arm_new_attempt(Some(now_unix()));
+        actor.pairing_presented_at = Some(now_unix());
+        // The replacement attempt arms and presents.
+        actor.arm_new_attempt(Some(now_unix()));
+        actor.pairing_presented_at = Some(now_unix());
+        // Attempt 1's veto lands late, after the replacement is live.
+        // This is the call the daemon makes today when it settles
+        // attempt 1 in pairing_status_at.
+        actor.pairing_gate.veto_current();
+        let mut receiver = actor.hub.subscribe();
+        // The replacement links.
+        let mut connection = NormalizedEvent::new(id.clone(), EventKind::Connection, now_unix());
+        connection.state = Some(SessionState::Online);
+        actor.handle_event(connection);
+        let mut successes = 0;
+        while let Ok(event) = receiver.try_recv() {
+            if event.kind == EventKind::PairingSuccess {
+                successes += 1;
+            }
+        }
+        assert_eq!(
+            successes, 1,
+            "a late veto for the replaced attempt must not kill the fresh link"
+        );
+    }
+
+    #[tokio::test]
     async fn critic_pair_stale_stamp_suppresses_fresh_link() {
         // A predecessor attempt presented long past the TTL and
         // never linked. A fresh Pair flow starts a new connect; the
