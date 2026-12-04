@@ -56,8 +56,9 @@ is approving the link on their phone.
    On `expired`, start a fresh attempt and show the new code or QR;
    the previous one stops working at once.
 5. On `linked`, connect the session (`whandlr session connect <name>`,
-   or `POST /v1/sessions/<name>/start`) and confirm the session state
-   is `online`.
+   or `POST /v1/sessions/<name>/start` with the
+   `x-whandlr-confirm: true` header, which that route requires) and
+   confirm the session state is `online`.
 
 Rules that matter: one active attempt per session name, and starting
 a new attempt replaces the previous code at once. Attempts expire

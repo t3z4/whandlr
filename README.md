@@ -63,6 +63,8 @@ whandlr messages unread --session main --json
 
 The first command pairs an account (keep your phone nearby to scan the QR code or type the pairing code) and creates the session in one flow; with the daemon stopped it pairs in-process, and with the daemon running it drives the daemon pairing endpoints instead. `session connect` then brings the paired account online in the daemon so new messages sync. The daemon listens on `127.0.0.1:9741`.
 
+If the daemon is already running when you add a session, the wizard talks to it over the API and needs a saved admin token: run the `token create` command first, then `session add`.
+
 ## Features
 
 - One binary, terminal first: a daemon plus a thin CLI, no browser, no GUI
