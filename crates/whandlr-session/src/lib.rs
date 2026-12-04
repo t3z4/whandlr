@@ -24,10 +24,9 @@ use whandlr_core::{
     ChatSummary, Confirmation, ContactInfo, EventKind, GroupInfo, GroupParticipant, Jid, JidKind,
     LabelInfo, MediaDownload, MessageId, MessageKind, MessageTarget, NewsletterInfo,
     NormalizedEvent, NormalizedMessage, OperationId, OwnInfo, Page, QuickReplyInfo, QuoteRef,
-    ReadGroup, RegisteredCheck, SendOutcome, SessionId, SessionState,
-    WaError, MAX_MEDIA_BYTES, MAX_PAGE_SIZE, MAX_TEXT_CHARS, PAGE_DEFAULT_CHATS,
-    PAGE_DEFAULT_CONTACTS, PAGE_DEFAULT_GROUPS, PAGE_DEFAULT_MESSAGES, PAGE_DEFAULT_SEARCH,
-    PAGE_DEFAULT_SESSIONS,
+    ReadGroup, RegisteredCheck, SendOutcome, SessionId, SessionState, WaError, MAX_MEDIA_BYTES,
+    MAX_PAGE_SIZE, MAX_TEXT_CHARS, PAGE_DEFAULT_CHATS, PAGE_DEFAULT_CONTACTS, PAGE_DEFAULT_GROUPS,
+    PAGE_DEFAULT_MESSAGES, PAGE_DEFAULT_SEARCH, PAGE_DEFAULT_SESSIONS,
 };
 
 pub use util::{CalcResult, DateTimeReport, UreqFetcher, WeatherFetcher, WeatherReport};
@@ -5333,7 +5332,7 @@ mod tests {
                 }
             }
         };
-        tokio::time::timeout(std::time::Duration::from_secs(5), collect).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), collect).await;
 
         let receipt = receipt.expect("receipt event must reach subscribers");
         assert_eq!(receipt.chat_jid, dm);
