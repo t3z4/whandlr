@@ -8,7 +8,7 @@ You are setting up whandlr, a WhatsApp backend for AI agents. Follow the steps i
 
 First check whether whandlr is already installed: run `whandlr --version`.
 
-- If it prints a version, this run is an update, not a fresh install. Re-run the installer for this machine's OS (below): it replaces the binary in place and keeps the data directory, so existing sessions and tokens survive. Verify the new version with `whandlr --version`. If a daemon is running, restart it so it runs the new binary (`whandlr daemon stop`, then start it as in step 2), and bring the existing session back online with `whandlr session connect <name>` if it is not online already. Do not pair an existing session again. Then continue at step 5.
+- If it prints a version, this run is an update, not a fresh install. Run `whandlr update`: it checks the latest GitHub release and, when a newer version exists, downloads the build for this machine, verifies it against the release SHA256SUMS, and replaces the binary in place, keeping the data directory, so existing sessions and tokens survive. If it reports the installed version is already the latest, continue. If `whandlr update` fails (for example on a platform with no Linux build), re-run the installer for this machine's OS (below) instead and report any error it prints. Verify the new version with `whandlr --version`. If a daemon is running, restart it so it runs the new binary (`whandlr daemon stop`, then start it as in step 2), and bring the existing session back online with `whandlr session connect <name>` if it is not online already. Do not pair an existing session again. Then continue at step 5.
 - If the command is not found, install fresh:
 
 Linux or macOS:

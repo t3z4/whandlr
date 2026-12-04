@@ -34,7 +34,7 @@ The 0.5.0 release ships Linux builds (x86_64 and aarch64) only. The macOS and Wi
 
 ### Update
 
-Updating is the same one-liner as installing: re-run the installer for your OS from the Install section above. It replaces the binary in place, keeps your data directory (sessions and tokens survive), adds the PATH entry only if it is missing, and refuses to touch the existing binary if the checksum does not match. After updating, verify with `whandlr --version` and restart the daemon so it runs the new binary.
+Run `whandlr update`. It checks the latest GitHub release, and when a newer version exists it downloads the build for your platform, verifies it against the release `SHA256SUMS`, and replaces the running binary in place, printing the version before and after. If you are already on the latest version it says so and changes nothing. On a checksum mismatch, a missing build, or a network error it stops and leaves the current binary untouched. Release builds are Linux (x86_64 and aarch64) only, so `whandlr update` reports that on other platforms instead of guessing. Re-running the installer from the Install section above does the same job. Either way your data directory is kept (sessions and tokens survive); after updating, verify with `whandlr --version` and restart the daemon so it runs the new binary.
 
 ### Let your agent install it
 
