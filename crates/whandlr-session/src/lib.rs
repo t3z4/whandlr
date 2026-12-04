@@ -4932,6 +4932,7 @@ mod tests {
         let (daemon, cfg, id) = daemon_with_session("group-listing").await?;
         daemon.start_session(&Caller::Local, &id).await?;
         assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        prepare_writable(&daemon, &id).await?;
         let member = jid(DM_JID)?;
         let info = daemon
             .group_create(&Caller::Local, &id, "Quiet Group", &[member], true)
@@ -4964,6 +4965,8 @@ mod tests {
         daemon.start_session(&Caller::Local, &id).await?;
         assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
         let joined = jid("120207000000000099@g.us")?;
+        daemon.set_allowlist(&Caller::Local, &id, vec![joined.as_str().to_owned()])?;
+        daemon.set_writes_enabled(&Caller::Local, &id, true)?;
         daemon
             .group_join(&Caller::Local, &id, joined.as_str())
             .await?;
