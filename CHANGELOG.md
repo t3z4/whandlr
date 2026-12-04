@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
++ fix doctor warning about a top-level session.db that the current layout never creates; only the per-session databases are checked
+
 ## 0.5.0
 
 + add multi-session daemon with one actor per WhatsApp session
