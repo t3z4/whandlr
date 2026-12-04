@@ -17,7 +17,7 @@ use axum::http::{HeaderMap, Method, Request, StatusCode};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use whandlr_core::{Jid, OwnerConfig, SessionId};
+use whandlr_core::{Confirmation, Jid, OwnerConfig, SessionId};
 use whandlr_mcp::{render_elicitation_message, router, McpConfig};
 use whandlr_policy::Caller;
 use whandlr_session::{AdapterMode, Daemon, DaemonConfig};
@@ -1775,4 +1775,38 @@ async fn mcp_chat_toggles_report_the_applied_state() {
             "{tool} reported the wrong state: {body}"
         );
     }
+}
+
+#[tokio::test]
+async fn mcp_session_view_masks_the_changed_owner_for_a_session_token() {
+    let daemon = fake_daemon("owner-view-mask").await;
+    started_session(&daemon).await;
+    let session = session_id();
+    // Move the trusted owner to a different number locally; that
+    // third number must never reach a session scoped token in full.
+    let next = Jid::parse("15550100009@s.whatsapp.net").unwrap();
+    daemon
+        .set_owner(
+            &Caller::Local,
+            &session,
+            &next,
+            &Confirmation::InteractiveLocal,
+        )
+        .unwrap();
+    let session_token = token(&daemon, "session", Some(&session));
+    let app = router(Arc::clone(&daemon), enabled_config());
+    let (mcp_session, _) = initialize(app.clone(), &session_token, false).await;
+    for (tool, args) in [
+        ("session_list", json!({})),
+        ("session_get_status", json!({ "account_id": ACCOUNT })),
+        ("session_get_health", json!({ "account_id": ACCOUNT })),
+    ] {
+        let body = call_tool(app.clone(), &session_token, &mcp_session, tool, args).await;
+        let text = body.to_string();
+        assert!(
+            !text.contains("15550100009"),
+            "{tool} must not disclose the changed owner in full: {text}"
+        );
+    }
+    daemon.shutdown().await;
 }

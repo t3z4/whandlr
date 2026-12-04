@@ -148,7 +148,7 @@ impl SessionError {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct SessionView {
     pub id: SessionId,
     pub state: SessionState,
@@ -156,11 +156,34 @@ pub struct SessionView {
     /// The trusted owner principal bound at pairing time, in phone
     /// number form. `None` until pairing completes (or for a session
     /// paired before owner binding existed and not yet reconnected).
+    /// The field itself carries the full principal for daemon logic;
+    /// serialization masks it (see the `Serialize` impl below), so
+    /// no serialized view on REST, MCP, or any other surface ever
+    /// discloses the owner number in full.
     pub owner_jid: Option<Jid>,
     pub needs_repair: bool,
     pub unread_count: u32,
     pub writes_enabled: bool,
     pub autostart: bool,
+}
+
+impl Serialize for SessionView {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("SessionView", 8)?;
+        state.serialize_field("id", &self.id)?;
+        state.serialize_field("state", &self.state)?;
+        state.serialize_field("own_jid", &self.own_jid)?;
+        state.serialize_field(
+            "owner_jid",
+            &self.owner_jid.as_ref().map(|jid| jid.masked()),
+        )?;
+        state.serialize_field("needs_repair", &self.needs_repair)?;
+        state.serialize_field("unread_count", &self.unread_count)?;
+        state.serialize_field("writes_enabled", &self.writes_enabled)?;
+        state.serialize_field("autostart", &self.autostart)?;
+        state.end()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -6220,6 +6243,33 @@ mod tests {
         assert!(daemon.owner_matches(&id, &next));
         assert!(!daemon.owner_matches(&id, &paired));
         assert!(!daemon.owner_matches(&id, &paired_lid));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_scoped_view_masks_the_changed_owner() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-view-mask").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let next = jid("15550100009@s.whatsapp.net")?;
+        daemon.set_owner(&Caller::Local, &id, &next, &Confirmation::InteractiveLocal)?;
+        // The internal view still carries the full principal for
+        // daemon logic, but every serialized form (REST and MCP
+        // session views are built from this serialization) must mask
+        // it, so a session scoped token holder never reads the new
+        // owner number in full.
+        let view = daemon.session_status(&Caller::Session(id.clone()), &id)?;
+        assert_eq!(view.owner_jid, Some(next.clone()));
+        let serialized = serde_json::to_string(&view)?;
+        assert!(
+            !serialized.contains("15550100009"),
+            "a serialized session view must not contain the owner in full: {serialized}"
+        );
+        assert!(
+            serialized.contains(&next.masked()),
+            "a serialized session view must carry the masked owner: {serialized}"
+        );
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())

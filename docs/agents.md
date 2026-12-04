@@ -187,7 +187,9 @@ The bundled skills are `check-inbox`, `draft-reply`,
 Pairing binds the session's trusted owner principal: by default the
 paired account itself, recorded in phone number form with its LID
 alongside. Read it with `whandlr session owner <id>`, or from the
-`owner_jid` field of the session status. Only a local user can
+`owner_jid` field of the session status, which token surfaces
+(REST and MCP) always mask; the full number is only shown by the
+local owner view with the daemon stopped. Only a local user can
 change it, with `whandlr session owner-set <id> <number>` in an
 interactive terminal while the daemon is stopped; token callers are
 refused. The full model is in [auth-model.md](auth-model.md).

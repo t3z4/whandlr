@@ -42,8 +42,8 @@ on REST that must equal the target identifier. The legacy value
 
 ## The trusted owner principal
 
-Pairing proves that this daemon controls a WhatsApp account. Since
-0.7.2 it also binds a trusted owner principal to the session:
+Pairing proves that this daemon controls a WhatsApp account. It
+also binds a trusted owner principal to the session:
 
 - When pairing completes, the daemon records `owner_jid` in the
   session metadata. The default owner is the paired account itself,
@@ -52,12 +52,22 @@ Pairing proves that this daemon controls a WhatsApp account. Since
   metadata key.
 - The binding is first-bind-wins. Reconnects and re-pairing never
   move an already bound owner on their own. A session paired before
-  0.7.2 is bound from its stored account JID the next time the
-  daemon starts or the session reconnects.
+  owner binding existed is bound from its stored account JID the
+  next time the daemon starts or the session reconnects.
 - The pairing wizard states the trusted owner plainly at its save
   step, showing the number, before the operator types `yes`.
-- `whandlr session owner <name>` shows the bound owner. Session
-  status responses carry it as `owner_jid`.
+- Session views never disclose the bound owner in full on a token
+  surface. Serialized session views (REST session responses and
+  session health, and the MCP `session_list`, `session_get_status`,
+  and `session_get_health` results) carry it as `owner_jid` masked
+  the same way audit targets are masked, so a session scoped token
+  holder cannot read the owner number in full, in particular after
+  an owner change moved it to a different number than the paired
+  account. `whandlr session owner <name>` follows the same rule
+  while the daemon is running, because it reads through REST. Only
+  with the daemon stopped does that command read the store directly,
+  as a genuinely local view, and show the full owner number to the
+  operator; even then its `--json` form masks `owner_lid`.
 - The configured owner from `WHANDLR_OWNER_JID` still exists as a
   reporting surface on the identity endpoints. It is separate from
   the bound principal: the bound principal is recorded by pairing
@@ -83,8 +93,8 @@ wants to treat as trusted) can only be set locally:
 ## Audit log
 
 The audit log records successful writes and every denial, on every
-surface. Since 0.7.2 it also records, with the caller principal, the
-target, and the result:
+surface. It also records, with the caller principal, the target,
+and the result:
 
 - `owner_bind`: a session's trusted owner was bound at pairing
   completion (target is the masked owner number, result `bound`).

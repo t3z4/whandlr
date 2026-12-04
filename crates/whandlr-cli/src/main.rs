@@ -2937,12 +2937,20 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                     .owner_lid(&sid)
                     .map_err(|e| CliError::general(format!("reading the owner lid failed: {e}")))?;
                 if cli.json {
+                    // This branch reads the store directly with the
+                    // daemon stopped, so it is genuinely local-only
+                    // and may show the full owner number to the
+                    // operator. The LID is masked even here, the
+                    // same way audit targets are, because the local
+                    // owner view has no use for it in full. When the
+                    // daemon is running, the branch above goes through
+                    // REST and the owner arrives already masked.
                     let value = json!({
                         "ok": true,
                         "data": {
                             "session": sid.as_str(),
                             "owner_jid": owner.as_ref().map(|j| j.as_str()),
-                            "owner_lid": lid.as_ref().map(|j| j.as_str()),
+                            "owner_lid": lid.as_ref().map(|j| j.masked()),
                         },
                     });
                     print_value(cli, &value, render_generic);
