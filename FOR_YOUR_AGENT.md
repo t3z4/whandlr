@@ -104,7 +104,7 @@ npx skills add t3z4/whandlr --all
 
 Check: the skills CLI reports these skills installed: `check-inbox`, `draft-reply`, `daily-summary`, `search-messages`, `load-context`.
 
-Then read all four skills before you finish: open the `SKILL.md` of each installed skill (`check-inbox`, `draft-reply`, `daily-summary`, `search-messages`, wherever your harness installed them) and learn what each one does and when to use it. Setup is not complete until you have read them.
+Then read all five skills before you finish: open the `SKILL.md` of each installed skill (`check-inbox`, `draft-reply`, `daily-summary`, `search-messages`, `load-context`, wherever your harness installed them) and learn what each one does and when to use it. Setup is not complete until you have read them.
 
 ## 7. Verify and report
 
