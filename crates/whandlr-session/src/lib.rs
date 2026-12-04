@@ -1660,6 +1660,7 @@ impl Daemon {
         self.check_read(caller, id)?;
         let mut attempts = lock(&self.pairing_attempts);
         let attempt = attempts.get_mut(id).ok_or(SessionError::NoPairingAttempt)?;
+        let mut settled_dead = false;
         if attempt.status == PairingAttemptStatus::Pending && !attempt.starting {
             let failure = self
                 .fake_handle(id)
@@ -1690,8 +1691,23 @@ impl Daemon {
                     _ => {}
                 }
             }
+            settled_dead = matches!(
+                attempt.status,
+                PairingAttemptStatus::Failed | PairingAttemptStatus::Expired
+            );
         }
-        Ok(attempt_view(id, attempt))
+        let view = attempt_view(id, attempt);
+        drop(attempts);
+        if settled_dead {
+            // The attempt is dead: a link that still arrives later
+            // must not publish pairing_success for it.
+            if let Some(handle) = self.actor_handle(id) {
+                handle
+                    .pairing_live
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        Ok(view)
     }
 
     /// Long poll form of `pairing_status`: blocks until the attempt
@@ -5780,6 +5796,102 @@ mod tests {
         };
         let _ = tokio::time::timeout(std::time::Duration::from_millis(500), collect).await;
         assert_eq!(successes, 0, "a plain reconnect emits no pairing_success");
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pairing_success_not_emitted_for_failed_attempt() -> TestResult {
+        // A rejected attempt settles Failed. The actor's own backoff
+        // retry then reconnects and comes online with fresh payloads,
+        // but that connect is not a daemon attempt: no pairing_success
+        // may be published for the failed attempt.
+        let (daemon, cfg, id) = daemon_with_session("pair-success-failed").await?;
+        daemon.ensure_actor(&id)?;
+        let handle = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after actor spawn")?;
+        handle.hold_pairing();
+        let mut receiver = match daemon.subscribe(&id) {
+            Some(receiver) => receiver,
+            None => unreachable!("session must be subscribable"),
+        };
+        let start = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(start.view.status, PairingAttemptStatus::Pending);
+        handle.fail_pairing("link rejected by phone");
+        let view = daemon.wait_pairing(&Caller::Admin, &id, 10).await?;
+        assert_eq!(view.status, PairingAttemptStatus::Failed);
+        // Wait for the actor retry to bring the session online: the
+        // zero count below is only meaningful once it has.
+        let mut online = false;
+        for _ in 0..100 {
+            if daemon.session_view(&id)?.state == SessionState::Online {
+                online = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(online, "actor retry brings the session online");
+        let mut successes = 0;
+        let collect = async {
+            while let Ok(event) = receiver.recv().await {
+                if event.kind == EventKind::PairingSuccess {
+                    successes += 1;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), collect).await;
+        assert_eq!(successes, 0, "no pairing_success for a failed attempt");
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pairing_success_not_emitted_after_attempt_expired() -> TestResult {
+        // The attempt settles Expired at its deadline. A link signal
+        // that still arrives afterwards brings the session online,
+        // but the attempt is dead: no pairing_success may follow.
+        let (daemon, cfg, id) = daemon_with_session("pair-success-expired").await?;
+        daemon.ensure_actor(&id)?;
+        let handle = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after actor spawn")?;
+        handle.hold_pairing();
+        let mut receiver = match daemon.subscribe(&id) {
+            Some(receiver) => receiver,
+            None => unreachable!("session must be subscribable"),
+        };
+        let start = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(start.view.status, PairingAttemptStatus::Pending);
+        let expired = daemon.pairing_status_at(&Caller::Admin, &id, start.view.expires_unix)?;
+        assert_eq!(expired.status, PairingAttemptStatus::Expired);
+        handle.complete_pairing();
+        // The link really happened; only the event is suppressed.
+        let mut online = false;
+        for _ in 0..50 {
+            if daemon.session_view(&id)?.state == SessionState::Online {
+                online = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(online, "late link brings the session online");
+        let mut successes = 0;
+        let collect = async {
+            while let Ok(event) = receiver.recv().await {
+                if event.kind == EventKind::PairingSuccess {
+                    successes += 1;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), collect).await;
+        assert_eq!(successes, 0, "no pairing_success for an expired attempt");
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())

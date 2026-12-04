@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ use whandlr_core::{
 use whandlr_store::Store;
 use whandlr_wa::{AdapterConfig, FakeHandle, WaAdapter};
 
-use crate::{AdapterMode, PairingInfo};
+use crate::{AdapterMode, PairingInfo, PAIRING_TTL_SECS};
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -346,6 +347,9 @@ pub struct ActorHandle {
     pub cmd_tx: mpsc::Sender<Command>,
     pub state: Arc<Mutex<SessionState>>,
     pub pairing: Arc<Mutex<PairingInfo>>,
+    /// Shared veto on the `pairing_success` event; see the field of
+    /// the same name on the actor.
+    pub pairing_live: Arc<AtomicBool>,
     /// Join handle of the actor task, shared so the daemon can wait for
     /// the actor to finish (and abort it when it does not) on stop.
     pub join: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -373,12 +377,23 @@ pub struct SessionActor {
     pairing_shared: Arc<Mutex<PairingInfo>>,
     adapter: Option<WaAdapter>,
     pair_phone: Option<String>,
-    /// True while a pairing attempt is in flight: the adapter has
-    /// presented a pairing payload for the current connect and the
-    /// session has not linked yet. The actor turns the link into the
-    /// single `pairing_success` event subscribers wait for; a plain
-    /// reconnect presents no payload, so it never sets this.
-    pairing_in_flight: bool,
+    /// True while a daemon pairing attempt is in flight: set by the
+    /// Pair and PairRestart commands, which are the only commands
+    /// that begin an attempt. The actor's own reconnects never set
+    /// this, so a retry after a failed attempt cannot re-arm it.
+    pairing_armed: bool,
+    /// When the current attempt's connect first presented a pairing
+    /// payload. The actor turns a link into the single
+    /// `pairing_success` event subscribers wait for, and only inside
+    /// the daemon's attempt lifetime (PAIRING_TTL_SECS from this
+    /// stamp): after that the daemon may already report the attempt
+    /// expired, so a late link must not fire it.
+    pairing_presented_at: Option<i64>,
+    /// Shared veto on the success event: the actor sets it when an
+    /// attempt is armed, and the daemon clears it when it settles
+    /// that attempt failed or expired, so a link that arrives after
+    /// the settle cannot fire `pairing_success` for a dead attempt.
+    pairing_live: Arc<AtomicBool>,
     state: SessionState,
     seq: u64,
     seq_high_water: Arc<Mutex<HashMap<SessionId, u64>>>,
@@ -433,6 +448,7 @@ impl SessionActor {
         );
         let state_shared = Arc::new(Mutex::new(initial_state));
         let pairing_shared = Arc::new(Mutex::new(PairingInfo::default()));
+        let pairing_live = Arc::new(AtomicBool::new(false));
         // Resume the event sequence where the previous actor (or daemon
         // process) left it, so seq stays monotonic across respawns.
         // The daemon's in-memory high-water mark covers the case where
@@ -451,7 +467,9 @@ impl SessionActor {
             pairing_shared: Arc::clone(&pairing_shared),
             adapter: None,
             pair_phone: None,
-            pairing_in_flight: false,
+            pairing_armed: false,
+            pairing_presented_at: None,
+            pairing_live: Arc::clone(&pairing_live),
             state: initial_state,
             seq,
             seq_high_water,
@@ -474,6 +492,7 @@ impl SessionActor {
             cmd_tx,
             state: state_shared,
             pairing: pairing_shared,
+            pairing_live,
             join: Arc::new(Mutex::new(Some(join))),
         }
     }
@@ -620,37 +639,59 @@ impl SessionActor {
                 self.publish(event);
                 if reported == Some(SessionState::Online)
                     && self.state == SessionState::Online
-                    && self.pairing_in_flight
                 {
-                    // The pairing attempt that presented a payload
-                    // has linked. Publish exactly one pairing_success:
-                    // the flag is cleared here, and a reconnect of an
-                    // already linked session never sets it, so this
-                    // cannot fire twice or for a plain reconnect.
-                    self.pairing_in_flight = false;
-                    let success = NormalizedEvent::new(
-                        self.id.clone(),
-                        EventKind::PairingSuccess,
-                        now_unix(),
-                    );
-                    self.publish(success);
+                    // The connect that presented a payload for a
+                    // daemon pairing attempt has linked. Publish
+                    // exactly one pairing_success, and only inside
+                    // the attempt lifetime: past it the daemon may
+                    // already report the attempt expired, so a late
+                    // link must not fire. The mark is consumed here
+                    // either way, and a reconnect of an already
+                    // linked session never arms it, so this cannot
+                    // fire twice or for a plain reconnect.
+                    let presented_at = self.pairing_presented_at.take();
+                    let armed = std::mem::replace(&mut self.pairing_armed, false);
+                    let live = self.pairing_live.swap(false, Ordering::SeqCst);
+                    if armed
+                        && live
+                        && presented_at
+                            .is_some_and(|at| now_unix() - at <= PAIRING_TTL_SECS)
+                    {
+                        let success = NormalizedEvent::new(
+                            self.id.clone(),
+                            EventKind::PairingSuccess,
+                            now_unix(),
+                        );
+                        self.publish(success);
+                    }
                 }
                 if matches!(
                     reported,
-                    Some(SessionState::LoggedOut) | Some(SessionState::Stopped { .. })
+                    Some(SessionState::Backoff { .. })
+                        | Some(SessionState::LoggedOut)
+                        | Some(SessionState::Stopped { .. })
                 ) {
-                    // The attempt is over without linking; a later
-                    // connect starts a fresh one.
-                    self.pairing_in_flight = false;
+                    // The attempt is over without linking: a failure
+                    // backoff, a logout, or a stop ends it. The
+                    // actor's own retry is a new connect the daemon
+                    // never began an attempt for, so it must not
+                    // re-arm the mark.
+                    self.pairing_armed = false;
+                    self.pairing_presented_at = None;
+                    self.pairing_live.store(false, Ordering::SeqCst);
                 }
             }
             EventKind::PairingQr => {
-                self.pairing_in_flight = true;
+                if self.pairing_armed && self.pairing_presented_at.is_none() {
+                    self.pairing_presented_at = Some(now_unix());
+                }
                 lock(&self.pairing_shared).qr = event.text.clone();
                 self.publish(event);
             }
             EventKind::PairingCode => {
-                self.pairing_in_flight = true;
+                if self.pairing_armed && self.pairing_presented_at.is_none() {
+                    self.pairing_presented_at = Some(now_unix());
+                }
                 lock(&self.pairing_shared).code = event.text.clone();
                 self.publish(event);
             }
@@ -891,9 +932,12 @@ impl SessionActor {
                 // stops working at once.
                 self.shutdown_adapter().await;
                 *lock(&self.pairing_shared) = PairingInfo::default();
-                // The replacement attempt starts clean: only payloads
-                // the new connect presents may mark it in flight.
-                self.pairing_in_flight = false;
+                // The replacement attempt starts clean: it is armed
+                // here, and only payloads the new connect presents
+                // may stamp it.
+                self.pairing_armed = true;
+                self.pairing_presented_at = None;
+                self.pairing_live.store(true, Ordering::SeqCst);
                 if self.state == SessionState::LoggedOut {
                     // The only legal exit from LoggedOut is into
                     // Pairing; a direct move to Connecting is rejected
@@ -907,6 +951,10 @@ impl SessionActor {
             }
             Command::Pair { phone, reply } => {
                 self.pair_phone = phone;
+                // A daemon pairing attempt begins: payloads the
+                // in-flight connect presents may stamp it.
+                self.pairing_armed = true;
+                self.pairing_live.store(true, Ordering::SeqCst);
                 let result = match self.state {
                     SessionState::Online => Ok(()),
                     SessionState::Connecting => {
@@ -1649,7 +1697,9 @@ mod tests {
             pairing_shared: Arc::new(Mutex::new(PairingInfo::default())),
             adapter: None,
             pair_phone: None,
-            pairing_in_flight: false,
+            pairing_armed: false,
+            pairing_presented_at: None,
+            pairing_live: Arc::new(AtomicBool::new(false)),
             state: SessionState::Created,
             seq: 0,
             seq_high_water: Arc::new(Mutex::new(HashMap::new())),
