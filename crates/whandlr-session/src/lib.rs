@@ -233,12 +233,17 @@ struct PairingAttempt {
     /// gate, captured when its start returned. The daemon's own
     /// `generation` above is a daemon wide counter for status
     /// views; this is the gate's counter, and it is the one a
-    /// settle must veto. The two are recorded side by side here so
-    /// every settle targets exactly its own attempt: a veto scoped
-    /// to a generation that is no longer live in the gate is a
-    /// no-op, so a late settle can never kill a replacement
-    /// attempt. Zero means no gate generation was live when the
-    /// start returned (for example the session was already online)
+    /// settle must veto. Gate generations are minted from a
+    /// counter the daemon shares with every gate it spawns, so a
+    /// generation is unique for the daemon's lifetime and never
+    /// restarts on an actor respawn. The two are recorded side by
+    /// side here so every settle targets exactly its own attempt:
+    /// a veto scoped to a generation that is no longer live in the
+    /// gate it is delivered to is a no-op, so a late settle can
+    /// never kill a replacement attempt, not even one armed on a
+    /// respawned actor after the settled attempt's actor died.
+    /// Zero means no gate generation was live when the start
+    /// returned (for example the session was already online)
     /// or none has been captured yet, and vetoing it is a no-op.
     gate_generation: u64,
     method: PairingMethod,
@@ -614,6 +619,12 @@ pub struct Daemon {
     hub: Mutex<HashMap<SessionId, broadcast::Sender<NormalizedEvent>>>,
     pairing_attempts: Mutex<HashMap<SessionId, PairingAttempt>>,
     pairing_generation: Mutex<u64>,
+    /// Source of pairing gate generations for every actor this
+    /// daemon spawns. Shared across respawns, so a gate generation
+    /// is unique for the daemon's lifetime: a veto captured from an
+    /// attempt on a dead actor can never alias the live generation
+    /// of an attempt armed on a respawned actor.
+    pairing_gate_counter: Arc<std::sync::atomic::AtomicU64>,
     fake_handles: Arc<Mutex<HashMap<SessionId, FakeHandle>>>,
     seq_high_water: Arc<Mutex<HashMap<SessionId, u64>>>,
     daemon_lock_file: std::fs::File,
@@ -700,6 +711,7 @@ impl Daemon {
             hub: Mutex::new(HashMap::new()),
             pairing_attempts: Mutex::new(HashMap::new()),
             pairing_generation: Mutex::new(0),
+            pairing_gate_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             fake_handles: Arc::new(Mutex::new(HashMap::new())),
             seq_high_water: Arc::new(Mutex::new(HashMap::new())),
             daemon_lock_file: lock_file,
@@ -1100,6 +1112,7 @@ impl Daemon {
                 self.hub_sender(id),
                 Arc::clone(&self.fake_handles),
                 Arc::clone(&self.seq_high_water),
+                Arc::clone(&self.pairing_gate_counter),
             );
             actors.insert(id.clone(), handle);
         }
@@ -1709,8 +1722,12 @@ impl Daemon {
             // The attempt is dead: veto its own gate generation in
             // the actor so a link that still arrives cannot fire
             // pairing_success for it. The veto is scoped to that
-            // generation, so if a replacement attempt has already
-            // armed a newer one this is a no-op.
+            // generation, and gate generations are unique for the
+            // daemon's lifetime, so if the handle re-resolved here
+            // belongs to a replacement attempt, or even to a
+            // respawned actor after the settled attempt's actor
+            // died, this is a no-op instead of killing the fresh
+            // attempt.
             if let Some(handle) = self.actor_handle(id) {
                 handle.pairing_gate.veto(generation);
             }
@@ -1783,11 +1800,14 @@ impl Daemon {
             // The attempt is dead: a link that still arrives later
             // must not publish pairing_success for it. This read
             // holds no lifecycle lock, so a replacement start can
-            // complete between the settle above and this veto; the
-            // veto is scoped to the settled attempt's own gate
-            // generation, so in that interleaving it finds the
-            // replacement's generation live and is a no-op instead
-            // of killing the fresh attempt.
+            // complete between the settle above and this veto, and
+            // the settled attempt's actor can even be gone and
+            // respawned in that window; the veto is scoped to the
+            // settled attempt's own gate generation, and gate
+            // generations are unique for the daemon's lifetime, so
+            // in either interleaving it finds a different live
+            // generation and is a no-op instead of killing the
+            // fresh attempt.
             if let Some(handle) = self.actor_handle(id) {
                 handle.pairing_gate.veto(settled_gate_generation);
             }

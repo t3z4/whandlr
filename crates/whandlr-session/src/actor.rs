@@ -356,15 +356,32 @@ pub enum Command {
 /// a settled attempt can never be re-armed by a later command that
 /// does not mint a generation of its own, and a fresh attempt never
 /// inherits a settled attempt's presentation stamp or start time.
+///
+/// The generation counter is not the gate's own: the daemon owns
+/// one counter and hands a clone to every gate it spawns, so
+/// generations are unique for the daemon's whole lifetime and never
+/// restart when an actor respawns. A veto captured from a settled
+/// attempt on a dead actor therefore can never match the live mark
+/// of an attempt armed on a respawned actor, even when the veto is
+/// delivered through the respawned actor's re-resolved handle.
 #[derive(Debug, Default)]
 pub struct PairingGate {
-    next_generation: AtomicU64,
+    next_generation: Arc<AtomicU64>,
     live_generation: AtomicU64,
 }
 
 impl PairingGate {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A gate that mints generations from a shared counter, so no
+    /// two gates built on it ever mint the same generation.
+    pub fn with_shared_counter(next_generation: Arc<AtomicU64>) -> Self {
+        Self {
+            next_generation,
+            live_generation: AtomicU64::new(0),
+        }
     }
 
     /// Mint a new live generation, replacing any previous one.
@@ -520,6 +537,7 @@ impl SessionActor {
         hub: broadcast::Sender<NormalizedEvent>,
         fake_handles: Arc<Mutex<HashMap<SessionId, FakeHandle>>>,
         seq_high_water: Arc<Mutex<HashMap<SessionId, u64>>>,
+        pairing_gate_counter: Arc<AtomicU64>,
     ) -> ActorHandle {
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (event_tx, event_rx) = mpsc::channel(256);
@@ -533,7 +551,7 @@ impl SessionActor {
         );
         let state_shared = Arc::new(Mutex::new(initial_state));
         let pairing_shared = Arc::new(Mutex::new(PairingInfo::default()));
-        let pairing_gate = Arc::new(PairingGate::new());
+        let pairing_gate = Arc::new(PairingGate::with_shared_counter(pairing_gate_counter));
         // Resume the event sequence where the previous actor (or daemon
         // process) left it, so seq stays monotonic across respawns.
         // The daemon's in-memory high-water mark covers the case where
