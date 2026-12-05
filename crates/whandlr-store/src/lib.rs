@@ -5690,4 +5690,216 @@ mod tests {
             assert_eq!(fetched.body.as_deref(), Some("edited via lid"));
         }
     }
+
+    /// Store the same message id under both the lid thread and the
+    /// pn thread with identical bodies, as happens when a contact's
+    /// history arrived in both forms before the pairing was learned.
+    fn seed_duplicated_message(store: &Store, session: &SessionId, lid: &Jid, pn: &Jid) {
+        store
+            .upsert_message(
+                session,
+                &msg("dup1", lid, lid, 100, Some("shared original wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                session,
+                &msg("dup1", pn, pn, 100, Some("shared original wording"), false),
+            )
+            .unwrap();
+    }
+
+    fn assert_edited_duplicate_survives(
+        store: &Store,
+        session: &SessionId,
+        pn: &Jid,
+        edit_id: &MessageId,
+    ) {
+        let fetched = store
+            .get_message(session, pn, &MessageId("dup1".to_owned()))
+            .unwrap()
+            .expect("the duplicated message must survive the merge under pn");
+        assert_eq!(
+            fetched.body.as_deref(),
+            Some("edited wording wins"),
+            "the edited body must survive the merge, not the unedited pn copy"
+        );
+        let hits = store
+            .search(session, "edited", Some(pn), None, None, None, 50)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "search must find the edited text");
+        assert_eq!(hits[0].id.0, "dup1");
+        let stale = store
+            .search(session, "original", Some(pn), None, None, None, 50)
+            .unwrap();
+        assert!(
+            stale.is_empty(),
+            "search must not keep matching the pre-edit body: {stale:?}"
+        );
+        let via_alias = store
+            .get_message(session, pn, edit_id)
+            .unwrap()
+            .expect("the edit id must resolve after the merge");
+        assert_eq!(via_alias.id.0, "dup1");
+        assert_eq!(
+            via_alias.body.as_deref(),
+            Some("edited wording wins"),
+            "the edit alias must resolve to the edited body"
+        );
+    }
+
+    #[test]
+    fn bind_owner_merge_preserves_a_lid_edit_over_an_unedited_pn_duplicate() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        seed_duplicated_message(&store, &session, &lid, &pn);
+
+        // The edit lands under the lid before the pairing is known,
+        // so only the lid copy carries it.
+        let edit_id = MessageId("edit-dup1".to_owned());
+        let applied = store
+            .apply_edit(
+                &session,
+                &lid,
+                &MessageId("dup1".to_owned()),
+                "edited wording wins",
+                Some(&edit_id),
+            )
+            .unwrap();
+        assert!(applied, "the edit must land on the lid copy");
+
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        assert_edited_duplicate_survives(&store, &session, &pn, &edit_id);
+    }
+
+    #[test]
+    fn set_owner_merge_preserves_a_lid_edit_over_an_unedited_pn_duplicate() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        seed_duplicated_message(&store, &session, &lid, &pn);
+
+        let edit_id = MessageId("edit-dup1".to_owned());
+        let applied = store
+            .apply_edit(
+                &session,
+                &lid,
+                &MessageId("dup1".to_owned()),
+                "edited wording wins",
+                Some(&edit_id),
+            )
+            .unwrap();
+        assert!(applied, "the edit must land on the lid copy");
+
+        store.set_owner(&session, &pn, Some(&lid)).unwrap();
+        assert_edited_duplicate_survives(&store, &session, &pn, &edit_id);
+    }
+
+    #[test]
+    fn learned_pair_merge_preserves_a_lid_edit_over_an_unedited_pn_duplicate() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        seed_duplicated_message(&store, &session, &lid, &pn);
+
+        let edit_id = MessageId("edit-dup1".to_owned());
+        let applied = store
+            .apply_edit(
+                &session,
+                &lid,
+                &MessageId("dup1".to_owned()),
+                "edited wording wins",
+                Some(&edit_id),
+            )
+            .unwrap();
+        assert!(applied, "the edit must land on the lid copy");
+
+        // A message carrying the alternate form learns the pairing
+        // through learn_lid_pn_pairs and merges the threads itself.
+        let mut trigger = msg("in2", &lid, &lid, 200, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        assert_edited_duplicate_survives(&store, &session, &pn, &edit_id);
+    }
+
+    #[test]
+    fn merge_keeps_a_pn_edit_over_an_unedited_lid_duplicate() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        seed_duplicated_message(&store, &session, &lid, &pn);
+
+        let edit_id = MessageId("edit-pn".to_owned());
+        let applied = store
+            .apply_edit(
+                &session,
+                &pn,
+                &MessageId("dup1".to_owned()),
+                "pn edited wording",
+                Some(&edit_id),
+            )
+            .unwrap();
+        assert!(applied, "the edit must land on the pn copy");
+
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("dup1".to_owned()))
+            .unwrap()
+            .expect("the duplicated message must survive the merge under pn");
+        assert_eq!(fetched.body.as_deref(), Some("pn edited wording"));
+    }
+
+    #[test]
+    fn merge_with_both_copies_edited_keeps_the_pn_body() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        seed_duplicated_message(&store, &session, &lid, &pn);
+
+        // Both copies were edited differently before the pairing was
+        // learned. The deterministic rule is that the pn copy wins,
+        // exactly as for unedited duplicates.
+        let lid_edit = MessageId("edit-lid".to_owned());
+        assert!(store
+            .apply_edit(
+                &session,
+                &lid,
+                &MessageId("dup1".to_owned()),
+                "lid edited wording",
+                Some(&lid_edit),
+            )
+            .unwrap());
+        let pn_edit = MessageId("edit-pn".to_owned());
+        assert!(store
+            .apply_edit(
+                &session,
+                &pn,
+                &MessageId("dup1".to_owned()),
+                "pn edited wording",
+                Some(&pn_edit),
+            )
+            .unwrap());
+
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("dup1".to_owned()))
+            .unwrap()
+            .expect("the duplicated message must survive the merge under pn");
+        assert_eq!(fetched.body.as_deref(), Some("pn edited wording"));
+        let hits = store
+            .search(&session, "pn edited", Some(&pn), None, None, None, 50)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "search must match the surviving pn body");
+    }
 }
