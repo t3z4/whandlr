@@ -207,13 +207,29 @@ pub(crate) fn parse_sums(text: &str) -> Vec<SumEntry> {
     entries
 }
 
+/// Compare two parsed version part lists numerically, treating a
+/// missing trailing part as zero (`0.9` and `0.9.0` are equal).
+fn compare_version_parts(left: &[u64], right: &[u64]) -> std::cmp::Ordering {
+    let len = left.len().max(right.len());
+    for idx in 0..len {
+        let l = left.get(idx).copied().unwrap_or(0);
+        let r = right.get(idx).copied().unwrap_or(0);
+        if l != r {
+            return l.cmp(&r);
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
 /// Find the artifact in `SHA256SUMS` for a platform suffix such as
 /// `-linux-x86_64.tar.gz`. This mirrors how install.sh resolves the
-/// "latest" asset name from the sums file. Prerelease artifacts are
-/// skipped: a stable entry later in the file is the real target.
-/// Only when no stable artifact for the platform exists does the
-/// selection fail, with `PrereleaseTarget` when prereleases were the
-/// only candidates and the missing asset error when nothing matched.
+/// "latest" asset name from the sums file: when the file lists
+/// several stable builds for the platform, the newest stable version
+/// wins, whatever order the entries appear in. Prerelease artifacts
+/// are skipped: they are never the target. Only when no stable
+/// artifact for the platform exists does the selection fail, with
+/// `PrereleaseTarget` when prereleases were the only candidates and
+/// the missing asset error when nothing matched.
 pub(crate) fn select_artifact_from_sums(sums: &str, os: &str, arch: &str) -> UpdateResult<String> {
     if os != "linux" || !matches!(arch, "x86_64" | "aarch64") {
         return Err(UpdateError::UnsupportedPlatform {
@@ -223,12 +239,33 @@ pub(crate) fn select_artifact_from_sums(sums: &str, os: &str, arch: &str) -> Upd
     }
     let suffix = format!("-linux-{arch}.tar.gz");
     let mut prerelease_seen: Option<String> = None;
+    let mut best: Option<(Vec<u64>, String)> = None;
     for entry in parse_sums(sums) {
         if !entry.name.starts_with("whandlr-") || !entry.name.ends_with(&suffix) {
             continue;
         }
         match version_from_artifact(&entry.name, arch) {
-            Ok(_) => return Ok(entry.name),
+            Ok(version) => {
+                // version_from_artifact only returns Ok for a stable
+                // version, so every candidate here is stable. Keep
+                // the maximum by numeric parts; only a strictly
+                // greater version replaces the current best, so
+                // duplicate entries of one version keep the first
+                // name seen.
+                let Ok(parsed) = parse_version(&version) else {
+                    continue;
+                };
+                let is_newer = match &best {
+                    None => true,
+                    Some((best_parts, _)) => {
+                        compare_version_parts(&parsed.parts, best_parts)
+                            == std::cmp::Ordering::Greater
+                    }
+                };
+                if is_newer {
+                    best = Some((parsed.parts, entry.name));
+                }
+            }
             Err(UpdateError::PrereleaseTarget(version)) => {
                 if prerelease_seen.is_none() {
                     prerelease_seen = Some(version);
@@ -236,6 +273,9 @@ pub(crate) fn select_artifact_from_sums(sums: &str, os: &str, arch: &str) -> Upd
             }
             Err(_) => continue,
         }
+    }
+    if let Some((_, name)) = best {
+        return Ok(name);
     }
     if let Some(version) = prerelease_seen {
         return Err(UpdateError::PrereleaseTarget(version));
