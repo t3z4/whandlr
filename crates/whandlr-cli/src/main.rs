@@ -2562,7 +2562,19 @@ async fn wizard_owner_statement(
     paired_number: &str,
     prior: &wizard::PriorBoundOwner,
 ) -> String {
-    let bound = backend.bound_owner(sid, paired_number, prior).await;
+    // The read back is bounded like the pre-pairing read: a
+    // stalled read must not hold the wizard before its save
+    // prompt, and a timed out read classifies as unknown, never
+    // as a claim about the bound owner.
+    let bound = match tokio::time::timeout(
+        Duration::from_secs(5),
+        backend.bound_owner(sid, paired_number, prior),
+    )
+    .await
+    {
+        Ok(bound) => bound,
+        Err(_) => wizard::BoundOwner::Unknown,
+    };
     wizard::trusted_owner_statement_decided(paired_number, &bound)
 }
 
