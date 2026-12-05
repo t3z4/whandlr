@@ -49,6 +49,42 @@ pub fn trusted_owner_statement(phone: &str) -> String {
     )
 }
 
+/// The trusted owner the pairing completion flow read back from
+/// the session after the pairing bind attempt, relative to the
+/// account that was just paired. The bind is first bind wins, so
+/// re-pairing a session that already has an owner bound leaves the
+/// earlier owner in place, and the wizard statement must reflect
+/// that instead of naming the just paired account.
+pub enum BoundOwner {
+    /// The just paired account is the bound owner.
+    PairedAccount,
+    /// A different account is the bound owner. The string is that
+    /// owner's number as it may be shown in this local interactive
+    /// context: the full number from a local read, or the masked
+    /// form a token surface reports.
+    Earlier(String),
+    /// No bound owner could be read back for the session.
+    Unknown,
+}
+
+/// The trusted owner statement shown at the wizard save step,
+/// decided from the bound owner read back after pairing. When the
+/// just paired account is the bound owner the statement is exactly
+/// `trusted_owner_statement`; when an earlier account stays bound
+/// the statement names that account instead, and when no bound
+/// owner could be read back it names no account at all.
+pub fn trusted_owner_statement_decided(paired_phone: &str, bound: &BoundOwner) -> String {
+    match bound {
+        BoundOwner::PairedAccount => trusted_owner_statement(paired_phone),
+        BoundOwner::Earlier(shown) => format!(
+            "Trusted owner: {shown} (bound from an earlier pairing; pairing a different account does not change it, only a local user can change it later)"
+        ),
+        BoundOwner::Unknown => {
+            "Trusted owner: not bound yet (it is bound when pairing completes)".to_owned()
+        }
+    }
+}
+
 /// Mask a phone number for non-interactive output: first 4 characters,
 /// then `***`, then the last 3. Short values keep only their last 2
 /// characters visible.
@@ -160,6 +196,38 @@ mod tests {
         // No readable number still states the binding, without one.
         let statement = trusted_owner_statement("");
         assert!(statement.contains("paired account itself"), "{statement}");
+    }
+
+    #[test]
+    fn wizard_trusted_owner_statement_decided_from_the_bound_owner() {
+        // The paired account is bound: the long standing statement,
+        // byte for byte.
+        assert_eq!(
+            trusted_owner_statement_decided("6281234567890", &BoundOwner::PairedAccount),
+            trusted_owner_statement("6281234567890")
+        );
+        // An earlier owner stays bound: the statement names that
+        // owner, in the presentation it was read back with (full
+        // number from a local read, masked from a token surface),
+        // and never claims the just paired account.
+        let statement = trusted_owner_statement_decided(
+            "6285553332222",
+            &BoundOwner::Earlier("+6281112221111".to_owned()),
+        );
+        assert!(statement.contains("+6281112221111"), "{statement}");
+        assert!(!statement.contains("6285553332222"), "{statement}");
+        assert!(!statement.contains("paired account itself"), "{statement}");
+        let statement = trusted_owner_statement_decided(
+            "6285553332222",
+            &BoundOwner::Earlier("+62 *** *** 1111".to_owned()),
+        );
+        assert!(statement.contains("+62 *** *** 1111"), "{statement}");
+        assert!(!statement.contains("6285553332222"), "{statement}");
+        assert!(!statement.contains("paired account itself"), "{statement}");
+        // Nothing read back: no account is named as the owner.
+        let statement = trusted_owner_statement_decided("6285553332222", &BoundOwner::Unknown);
+        assert!(!statement.contains("6285553332222"), "{statement}");
+        assert!(!statement.contains("paired account itself"), "{statement}");
     }
 
     #[test]

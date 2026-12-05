@@ -2288,6 +2288,65 @@ impl PairBackend {
         }
     }
 
+    /// Read back the trusted owner bound to this session after
+    /// the pairing bind attempt, relative to the account that just
+    /// paired (`paired_number`). The store bind is first bind
+    /// wins, so a re-pair with a different account leaves the
+    /// earlier owner bound; this read is what keeps the wizard
+    /// statement truthful in that case. The local backend reads
+    /// the principal in full. The REST surface only ever reports
+    /// the bound owner masked, so there the paired account is
+    /// recognized by comparing masked forms, and a different owner
+    /// is presented in that same masked form.
+    async fn bound_owner(&self, sid: &SessionId, paired_number: &str) -> wizard::BoundOwner {
+        let paired_digits: String = paired_number
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .collect();
+        match self {
+            Self::Rest(rest) => {
+                let value = match rest.get(&format!("/v1/sessions/{}", sid.as_str())).await {
+                    Ok(value) => value,
+                    Err(_) => return wizard::BoundOwner::Unknown,
+                };
+                let data = data_of(&value);
+                let Some(masked) = field_str(&data, &["owner_jid"]) else {
+                    return wizard::BoundOwner::Unknown;
+                };
+                if !paired_digits.is_empty()
+                    && Jid::parse(&format!("{paired_digits}@s.whatsapp.net"))
+                        .is_ok_and(|jid| jid.masked() == masked)
+                {
+                    wizard::BoundOwner::PairedAccount
+                } else {
+                    wizard::BoundOwner::Earlier(masked)
+                }
+            }
+            Self::Local(daemon) => {
+                let (owner, _) = match daemon.owner_principal(sid) {
+                    Ok(pair) => pair,
+                    Err(_) => return wizard::BoundOwner::Unknown,
+                };
+                let Some(owner) = owner else {
+                    return wizard::BoundOwner::Unknown;
+                };
+                match phone_from_jid_str(owner.as_str()) {
+                    Some(digits) => {
+                        if digits == paired_digits {
+                            wizard::BoundOwner::PairedAccount
+                        } else {
+                            wizard::BoundOwner::Earlier(format!("+{digits}"))
+                        }
+                    }
+                    // The bound owner is recorded in phone number
+                    // form; a value of any other kind is only ever
+                    // shown masked, never as digits.
+                    None => wizard::BoundOwner::Earlier(owner.masked()),
+                }
+            }
+        }
+    }
+
     async fn stop(&self, sid: &SessionId) {
         match self {
             Self::Rest(rest) => {
@@ -2446,15 +2505,20 @@ async fn confirm_session_save(
 }
 
 /// The trusted owner statement the pairing wizard prints at its
-/// save step, for the account that just paired (`paired_number`).
-/// Extracted from `complete_pairing` so tests can drive the exact
-/// statement the wizard path produces.
+/// save step. The pairing bind is first bind wins, so the
+/// statement is decided from the bound owner read back from the
+/// session after the bind attempt, not from the account that just
+/// paired alone: re-pairing a session whose owner is already bound
+/// to a different account must not present the just paired account
+/// as the trusted owner. Extracted from `complete_pairing` so
+/// tests can drive the exact statement the wizard path produces.
 async fn wizard_owner_statement(
-    _backend: &PairBackend,
-    _sid: &SessionId,
+    backend: &PairBackend,
+    sid: &SessionId,
     paired_number: &str,
 ) -> String {
-    wizard::trusted_owner_statement(paired_number)
+    let bound = backend.bound_owner(sid, paired_number).await;
+    wizard::trusted_owner_statement_decided(paired_number, &bound)
 }
 
 async fn complete_pairing(
