@@ -2493,6 +2493,14 @@ impl Store {
         pn: &Jid,
         lid: Option<&Jid>,
     ) -> Result<OwnerBindOutcome, StoreError> {
+        // Only a genuine LID may be recorded as the owner LID. A
+        // wrong kind value in the lid slot (a phone number JID, a
+        // group JID, anything else) is ignored rather than
+        // persisted: rejecting the whole call would also drop the
+        // phone number bind that the pairing link flow depends on,
+        // while persisting the value would let that JID match as
+        // owner through the LID half of the principal.
+        let lid = lid.filter(|lid| lid.kind() == JidKind::Lid);
         let conn = self.lock();
         if let Some(lid) = lid {
             conn.execute(
@@ -2556,6 +2564,11 @@ impl Store {
         pn: &Jid,
         lid: Option<&Jid>,
     ) -> Result<(), StoreError> {
+        // As in `bind_owner`, only a genuine LID may be recorded as
+        // the owner LID; a wrong kind value is treated as no LID,
+        // which clears any stale owner LID instead of persisting a
+        // value that could match as owner.
+        let lid = lid.filter(|lid| lid.kind() == JidKind::Lid);
         let conn = self.lock();
         conn.execute(
             "INSERT INTO session_meta (session, key, value) VALUES (?1, 'owner_jid', ?2) \
@@ -4837,6 +4850,94 @@ mod tests {
             None,
             "a bind from the previous owner must not refill owner_lid"
         );
+    }
+
+    #[test]
+    fn bind_owner_with_a_pn_form_lid_does_not_persist_it() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let attacker = Jid::parse("6289998887776@s.whatsapp.net").unwrap();
+
+        let outcome = store.bind_owner(&session, &pn, Some(&attacker)).unwrap();
+        assert_eq!(outcome, OwnerBindOutcome::NewlyBound);
+        assert_eq!(store.owner_jid(&session).unwrap(), Some(pn.clone()));
+        assert_eq!(
+            store.owner_lid(&session).unwrap(),
+            None,
+            "a phone number JID must never be persisted as owner_lid"
+        );
+        assert_eq!(store.pn_for_lid(&session, &attacker).unwrap(), None);
+        assert_eq!(store.lid_for_pn(&session, &pn).unwrap(), None);
+    }
+
+    #[test]
+    fn bind_owner_with_a_group_form_lid_does_not_persist_it() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let group = Jid::parse("120207012345678901@g.us").unwrap();
+
+        let outcome = store.bind_owner(&session, &pn, Some(&group)).unwrap();
+        assert_eq!(outcome, OwnerBindOutcome::NewlyBound);
+        assert_eq!(store.owner_jid(&session).unwrap(), Some(pn.clone()));
+        assert_eq!(
+            store.owner_lid(&session).unwrap(),
+            None,
+            "a group JID must never be persisted as owner_lid"
+        );
+        assert_eq!(store.pn_for_lid(&session, &group).unwrap(), None);
+        assert_eq!(store.lid_for_pn(&session, &pn).unwrap(), None);
+    }
+
+    #[test]
+    fn bind_owner_rotation_with_a_wrong_kind_lid_keeps_the_genuine_lid() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let attacker = Jid::parse("6289998887776@s.whatsapp.net").unwrap();
+
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        assert_eq!(
+            store.bind_owner(&session, &pn, Some(&attacker)).unwrap(),
+            OwnerBindOutcome::AlreadyBound
+        );
+        assert_eq!(
+            store.owner_lid(&session).unwrap(),
+            Some(lid),
+            "a wrong kind lid must not rotate away the genuine owner lid"
+        );
+    }
+
+    #[test]
+    fn set_owner_with_a_wrong_kind_lid_does_not_persist_it() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let attacker = Jid::parse("6289998887776@s.whatsapp.net").unwrap();
+        let group = Jid::parse("120207012345678901@g.us").unwrap();
+
+        store.set_owner(&session, &pn, Some(&attacker)).unwrap();
+        assert_eq!(store.owner_jid(&session).unwrap(), Some(pn.clone()));
+        assert_eq!(
+            store.owner_lid(&session).unwrap(),
+            None,
+            "set_owner must never persist a phone number JID as owner_lid"
+        );
+        assert_eq!(store.pn_for_lid(&session, &attacker).unwrap(), None);
+
+        store.set_owner(&session, &pn, Some(&group)).unwrap();
+        assert_eq!(
+            store.owner_lid(&session).unwrap(),
+            None,
+            "set_owner must never persist a group JID as owner_lid"
+        );
+        assert_eq!(store.pn_for_lid(&session, &group).unwrap(), None);
     }
 
     #[test]
