@@ -526,6 +526,64 @@ pub fn merge_seq(persisted: u64, memory: u64) -> u64 {
     persisted.max(memory)
 }
 
+/// Persist one incoming message with the edit routing applied:
+/// a delivery carrying an edit signal is an edit of a stored
+/// message, not a new message, so it is routed to `apply_edit` so
+/// a genuine later edit lands even on a row an earlier edit
+/// already marked, which an upsert would read as a stale replay
+/// and drop. Any pairing the delivery carries is learned before
+/// the target is resolved, so an edit arriving under the LID
+/// thread before the pairing is known still lands on the phone
+/// number row. An edit whose target was never stored falls back
+/// to storing the edited body under the target id, recorded as
+/// an edit (marker set, edit alias recorded), so the original
+/// delivery that arrives later is read as a stale redelivery of
+/// a marked row instead of overwriting the edited body. A
+/// secret encrypted edit carries no readable body (decrypting it
+/// needs the edited message's stored secret, which whandlr does
+/// not keep), so nothing is stored for it and the envelope must
+/// not become a message of its own. Returns `Ok(false)` when
+/// nothing was stored (the bodyless edit case), `Ok(true)` when
+/// the message is in the store. Shared by the actor's event
+/// route and the adapter channel overflow fallback, so both
+/// paths persist edits the same way.
+fn persist_incoming_message(
+    store: &Store,
+    session: &SessionId,
+    message: &NormalizedMessage,
+) -> Result<bool, whandlr_store::StoreError> {
+    if let Some(edit_of) = &message.edit_of {
+        let body = match message.body.as_deref() {
+            Some(body) => body,
+            None => {
+                tracing::warn!(
+                    session = %session,
+                    target = %edit_of.0,
+                    "incoming secret encrypted edit cannot be decrypted without the edited message secret; edit not applied"
+                );
+                return Ok(false);
+            }
+        };
+        let edit_id = if edit_of == &message.id {
+            None
+        } else {
+            Some(&message.id)
+        };
+        store.learn_message_pairings(session, message)?;
+        if store.apply_edit(session, &message.chat_jid, edit_of, body, edit_id)? {
+            return Ok(true);
+        }
+        let mut fallback = message.clone();
+        fallback.id = edit_of.clone();
+        fallback.edit_of = None;
+        store.upsert_message(session, &fallback)?;
+        store.apply_edit(session, &message.chat_jid, edit_of, body, edit_id)?;
+        return Ok(true);
+    }
+    store.upsert_message(session, message)?;
+    Ok(true)
+}
+
 pub fn initial_state_from_persisted(persisted: Option<&str>) -> SessionState {
     match persisted {
         Some("logged_out") => SessionState::LoggedOut,
@@ -751,125 +809,17 @@ impl SessionActor {
         match event.kind {
             EventKind::MessageNew => {
                 if let Some(message) = &event.message {
-                    // A delivery carrying an edit signal is an edit
-                    // of a stored message, not a new message: route
-                    // it to apply_edit so a genuine later edit lands
-                    // even on a row an earlier edit already marked,
-                    // which an upsert would read as a stale replay
-                    // and drop. An edit whose target was never
-                    // stored falls back to storing the edited body
-                    // under the target id, as history sync presents
-                    // it. A secret encrypted edit carries no readable
-                    // body (decrypting it needs the edited message's
-                    // stored secret, which whandlr does not keep),
-                    // so it is logged and not stored: the envelope
-                    // must not become a message of its own.
-                    let mut stored = false;
-                    if let Some(edit_of) = &message.edit_of {
-                        match message.body.as_deref() {
-                            Some(body) => {
-                                let edit_id = if edit_of == &message.id {
-                                    None
-                                } else {
-                                    Some(&message.id)
-                                };
-                                // Learn any pairing this delivery
-                                // carries before resolving the
-                                // target: an edit that arrives under
-                                // the LID thread before the pairing
-                                // is known must still resolve to the
-                                // phone number thread where the
-                                // stored copy lives.
-                                if let Err(err) =
-                                    self.store.learn_message_pairings(&self.id, message)
-                                {
-                                    tracing::error!(
-                                        session = %self.id,
-                                        error = %err,
-                                        "failed to learn pairing from incoming edit; event not published"
-                                    );
-                                    return;
-                                }
-                                match self.store.apply_edit(
-                                    &self.id,
-                                    &message.chat_jid,
-                                    edit_of,
-                                    body,
-                                    edit_id,
-                                ) {
-                                    Ok(true) => stored = true,
-                                    Ok(false) => {
-                                        let mut fallback = message.clone();
-                                        fallback.id = edit_of.clone();
-                                        fallback.edit_of = None;
-                                        if let Err(err) =
-                                            self.store.upsert_message(&self.id, &fallback)
-                                        {
-                                            tracing::error!(
-                                                session = %self.id,
-                                                error = %err,
-                                                "failed to persist edited message; event not published"
-                                            );
-                                            return;
-                                        }
-                                        // The fallback insert must be
-                                        // recorded as an edit (marker
-                                        // set, edit alias recorded), not
-                                        // left as a plain message: the
-                                        // original delivery that
-                                        // arrives later is then read as
-                                        // a stale redelivery of a
-                                        // marked row instead of
-                                        // overwriting the edited body
-                                        // and marking the original as
-                                        // the protected edit.
-                                        if let Err(err) = self.store.apply_edit(
-                                            &self.id,
-                                            &message.chat_jid,
-                                            edit_of,
-                                            body,
-                                            edit_id,
-                                        ) {
-                                            tracing::error!(
-                                                session = %self.id,
-                                                error = %err,
-                                                "failed to record fallback edit; event not published"
-                                            );
-                                            return;
-                                        }
-                                        stored = true;
-                                    }
-                                    Err(err) => {
-                                        tracing::error!(
-                                            session = %self.id,
-                                            error = %err,
-                                            "failed to persist incoming edit; event not published"
-                                        );
-                                        return;
-                                    }
-                                }
-                            }
-                            None => {
-                                tracing::warn!(
-                                    session = %self.id,
-                                    target = %edit_of.0,
-                                    "incoming secret encrypted edit cannot be decrypted without the edited message secret; edit not applied"
-                                );
-                                // Nothing was stored under the
-                                // envelope id, so publishing it as
-                                // MessageNew would break the store
-                                // first contract for this event:
-                                // subscribers would see a message
-                                // the store does not have.
-                                return;
-                            }
-                        }
-                    }
-                    // Store first: an event whose message cannot be
-                    // persisted is not published, so subscribers never
-                    // see a message the store does not have.
-                    if !stored {
-                        if let Err(err) = self.store.upsert_message(&self.id, message) {
+                    // Store first: an event whose message cannot
+                    // be persisted is not published, so subscribers
+                    // never see a message the store does not have.
+                    // A bodyless edit envelope stores nothing, so
+                    // it is not published either: subscribers
+                    // cannot rely on the store for an event that
+                    // names a message the store never recorded.
+                    match persist_incoming_message(&self.store, &self.id, message) {
+                        Ok(true) => {}
+                        Ok(false) => return,
+                        Err(err) => {
                             let kind = match &err {
                                 whandlr_store::StoreError::Sqlite(_) => "sqlite",
                                 whandlr_store::StoreError::Json(_) => "json",
@@ -1003,7 +953,14 @@ impl SessionActor {
                         "adapter event channel full; applying store fallback"
                     );
                     if let Some(message) = &event.message {
-                        let _ = sink_store.upsert_message(&sink_session, message);
+                        // The overflow fallback persists without
+                        // publication, but with the same edit
+                        // routing as the actor route: a raw upsert
+                        // would store an edit envelope as its own
+                        // row, drop an edit of a marked message,
+                        // and store a bodyless envelope the actor
+                        // route suppresses.
+                        let _ = persist_incoming_message(&sink_store, &sink_session, message);
                     }
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -2512,6 +2469,47 @@ mod tests {
             .unwrap()
             .expect("target stored");
         assert_eq!(fetched.body.as_deref(), Some("original wording"));
+    }
+
+    #[test]
+    fn r4_shared_persist_path_routes_edits_like_the_actor_route() {
+        // The channel overflow fallback persists through the same
+        // shared path as the actor route: a protocol edit for a
+        // never stored target must land under the target id as a
+        // marked edit, and a bodyless envelope must store nothing.
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let edit = NormalizedMessage {
+            id: MessageId("edit-7".to_owned()),
+            chat_jid: chat.clone(),
+            sender_jid: chat.clone(),
+            timestamp_unix: 1_700_000_000,
+            kind: MessageKind::Text,
+            body: Some("edited unseen wording".to_owned()),
+            media: None,
+            is_from_me: false,
+            quoted_id: None,
+            sender_alt: None,
+            recipient_alt: None,
+            edit_of: Some(MessageId("m9".to_owned())),
+        };
+        assert!(persist_incoming_message(&store, &id, &edit).unwrap());
+        let fetched = store
+            .get_message(&id, &chat, &MessageId("m9".to_owned()))
+            .unwrap()
+            .expect("the edited body must be stored under the target id");
+        assert_eq!(fetched.body.as_deref(), Some("edited unseen wording"));
+        let messages = store.list_messages(&id, &chat, 10, None).unwrap();
+        assert_eq!(messages.len(), 1, "no stray envelope row may be stored");
+        let mut bodyless = edit.clone();
+        bodyless.id = MessageId("edit-9".to_owned());
+        bodyless.body = None;
+        bodyless.edit_of = Some(MessageId("m9".to_owned()));
+        assert!(!persist_incoming_message(&store, &id, &bodyless).unwrap());
+        let messages = store.list_messages(&id, &chat, 10, None).unwrap();
+        assert_eq!(messages.len(), 1, "a bodyless envelope must store nothing");
     }
 
     #[test]
