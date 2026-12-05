@@ -6,7 +6,7 @@
     allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)
 )]
 
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -2781,8 +2781,14 @@ impl Store {
         session: &SessionId,
         new_owner: &Jid,
     ) -> Result<PreviousOwnerRead, StoreError> {
-        let conn = self.lock();
-        let tx = conn.unchecked_transaction()?;
+        let mut conn = self.lock();
+        // An immediate transaction takes the write lock up front:
+        // a deferred transaction's read snapshot could go stale
+        // when a separate connection commits first, and the audit
+        // insert would then fail instead of naming that commit's
+        // owner. With the write lock held from the start, no other
+        // connection can commit between the read and the insert.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous: Result<Option<String>, StoreError> = (|| {
             let mut stmt =
                 tx.prepare("SELECT value FROM session_meta WHERE session = ?1 AND key = ?2")?;

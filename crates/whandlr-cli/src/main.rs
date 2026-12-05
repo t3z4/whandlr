@@ -3115,10 +3115,10 @@ fn confirm_owner_set(
 /// read inside the append's store transaction, so the row cannot
 /// name a stale owner, and if that read fails the row is still
 /// written with just the new owner masked, the pre-existing
-/// fallback form, with the failure logged. Best effort, like
-/// `audit_deny`: a failed write (for example a store held by a
-/// running daemon) is only logged and never changes the
-/// cancellation outcome.
+/// fallback form, with the failure reported on stderr. Best
+/// effort, like `audit_deny`: a failed write (for example a store
+/// held by a running daemon) is only reported and never changes
+/// the cancellation outcome.
 fn audit_owner_set_cancelled(dir: &Path, sid: &SessionId, new_owner: &Jid) {
     let ts_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3142,9 +3142,13 @@ fn audit_owner_set_cancelled(dir: &Path, sid: &SessionId, new_owner: &Jid) {
         };
         match store.append_audit_with_previous_owner(&entry, sid, new_owner) {
             Ok(PreviousOwnerRead::Failed) => {
-                tracing::warn!(
-                    "reading the bound owner for the cancelled owner change audit entry \
-                     failed; the entry records the proposed owner alone"
+                // Reported on stderr directly, not through tracing:
+                // this command path never initializes a tracing
+                // subscriber (only daemon serve does), so a tracing
+                // warning here would never reach the operator.
+                eprintln!(
+                    "warning: reading the bound owner for the cancelled owner change \
+                     audit entry failed; the entry records the proposed owner alone"
                 );
                 Ok(())
             }
@@ -3153,7 +3157,7 @@ fn audit_owner_set_cancelled(dir: &Path, sid: &SessionId, new_owner: &Jid) {
         }
     });
     if let Err(err) = written {
-        tracing::warn!("writing the cancelled owner change audit entry failed: {err}");
+        eprintln!("warning: writing the cancelled owner change audit entry failed: {err}");
     }
 }
 
