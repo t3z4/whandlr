@@ -60,6 +60,14 @@ also binds a trusted owner principal to the session:
   one, because the bind path is driven by the paired account
   itself, so the presented LID is the owner's current one. A bind
   from any other PN never touches `owner_lid`.
+- Only a genuine LID is ever recorded as `owner_lid`. A value of
+  any other JID kind presented in the LID slot (for example a
+  phone number JID or a group JID) is ignored by the store and
+  never persisted, neither as `owner_lid` nor in `lid_pn_map`,
+  and owner matching accepts the LID form only when both the
+  recorded value and the candidate are genuine LIDs, so a wrong
+  kind value left in `owner_lid` by an older build can never
+  match as owner.
 - The pairing wizard states the trusted owner plainly at its save
   step, showing the number, before the operator types `yes`.
 - Session views never disclose the bound owner in full on a token

@@ -6,6 +6,7 @@
 + add `whandlr session owner` to show the bound owner and `whandlr session owner-set` to change it: an L4, local-only change that token callers cannot make, with the change and every refusal audited
 + audit successful token mints, allowlist changes, and writes_enabled changes with the caller principal, target, and result (denials were already audited)
 + fix session logout accepting a session-scoped token for its own session: logout now requires an admin or local caller, like session remove
++ fix a non LID value presented as the owner LID being persisted and matching as owner: the store now records only a genuine LID as owner_lid, owner matching requires both sides of the LID form to be genuine LIDs, and the pairing wizard and identity fallbacks present only a phone number JID as the trusted owner number
 
 ## 0.6.0
 
