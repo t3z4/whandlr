@@ -2477,10 +2477,13 @@ impl Store {
     }
 
     /// Bind the trusted owner principal at pairing time. The first
-    /// bind wins: when an owner is already bound this only fills in a
-    /// missing LID when the bind's PN is the bound owner itself, and
-    /// records the LID/PN pairing; it never replaces the bound owner
-    /// and never refills a LID for a different PN (changing the owner
+    /// bind wins: when an owner is already bound, a bind whose PN is
+    /// the bound owner itself sets `owner_lid` to the presented LID
+    /// (filling a missing one or replacing a stale one, because the
+    /// bind path is driven by the paired account itself, so the
+    /// presented LID is the owner's current one), and records the
+    /// LID/PN pairing; it never replaces the bound owner and never
+    /// touches `owner_lid` for a different PN (changing the owner
     /// is a separate, gated operation, see `set_owner`). The check
     /// and the write run under one store lock, so two concurrent
     /// completions cannot both report a fresh bind.
@@ -2509,17 +2512,19 @@ impl Store {
             }
         };
         if let Some(existing_pn) = existing {
-            // Fill a missing LID only when this bind is for the bound
-            // owner itself. A bind carrying a different PN (for
-            // example the paired account after a local owner change
-            // moved the principal elsewhere) must not refill the
-            // cleared LID, or the previous owner would match again
-            // through the LID half of the principal.
+            // Set the LID only when this bind is for the bound owner
+            // itself: fill a missing one, or replace a stale one when
+            // the owner presents a new LID. A bind carrying a
+            // different PN (for example the paired account after a
+            // local owner change moved the principal elsewhere) must
+            // not refill the cleared LID, or the previous owner would
+            // match again through the LID half of the principal.
             if existing_pn == pn.as_str() {
                 if let Some(lid) = lid {
                     conn.execute(
-                        "INSERT OR IGNORE INTO session_meta (session, key, value) \
-                         VALUES (?1, 'owner_lid', ?2)",
+                        "INSERT INTO session_meta (session, key, value) \
+                         VALUES (?1, 'owner_lid', ?2) \
+                         ON CONFLICT (session, key) DO UPDATE SET value = excluded.value",
                         params![session.as_str(), lid.as_str()],
                     )?;
                 }
@@ -4743,6 +4748,39 @@ mod tests {
         );
         assert_eq!(store.owner_jid(&session).unwrap(), Some(pn));
         assert_eq!(store.owner_lid(&session).unwrap(), Some(lid));
+    }
+
+    #[test]
+    fn bind_owner_same_pn_rebind_rotates_the_lid() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let other = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid1 = Jid::parse("27170734866654@lid").unwrap();
+        let lid2 = Jid::parse("19998887776655@lid").unwrap();
+
+        assert_eq!(
+            store.bind_owner(&session, &pn, Some(&lid1)).unwrap(),
+            OwnerBindOutcome::NewlyBound
+        );
+        assert_eq!(store.owner_lid(&session).unwrap(), Some(lid1.clone()));
+        // The bound owner presenting a new LID rotates the recorded
+        // LID: the bind path is driven by the paired account itself,
+        // so the presented LID is the owner's current one.
+        assert_eq!(
+            store.bind_owner(&session, &pn, Some(&lid2)).unwrap(),
+            OwnerBindOutcome::AlreadyBound
+        );
+        assert_eq!(store.owner_jid(&session).unwrap(), Some(pn.clone()));
+        assert_eq!(store.owner_lid(&session).unwrap(), Some(lid2.clone()));
+        // A bind from any other PN never touches owner_lid.
+        assert_eq!(
+            store.bind_owner(&session, &other, Some(&lid1)).unwrap(),
+            OwnerBindOutcome::AlreadyBound
+        );
+        assert_eq!(store.owner_jid(&session).unwrap(), Some(pn));
+        assert_eq!(store.owner_lid(&session).unwrap(), Some(lid2));
     }
 
     #[test]
