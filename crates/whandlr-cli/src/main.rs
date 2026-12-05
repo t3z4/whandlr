@@ -5781,6 +5781,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wizard_statement_local_owner_change_names_the_bound_owner_without_a_pairing_claim(
+    ) -> TestResult {
+        // Regression test: the bound owner was set by a confirmed
+        // local owner change (`session owner-set`), not by any
+        // pairing. Owner A is bound at pairing, a local user then
+        // changes the owner to account C, and a later pairing of
+        // account B reads C back. The read back is identical to
+        // first bind retention, so the statement must name C
+        // without claiming C was bound by an earlier pairing.
+        let cli = Cli {
+            json: false,
+            data_dir: Some(guard_temp_dir("wizard-owner-local-change")),
+            api_url: None,
+            token: None,
+            command: None,
+        };
+        let daemon = Daemon::start(daemon_config(&cli, Adapter::Fake))
+            .await
+            .map_err(bx)?;
+        let sid = SessionId::new("main").map_err(bx)?;
+        daemon
+            .create_session(&Caller::Local, sid.clone(), false)
+            .map_err(bx)?;
+        let owner_a = Jid::parse("6281112221111@s.whatsapp.net").map_err(bx)?;
+        daemon
+            .store()
+            .bind_owner(&sid, &owner_a, None)
+            .map_err(bx)?;
+        let owner_c = Jid::parse("6283334445555@s.whatsapp.net").map_err(bx)?;
+        daemon
+            .set_owner(
+                &Caller::Local,
+                &sid,
+                &owner_c,
+                &Confirmation::InteractiveLocal,
+            )
+            .map_err(bx)?;
+        let backend = PairBackend::Local(daemon.clone());
+        let statement = wizard_owner_statement(
+            &backend,
+            &sid,
+            "6285553332222",
+            &wizard::PriorBoundOwner::Unbound,
+        )
+        .await;
+        daemon.shutdown().await;
+        assert!(
+            statement.contains("+6283334445555"),
+            "the statement must name the bound owner: {statement}"
+        );
+        assert!(
+            statement.contains("already bound to this session"),
+            "the statement must state the binding without a history claim: {statement}"
+        );
+        assert!(
+            !statement.contains("earlier pairing"),
+            "the statement must not claim the owner was bound by a pairing: {statement}"
+        );
+        assert!(
+            !statement.contains("6285553332222"),
+            "the statement must not name the just paired account as the trusted owner: {statement}"
+        );
+        assert!(
+            !statement.contains("paired account itself"),
+            "the statement must not claim the paired account is the owner: {statement}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn wizard_statement_local_fresh_pairing_is_the_paired_account() -> TestResult {
         // The store bind at link time bound the account that just
         // paired, so the local statement is the long standing one,

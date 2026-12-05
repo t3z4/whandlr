@@ -128,14 +128,16 @@ pub fn bound_owner_from_masked(
 /// The trusted owner statement shown at the wizard save step,
 /// decided from the bound owner read back after pairing. When the
 /// just paired account is the bound owner the statement is exactly
-/// `trusted_owner_statement`; when an earlier account stays bound
-/// the statement names that account instead, and when no bound
-/// owner could be read back it names no account at all.
+/// `trusted_owner_statement`; when a different account is the bound
+/// owner the statement names that account instead, without claiming
+/// how it was bound (a pairing or a confirmed local owner change
+/// read back the same), and when no bound owner could be read back
+/// it names no account at all.
 pub fn trusted_owner_statement_decided(paired_phone: &str, bound: &BoundOwner) -> String {
     match bound {
         BoundOwner::PairedAccount => trusted_owner_statement(paired_phone),
         BoundOwner::Earlier(shown) => format!(
-            "Trusted owner: {shown} (bound from an earlier pairing; pairing a different account does not change it, only a local user can change it later)"
+            "Trusted owner: {shown} (already bound to this session; pairing a different account does not change it, only a local user can change it later)"
         ),
         BoundOwner::Known(shown) => format!(
             "Trusted owner: {shown} (only a local user can change this later)"
@@ -267,24 +269,37 @@ mod tests {
             trusted_owner_statement_decided("6281234567890", &BoundOwner::PairedAccount),
             trusted_owner_statement("6281234567890")
         );
-        // An earlier owner stays bound: the statement names that
+        // A different owner is bound: the statement names that
         // owner, in the presentation it was read back with (full
         // number from a local read, masked from a token surface),
-        // and never claims the just paired account.
+        // and never claims the just paired account. It also makes
+        // no claim about how the owner was bound: the read back
+        // cannot tell a first bind at pairing from a confirmed
+        // local owner change, so neither history may be stated.
         let statement = trusted_owner_statement_decided(
             "6285553332222",
             &BoundOwner::Earlier("+6281112221111".to_owned()),
         );
         assert!(statement.contains("+6281112221111"), "{statement}");
+        assert!(
+            statement.contains("already bound to this session"),
+            "{statement}"
+        );
         assert!(!statement.contains("6285553332222"), "{statement}");
         assert!(!statement.contains("paired account itself"), "{statement}");
+        assert!(!statement.contains("earlier pairing"), "{statement}");
         let statement = trusted_owner_statement_decided(
             "6285553332222",
             &BoundOwner::Earlier("+62 *** *** 1111".to_owned()),
         );
         assert!(statement.contains("+62 *** *** 1111"), "{statement}");
+        assert!(
+            statement.contains("already bound to this session"),
+            "{statement}"
+        );
         assert!(!statement.contains("6285553332222"), "{statement}");
         assert!(!statement.contains("paired account itself"), "{statement}");
+        assert!(!statement.contains("earlier pairing"), "{statement}");
         // Nothing read back: no account is named as the owner,
         // and the statement does not claim the session is unbound
         // either, since the read itself may have failed while an
