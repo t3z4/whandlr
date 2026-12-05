@@ -1557,7 +1557,14 @@ impl Store {
         }
         let canonical = resolve_alias(&conn, session, chat, original_id)?;
         let target = canonical.as_ref().unwrap_or(original_id);
-        let changed = conn.execute(
+        // The body, search row, alias and chat preview changes
+        // commit in one transaction: a failure midway must not
+        // leave an alias recorded for an edit whose other effects
+        // never landed, because the ordering guard above would
+        // then treat a redelivery of that edit as already applied
+        // and skip the rest permanently.
+        let tx = conn.unchecked_transaction()?;
+        let changed = tx.execute(
             "UPDATE messages SET body = ?4, edited = 1 \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
             params![session.as_str(), chat.as_str(), target.0, new_body],
@@ -1565,12 +1572,12 @@ impl Store {
         if changed == 0 {
             return Ok(false);
         }
-        conn.execute(
+        tx.execute(
             "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
             params![session.as_str(), chat.as_str(), target.0],
         )?;
         if !new_body.is_empty() {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO messages_fts (session, chat_jid, msg_id, body) \
                  VALUES (?1, ?2, ?3, ?4)",
                 params![session.as_str(), chat.as_str(), target.0, new_body],
@@ -1578,7 +1585,7 @@ impl Store {
         }
         if let Some(edit_id) = edit_id {
             if edit_id != target {
-                conn.execute(
+                tx.execute(
                     "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
                      VALUES (?1, ?2, ?3, ?4) \
                      ON CONFLICT (session, chat_jid, alias_id) \
@@ -1590,7 +1597,7 @@ impl Store {
         // Refresh the chat row from the newest stored message, the
         // same source upsert_message maintains, so a preview that
         // quoted the pre-edit body cannot survive the edit.
-        let newest: Option<(Option<String>, i64)> = conn
+        let newest: Option<(Option<String>, i64)> = tx
             .query_row(
                 "SELECT body, ts FROM messages \
                  WHERE session = ?1 AND chat_jid = ?2 \
@@ -1602,12 +1609,13 @@ impl Store {
         if let Some((body, ts)) = newest {
             let preview: Option<String> =
                 body.as_ref().map(|text| text.chars().take(120).collect());
-            conn.execute(
+            tx.execute(
                 "UPDATE chats SET last_ts = ?3, last_preview = ?4 \
                  WHERE session = ?1 AND jid = ?2",
                 params![session.as_str(), chat.as_str(), ts, preview],
             )?;
         }
+        tx.commit()?;
         Ok(true)
     }
 
