@@ -128,15 +128,16 @@ and the result:
   completion (target is the masked owner number, result `bound`).
 - `owner_change`: a local owner change succeeded (result `done`;
   the success row records the old and the new owner, each masked,
-  in `old -> new` form, so the change can be reconstructed from
-  the log alone, or just the new owner masked when there was no
-  bound owner or the new owner equals the bound owner), every
+  in `old -> new` form, so the masked transition is recorded in
+  the log, though the owners cannot be identified from the log
+  alone, or just the new owner masked when there was no bound
+  owner or the new owner equals the bound owner), every
   refused non-local attempt (a denial row), and a local attempt
   cancelled at the typed confirmation prompt (a denial row in the
   same form as the success row: the bound owner and the attempted
   owner, each masked, in `old -> new` form, or just the attempted
-  owner masked when no owner was bound or the attempted owner
-  equals the bound owner).
+  owner masked when no owner was bound, the attempted owner
+  equals the bound owner, or the bound owner could not be read).
 - `token_create`: a token mint succeeded on the daemon path. The
   raw token and its hash never enter the log.
 - `set_allowlist` and `set_writes_enabled`: a successful change to
