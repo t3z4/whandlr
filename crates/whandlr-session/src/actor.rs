@@ -542,11 +542,16 @@ pub fn merge_seq(persisted: u64, memory: u64) -> u64 {
 /// secret encrypted edit carries no readable body (decrypting it
 /// needs the edited message's stored secret, which whandlr does
 /// not keep), so nothing is stored for it and the envelope must
-/// not become a message of its own. Returns `Ok(false)` when
-/// nothing was stored (the bodyless edit case), `Ok(true)` when
-/// the message is in the store. Shared by the actor's event
-/// route and the adapter channel overflow fallback, so both
-/// paths persist edits the same way.
+/// not become a message of its own; the pairings it carries are
+/// still learned, exactly as on the applied edit path, so a
+/// bodyless edit can be the delivery that merges the threads.
+/// Edits are applied with the delivery's own stanza timestamp as
+/// the ordering key, so an edit that was made earlier cannot
+/// overwrite a later edit whichever path persists it first.
+/// Returns `Ok(false)` when nothing was stored (the bodyless
+/// edit case), `Ok(true)` when the message is in the store.
+/// Shared by the actor's event route and the adapter channel
+/// overflow fallback, so both paths persist edits the same way.
 fn persist_incoming_message(
     store: &Store,
     session: &SessionId,
@@ -556,6 +561,7 @@ fn persist_incoming_message(
         let body = match message.body.as_deref() {
             Some(body) => body,
             None => {
+                store.learn_message_pairings(session, message)?;
                 tracing::warn!(
                     session = %session,
                     target = %edit_of.0,
@@ -570,7 +576,14 @@ fn persist_incoming_message(
             Some(&message.id)
         };
         store.learn_message_pairings(session, message)?;
-        if store.apply_edit(session, &message.chat_jid, edit_of, body, edit_id)? {
+        if store.apply_edit_at(
+            session,
+            &message.chat_jid,
+            edit_of,
+            body,
+            edit_id,
+            Some(message.timestamp_unix),
+        )? {
             return Ok(true);
         }
         let mut fallback = message.clone();

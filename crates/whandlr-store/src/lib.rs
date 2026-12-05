@@ -157,6 +157,7 @@ CREATE TABLE IF NOT EXISTS messages (
     quoted_id TEXT,
     read_flag INTEGER NOT NULL DEFAULT 0,
     edited INTEGER NOT NULL DEFAULT 0,
+    edit_ts INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session, chat_jid, id)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_chat_ts
@@ -961,6 +962,14 @@ impl Store {
             "ALTER TABLE operations ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''",
             [],
         );
+        // Same for the edit ordering column on messages, which
+        // databases created before it existed do not have yet. The
+        // default 0 means no timestamped edit has been recorded for
+        // the row, so any timestamped edit applies over it.
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN edit_ts INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         // Same for the edited marker on messages, which databases
         // created before it existed do not have yet. When the
         // column is genuinely new, every stored row predates the
@@ -1573,26 +1582,58 @@ impl Store {
             params![session.as_str(), chat_jid.as_str(), msg.id.0],
             |row| row.get::<_, i64>(0),
         )? != 0;
+        // Edit ordering guard, the same rule apply_edit_at enforces:
+        // the fallback message carries its edit delivery timestamp,
+        // and an edit older than the last edit applied to this
+        // target must not revert it. The stale edit's alias is
+        // still recorded below, so its redelivery no-ops on the
+        // alias check instead of being re-evaluated.
+        let stale_edit = if target_exists {
+            let stored_edit_ts: i64 = tx.query_row(
+                "SELECT edit_ts FROM messages \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                params![session.as_str(), chat_jid.as_str(), msg.id.0],
+                |row| row.get(0),
+            )?;
+            msg.timestamp_unix < stored_edit_ts
+        } else {
+            false
+        };
         if target_exists {
-            if let Some(body) = &msg.body {
+            if stale_edit {
+                // No body or marker change: the newer edit stands.
+            } else if let Some(body) = &msg.body {
                 tx.execute(
-                    "UPDATE messages SET body = ?4, edited = 1 \
+                    "UPDATE messages SET body = ?4, edited = 1, \
+                     edit_ts = MAX(edit_ts, ?5) \
                      WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
-                    params![session.as_str(), chat_jid.as_str(), msg.id.0, body],
+                    params![
+                        session.as_str(),
+                        chat_jid.as_str(),
+                        msg.id.0,
+                        body,
+                        msg.timestamp_unix
+                    ],
                 )?;
             } else {
                 tx.execute(
-                    "UPDATE messages SET edited = 1 \
+                    "UPDATE messages SET edited = 1, \
+                     edit_ts = MAX(edit_ts, ?4) \
                      WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
-                    params![session.as_str(), chat_jid.as_str(), msg.id.0],
+                    params![
+                        session.as_str(),
+                        chat_jid.as_str(),
+                        msg.id.0,
+                        msg.timestamp_unix
+                    ],
                 )?;
             }
         } else {
             tx.execute(
                 "INSERT INTO messages \
                  (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
-                  is_from_me, quoted_id, read_flag, edited) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1)",
+                  is_from_me, quoted_id, read_flag, edited, edit_ts) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?5)",
                 params![
                     session.as_str(),
                     chat_jid.as_str(),
@@ -1631,12 +1672,14 @@ impl Store {
         if target_exists {
             // The row kept its original timestamp, so refresh the
             // chat row from the newest stored message, the same
-            // source apply_edit uses, instead of the delivery time.
+            // source apply_edit uses, instead of the delivery time,
+            // with the same preview rule: timestamp descending,
+            // arrival order (rowid) breaking exact ties.
             let newest: Option<(Option<String>, i64)> = tx
                 .query_row(
                     "SELECT body, ts FROM messages \
                      WHERE session = ?1 AND chat_jid = ?2 \
-                     ORDER BY ts DESC, id DESC LIMIT 1",
+                     ORDER BY ts DESC, rowid DESC LIMIT 1",
                     params![session.as_str(), chat_jid.as_str()],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
@@ -1705,6 +1748,40 @@ impl Store {
         new_body: &str,
         edit_id: Option<&MessageId>,
     ) -> Result<bool, StoreError> {
+        self.apply_edit_at(session, chat, original_id, new_body, edit_id, None)
+    }
+
+    /// `apply_edit` with the edit delivery's own ordering key: the
+    /// stanza timestamp of the delivery that carried the edit, as
+    /// the adapter reports it on the normalized message. Every
+    /// readable inbound edit form carries that timestamp (protocol
+    /// MESSAGE_EDIT envelopes, secret encrypted envelopes, and the
+    /// stanza MessageEdit form alike: all are normalized from the
+    /// same message info), so all of them are ordered by it,
+    /// including the same id form, whose delivery timestamp is the
+    /// only ordering signal it has. The key of the last applied
+    /// edit is stored on the target row (`edit_ts`), and an edit
+    /// whose key is older than the stored one is refused as a
+    /// no-op (it returns true: the target is stored and the current
+    /// body stands), whichever persistence path commits first. An
+    /// equal key applies: a redelivery of the same edit is then a
+    /// plain idempotent reapply, and two distinct edits stamped in
+    /// the same second cannot be told apart by any key the delivery
+    /// carries. A caller with no delivery timestamp (an edit this
+    /// account itself just sent, applied from its send receipt)
+    /// passes `None`: it applies unconditionally and does not move
+    /// the stored key, so it is judged as the newest local action
+    /// without inventing a wire timestamp for it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_edit_at(
+        &self,
+        session: &SessionId,
+        chat: &Jid,
+        original_id: &MessageId,
+        new_body: &str,
+        edit_id: Option<&MessageId>,
+        edit_ts: Option<i64>,
+    ) -> Result<bool, StoreError> {
         let resolved = self.canonical_chat(session, chat);
         let chat = &resolved;
         let conn = self.lock();
@@ -1739,10 +1816,42 @@ impl Store {
         // then treat a redelivery of that edit as already applied
         // and skip the rest permanently.
         let tx = conn.unchecked_transaction()?;
+        // Edit ordering guard, checked inside the same transaction
+        // that applies the edit: an edit older than the last edit
+        // applied to this target must not revert it, even when it
+        // is a first time edit id that no alias records yet (two
+        // distinct edits of one target can persist in either order
+        // through the actor route and the overflow sink).
+        let stored_edit_ts: Option<i64> = tx
+            .query_row(
+                "SELECT edit_ts FROM messages \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                params![session.as_str(), chat.as_str(), target.0],
+                |row| row.get(0),
+            )
+            .ok();
+        let Some(stored_edit_ts) = stored_edit_ts else {
+            return Ok(false);
+        };
+        if let Some(edit_ts) = edit_ts {
+            if edit_ts < stored_edit_ts {
+                return Ok(true);
+            }
+        }
+        let applied_edit_ts = match edit_ts {
+            Some(edit_ts) => edit_ts.max(stored_edit_ts),
+            None => stored_edit_ts,
+        };
         let changed = tx.execute(
-            "UPDATE messages SET body = ?4, edited = 1 \
+            "UPDATE messages SET body = ?4, edited = 1, edit_ts = ?5 \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
-            params![session.as_str(), chat.as_str(), target.0, new_body],
+            params![
+                session.as_str(),
+                chat.as_str(),
+                target.0,
+                new_body,
+                applied_edit_ts
+            ],
         )?;
         if changed == 0 {
             return Ok(false);
@@ -1771,12 +1880,16 @@ impl Store {
         }
         // Refresh the chat row from the newest stored message, the
         // same source upsert_message maintains, so a preview that
-        // quoted the pre-edit body cannot survive the edit.
+        // quoted the pre-edit body cannot survive the edit. The
+        // preview rule everywhere is timestamp descending with
+        // arrival order (rowid) breaking exact ties, the rule the
+        // merge recompute uses: rowid order is the order messages
+        // actually arrived in, while id order is arbitrary.
         let newest: Option<(Option<String>, i64)> = tx
             .query_row(
                 "SELECT body, ts FROM messages \
                  WHERE session = ?1 AND chat_jid = ?2 \
-                 ORDER BY ts DESC, id DESC LIMIT 1",
+                 ORDER BY ts DESC, rowid DESC LIMIT 1",
                 params![session.as_str(), chat.as_str()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
