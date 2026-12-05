@@ -2323,11 +2323,7 @@ impl PairBackend {
     /// proves the paired account there, because the read back and
     /// the bind are not serialized and another pairing can bind a
     /// different account that shares the mask in between.
-    async fn bound_owner(
-        &self,
-        sid: &SessionId,
-        paired_number: &str,
-    ) -> wizard::BoundOwner {
+    async fn bound_owner(&self, sid: &SessionId, paired_number: &str) -> wizard::BoundOwner {
         let paired_digits: String = paired_number
             .chars()
             .filter(|c| c.is_ascii_digit())
@@ -2342,10 +2338,7 @@ impl PairBackend {
                         .map(|jid| jid.masked())
                         .ok()
                 };
-                wizard::bound_owner_from_masked(
-                    paired_masked.as_deref(),
-                    current_masked.as_deref(),
-                )
+                wizard::bound_owner_from_masked(paired_masked.as_deref(), current_masked.as_deref())
             }
             Self::Local(daemon) => {
                 let (owner, _) = match daemon.owner_principal(sid) {
@@ -2632,10 +2625,7 @@ async fn complete_pairing(
     }
     // State the trusted owner plainly before the typed yes (see
     // the security model in docs/auth-model.md).
-    println!(
-        "{}",
-        wizard_owner_statement(backend, sid, &number).await
-    );
+    println!("{}", wizard_owner_statement(backend, sid, &number).await);
     confirm_session_save(
         backend,
         sid,
@@ -5611,8 +5601,7 @@ mod tests {
         let base = spawn_fake_rest(&fake).await?;
         let backend = PairBackend::Rest(rest_at(base));
         let sid = SessionId::new("main").map_err(bx)?;
-        let statement =
-            wizard_owner_statement(&backend, &sid, "6285553332222").await;
+        let statement = wizard_owner_statement(&backend, &sid, "6285553332222").await;
         assert_eq!(
             statement,
             wizard::trusted_owner_statement_decided(
@@ -5701,8 +5690,7 @@ mod tests {
             .bind_owner(&sid, &owner_a, None)
             .map_err(bx)?;
         let backend = PairBackend::Local(daemon.clone());
-        let statement =
-            wizard_owner_statement(&backend, &sid, "6285553332222").await;
+        let statement = wizard_owner_statement(&backend, &sid, "6285553332222").await;
         daemon.shutdown().await;
         assert!(
             statement.contains("+6281112221111"),
@@ -5758,8 +5746,7 @@ mod tests {
             )
             .map_err(bx)?;
         let backend = PairBackend::Local(daemon.clone());
-        let statement =
-            wizard_owner_statement(&backend, &sid, "6285553332222").await;
+        let statement = wizard_owner_statement(&backend, &sid, "6285553332222").await;
         daemon.shutdown().await;
         assert!(
             statement.contains("+6283334445555"),
@@ -5806,8 +5793,7 @@ mod tests {
         let paired = Jid::parse("6285553332222@s.whatsapp.net").map_err(bx)?;
         daemon.store().bind_owner(&sid, &paired, None).map_err(bx)?;
         let backend = PairBackend::Local(daemon.clone());
-        let statement =
-            wizard_owner_statement(&backend, &sid, "6285553332222").await;
+        let statement = wizard_owner_statement(&backend, &sid, "6285553332222").await;
         daemon.shutdown().await;
         assert_eq!(statement, wizard::trusted_owner_statement("6285553332222"));
         Ok(())
@@ -5839,8 +5825,7 @@ mod tests {
             .bind_owner(&sid, &owner_a, None)
             .map_err(bx)?;
         let backend = PairBackend::Local(daemon.clone());
-        let statement =
-            wizard_owner_statement(&backend, &sid, "").await;
+        let statement = wizard_owner_statement(&backend, &sid, "").await;
         daemon.shutdown().await;
         assert!(
             statement.contains("+6281112221111"),
