@@ -107,6 +107,20 @@ pub enum RegisterOutcome {
     LimitReached,
 }
 
+/// The outcome of one edit application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditOutcome {
+    /// The edit landed on the stored target (or is a redelivery
+    /// of an edit that already landed).
+    Applied,
+    /// The target is stored but the edit is older than the last
+    /// edit applied to it: nothing changed and the current body
+    /// stands.
+    Stale,
+    /// The target is not stored.
+    Missing,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error(transparent)]
@@ -667,6 +681,7 @@ fn row_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<NormalizedMessage> {
         sender_alt: None,
         recipient_alt: None,
         edit_of: None,
+        edit_timestamp_ms: None,
     })
 }
 
@@ -1584,11 +1599,12 @@ impl Store {
             |row| row.get::<_, i64>(0),
         )? != 0;
         // Edit ordering guard, the same rule apply_edit_at enforces:
-        // the fallback message carries its edit delivery timestamp,
-        // and an edit older than the last edit applied to this
-        // target must not revert it. The stale edit's alias is
-        // still recorded below, so its redelivery no-ops on the
-        // alias check instead of being re-evaluated.
+        // the fallback message carries its edit ordering key, and
+        // an edit older than the last edit applied to this target
+        // must not revert it. The stale edit's alias is still
+        // recorded below, so its redelivery no-ops on the alias
+        // check instead of being re-evaluated.
+        let order_key = msg.edit_order_key();
         let stale_edit = if target_exists {
             let stored_edit_ts: i64 = tx.query_row(
                 "SELECT edit_ts FROM messages \
@@ -1596,7 +1612,7 @@ impl Store {
                 params![session.as_str(), chat_jid.as_str(), msg.id.0],
                 |row| row.get(0),
             )?;
-            msg.timestamp_unix < stored_edit_ts
+            order_key < stored_edit_ts
         } else {
             false
         };
@@ -1613,7 +1629,7 @@ impl Store {
                         chat_jid.as_str(),
                         msg.id.0,
                         body,
-                        msg.timestamp_unix
+                        order_key
                     ],
                 )?;
             } else {
@@ -1625,7 +1641,7 @@ impl Store {
                         session.as_str(),
                         chat_jid.as_str(),
                         msg.id.0,
-                        msg.timestamp_unix
+                        order_key
                     ],
                 )?;
             }
@@ -1634,7 +1650,7 @@ impl Store {
                 "INSERT INTO messages \
                  (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
                   is_from_me, quoted_id, read_flag, edited, edit_ts) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?5)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12)",
                 params![
                     session.as_str(),
                     chat_jid.as_str(),
@@ -1647,6 +1663,7 @@ impl Store {
                     i64::from(msg.is_from_me),
                     msg.quoted_id.as_ref().map(|q| q.0.as_str()),
                     read_flag,
+                    order_key,
                 ],
             )?;
         }
@@ -1752,29 +1769,30 @@ impl Store {
         self.apply_edit_at(session, chat, original_id, new_body, edit_id, None)
     }
 
-    /// `apply_edit` with the edit delivery's own ordering key: the
-    /// stanza timestamp of the delivery that carried the edit, as
-    /// the adapter reports it on the normalized message. Every
-    /// readable inbound edit form carries that timestamp (protocol
-    /// MESSAGE_EDIT envelopes, secret encrypted envelopes, and the
-    /// stanza MessageEdit form alike: all are normalized from the
-    /// same message info), so all of them are ordered by it,
-    /// including the same id form, whose delivery timestamp is the
-    /// only ordering signal it has. The key of the last applied
-    /// edit is stored on the target row (`edit_ts`), and an edit
-    /// whose key is older than the stored one is refused as a
-    /// no-op (it returns true: the target is stored and the current
-    /// body stands), whichever persistence path commits first. An
-    /// equal key applies: a redelivery of the same edit is then a
-    /// plain idempotent reapply, and two distinct edits stamped in
-    /// the same second cannot be told apart by any key the delivery
-    /// carries. A caller with no delivery timestamp (an edit this
-    /// account itself just sent, applied from its send receipt)
-    /// passes `None`: it applies unconditionally and does not move
-    /// the stored key, so it is judged as the newest local action
-    /// without inventing a wire timestamp for it.
+
+    /// `apply_edit` with the edit's own ordering key, in
+    /// milliseconds: the protocol edit timestamp when the envelope
+    /// carries one, else the delivery's stanza timestamp scaled to
+    /// milliseconds (see `NormalizedMessage::edit_order_key`).
+    /// Every readable inbound edit form is normalized with such a
+    /// key (protocol MESSAGE_EDIT envelopes, secret encrypted
+    /// envelopes, and the stanza MessageEdit form alike), so all
+    /// of them are ordered by it, including the same id form,
+    /// whose delivery timestamp is the only ordering signal it
+    /// has. The key of the last applied edit is stored on the
+    /// target row (`edit_ts`), and an edit whose key is older than
+    /// the stored one is refused as stale (the target is stored
+    /// and the current body stands), whichever persistence path
+    /// commits first. An equal key applies: a
+    /// redelivery of the same edit is then a plain idempotent
+    /// reapply, and two distinct edits stamped at the same
+    /// millisecond cannot be told apart by any key the delivery
+    /// carries. A caller with no timestamp at all passes `None`:
+    /// it applies unconditionally and does not move the stored
+    /// key. The daemon's own edit path is not such a caller: it
+    /// passes its send receipt time, scaled to milliseconds.
     #[allow(clippy::too_many_arguments)]
-    pub fn apply_edit_at(
+    fn apply_edit_inner(
         &self,
         session: &SessionId,
         chat: &Jid,
@@ -1782,7 +1800,7 @@ impl Store {
         new_body: &str,
         edit_id: Option<&MessageId>,
         edit_ts: Option<i64>,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<EditOutcome, StoreError> {
         let resolved = self.canonical_chat(session, chat);
         let chat = &resolved;
         let conn = self.lock();
@@ -1804,7 +1822,7 @@ impl Store {
                     )
                     .ok();
                 if already.is_some() {
-                    return Ok(true);
+                    return Ok(EditOutcome::Applied);
                 }
             }
         }
@@ -1832,11 +1850,11 @@ impl Store {
             )
             .ok();
         let Some(stored_edit_ts) = stored_edit_ts else {
-            return Ok(false);
+            return Ok(EditOutcome::Missing);
         };
         if let Some(edit_ts) = edit_ts {
             if edit_ts < stored_edit_ts {
-                return Ok(true);
+                return Ok(EditOutcome::Stale);
             }
         }
         let applied_edit_ts = match edit_ts {
@@ -1855,7 +1873,7 @@ impl Store {
             ],
         )?;
         if changed == 0 {
-            return Ok(false);
+            return Ok(EditOutcome::Missing);
         }
         tx.execute(
             "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
@@ -1905,7 +1923,39 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(true)
+        Ok(EditOutcome::Applied)
+    }
+
+    /// `apply_edit_inner` as a boolean: true when the target is
+    /// stored (the edit applied, or was refused as stale and the
+    /// current body stands), false when it is not stored.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_edit_at(
+        &self,
+        session: &SessionId,
+        chat: &Jid,
+        original_id: &MessageId,
+        new_body: &str,
+        edit_id: Option<&MessageId>,
+        edit_ts: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        Ok(self.apply_edit_inner(session, chat, original_id, new_body, edit_id, edit_ts)?
+            != EditOutcome::Missing)
+    }
+
+    /// `apply_edit_inner` with its full outcome, for callers that
+    /// must tell a refused edit apart from an applied one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_edit_detailed(
+        &self,
+        session: &SessionId,
+        chat: &Jid,
+        original_id: &MessageId,
+        new_body: &str,
+        edit_id: Option<&MessageId>,
+        edit_ts: Option<i64>,
+    ) -> Result<EditOutcome, StoreError> {
+        self.apply_edit_inner(session, chat, original_id, new_body, edit_id, edit_ts)
     }
 
     pub fn list_chats(
@@ -3521,6 +3571,7 @@ mod tests {
             sender_alt: None,
             recipient_alt: None,
             edit_of: None,
+            edit_timestamp_ms: None,
         }
     }
 

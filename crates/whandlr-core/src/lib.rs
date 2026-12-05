@@ -424,6 +424,26 @@ pub struct NormalizedMessage {
     /// which whandlr does not keep, so such edits are recognised
     /// and reported but not applied. Plain deliveries carry `None`.
     pub edit_of: Option<MessageId>,
+    /// The protocol timestamp of an edit delivery in milliseconds,
+    /// when the envelope carries one finer than the stanza
+    /// timestamp: a protocol MESSAGE_EDIT reports the moment the
+    /// edit was made as `timestamp_ms`. Only meaningful when
+    /// `edit_of` is set; other forms carry `None` and are ordered
+    /// by the stanza timestamp instead.
+    pub edit_timestamp_ms: Option<i64>,
+}
+
+impl NormalizedMessage {
+    /// The ordering key of an edit delivery, in milliseconds: the
+    /// protocol edit timestamp when the envelope carries one, else
+    /// the stanza timestamp scaled to milliseconds. Two edits of
+    /// one message are ordered by this key, so an edit made
+    /// earlier cannot overwrite one made later whichever order
+    /// they persist in.
+    pub fn edit_order_key(&self) -> i64 {
+        self.edit_timestamp_ms
+            .unwrap_or_else(|| self.timestamp_unix.saturating_mul(1000))
+    }
 }
 
 /// Reference to the message a reply quotes: its id, its author, and
@@ -1546,6 +1566,7 @@ mod tests {
             sender_alt: None,
             recipient_alt: None,
             edit_of: None,
+            edit_timestamp_ms: None,
         };
         let target = MessageTarget::from_message(&message, &group);
         assert_eq!(target.sender, Some(sender.clone()));

@@ -2922,6 +2922,7 @@ impl Daemon {
             sender_alt: None,
             recipient_alt: None,
             edit_of: None,
+            edit_timestamp_ms: None,
         };
         if let Err(err) = self.store.upsert_message(id, &message) {
             tracing::warn!("persisting a sent message failed: {err}");
@@ -4863,10 +4864,19 @@ impl Daemon {
             .message_id
             .as_ref()
             .map(|raw| MessageId(raw.clone()));
-        if let Err(err) = self
-            .store
-            .apply_edit(id, chat, message_id, text, edit_id.as_ref())
-        {
+        // The receipt carries the send time: record it as the
+        // edit's ordering key (in milliseconds, the scale inbound
+        // edit keys use), so a delayed inbound edit made before
+        // this local edit cannot revert it, while a genuinely
+        // newer inbound edit still supersedes it.
+        if let Err(err) = self.store.apply_edit_at(
+            id,
+            chat,
+            message_id,
+            text,
+            edit_id.as_ref(),
+            Some(receipt.timestamp_unix.saturating_mul(1000)),
+        ) {
             tracing::warn!("persisting a message edit failed: {err}");
         }
         Ok(receipt)
@@ -5730,6 +5740,7 @@ mod tests {
                 sender_alt: None,
                 recipient_alt: None,
                 edit_of: None,
+                edit_timestamp_ms: None,
             },
         )?;
         Ok(())

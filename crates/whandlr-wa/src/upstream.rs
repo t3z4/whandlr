@@ -434,7 +434,7 @@ fn detect_edit(
     msg: &wa::Message,
     info_edit: &whatsapp_rust::wacore::types::message::EditAttribute,
     own_id: &str,
-) -> (Option<MessageId>, Option<String>) {
+) -> (Option<MessageId>, Option<String>, Option<i64>) {
     use whatsapp_rust::wacore::types::message::EditAttribute;
     if let Some(protocol) = msg.protocol_message.as_option() {
         if protocol.r#type == Some(wa::message::protocol_message::Type::MESSAGE_EDIT) {
@@ -473,19 +473,23 @@ fn detect_edit(
                     })
             });
             if target.is_some() {
-                return (target, body);
+                // The protocol envelope carries the moment the
+                // edit was made in milliseconds, finer than the
+                // stanza timestamp: it is the ordering key for
+                // this edit.
+                return (target, body, protocol.timestamp_ms);
             }
         }
     }
     if let Some(envelope) = whatsapp_rust::features::message_edit::extract_envelope(msg) {
         if let Some(target) = envelope.target_id() {
-            return (Some(MessageId(target.to_owned())), None);
+            return (Some(MessageId(target.to_owned())), None, None);
         }
     }
     if *info_edit == EditAttribute::MessageEdit {
-        return (Some(MessageId(own_id.to_owned())), None);
+        return (Some(MessageId(own_id.to_owned())), None, None);
     }
-    (None, None)
+    (None, None, None)
 }
 
 fn message_key(chat: &Jid, id: &MessageId, target: &MessageTarget) -> wa::MessageKey {
@@ -814,7 +818,7 @@ impl WaPort for UpstreamAdapter {
                         // edit envelope carries the edited body
                         // inside it, which the extraction above
                         // never sees, so it is read here.
-                        let (edit_of, edit_body) =
+                        let (edit_of, edit_body, edit_timestamp_ms) =
                             detect_edit(msg, &ctx.info.edit, ctx.info.id.as_ref());
                         if body.is_none() {
                             if let Some(edit_body) = edit_body {
@@ -835,6 +839,7 @@ impl WaPort for UpstreamAdapter {
                             sender_alt,
                             recipient_alt,
                             edit_of,
+                            edit_timestamp_ms,
                         };
                         let mut event = NormalizedEvent::new(
                             session_id,
@@ -2329,11 +2334,17 @@ mod catalog_pager_tests {
         key.id = Some("m1".to_owned());
         protocol.key = MessageField::some(key);
         protocol.edited_message = MessageField::some(edited);
+        protocol.timestamp_ms = Some(1_700_000_300_900);
         let mut msg = wa::Message::default();
         msg.protocol_message = MessageField::some(protocol);
-        let (target, body) = detect_edit(&msg, &EditAttribute::Empty, "edit-1");
+        let (target, body, edit_ts_ms) = detect_edit(&msg, &EditAttribute::Empty, "edit-1");
         assert_eq!(target, Some(MessageId("m1".to_owned())));
         assert_eq!(body.as_deref(), Some("edited wording"));
+        assert_eq!(
+            edit_ts_ms,
+            Some(1_700_000_300_900),
+            "the protocol edit timestamp is the ordering key"
+        );
     }
 
     #[test]
@@ -2341,10 +2352,11 @@ mod catalog_pager_tests {
         use whatsapp_rust::wacore::types::message::EditAttribute;
         let mut msg = wa::Message::default();
         msg.conversation = Some("edited wording".to_owned());
-        let (target, body) = detect_edit(&msg, &EditAttribute::MessageEdit, "m1");
+        let (target, body, edit_ts_ms) = detect_edit(&msg, &EditAttribute::MessageEdit, "m1");
         assert_eq!(target, Some(MessageId("m1".to_owned())));
         assert_eq!(body, None, "the body is the message body itself");
-        let (target, _) = detect_edit(&msg, &EditAttribute::Empty, "m1");
+        assert_eq!(edit_ts_ms, None, "the stanza form carries no finer key");
+        let (target, _, _) = detect_edit(&msg, &EditAttribute::Empty, "m1");
         assert_eq!(target, None, "a plain delivery carries no edit signal");
     }
 
@@ -2363,7 +2375,7 @@ mod catalog_pager_tests {
             Some(wa::message::secret_encrypted_message::SecretEncType::MESSAGE_EDIT);
         let mut msg = wa::Message::default();
         msg.secret_encrypted_message = MessageField::some(secret);
-        let (target, body) = detect_edit(&msg, &EditAttribute::MessageEdit, "edit-9");
+        let (target, body, _) = detect_edit(&msg, &EditAttribute::MessageEdit, "edit-9");
         assert_eq!(target, Some(MessageId("m1".to_owned())));
         assert_eq!(
             body, None,

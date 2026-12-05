@@ -576,15 +576,20 @@ fn persist_incoming_message(
             Some(&message.id)
         };
         store.learn_message_pairings(session, message)?;
-        if store.apply_edit_at(
+        match store.apply_edit_detailed(
             session,
             &message.chat_jid,
             edit_of,
             body,
             edit_id,
-            Some(message.timestamp_unix),
+            Some(message.edit_order_key()),
         )? {
-            return Ok(true);
+            whandlr_store::EditOutcome::Applied => return Ok(true),
+            // A stale edit changed nothing in the store, so the
+            // delivery is not published either: subscribers must
+            // not see a body the store refused.
+            whandlr_store::EditOutcome::Stale => return Ok(false),
+            whandlr_store::EditOutcome::Missing => {}
         }
         let mut fallback = message.clone();
         fallback.id = edit_of.clone();
@@ -775,6 +780,7 @@ impl SessionActor {
             sender_alt: None,
             recipient_alt: None,
             edit_of: None,
+            edit_timestamp_ms: None,
         };
         let mut event = NormalizedEvent::new(
             self.id.clone(),
@@ -2088,6 +2094,7 @@ mod tests {
             sender_alt: None,
             recipient_alt: None,
             edit_of: edit_of.map(|target| MessageId(target.to_owned())),
+            edit_timestamp_ms: None,
         };
         let mut event = NormalizedEvent::new(id.clone(), EventKind::MessageNew, 1_700_000_000);
         event.message = Some(message);
@@ -2268,6 +2275,7 @@ mod tests {
             sender_alt,
             recipient_alt: None,
             edit_of: edit_of.map(|target| MessageId(target.to_owned())),
+            edit_timestamp_ms: None,
         };
         let mut event = NormalizedEvent::new(id.clone(), EventKind::MessageNew, 1_700_000_000);
         event.message = Some(message);
@@ -2344,6 +2352,7 @@ mod tests {
             sender_alt: None,
             recipient_alt: None,
             edit_of: edit_of.map(|target| MessageId(target.to_owned())),
+            edit_timestamp_ms: None,
         };
         let mut event = NormalizedEvent::new(id.clone(), EventKind::MessageNew, ts);
         event.message = Some(message);
@@ -2472,6 +2481,7 @@ mod tests {
                 sender_alt: None,
                 recipient_alt: None,
                 edit_of: None,
+                edit_timestamp_ms: None,
             };
             store.upsert_message(&id, &message).unwrap();
         }
@@ -2493,6 +2503,7 @@ mod tests {
             sender_alt: Some(pn.clone()),
             recipient_alt: None,
             edit_of: Some(MessageId("m1".to_owned())),
+            edit_timestamp_ms: None,
         };
         assert!(!persist_incoming_message(&store, &id, &bodyless).unwrap());
         let chats = store.list_chats(&id, 10, false, None).unwrap();
@@ -2563,6 +2574,55 @@ mod tests {
     }
 
     #[test]
+    fn r6_same_second_edits_are_ordered_by_the_protocol_millisecond_key() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "m1",
+            Some("original wording"),
+            None,
+            300,
+        ));
+        // Both edits carry stanza timestamp 300 (same second); the
+        // protocol millisecond key separates them: 300900 is the
+        // newer edit and lands first.
+        let mut newer = message_event_ts(
+            &id,
+            &chat,
+            "edit-new",
+            Some("newer edit wording"),
+            Some("m1"),
+            300,
+        );
+        newer.message.as_mut().unwrap().edit_timestamp_ms = Some(300_900);
+        actor.handle_event(newer);
+        let mut older = message_event_ts(
+            &id,
+            &chat,
+            "edit-old",
+            Some("older edit wording"),
+            Some("m1"),
+            300,
+        );
+        older.message.as_mut().unwrap().edit_timestamp_ms = Some(300_400);
+        actor.handle_event(older);
+        let fetched = store
+            .get_message(&id, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(
+            fetched.body.as_deref(),
+            Some("newer edit wording"),
+            "the millisecond key must order edits made in the same second"
+        );
+    }
+
+    #[test]
     fn r4_fallback_edit_insert_must_survive_the_original_delivery() {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let id = SessionId::new("alpha").unwrap();
@@ -2623,6 +2683,7 @@ mod tests {
             sender_alt: None,
             recipient_alt: None,
             edit_of: None,
+            edit_timestamp_ms: None,
         };
         store.upsert_message(&id, &original).unwrap();
         original.body = Some("pn edited wording".to_owned());
@@ -2748,6 +2809,7 @@ mod tests {
             sender_alt: None,
             recipient_alt: None,
             edit_of: Some(MessageId("m9".to_owned())),
+            edit_timestamp_ms: None,
         };
         assert!(persist_incoming_message(&store, &id, &edit).unwrap());
         let fetched = store
