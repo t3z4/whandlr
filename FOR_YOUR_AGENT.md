@@ -23,9 +23,9 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/t3z4/whandlr/main/install.ps1 | iex
 ```
 
-The 0.6.0 release ships Linux builds (x86_64 and aarch64) only. On macOS or Windows the installer stops with a clear error because this release has no build for that platform yet; report that instead of working around it.
+The 0.6.1 release ships Linux builds (x86_64 and aarch64) only. On macOS or Windows the installer stops with a clear error because this release has no build for that platform yet; report that instead of working around it.
 
-Check: open a new terminal if needed, then run `whandlr --version`. It must print a version (0.6.0 or newer). If the command is not found, fix the PATH first; do not continue without it.
+Check: open a new terminal if needed, then run `whandlr --version`. It must print a version (0.6.1 or newer). If the command is not found, fix the PATH first; do not continue without it.
 
 ## 2. Start the daemon
 
