@@ -2310,6 +2310,196 @@ mod tests {
         );
     }
 
+    fn message_event_ts(
+        id: &SessionId,
+        chat: &Jid,
+        msg_id: &str,
+        body: Option<&str>,
+        edit_of: Option<&str>,
+        ts: i64,
+    ) -> NormalizedEvent {
+        let message = NormalizedMessage {
+            id: MessageId(msg_id.to_owned()),
+            chat_jid: chat.clone(),
+            sender_jid: chat.clone(),
+            timestamp_unix: ts,
+            kind: MessageKind::Text,
+            body: body.map(str::to_owned),
+            media: None,
+            is_from_me: false,
+            quoted_id: None,
+            sender_alt: None,
+            recipient_alt: None,
+            edit_of: edit_of.map(|target| MessageId(target.to_owned())),
+        };
+        let mut event = NormalizedEvent::new(id.clone(), EventKind::MessageNew, ts);
+        event.message = Some(message);
+        event
+    }
+
+    #[test]
+    fn r5_newer_edit_arriving_first_is_not_reverted_by_an_older_edit() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "m1",
+            Some("original wording"),
+            None,
+            100,
+        ));
+        // The newer edit (stanza timestamp 300) is persisted first,
+        // for example through the channel overflow sink, while the
+        // older edit (timestamp 200) is still queued.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-new",
+            Some("newer edit wording"),
+            Some("m1"),
+            300,
+        ));
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-old",
+            Some("older edit wording"),
+            Some("m1"),
+            200,
+        ));
+        let fetched = store
+            .get_message(&id, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(
+            fetched.body.as_deref(),
+            Some("newer edit wording"),
+            "an older first time edit must not revert a newer edit"
+        );
+    }
+
+    #[test]
+    fn r5_older_edit_arriving_first_is_superseded_by_the_newer_edit() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "m1",
+            Some("original wording"),
+            None,
+            100,
+        ));
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-old",
+            Some("older edit wording"),
+            Some("m1"),
+            200,
+        ));
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-new",
+            Some("newer edit wording"),
+            Some("m1"),
+            300,
+        ));
+        // Redelivery of the newer edit itself stays a no-op.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-new",
+            Some("newer edit wording"),
+            Some("m1"),
+            300,
+        ));
+        let fetched = store
+            .get_message(&id, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(
+            fetched.body.as_deref(),
+            Some("newer edit wording"),
+            "the newer edit must win in arrival order too"
+        );
+    }
+
+    #[test]
+    fn r5_bodyless_edit_delivery_still_learns_the_pairing_it_carries() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+
+        // The same message stored under both threads, pairing not
+        // yet learned.
+        for chat in [&pn, &lid] {
+            let message = NormalizedMessage {
+                id: MessageId("m1".to_owned()),
+                chat_jid: chat.clone(),
+                sender_jid: chat.clone(),
+                timestamp_unix: 100,
+                kind: MessageKind::Text,
+                body: Some("shared wording".to_owned()),
+                media: None,
+                is_from_me: false,
+                quoted_id: None,
+                sender_alt: None,
+                recipient_alt: None,
+                edit_of: None,
+            };
+            store.upsert_message(&id, &message).unwrap();
+        }
+        assert_eq!(store.list_chats(&id, 10, false, None).unwrap().len(), 2);
+        // A bodyless (secret encrypted) edit under the lid thread
+        // carrying the phone number form as sender_alt: the body
+        // cannot be applied and nothing is stored, but the pairing
+        // it carries must still be learned and the threads merged.
+        let bodyless = NormalizedMessage {
+            id: MessageId("edit-9".to_owned()),
+            chat_jid: lid.clone(),
+            sender_jid: lid.clone(),
+            timestamp_unix: 200,
+            kind: MessageKind::Text,
+            body: None,
+            media: None,
+            is_from_me: false,
+            quoted_id: None,
+            sender_alt: Some(pn.clone()),
+            recipient_alt: None,
+            edit_of: Some(MessageId("m1".to_owned())),
+        };
+        assert!(!persist_incoming_message(&store, &id, &bodyless).unwrap());
+        let chats = store.list_chats(&id, 10, false, None).unwrap();
+        assert_eq!(
+            chats.len(),
+            1,
+            "a bodyless edit must learn its pairing and merge the threads"
+        );
+        assert_eq!(chats[0].jid, pn);
+        let fetched = store
+            .get_message(&id, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the message must survive under pn");
+        assert_eq!(
+            fetched.body.as_deref(),
+            Some("shared wording"),
+            "the bodyless edit must not change the stored body"
+        );
+    }
+
     #[test]
     fn r4_fallback_edit_insert_must_survive_the_original_delivery() {
         let store = Arc::new(Store::open_in_memory().unwrap());

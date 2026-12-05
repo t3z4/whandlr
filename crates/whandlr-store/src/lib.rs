@@ -7231,6 +7231,82 @@ mod tests {
     }
 
     #[test]
+    fn r5_three_diverged_copies_keep_the_first_stored_body_in_either_merge_order() {
+        // The same message id stored under two lid forms and the
+        // phone number form, all unmarked and diverged: lid1 holds
+        // the first stored body, lid2 the second, the phone number
+        // copy the third. Whichever pairing is learned first, the
+        // survivor must be the first stored body.
+        for lid2_first in [true, false] {
+            let Some((store, session, _chat, _sender)) = fixtures() else {
+                return;
+            };
+            let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+            let lid1 = Jid::parse("27170734866654@lid").unwrap();
+            let lid2 = Jid::parse("19998887776655@lid").unwrap();
+            store
+                .upsert_message(
+                    &session,
+                    &msg(
+                        "dup1",
+                        &lid1,
+                        &lid1,
+                        100,
+                        Some("first stored wording alpha"),
+                        false,
+                    ),
+                )
+                .unwrap();
+            store
+                .upsert_message(
+                    &session,
+                    &msg(
+                        "dup1",
+                        &lid2,
+                        &lid2,
+                        100,
+                        Some("second stored wording beta"),
+                        false,
+                    ),
+                )
+                .unwrap();
+            store
+                .upsert_message(
+                    &session,
+                    &msg(
+                        "dup1",
+                        &pn,
+                        &pn,
+                        100,
+                        Some("third stored wording gamma"),
+                        false,
+                    ),
+                )
+                .unwrap();
+            if lid2_first {
+                store.bind_owner(&session, &pn, Some(&lid2)).unwrap();
+                store.set_owner(&session, &pn, Some(&lid1)).unwrap();
+            } else {
+                store.bind_owner(&session, &pn, Some(&lid1)).unwrap();
+                store.set_owner(&session, &pn, Some(&lid2)).unwrap();
+            }
+            let fetched = store
+                .get_message(&session, &pn, &MessageId("dup1".to_owned()))
+                .unwrap()
+                .expect("the duplicated message must survive under pn");
+            assert_eq!(
+                fetched.body.as_deref(),
+                Some("first stored wording alpha"),
+                "lid2_first={lid2_first}: the first stored body must survive both merges"
+            );
+            let hits = store
+                .search(&session, "alpha", Some(&pn), None, None, None, 50)
+                .unwrap();
+            assert_eq!(hits.len(), 1, "search must match the surviving body");
+        }
+    }
+
+    #[test]
     fn merge_preview_follows_an_edited_duplicate_that_is_the_newest_message() {
         let Some((store, session, _chat, _sender)) = fixtures() else {
             return;
@@ -7458,6 +7534,151 @@ mod tests {
             .unwrap()
             .expect("the target must still be stored");
         assert_eq!(fetched.body.as_deref(), Some("second edited wording"));
+    }
+
+    #[test]
+    fn r5_edited_insert_refuses_an_edit_older_than_the_applied_one() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        // The fallback message carries the edit delivery timestamp:
+        // the newer edit (300) lands first on a never stored target.
+        store
+            .upsert_edited_message(
+                &session,
+                &msg("m1", &pn, &pn, 300, Some("newer fallback wording"), false),
+                Some(&MessageId("e-new".to_owned())),
+            )
+            .unwrap();
+        // The older edit (200) reaches the fallback second: its
+        // body must not replace the newer edit's body.
+        store
+            .upsert_edited_message(
+                &session,
+                &msg("m1", &pn, &pn, 200, Some("older fallback wording"), false),
+                Some(&MessageId("e-old".to_owned())),
+            )
+            .unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(
+            fetched.body.as_deref(),
+            Some("newer fallback wording"),
+            "an older fallback edit must not revert a newer one"
+        );
+    }
+
+    #[test]
+    fn r5_edited_insert_in_arrival_order_still_reaches_the_newer_body() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        store
+            .upsert_edited_message(
+                &session,
+                &msg("m1", &pn, &pn, 200, Some("older fallback wording"), false),
+                Some(&MessageId("e-old".to_owned())),
+            )
+            .unwrap();
+        store
+            .upsert_edited_message(
+                &session,
+                &msg("m1", &pn, &pn, 300, Some("newer fallback wording"), false),
+                Some(&MessageId("e-new".to_owned())),
+            )
+            .unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("newer fallback wording"));
+    }
+
+    #[test]
+    fn r5_edit_preview_tie_break_follows_arrival_order_on_exact_ties() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        // Two messages with the exact same timestamp: zzz stored
+        // first, aaa stored second. The preview rule is arrival
+        // order (rowid) on a tie, the same rule the merge recompute
+        // uses, so the newest message is aaa and an edit of zzz
+        // must not move the preview to zzz.
+        store
+            .upsert_message(
+                &session,
+                &msg("zzz", &pn, &pn, 100, Some("zzz stored body"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("aaa", &pn, &pn, 100, Some("aaa stored body"), false),
+            )
+            .unwrap();
+        assert!(store
+            .apply_edit(
+                &session,
+                &pn,
+                &MessageId("zzz".to_owned()),
+                "zzz edited body",
+                None,
+            )
+            .unwrap());
+        let chats = store.list_chats(&session, 10, false, None).unwrap();
+        let chat = chats
+            .iter()
+            .find(|chat| chat.jid == pn)
+            .expect("the chat must be listed");
+        assert_eq!(
+            chat.last_preview.as_deref(),
+            Some("aaa stored body"),
+            "on an exact timestamp tie the preview must follow arrival order"
+        );
+    }
+
+    #[test]
+    fn r5_edited_insert_preview_tie_break_follows_arrival_order() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("zzz", &pn, &pn, 100, Some("zzz stored body"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("aaa", &pn, &pn, 100, Some("aaa stored body"), false),
+            )
+            .unwrap();
+        // A fallback edit that lands on the existing zzz row
+        // refreshes the preview with the same arrival order rule.
+        store
+            .upsert_edited_message(
+                &session,
+                &msg("zzz", &pn, &pn, 200, Some("zzz edited body"), false),
+                Some(&MessageId("e-zzz".to_owned())),
+            )
+            .unwrap();
+        let chats = store.list_chats(&session, 10, false, None).unwrap();
+        let chat = chats
+            .iter()
+            .find(|chat| chat.jid == pn)
+            .expect("the chat must be listed");
+        assert_eq!(
+            chat.last_preview.as_deref(),
+            Some("aaa stored body"),
+            "the fallback preview refresh must use the same tie break"
+        );
     }
 
     #[test]
