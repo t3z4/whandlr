@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 use whandlr_core::{Confirmation, Jid, JidKind, OperationId, OwnInfo, SessionId};
 use whandlr_policy::Caller;
 use whandlr_session::{AdapterMode, Daemon, DaemonConfig, PairingMethod};
-use whandlr_store::{hash_token, Store};
+use whandlr_store::{hash_token, AuditEntry, Store};
 
 mod menu;
 mod spinner;
@@ -2839,11 +2839,7 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
     println!("Session: {sid}");
     println!("New trusted owner: +{digits}");
     let line = prompt_line("Type the new owner number to confirm: ")?;
-    if !wizard::confirm_type_name(&line, &digits) {
-        return Err(CliError::rejected(
-            "owner change cancelled: the typed number did not match",
-        ));
-    }
+    confirm_owner_set(&data_dir(cli), &sid, &new_owner, &digits, &line)?;
     let daemon = Daemon::start(daemon_config(cli, Adapter::Upstream))
         .await
         .map_err(|e| {
@@ -2863,6 +2859,65 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
     result.map_err(|e| CliError::general(format!("changing the trusted owner failed: {e}")))?;
     println!("trusted owner for {sid} is now +{digits}");
     Ok(())
+}
+
+/// The typed confirmation step of `session owner-set`, split out
+/// of the command so tests can drive it without a terminal. The
+/// typed line must match the new owner number exactly; anything
+/// else cancels the change before any daemon starts. A cancelled
+/// attempt is an owner change refusal, so it is audited before
+/// the cancellation error returns, like the daemon's own
+/// `owner_change` denials.
+fn confirm_owner_set(
+    dir: &Path,
+    sid: &SessionId,
+    new_owner: &Jid,
+    digits: &str,
+    typed: &str,
+) -> CliResult<()> {
+    if wizard::confirm_type_name(typed, digits) {
+        return Ok(());
+    }
+    audit_owner_set_cancelled(dir, sid, new_owner);
+    Err(CliError::rejected(
+        "owner change cancelled: the typed number did not match",
+    ))
+}
+
+/// Write the denial audit row for a cancelled `session owner-set`
+/// attempt. The cancellation happens before an in-process daemon
+/// can start, so the row is written through the local store
+/// directly, in the exact shape of the daemon's `audit_deny` rows
+/// for `owner_change`: caller `local`, the session id as the row's
+/// session key (so the per-session audit listing, the only audit
+/// surface the CLI and REST expose, can reach it), the attempted
+/// owner masked as the target, an empty content hash (denials
+/// carry no content), and the confirmation required code as the
+/// result, matching the daemon's audited L4 confirmation refusal.
+/// Best effort, like `audit_deny`: a failed write (for example a
+/// store held by a running daemon) is only logged and never
+/// changes the cancellation outcome.
+fn audit_owner_set_cancelled(dir: &Path, sid: &SessionId, new_owner: &Jid) {
+    let ts_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    let entry = AuditEntry {
+        id: 0,
+        ts_unix,
+        caller: Caller::Local.label(),
+        session: sid.as_str().to_owned(),
+        action: "owner_change".to_owned(),
+        target: new_owner.masked(),
+        content_hash: String::new(),
+        decision: "deny".to_owned(),
+        result: "CONFIRMATION_REQUIRED".to_owned(),
+        operation_id: None,
+    };
+    let written = Store::open(&dir.join("whandlr.db")).and_then(|store| store.append_audit(&entry));
+    if let Err(err) = written {
+        tracing::warn!("writing the cancelled owner change audit entry failed: {err}");
+    }
 }
 
 async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResult<()> {
@@ -4885,6 +4940,70 @@ mod tests {
         assert!(mode_grants_group_or_other(0o604));
         assert!(mode_grants_group_or_other(0o644));
         assert!(mode_grants_group_or_other(0o777));
+    }
+
+    #[test]
+    fn owner_set_cancellation_is_audited_and_changes_nothing() -> TestResult {
+        // The operator typed a number that does not match the new
+        // owner: the change is cancelled before any daemon starts,
+        // and the cancelled attempt must still land in the audit
+        // log as a denial, the way the daemon audits its own
+        // owner_change refusals.
+        let dir = guard_temp_dir("owner-set-cancel");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-set-cancel").map_err(bx)?;
+        let old = Jid::parse("15550100001@s.whatsapp.net").map_err(bx)?;
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+            store.set_owner(&sid, &old, None).map_err(bx)?;
+        }
+        let cancelled = confirm_owner_set(&dir, &sid, &new_owner, "15550100009", "15550100008");
+        let err = match cancelled {
+            Ok(()) => return Err("a mismatched typed number must cancel the change".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert_eq!(
+            err.message,
+            "owner change cancelled: the typed number did not match"
+        );
+        let store = Store::open(&db).map_err(bx)?;
+        assert_eq!(
+            store.owner_jid(&sid).map_err(bx)?,
+            Some(old),
+            "a cancelled owner change must not move the owner"
+        );
+        let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
+        let row = rows
+            .iter()
+            .find(|row| row.action == "owner_change" && row.decision == "deny")
+            .ok_or("the cancelled owner change must write a deny audit row")?;
+        assert_eq!(row.caller, "local");
+        assert_eq!(row.session, sid.as_str());
+        assert_eq!(row.target, new_owner.masked());
+        assert!(
+            !row.target.contains("15550100009"),
+            "the audit target must mask the attempted owner number: {}",
+            row.target
+        );
+        assert_eq!(row.result, "CONFIRMATION_REQUIRED");
+        assert!(row.content_hash.is_empty());
+        assert!(row.operation_id.is_none());
+        // A matching typed line confirms and writes no denial row.
+        confirm_owner_set(&dir, &sid, &new_owner, "15550100009", "15550100009")?;
+        let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.action == "owner_change" && row.decision == "deny")
+                .count(),
+            1,
+            "a confirmed owner change must not add a denial row"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     fn guard_temp_dir(tag: &str) -> PathBuf {
