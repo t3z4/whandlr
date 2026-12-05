@@ -30,7 +30,7 @@ irm https://raw.githubusercontent.com/t3z4/whandlr/main/install.ps1 | iex
 
 Open a new terminal so the PATH change takes effect, then run `whandlr --version`. Prefer a manual install? Download an archive from [Releases](https://github.com/t3z4/whandlr/releases) and verify it against the `SHA256SUMS` file from the same release.
 
-The 0.5.0 release ships Linux builds (x86_64 and aarch64) only. The macOS and Windows installers are ready, but this release has no macOS or Windows builds yet, so on those platforms the installer stops with a clear error instead of installing anything.
+The 0.6.0 release ships Linux builds (x86_64 and aarch64) only. The macOS and Windows installers are ready, but this release has no macOS or Windows builds yet, so on those platforms the installer stops with a clear error instead of installing anything.
 
 ### Update
 
@@ -95,7 +95,7 @@ If the daemon is already running when you add a session, the wizard talks to it 
 - Multi-session: up to 20 WhatsApp accounts in one daemon, each with its own store, lock, and state machine
 - REST API and a WebSocket event stream with the same normalized message schema everywhere
 - A native MCP server with a full tool catalog: agents read freely, sends need human confirmation
-- Four bundled agent Skills in the agentskills.io standard layout: check inbox, draft a reply, daily summary, search messages
+- Five bundled agent Skills in the agentskills.io standard layout: check inbox, draft a reply, daily summary, search messages, load context before replying
 - WhatsApp Business through the companion path: business profile, catalog reading, labels, and quick reply save and delete
 - Guardrails in daemon code, not in prompts: per-session tokens, a recipient allowlist, send rate limits, idempotent sends, and an audit log
 - Realtime without polling: WebSocket push for new messages and receipts, plus a blocking wait-for-new-message call

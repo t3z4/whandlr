@@ -21,12 +21,13 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, oneshot};
 use whandlr_core::{
     clamp_page_limit, effective_limit, now_unix, paginate_by_key, BusinessProfile, CatalogProduct,
-    ChatSummary, Confirmation, ContactInfo, EventKind, GroupInfo, GroupParticipant, Jid, JidKind,
-    LabelInfo, MediaDownload, MessageId, MessageKind, MessageTarget, NewsletterInfo,
-    NormalizedEvent, NormalizedMessage, OperationId, OwnInfo, Page, QuickReplyInfo, QuoteRef,
-    ReadGroup, RegisteredCheck, SendOutcome, SessionId, SessionState, WaError, MAX_MEDIA_BYTES,
-    MAX_PAGE_SIZE, MAX_TEXT_CHARS, PAGE_DEFAULT_CHATS, PAGE_DEFAULT_CONTACTS, PAGE_DEFAULT_GROUPS,
-    PAGE_DEFAULT_MESSAGES, PAGE_DEFAULT_SEARCH, PAGE_DEFAULT_SESSIONS,
+    ChatSummary, Confirmation, ContactInfo, EventKind, GroupInfo, GroupJoinOutcome,
+    GroupParticipant, Jid, JidKind, LabelInfo, MediaDownload, MessageId, MessageKind,
+    MessageTarget, NewsletterInfo, NormalizedEvent, NormalizedMessage, OperationId, OwnInfo,
+    OwnerConfig, Page, QuickReplyInfo, QuoteRef, ReadGroup, RegisteredCheck, SendOutcome,
+    SessionId, SessionState, WaError, MAX_MEDIA_BYTES, MAX_PAGE_SIZE, MAX_TEXT_CHARS,
+    PAGE_DEFAULT_CHATS, PAGE_DEFAULT_CONTACTS, PAGE_DEFAULT_GROUPS, PAGE_DEFAULT_MESSAGES,
+    PAGE_DEFAULT_SEARCH, PAGE_DEFAULT_SESSIONS,
 };
 
 pub use util::{CalcResult, DateTimeReport, UreqFetcher, WeatherFetcher, WeatherReport};
@@ -52,6 +53,7 @@ pub struct DaemonConfig {
     pub media_root: PathBuf,
     pub max_sessions: usize,
     pub adapter_mode: AdapterMode,
+    pub owner: OwnerConfig,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -259,6 +261,26 @@ struct PairingAttempt {
     starting: bool,
 }
 
+/// Settles a replacement placeholder if the start that published it
+/// is cancelled before it can finish or fail on its own: without
+/// this, a dropped start future (a client disconnect mid-start)
+/// would leave the attempt pending in its starting state forever,
+/// and status reads skip derivation for a starting attempt.
+struct PairingStartGuard<'a> {
+    daemon: &'a Daemon,
+    id: &'a SessionId,
+    armed: bool,
+}
+
+impl Drop for PairingStartGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.daemon
+                .fail_pending_pairing_attempt(self.id, "pairing start failed");
+        }
+    }
+}
+
 /// Status of a pairing attempt, safe to hand to any caller that may
 /// read the session: it carries no pairing payload.
 #[derive(Clone, Debug, Serialize)]
@@ -306,6 +328,19 @@ pub struct DoctorCheck {
     pub name: String,
     pub ok: bool,
     pub detail: String,
+}
+
+/// The identity surface payload: the session own account info plus the
+/// configured owner. `own_is_configured_owner` is null unless an owner
+/// is configured, so callers never have to guess from a missing field.
+#[derive(Clone, Debug, Serialize)]
+pub struct IdentityContext {
+    pub jid: Jid,
+    pub lid: Option<Jid>,
+    pub name: Option<String>,
+    pub phone: Option<String>,
+    pub configured_owner: OwnerConfig,
+    pub own_is_configured_owner: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -645,6 +680,7 @@ impl Daemon {
             data_dir: data_dir.to_path_buf(),
             max_sessions: whandlr_core::DEFAULT_MAX_SESSIONS,
             adapter_mode: AdapterMode::Fake,
+            owner: OwnerConfig::NotConfigured,
         })
         .await
     }
@@ -1284,6 +1320,9 @@ impl Daemon {
         if !caller.can_access(id) {
             return Err(self.forbidden(caller, id, "session_logout", ""));
         }
+        if !matches!(caller, Caller::Admin | Caller::Local) {
+            return Err(self.forbidden(caller, id, "session_logout", ""));
+        }
         self.session_record(id)?;
         self.check_confirmation(
             caller,
@@ -1617,6 +1656,17 @@ impl Daemon {
             previous.starting = true;
             lock(&self.pairing_attempts).insert(id.clone(), previous);
         }
+        // From here the placeholder is published: if this future is
+        // cancelled before the finished attempt replaces it, the
+        // guard settles the placeholder as failed instead of leaving
+        // it starting forever.
+        let mut start_guard = PairingStartGuard {
+            daemon: self,
+            id,
+            armed: lock(&self.pairing_attempts)
+                .get(id)
+                .is_some_and(|attempt| attempt.starting),
+        };
         if let Some(handle) = self.actor_handle(id) {
             *lock(&handle.pairing) = PairingInfo::default();
         }
@@ -1682,6 +1732,7 @@ impl Daemon {
         };
         let view = attempt_view(id, &attempt);
         lock(&self.pairing_attempts).insert(id.clone(), attempt);
+        start_guard.armed = false;
         Ok(PairingAttemptStart { view, code, qr })
     }
 
@@ -2274,6 +2325,45 @@ impl Daemon {
     /// plain Forbidden.
     pub fn record_denial(&self, caller: &Caller, id: &SessionId, action: &str) {
         self.record_denial_coded(caller, id, action, SessionError::Forbidden.code());
+    }
+
+    /// Warn that an admin-scoped token is being used over MCP.
+    /// Admin tokens are meant to stay local to the CLI: over MCP
+    /// they give one leaked client config control of every session.
+    /// The use is still allowed, but it leaves a log line and an
+    /// audit row so the misuse is visible. The row is daemon-level
+    /// (empty session, because the warning is about the token, not
+    /// one session); `Store::list_audit` includes daemon-level rows
+    /// in every per-session listing, which is the surface the REST
+    /// audit endpoint and the CLI audit command expose, so an
+    /// operator listing any session they operate sees the row. The
+    /// row carries the token fingerprint in its content hash, so
+    /// the exact token stays identifiable without storing it. The
+    /// MCP layer calls this once per token per daemon lifetime. A
+    /// failure to write the row is only logged, like `audit_deny`.
+    /// Non-admin callers write nothing.
+    pub fn record_mcp_admin_token_warning(&self, caller: &Caller, token_fingerprint: &str) {
+        if !matches!(caller, Caller::Admin) {
+            return;
+        }
+        tracing::warn!(
+            "an admin-scoped token is being used over MCP; MCP clients should use a session-scoped token instead, admin tokens should stay local to the CLI"
+        );
+        let entry = AuditEntry {
+            id: 0,
+            ts_unix: now_unix(),
+            caller: caller.label(),
+            session: String::new(),
+            action: "mcp_admin_token".to_owned(),
+            target: String::new(),
+            content_hash: token_fingerprint.to_owned(),
+            decision: "allow".to_owned(),
+            result: "admin_token_over_mcp".to_owned(),
+            operation_id: None,
+        };
+        if let Err(err) = self.store.append_audit(&entry) {
+            tracing::warn!("writing the admin token over MCP warning audit entry failed: {err}");
+        }
     }
 
     /// Record a policy denial in the audit log, next to the allow
@@ -3174,18 +3264,6 @@ impl Daemon {
         self.call_unit(id, build).await
     }
 
-    async fn light_value<T>(
-        &self,
-        caller: &Caller,
-        id: &SessionId,
-        chat: &Jid,
-        build: impl FnOnce(oneshot::Sender<Result<T, WaError>>) -> Command,
-    ) -> Result<T, SessionError> {
-        self.check_write_only(caller, id, chat, WriteClass::Light, false)?;
-        self.ensure_ready(id)?;
-        self.call_value(id, build).await
-    }
-
     async fn ephemeral_unit(
         &self,
         caller: &Caller,
@@ -3235,6 +3313,23 @@ impl Daemon {
         self.call_unit(id, build).await?;
         self.audit(caller, id, action, chat, &hash, "done", None);
         Ok(())
+    }
+
+    async fn confirmed_value<T>(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        chat: &Jid,
+        confirmed: bool,
+        action: &str,
+        build: impl FnOnce(oneshot::Sender<Result<T, WaError>>) -> Command,
+    ) -> Result<T, SessionError> {
+        self.check_write_only(caller, id, chat, WriteClass::Confirmed, confirmed)?;
+        self.ensure_ready(id)?;
+        let hash = content_hash(&self.audit_key, action);
+        let value = self.call_value(id, build).await?;
+        self.audit(caller, id, action, chat, &hash, "done", None);
+        Ok(value)
     }
 
     async fn global_confirmed_unit(
@@ -3353,6 +3448,30 @@ impl Daemon {
     pub async fn own_info(&self, caller: &Caller, id: &SessionId) -> Result<OwnInfo, SessionError> {
         self.read_value(caller, id, |reply| Command::OwnInfo { reply })
             .await
+    }
+
+    pub fn configured_owner(&self) -> &OwnerConfig {
+        &self.cfg.owner
+    }
+
+    pub async fn identity_context(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+    ) -> Result<IdentityContext, SessionError> {
+        let own = self.own_info(caller, id).await?;
+        let owner = self.cfg.owner.clone();
+        let own_is_configured_owner = owner.jid().map(|_| {
+            owner.is_owner(&own.jid) || own.lid.as_ref().is_some_and(|lid| owner.is_owner(lid))
+        });
+        Ok(IdentityContext {
+            jid: own.jid,
+            lid: own.lid,
+            name: own.name,
+            phone: own.phone,
+            configured_owner: owner,
+            own_is_configured_owner,
+        })
     }
 
     pub async fn contact_check(
@@ -3509,6 +3628,20 @@ impl Daemon {
         group: &Jid,
     ) -> Result<Vec<GroupParticipant>, SessionError> {
         Ok(self.group_info(caller, id, group).await?.participants)
+    }
+
+    pub async fn group_admins(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        group: &Jid,
+    ) -> Result<Vec<GroupParticipant>, SessionError> {
+        Ok(self
+            .group_participants(caller, id, group)
+            .await?
+            .into_iter()
+            .filter(|participant| participant.is_admin)
+            .collect())
     }
 
     pub fn group_list(
@@ -3730,14 +3863,22 @@ impl Daemon {
         id: &SessionId,
         group: &Jid,
         participants: &[Jid],
+        confirmed: bool,
     ) -> Result<(), SessionError> {
         let group_owned = group.clone();
         let participants_owned = participants.to_vec();
-        self.light_unit(caller, id, group, |reply| Command::GroupAddParticipants {
-            group: group_owned,
-            participants: participants_owned,
-            reply,
-        })
+        self.confirmed_unit(
+            caller,
+            id,
+            group,
+            confirmed,
+            "group_add_participants",
+            |reply| Command::GroupAddParticipants {
+                group: group_owned,
+                participants: participants_owned,
+                reply,
+            },
+        )
         .await
     }
 
@@ -3748,14 +3889,22 @@ impl Daemon {
         group: &Jid,
         participants: &[Jid],
         admin: bool,
+        confirmed: bool,
     ) -> Result<(), SessionError> {
+        let action = if admin {
+            "group_promote_participants"
+        } else {
+            "group_demote_participants"
+        };
         let group_owned = group.clone();
         let participants_owned = participants.to_vec();
-        self.light_unit(caller, id, group, |reply| Command::GroupSetAdmin {
-            group: group_owned,
-            participants: participants_owned,
-            admin,
-            reply,
+        self.confirmed_unit(caller, id, group, confirmed, action, |reply| {
+            Command::GroupSetAdmin {
+                group: group_owned,
+                participants: participants_owned,
+                admin,
+                reply,
+            }
         })
         .await
     }
@@ -3805,13 +3954,21 @@ impl Daemon {
         id: &SessionId,
         group: &Jid,
         announce: bool,
+        confirmed: bool,
     ) -> Result<(), SessionError> {
         let group_owned = group.clone();
-        self.light_unit(caller, id, group, |reply| Command::GroupSetAnnounce {
-            group: group_owned,
-            announce,
-            reply,
-        })
+        self.confirmed_unit(
+            caller,
+            id,
+            group,
+            confirmed,
+            "group_set_announce",
+            |reply| Command::GroupSetAnnounce {
+                group: group_owned,
+                announce,
+                reply,
+            },
+        )
         .await
     }
 
@@ -3821,12 +3978,15 @@ impl Daemon {
         id: &SessionId,
         group: &Jid,
         locked: bool,
+        confirmed: bool,
     ) -> Result<(), SessionError> {
         let group_owned = group.clone();
-        self.light_unit(caller, id, group, |reply| Command::GroupSetLocked {
-            group: group_owned,
-            locked,
-            reply,
+        self.confirmed_unit(caller, id, group, confirmed, "group_set_locked", |reply| {
+            Command::GroupSetLocked {
+                group: group_owned,
+                locked,
+                reply,
+            }
         })
         .await
     }
@@ -3836,13 +3996,21 @@ impl Daemon {
         caller: &Caller,
         id: &SessionId,
         group: &Jid,
+        confirmed: bool,
     ) -> Result<String, SessionError> {
         let group_owned = group.clone();
-        self.light_value(caller, id, group, |reply| Command::GroupInviteLink {
-            group: group_owned,
-            revoke: true,
-            reply,
-        })
+        self.confirmed_value(
+            caller,
+            id,
+            group,
+            confirmed,
+            "group_revoke_invite_link",
+            |reply| Command::GroupInviteLink {
+                group: group_owned,
+                revoke: true,
+                reply,
+            },
+        )
         .await
     }
 
@@ -3851,7 +4019,8 @@ impl Daemon {
         caller: &Caller,
         id: &SessionId,
         target: &str,
-    ) -> Result<(), SessionError> {
+        confirmed: bool,
+    ) -> Result<GroupJoinOutcome, SessionError> {
         if target.trim().is_empty() {
             return Err(SessionError::Validation(
                 "group join target must not be empty".to_owned(),
@@ -3859,10 +4028,10 @@ impl Daemon {
         }
         match Jid::parse(target) {
             Ok(parsed) => {
-                self.check_write_only(caller, id, &parsed, WriteClass::Light, false)?;
+                self.check_write_only(caller, id, &parsed, WriteClass::Confirmed, confirmed)?;
             }
             Err(_) => {
-                self.check_global_write(caller, id, WriteClass::Light, false)?;
+                self.check_global_write(caller, id, WriteClass::Confirmed, confirmed)?;
             }
         }
         self.ensure_ready(id)?;
@@ -3883,7 +4052,17 @@ impl Daemon {
                 tracing::warn!("recording a joined group failed: {err}");
             }
         }
-        Ok(())
+        let hash = content_hash(&self.audit_key, "group_join");
+        self.audit(
+            caller,
+            id,
+            "group_join",
+            &outcome.group,
+            &hash,
+            "done",
+            None,
+        );
+        Ok(outcome)
     }
 
     pub async fn presence_set(
@@ -4860,6 +5039,7 @@ mod tests {
             data_dir: dir,
             max_sessions: 20,
             adapter_mode: AdapterMode::Fake,
+            owner: OwnerConfig::NotConfigured,
         }
     }
 
@@ -5497,7 +5677,7 @@ mod tests {
         daemon.set_allowlist(&Caller::Local, &id, vec![joined.as_str().to_owned()])?;
         daemon.set_writes_enabled(&Caller::Local, &id, true)?;
         daemon
-            .group_join(&Caller::Local, &id, joined.as_str())
+            .group_join(&Caller::Local, &id, joined.as_str(), true)
             .await?;
         let groups = daemon.group_list(&Caller::Local, &id)?;
         assert!(
@@ -5506,6 +5686,123 @@ mod tests {
         );
         let messages = daemon.list_messages(&Caller::Local, &id, &joined, 10, None)?;
         assert!(messages.is_empty());
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_group_add_participants_requires_confirmation() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-add-confirm").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let member = prepare_writable(&daemon, &id).await?;
+        let info = daemon
+            .group_create(&Caller::Local, &id, "Confirm Add Group", &[member], true)
+            .await?;
+        daemon.set_allowlist(
+            &Caller::Local,
+            &id,
+            vec![
+                DM_JID.to_owned(),
+                GROUP_JID.to_owned(),
+                info.jid.as_str().to_owned(),
+            ],
+        )?;
+        let extra = jid(GROUP_SENDER_JID)?;
+        let extra_slice = std::slice::from_ref(&extra);
+        let denied = daemon
+            .group_add_participants(&Caller::Local, &id, &info.jid, extra_slice, false)
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::ConfirmationRequired)),
+            "add without confirmation must be refused: {denied:?}"
+        );
+        daemon
+            .group_add_participants(&Caller::Local, &id, &info.jid, extra_slice, true)
+            .await?;
+        // The other membership changing group writes share the class:
+        // promote, demote, announce, locked, and revoke invite link
+        // each refuse without confirmation and succeed with it.
+        let denied = daemon
+            .group_set_admin(&Caller::Local, &id, &info.jid, extra_slice, true, false)
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::ConfirmationRequired)),
+            "promote without confirmation must be refused: {denied:?}"
+        );
+        daemon
+            .group_set_admin(&Caller::Local, &id, &info.jid, extra_slice, true, true)
+            .await?;
+        let denied = daemon
+            .group_set_admin(&Caller::Local, &id, &info.jid, extra_slice, false, false)
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::ConfirmationRequired)),
+            "demote without confirmation must be refused: {denied:?}"
+        );
+        daemon
+            .group_set_admin(&Caller::Local, &id, &info.jid, extra_slice, false, true)
+            .await?;
+        let denied = daemon
+            .group_set_announce(&Caller::Local, &id, &info.jid, true, false)
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::ConfirmationRequired)),
+            "set announce without confirmation must be refused: {denied:?}"
+        );
+        daemon
+            .group_set_announce(&Caller::Local, &id, &info.jid, true, true)
+            .await?;
+        let denied = daemon
+            .group_set_locked(&Caller::Local, &id, &info.jid, true, false)
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::ConfirmationRequired)),
+            "set locked without confirmation must be refused: {denied:?}"
+        );
+        daemon
+            .group_set_locked(&Caller::Local, &id, &info.jid, true, true)
+            .await?;
+        let denied = daemon
+            .group_revoke_invite_link(&Caller::Local, &id, &info.jid, false)
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::ConfirmationRequired)),
+            "revoke invite link without confirmation must be refused: {denied:?}"
+        );
+        let link = daemon
+            .group_revoke_invite_link(&Caller::Local, &id, &info.jid, true)
+            .await?;
+        assert!(!link.is_empty(), "revoke returns the new invite link");
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_group_join_requires_confirmation() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-join-confirm").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let joined = jid("120207000000000077@g.us")?;
+        daemon.set_allowlist(&Caller::Local, &id, vec![joined.as_str().to_owned()])?;
+        daemon.set_writes_enabled(&Caller::Local, &id, true)?;
+        let denied = daemon
+            .group_join(&Caller::Local, &id, joined.as_str(), false)
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::ConfirmationRequired)),
+            "join without confirmation must be refused: {denied:?}"
+        );
+        daemon
+            .group_join(&Caller::Local, &id, joined.as_str(), true)
+            .await?;
+        let groups = daemon.group_list(&Caller::Local, &id)?;
+        assert!(
+            groups.iter().any(|group| group.jid == joined),
+            "confirmed join must list the group: {groups:?}"
+        );
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
@@ -7154,6 +7451,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_identity_context_reports_configured_owner() -> TestResult {
+        let mut cfg = test_cfg("identity-owner");
+        cfg.owner = OwnerConfig::from_env_value(Some("15550100001@s.whatsapp.net"));
+        let daemon = Daemon::start(cfg.clone()).await?;
+        let id = sid("alpha")?;
+        daemon.create_session(&Caller::Local, id.clone(), false)?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let context = daemon.identity_context(&Caller::Local, &id).await?;
+        assert_eq!(context.jid.as_str(), "15550100001@s.whatsapp.net");
+        assert_eq!(context.configured_owner.status(), "configured");
+        assert_eq!(context.own_is_configured_owner, Some(true));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_identity_context_without_owner_is_not_configured() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("identity-no-owner").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let context = daemon.identity_context(&Caller::Local, &id).await?;
+        assert_eq!(context.configured_owner.status(), "not_configured");
+        assert_eq!(context.configured_owner.jid(), None);
+        assert_eq!(context.own_is_configured_owner, None);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_group_admins_filters_participants() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("group-admins").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let group = jid(GROUP_JID)?;
+        let participants = daemon
+            .group_participants(&Caller::Local, &id, &group)
+            .await?;
+        assert_eq!(participants.len(), 3);
+        let admins = daemon.group_admins(&Caller::Local, &id, &group).await?;
+        assert_eq!(admins.len(), 1);
+        assert_eq!(admins[0].jid.as_str(), "15550100001@s.whatsapp.net");
+        assert!(admins[0].is_admin && admins[0].is_super_admin);
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn session_own_jid_follows_adapter_identity_change() -> TestResult {
         let (daemon, cfg, id) = daemon_with_session("own-jid-change").await?;
         daemon.start_session(&Caller::Local, &id).await?;
@@ -7643,6 +7991,44 @@ mod tests {
             audit.iter().all(|entry| entry.decision != "deny"),
             "a nonexistent session writes no deny row: {audit:?}"
         );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mcp_admin_token_warning_is_visible_in_per_session_audit_list() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("mcp-admin-warning-visible").await?;
+        daemon.record_mcp_admin_token_warning(&Caller::Admin, "0123456789abcdef");
+        // The warning row exists globally.
+        let global = daemon.audit_list(&Caller::Local, None, 100)?;
+        assert!(
+            global.iter().any(|entry| entry.action == "mcp_admin_token"),
+            "the warning row must exist in the global audit list: {global:?}"
+        );
+        // And it must be visible through the shipped per-session
+        // surface (Daemon::audit_list with a session, the path the
+        // REST audit endpoint and the CLI audit command use), so an
+        // operator listing the audit log for a session they operate
+        // can see that an admin token was used over MCP.
+        let scoped = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        let rows: Vec<&AuditEntry> = scoped
+            .iter()
+            .filter(|entry| entry.action == "mcp_admin_token")
+            .collect();
+        assert_eq!(
+            rows.len(),
+            1,
+            "the warning row must appear in the per-session audit list: {scoped:?}"
+        );
+        if let Some(row) = rows.first() {
+            assert_eq!(row.caller, "admin");
+            assert_eq!(row.result, "admin_token_over_mcp");
+            assert_eq!(
+                row.content_hash, "0123456789abcdef",
+                "the warning row must carry the token fingerprint"
+            );
+        }
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
@@ -8847,6 +9233,47 @@ mod tests {
             )
             .await;
         assert!(matches!(denied, Err(SessionError::Forbidden)));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_logout_requires_admin_or_local_caller() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("logout-gate").await?;
+        // logout_session requires an admin or local caller even with
+        // a correct typed confirmation: a session-scoped token must
+        // not log out its own session and destroy its WhatsApp
+        // identity.
+        let scoped = Caller::Session(id.clone());
+        let denied = daemon
+            .logout_session(
+                &scoped,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::Forbidden)),
+            "session caller must be refused logout: {denied:?}"
+        );
+        // The refused logout left the session in place.
+        assert_eq!(daemon.list_sessions(&Caller::Local)?.len(), 1);
+        // Admin and local callers still succeed.
+        daemon
+            .logout_session(
+                &Caller::Admin,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        daemon
+            .logout_session(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())

@@ -63,6 +63,7 @@ async fn start_server() -> Result<TestServer, Box<dyn Error>> {
         media_root: data_dir.join("media"),
         max_sessions: whandlr_core::DEFAULT_MAX_SESSIONS,
         adapter_mode: AdapterMode::Fake,
+        owner: whandlr_core::OwnerConfig::NotConfigured,
     })
     .await
     .map_err(bx)?;
@@ -698,7 +699,7 @@ async fn e2e_mcp_initialize_tools_and_confirmation_gate() -> TestResult {
             "params": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": { "name": "whandlr-cli-e2e", "version": "0.5.0" }
+                "clientInfo": { "name": "whandlr-cli-e2e", "version": "0.6.0" }
             }
         }),
     )

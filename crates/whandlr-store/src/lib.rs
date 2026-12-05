@@ -6,7 +6,7 @@
     allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)
 )]
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Transaction};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -306,16 +306,16 @@ fn canonical_chat_conn(conn: &Connection, session: &str, chat: &Jid) -> Jid {
 /// and the chat row. Rows that already exist in the phone number
 /// thread win, except the read state of a duplicated message id,
 /// which is the union of both copies: a message read in either
-/// thread must not come back as unread after the merge. The whole
-/// move runs in one transaction, so a failure midway cannot leave
-/// a half merged pair of threads behind.
+/// thread must not come back as unread after the merge. The caller
+/// owns the transaction, so the mapping insert and the move commit
+/// together and a failure midway cannot leave a half merged pair of
+/// threads behind.
 fn merge_lid_thread(
-    conn: &Connection,
+    tx: &Transaction,
     session: &str,
     lid: &str,
     pn: &str,
 ) -> Result<(), StoreError> {
-    let tx = conn.unchecked_transaction()?;
     tx.execute(
         "UPDATE messages SET read_flag = MAX(read_flag, (\
              SELECT dup.read_flag FROM messages AS dup \
@@ -385,7 +385,6 @@ fn merge_lid_thread(
         "DELETE FROM chats WHERE session = ?1 AND jid = ?2",
         params![session, lid],
     )?;
-    tx.commit()?;
     Ok(())
 }
 
@@ -793,28 +792,47 @@ impl Store {
         session: &SessionId,
         msg: &NormalizedMessage,
     ) -> Result<(), StoreError> {
+        // A pairing may only join two forms of the SAME party. The
+        // sender pair always qualifies. The chat JID names the other
+        // party of a direct chat: paired with the sender's alternate
+        // it describes the sender, but only on an incoming message;
+        // paired with the recipient's alternate it describes the
+        // recipient, but only on an outgoing one. Mixing them (an
+        // outgoing message pairing the recipient's LID with the
+        // account's own phone number, or an incoming one pairing the
+        // sender's LID with it) would merge two different people's
+        // threads, so each chat pairing is gated on the direction.
         let mut candidates: Vec<(String, String)> = Vec::new();
         if let Some(alt) = &msg.sender_alt {
             if let Some(pair) = lid_pn_pair(&msg.sender_jid, alt) {
                 candidates.push(pair);
             }
-            if let Some(pair) = lid_pn_pair(&msg.chat_jid, alt) {
-                candidates.push(pair);
+            if !msg.is_from_me {
+                if let Some(pair) = lid_pn_pair(&msg.chat_jid, alt) {
+                    candidates.push(pair);
+                }
             }
         }
         if let Some(alt) = &msg.recipient_alt {
-            if let Some(pair) = lid_pn_pair(&msg.chat_jid, alt) {
-                candidates.push(pair);
+            if msg.is_from_me {
+                if let Some(pair) = lid_pn_pair(&msg.chat_jid, alt) {
+                    candidates.push(pair);
+                }
             }
         }
         for (lid, pn) in candidates {
-            let inserted = conn.execute(
+            // The mapping insert and the thread merge commit in one
+            // transaction: a failed merge must not leave a mapping
+            // that sends reads to a thread the history never joined.
+            let tx = conn.unchecked_transaction()?;
+            let inserted = tx.execute(
                 "INSERT OR IGNORE INTO lid_pn_map (session, lid, pn) VALUES (?1, ?2, ?3)",
                 params![session.as_str(), lid, pn],
             )?;
             if inserted > 0 {
-                merge_lid_thread(conn, session.as_str(), &lid, &pn)?;
+                merge_lid_thread(&tx, session.as_str(), &lid, &pn)?;
             }
+            tx.commit()?;
         }
         Ok(())
     }
@@ -2417,6 +2435,13 @@ impl Store {
         Ok(())
     }
 
+    /// List audit rows, newest first. A scoped listing returns the
+    /// rows for that session plus the daemon-level rows (stored
+    /// with an empty session, for events that are not about one
+    /// session, such as the admin token over MCP warning): without
+    /// them a per-session listing, which is the only audit surface
+    /// the REST API and the CLI expose, could never show those
+    /// rows. An unscoped listing returns every row.
     pub fn list_audit(
         &self,
         session: Option<&SessionId>,
@@ -2426,7 +2451,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT id, ts_unix, caller, session, action, target, content_hash, \
              decision, result, operation_id FROM audit \
-             WHERE (?1 IS NULL OR session = ?1) ORDER BY id DESC LIMIT ?2",
+             WHERE (?1 IS NULL OR session = ?1 OR session = '') ORDER BY id DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(
             params![
@@ -4326,6 +4351,81 @@ mod tests {
         );
         let unread = store.unread_count(&session).unwrap();
         assert_eq!(unread, 0);
+    }
+
+    #[test]
+    fn outgoing_message_never_pairs_the_recipient_lid_with_the_own_number() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let contact_pn = Jid::parse("15550100001@s.whatsapp.net").unwrap();
+        let contact_lid = Jid::parse("98765432109876@lid").unwrap();
+        let own_pn = Jid::parse("15550100099@s.whatsapp.net").unwrap();
+        let own_lid = Jid::parse("98765432109999@lid").unwrap();
+
+        // The contact wrote under their LID thread.
+        store
+            .upsert_message(
+                &session,
+                &msg("in1", &contact_lid, &contact_lid, 100, Some("hi"), false),
+            )
+            .unwrap();
+        // An outgoing reply in that thread, sent under the account's
+        // LID form: sender_alt is then the account's own phone
+        // number. Pairing the chat (the contact's LID) with it would
+        // merge the contact's thread into the account's own number
+        // thread.
+        let mut out = msg("out1", &contact_lid, &own_lid, 200, Some("reply"), true);
+        out.sender_alt = Some(own_pn.clone());
+        store.upsert_message(&session, &out).unwrap();
+
+        let lid_history = store
+            .list_messages(&session, &contact_lid, 50, None)
+            .unwrap();
+        assert_eq!(
+            lid_history.len(),
+            2,
+            "the contact thread keeps both messages"
+        );
+        let own_history = store.list_messages(&session, &own_pn, 50, None).unwrap();
+        assert!(
+            own_history.is_empty(),
+            "no message may land in the account's own thread"
+        );
+        let pn_history = store
+            .list_messages(&session, &contact_pn, 50, None)
+            .unwrap();
+        assert!(
+            pn_history.is_empty(),
+            "the contact's number thread stays separate too"
+        );
+    }
+
+    #[test]
+    fn incoming_message_never_pairs_the_sender_lid_with_the_own_number() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let contact_lid = Jid::parse("98765432109876@lid").unwrap();
+        let own_pn = Jid::parse("15550100099@s.whatsapp.net").unwrap();
+
+        // An incoming message in the contact's LID thread whose
+        // recipient_alt names the account's own number: pairing the
+        // chat (the sender's LID) with it would merge the sender's
+        // thread into the account's own number thread.
+        let mut incoming = msg("in1", &contact_lid, &contact_lid, 100, Some("hi"), false);
+        incoming.recipient_alt = Some(own_pn.clone());
+        store.upsert_message(&session, &incoming).unwrap();
+
+        let lid_history = store
+            .list_messages(&session, &contact_lid, 50, None)
+            .unwrap();
+        assert_eq!(lid_history.len(), 1, "the sender thread keeps its message");
+        let own_history = store.list_messages(&session, &own_pn, 50, None).unwrap();
+        assert!(
+            own_history.is_empty(),
+            "no message may land in the account's own thread"
+        );
     }
 
     #[test]

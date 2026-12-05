@@ -3,6 +3,10 @@
 ## Unreleased
 
 + emit a pairing_success websocket event exactly once when a pairing attempt links a session; plain reconnects of an already linked session do not emit it
++ fix session logout accepting a session-scoped token for its own session: logout now requires an admin or local caller, like session remove
+
+## 0.6.0
+
 + add daemon driven pairing: an admin token can start a pairing attempt over REST by phone number (returns the 8 digit pairing code) or by QR (returns the QR payload), with status and long poll wait routes; attempts expire after 120 seconds, a new attempt replaces the previous code, and starts are rate limited per session
 + change `whandlr session add` to drive the daemon pairing endpoints when the daemon is running, keeping the in-process wizard when it is stopped
 + remove a group from the group list after the account leaves it, without deleting its stored message history
@@ -15,6 +19,10 @@
 + fix doctor warning about a top-level session.db that the current layout never creates; only the per-session databases are checked
 + fix message edits not reaching the local store: an edited message now shows its edited body in history and search, and the edit id resolves to the message
 + fix websocket subscribers missing most event kinds: receipts, presence, and security events and the session's own text sends now reach subscribers
++ add configured owner on the identity surface: set WHANDLR_OWNER_JID before starting the daemon and identity_get_own_info, the REST identity route, and whandlr session identity report it as configured, not_configured, or invalid
++ add admins_only filter to group participants on REST, MCP, and a new whandlr groups participants CLI command
++ add load-context agent Skill: load own identity and configured owner, group participants and admins, and recent history before replying
++ add screenshots of the terminal interface to the README
 
 ## 0.5.0
 

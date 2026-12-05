@@ -6,7 +6,7 @@ older guides that show a `whandlr_` prefix are outdated).
 
 Transport: the daemon serves MCP over HTTP only, at
 `POST http://127.0.0.1:9741/mcp` with an `Authorization: Bearer <token>`
-header, under the server name `whandlr`. There is no stdio mode in 0.5.0.
+header, under the server name `whandlr`. There is no stdio mode in 0.6.0.
 Connection and agent setup details are in [agents.md](agents.md).
 
 Classes:
@@ -90,7 +90,9 @@ The REST surface uses the `x-whandlr-confirm` header for confirmations:
 | `session_remove` | Remove a session and its local data | confirmed |
 
 `session_logout` and `session_remove` are L4 destructive and run only
-after the double elicitation described above. The rest of the session
+after the double elicitation described above, and only for admin or
+local callers: a session-scoped token is refused for both, even for
+its own session. The rest of the session
 lifecycle (pairing, start, token management) is deliberately not
 exposed as MCP tools. Use the CLI for those.
 
@@ -98,7 +100,21 @@ exposed as MCP tools. Use the CLI for those.
 
 | Tool | Description | Class |
 |---|---|---|
-| `identity_get_own_info` | The identity of the account this session is logged in as: own JID and profile fields | read |
+| `identity_get_own_info` | The identity of the account this session is logged in as: own JID and profile fields, plus the configured owner and whether this account is that owner | read |
+
+The identity result also carries `configured_owner` and
+`own_is_configured_owner`. The configured owner is the account owner
+the operator set in the `WHANDLR_OWNER_JID` environment variable
+before starting the daemon, so an agent can tell whether a sender is
+the owner. `configured_owner.status` is `configured` (with the owner
+JID in `configured_owner.jid`), `not_configured` (the variable is
+unset or blank), or `invalid` (the value is not a valid user JID; the
+raw value is never echoed back). `own_is_configured_owner` says
+whether the session account itself is the configured owner, and is
+null when no owner is configured. The daemon never guesses an owner.
+The same fields are on the REST identity route
+(`GET /v1/sessions/{id}/identity`) and in the CLI
+(`whandlr session identity <id>`).
 
 ## Daemon
 
@@ -164,21 +180,21 @@ exposed as MCP tools. Use the CLI for those.
 |---|---|---|
 | `group_list` | List groups the session takes part in | read |
 | `group_get_info` | Group metadata: subject, description, participants | read |
-| `group_get_participants` | List group participants and admin flags | read |
+| `group_get_participants` | List group participants and admin flags; with `admins_only` set, only the admins | read |
 | `group_get_invite_link` | Current group invite link | read |
 | `group_create` | Create a group with initial participants | confirmed |
-| `group_add_participants` | Add participants to a group | write |
+| `group_add_participants` | Add participants to a group | confirmed |
 | `group_remove_participants` | Remove participants from a group | confirmed |
-| `group_promote_participants` | Promote participants to admin | write |
-| `group_demote_participants` | Demote participants from admin | write |
+| `group_promote_participants` | Promote participants to admin | confirmed |
+| `group_demote_participants` | Demote participants from admin | confirmed |
 | `group_set_name` | Set the group subject (name) | write |
 | `group_set_description` | Set the group description | write |
 | `group_set_picture` | Set the group picture from a media file | confirmed |
-| `group_revoke_invite_link` | Revoke the invite link and issue a new one | write |
-| `group_join` | Join a group from an invite link or code | write |
+| `group_revoke_invite_link` | Revoke the invite link and issue a new one | confirmed |
+| `group_join` | Join a group from an invite link or code | confirmed |
 | `group_leave` | Leave a group | confirmed |
-| `group_set_announce` | Toggle announcement only mode (admins post) | write |
-| `group_set_locked` | Toggle whether only admins can edit group info | write |
+| `group_set_announce` | Toggle announcement only mode (admins post) | confirmed |
+| `group_set_locked` | Toggle whether only admins can edit group info | confirmed |
 
 ## Presence
 
@@ -265,9 +281,9 @@ It never replies on its own.
 - MCP: the daemon caps the number of concurrent MCP sessions and
   refuses new MCP sessions once the cap is reached.
 
-## Honest limits in 0.5.0
+## Honest limits in 0.6.0
 
-- The live adapter wires most operations in 0.5.0. Five operations are
+- The live adapter wires most operations in 0.6.0. Five operations are
   not available on the live path and return a clear upstream error
   instead: forwarding a message, downloading media, listing quick
   replies, and posting a text or media status. Business profile updates

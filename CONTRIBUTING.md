@@ -90,3 +90,26 @@ Most of the suite runs against the deterministic fake adapter and needs
 no WhatsApp account. Live tests are marked `#[ignore]`, run manually,
 and never run in CI. Never commit a real phone number, a pairing code,
 or session credentials, in code, fixtures, or test output.
+
+## 6. Continuous integration and builds
+
+GitHub Actions runs automatically, with no manual trigger needed:
+
+- A push to `main` runs the CI gate in `.github/workflows/ci.yml`:
+  format, clippy, tests, and the dependency boundary check.
+- A pull request whose base is `nightly`, `beta`, or `main` runs the
+  same CI gate, so code is checked before it merges.
+- A push to `main` also runs the build job in
+  `.github/workflows/release.yml`. It builds the release binary for
+  every target, packages each archive, and uploads the archives as
+  workflow artifacts. A branch push does not publish a GitHub Release.
+- A push of a version tag (`v*`) runs the same build, then the publish
+  job builds `SHA256SUMS` and creates the GitHub Release for that tag.
+  For a tag push or a dispatch, the build job asserts the resolved tag
+  matches the `v*` shape and fails before building otherwise, and the
+  publish job asserts the same shape again before anything is
+  published. A push to `main` is a branch push, not a release tag, so
+  the `v*` assertion does not apply to it.
+- `workflow_dispatch` stays available for both workflows. Dispatching
+  the release workflow takes an explicit tag and publishes the same
+  way a tag push does, under the same `v*` assertion.
