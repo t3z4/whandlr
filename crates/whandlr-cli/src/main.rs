@@ -2035,6 +2035,64 @@ fn daemon_lock_held(dir: &std::path::Path) -> bool {
     }
 }
 
+/// The daemon lock state for `dir`, in three values instead of the
+/// boolean `daemon_lock_held` gives its other callers. `Held` and
+/// `Indeterminate` both mean a caller must not proceed as if no
+/// daemon were involved, but they are kept distinct so the reason
+/// stays visible: `Indeterminate` is a lock file that exists yet
+/// cannot be judged, because it is a link, is multiply hard
+/// linked, or is not a regular file (the shapes the guarded
+/// daemon open refuses), or because opening it fails for a
+/// reason other than simple absence. Only a missing lock file,
+/// or a lock that probes free, is `Free`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DaemonLockState {
+    Held,
+    Free,
+    Indeterminate,
+}
+
+fn daemon_lock_state(dir: &std::path::Path) -> DaemonLockState {
+    use fs2::FileExt;
+    let lock_path = dir.join("daemon.lock");
+    match std::fs::symlink_metadata(&lock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return DaemonLockState::Indeterminate;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() > 1 {
+                    return DaemonLockState::Indeterminate;
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return DaemonLockState::Free;
+        }
+        Err(_) => return DaemonLockState::Indeterminate,
+    }
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return DaemonLockState::Free;
+        }
+        Err(_) => return DaemonLockState::Indeterminate,
+    };
+    match file.try_lock_exclusive() {
+        Ok(()) => {
+            let _ = file.unlock();
+            DaemonLockState::Free
+        }
+        Err(_) => DaemonLockState::Held,
+    }
+}
+
 /// Whether the pid recorded in `<data dir>/daemon.pid` names a live
 /// process. A stale pid file (dead pid, corrupt contents, missing file)
 /// is not a running daemon.
@@ -2996,6 +3054,7 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
     println!("New trusted owner: +{digits}");
     let line = prompt_line("Type the new owner number to confirm: ")?;
     confirm_owner_set(&data_dir(cli), &sid, &new_owner, &digits, &line)?;
+    ensure_owner_set_session_exists(&data_dir(cli), &sid)?;
     let daemon = Daemon::start(daemon_config(cli, Adapter::Upstream))
         .await
         .map_err(|e| {
@@ -3085,6 +3144,57 @@ fn audit_owner_set_cancelled(dir: &Path, sid: &SessionId, new_owner: &Jid) {
     });
     if let Err(err) = written {
         tracing::warn!("writing the cancelled owner change audit entry failed: {err}");
+    }
+}
+
+/// Check that the `session owner-set` target session exists,
+/// before the in-process daemon starts. Starting the daemon is not
+/// side effect free: it backfills owners for every stored session
+/// and starts every autostart actor, so a mistyped session id must
+/// fail here instead of after those writes and connections have
+/// already happened. The failure is worded exactly like the one
+/// the daemon path produced for a missing session, so the
+/// command's outcome for a bad id does not change.
+///
+/// The check may only produce that early failure when it can
+/// cleanly decide the session is missing: the daemon lock is
+/// free, the store opens, and the session read succeeds and
+/// finds nothing. In every other uncertain case it defers by
+/// returning `Ok`, so `Daemon::start` reproduces the outcome the
+/// command had before this check existed. The lock state is
+/// judged first, before the store is opened, because opening
+/// the store is itself write capable (it can create the
+/// database, set WAL mode, apply schema initialization, and
+/// update file permissions), and on nightly a held lock stopped
+/// the command before any of that happened. A held lock defers,
+/// because daemon start fails on the lock first, so the lock
+/// outcome wins over session not found. An indeterminate lock
+/// (the lock file exists but is a link, has more than one hard
+/// link, is not a regular file, or cannot be opened for a reason
+/// other than absence) defers
+/// too, because the guarded daemon open produces the daemon
+/// start refusal for those shapes (a multiply hard linked lock
+/// file included). Only with a free lock does the
+/// check open the store; a store that fails to open (corrupt,
+/// symlinked, or otherwise refused) or a session read that
+/// fails defers there as well, because daemon start reaches the
+/// same store open before any backfill, so deferral
+/// reintroduces no side effect.
+fn ensure_owner_set_session_exists(dir: &Path, sid: &SessionId) -> CliResult<()> {
+    match daemon_lock_state(dir) {
+        DaemonLockState::Held | DaemonLockState::Indeterminate => return Ok(()),
+        DaemonLockState::Free => {}
+    }
+    let store = match Store::open(&dir.join("whandlr.db")) {
+        Ok(store) => store,
+        Err(_) => return Ok(()),
+    };
+    match store.session(sid) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(CliError::general(
+            "changing the trusted owner failed: session not found",
+        )),
+        Err(_) => Ok(()),
     }
 }
 
@@ -5256,6 +5366,367 @@ mod tests {
             "a confirmed owner change must not add a denial row"
         );
         drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_missing_session_fails_before_daemon_start_side_effects() -> TestResult {
+        // Board defect B13: `session owner-set` used to start the
+        // daemon before discovering the target session was missing.
+        // Daemon start backfills owners for every stored session, so
+        // a mistyped session id permanently bound owners for other
+        // sessions (and started their autostart actors) as a side
+        // effect of a command that then failed. The existence
+        // pre-check must fail with the exact outcome the old path
+        // produced, before any daemon starts, so the other session
+        // keeps its unbound owner.
+        let dir = guard_temp_dir("owner-set-missing");
+        let db = dir.join("whandlr.db");
+        let other = SessionId::new("owner-set-missing-other").map_err(bx)?;
+        let own_pn = Jid::parse("15550100007@s.whatsapp.net").map_err(bx)?;
+        let own_lid = Jid::parse("27170734866655@lid").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&other, false).map_err(bx)?;
+            store
+                .set_session_state(&other, "created", Some(&own_pn))
+                .map_err(bx)?;
+            store
+                .record_lid_pn_pair(&other, &own_lid, &own_pn)
+                .map_err(bx)?;
+            assert_eq!(
+                store.owner_jid(&other).map_err(bx)?,
+                None,
+                "the other session must start with no owner bound"
+            );
+        }
+        let missing = SessionId::new("owner-set-missing-typo").map_err(bx)?;
+        let checked = ensure_owner_set_session_exists(&dir, &missing);
+        let err = match checked {
+            Ok(()) => return Err("a missing target session must fail the pre-check".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_GENERAL);
+        assert_eq!(
+            err.message,
+            "changing the trusted owner failed: session not found"
+        );
+        let store = Store::open(&db).map_err(bx)?;
+        assert_eq!(
+            store.owner_jid(&other).map_err(bx)?,
+            None,
+            "the failed owner-set must not bind the other session's owner"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_existing_session_passes_the_existence_pre_check() -> TestResult {
+        // The pre-check only refuses a missing target: a registered
+        // session passes whether or not an owner is already bound,
+        // so the valid-target flow is unchanged.
+        let dir = guard_temp_dir("owner-set-exists");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-set-exists").map_err(bx)?;
+        let owner = Jid::parse("15550100001@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+        }
+        ensure_owner_set_session_exists(&dir, &sid)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.set_owner(&sid, &owner, None).map_err(bx)?;
+        }
+        ensure_owner_set_session_exists(&dir, &sid)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_pre_check_defers_on_a_corrupt_store() -> TestResult {
+        // A corrupt store is not the missing session case: on
+        // nightly the typed confirmation never touched the store,
+        // so this failure surfaced inside Daemon::start and the
+        // command mapped it to the exit 4 daemon start refusal. The
+        // pre-check must defer (Ok) so that path reproduces
+        // nightly's outcome instead of inventing an exit 1 here.
+        let dir = guard_temp_dir("owner-set-corrupt");
+        std::fs::write(
+            dir.join("whandlr.db"),
+            b"this is not a sqlite database at all",
+        )?;
+        let sid = SessionId::new("owner-set-corrupt").map_err(bx)?;
+        let checked = ensure_owner_set_session_exists(&dir, &sid);
+        assert!(
+            checked.is_ok(),
+            "a corrupt store must defer to the daemon start failure, got: {checked:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_set_pre_check_defers_on_a_symlinked_store() -> TestResult {
+        // A symlinked store is refused by Store::open, but that is
+        // still not the missing session case: nightly surfaced the
+        // refusal inside Daemon::start as the exit 4 daemon start
+        // failure, so the pre-check must defer.
+        let dir = guard_temp_dir("owner-set-symlink");
+        let outside = guard_temp_dir("owner-set-symlink-outside");
+        let victim = outside.join("victim.db");
+        std::fs::write(&victim, b"victim bytes")?;
+        std::os::unix::fs::symlink(&victim, dir.join("whandlr.db"))?;
+        let sid = SessionId::new("owner-set-symlink").map_err(bx)?;
+        let checked = ensure_owner_set_session_exists(&dir, &sid);
+        assert!(
+            checked.is_ok(),
+            "a symlinked store must defer to the daemon start failure, got: {checked:?}"
+        );
+        assert_eq!(std::fs::read(&victim)?, b"victim bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_pre_check_defers_on_a_session_read_error() -> TestResult {
+        // A store that opens but whose session read fails (here a
+        // sessions table whose stored schema names a column the
+        // session query does not select) is not the missing session
+        // case either: nightly surfaced the failure inside
+        // Daemon::start, so the pre-check must defer.
+        let dir = guard_temp_dir("owner-set-read-error");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-set-read-error").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+        }
+        // Rename the own_jid column in the schema text stored in
+        // the database file. The replacement has the same length,
+        // so the file stays a valid database whose sessions table
+        // simply lacks the column the session read selects.
+        let mut bytes = std::fs::read(&db)?;
+        let needle = b"own_jid";
+        let positions: Vec<usize> = bytes
+            .windows(needle.len())
+            .enumerate()
+            .filter(|(_, window)| *window == needle)
+            .map(|(at, _)| at)
+            .collect();
+        assert!(!positions.is_empty(), "the schema text must name own_jid");
+        for at in positions {
+            if let Some(slot) = bytes.get_mut(at..at + needle.len()) {
+                slot.copy_from_slice(b"own_jix");
+            }
+        }
+        std::fs::write(&db, &bytes)?;
+        let _ = std::fs::remove_file(dir.join("whandlr.db-wal"));
+        let _ = std::fs::remove_file(dir.join("whandlr.db-shm"));
+        // The store opens and the read really is broken, so the
+        // deferral below is caused by the read error, not by a
+        // healthy read that happens to find the session.
+        let store = Store::open(&db).map_err(bx)?;
+        assert!(
+            store.session(&sid).is_err(),
+            "the patched schema must make the session read fail"
+        );
+        drop(store);
+        let checked = ensure_owner_set_session_exists(&dir, &sid);
+        assert!(
+            checked.is_ok(),
+            "a session read error must defer to the daemon start failure, got: {checked:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_pre_check_defers_while_the_daemon_lock_is_held() -> TestResult {
+        use fs2::FileExt;
+        // A running daemon holds daemon.lock, and on nightly
+        // Daemon::start failed on that lock (exit 4) before any
+        // session lookup, so a mistyped id under a running daemon
+        // produced the lock outcome, not session not found. The
+        // pre-check must defer while the lock is held, and must
+        // produce the not found failure again once it is free.
+        let dir = guard_temp_dir("owner-set-lock-held");
+        let db = dir.join("whandlr.db");
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            let other = SessionId::new("owner-set-lock-other").map_err(bx)?;
+            store.register_session(&other, false).map_err(bx)?;
+        }
+        let missing = SessionId::new("owner-set-lock-typo").map_err(bx)?;
+        // Hold daemon.lock exactly the way Daemon::start does.
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("daemon.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        let checked = ensure_owner_set_session_exists(&dir, &missing);
+        assert!(
+            checked.is_ok(),
+            "a held daemon lock must defer to the daemon start lock failure, got: {checked:?}"
+        );
+        lock_file.unlock()?;
+        drop(lock_file);
+        let err = match ensure_owner_set_session_exists(&dir, &missing) {
+            Ok(()) => return Err("a missing session must fail once the lock is free".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_GENERAL);
+        assert_eq!(
+            err.message,
+            "changing the trusted owner failed: session not found"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_pre_check_held_lock_leaves_the_store_untouched() -> TestResult {
+        use fs2::FileExt;
+        // Under a held daemon lock the pre-check must defer
+        // without opening the store at all: nightly stopped at
+        // the lock inside Daemon::start before any store
+        // initialization, so a data dir with no database yet
+        // must still have no database after the pre-check.
+        let dir = guard_temp_dir("owner-set-held-no-store");
+        let db = dir.join("whandlr.db");
+        assert!(!db.exists());
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("daemon.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        let missing = SessionId::new("owner-set-held-no-store-typo").map_err(bx)?;
+        let checked = ensure_owner_set_session_exists(&dir, &missing);
+        assert!(
+            checked.is_ok(),
+            "a held daemon lock must defer, got: {checked:?}"
+        );
+        assert!(
+            !db.exists(),
+            "the pre-check must not open the store while the daemon lock is held"
+        );
+        assert!(!dir.join("whandlr.db-wal").exists());
+        assert!(!dir.join("whandlr.db-shm").exists());
+        lock_file.unlock()?;
+        drop(lock_file);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_set_pre_check_defers_on_an_indeterminate_daemon_lock_file() -> TestResult {
+        // A daemon.lock that exists but is not a plain regular
+        // file (a symlink, or a directory) cannot be judged free:
+        // the guarded daemon open refuses such a path with the
+        // exit 4 daemon start failure, so the pre-check must
+        // defer instead of reporting session not found.
+        let dir = guard_temp_dir("owner-set-lock-symlink");
+        let outside = guard_temp_dir("owner-set-lock-symlink-outside");
+        let victim = outside.join("victim.lock");
+        std::fs::write(&victim, b"")?;
+        std::os::unix::fs::symlink(&victim, dir.join("daemon.lock"))?;
+        let missing = SessionId::new("owner-set-lock-symlink-typo").map_err(bx)?;
+        let checked = ensure_owner_set_session_exists(&dir, &missing);
+        assert!(
+            checked.is_ok(),
+            "a symlinked daemon.lock must defer to the daemon start failure, got: {checked:?}"
+        );
+        assert!(
+            !dir.join("whandlr.db").exists(),
+            "an indeterminate lock must defer before the store is opened"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+        let dir = guard_temp_dir("owner-set-lock-dir");
+        std::fs::create_dir(dir.join("daemon.lock"))?;
+        let missing = SessionId::new("owner-set-lock-dir-typo").map_err(bx)?;
+        let checked = ensure_owner_set_session_exists(&dir, &missing);
+        assert!(
+            checked.is_ok(),
+            "a directory at daemon.lock must defer to the daemon start failure, got: {checked:?}"
+        );
+        assert!(
+            !dir.join("whandlr.db").exists(),
+            "an indeterminate lock must defer before the store is opened"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_set_pre_check_defers_on_a_multiply_linked_daemon_lock_file() -> TestResult {
+        use std::os::unix::fs::MetadataExt;
+        // A daemon.lock that is a plain regular file with more
+        // than one hard link is refused by the guarded daemon
+        // open (the exit 4 daemon start failure), even though a
+        // try-lock probe on it succeeds. The pre-check must
+        // classify it indeterminate and defer, before opening
+        // the store, instead of reporting session not found for
+        // a mistyped id.
+        let dir = guard_temp_dir("owner-set-lock-hardlink");
+        let lock_path = dir.join("daemon.lock");
+        std::fs::write(&lock_path, b"")?;
+        std::fs::hard_link(&lock_path, dir.join("daemon.lock.second"))?;
+        assert_eq!(
+            std::fs::metadata(&lock_path)?.nlink(),
+            2,
+            "the lock file must really carry a second hard link"
+        );
+        let missing = SessionId::new("owner-set-lock-hardlink-typo").map_err(bx)?;
+        let checked = ensure_owner_set_session_exists(&dir, &missing);
+        assert!(
+            checked.is_ok(),
+            "a multiply linked daemon.lock must defer to the daemon start failure, got: {checked:?}"
+        );
+        assert!(
+            !dir.join("whandlr.db").exists(),
+            "an indeterminate lock must defer before the store is opened"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_missing_session_check_creates_no_daemon_lock_file() -> TestResult {
+        // Probing the daemon lock must be non destructive: a
+        // missing lock file means the lock is free, and the check
+        // must not create daemon.lock as a side effect.
+        let dir = guard_temp_dir("owner-set-no-lock-file");
+        let db = dir.join("whandlr.db");
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            let other = SessionId::new("owner-set-no-lock-other").map_err(bx)?;
+            store.register_session(&other, false).map_err(bx)?;
+        }
+        assert!(!dir.join("daemon.lock").exists());
+        let missing = SessionId::new("owner-set-no-lock-typo").map_err(bx)?;
+        let err = match ensure_owner_set_session_exists(&dir, &missing) {
+            Ok(()) => return Err("a missing target session must fail the pre-check".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_GENERAL);
+        assert_eq!(
+            err.message,
+            "changing the trusted owner failed: session not found"
+        );
+        assert!(
+            !dir.join("daemon.lock").exists(),
+            "the pre-check must not create daemon.lock"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
