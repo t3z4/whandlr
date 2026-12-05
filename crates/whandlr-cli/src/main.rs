@@ -2073,6 +2073,30 @@ fn local_daemon_running(dir: &std::path::Path) -> bool {
 /// number, and presenting them as the trusted owner number would
 /// state a wrong principal while nothing is bound to it, so the
 /// fallback refuses instead.
+/// The phone number presented for a JID string read back from a
+/// daemon response, or `None` when it is not a phone number (user)
+/// JID. Only a user JID's digits are a phone number: a LID or group
+/// JID's digits must never be presented as the trusted owner
+/// number, so those yield `None` and the caller falls back to its
+/// "could not be read" presentation.
+fn phone_from_jid_str(raw: &str) -> Option<String> {
+    let jid = Jid::parse(raw).ok()?;
+    if jid.kind() != JidKind::User {
+        return None;
+    }
+    let digits = jid
+        .user_part()
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    if digits.is_empty() {
+        None
+    } else {
+        Some(digits)
+    }
+}
+
 fn local_owner_phone(info: &OwnInfo) -> CliResult<String> {
     if let Some(phone) = &info.phone {
         return Ok(phone.clone());
@@ -2226,14 +2250,7 @@ impl PairBackend {
                 let phone = match field_str(&data, &["phone"]) {
                     Some(phone) => phone,
                     None => match field_str(&data, &["jid", "own_jid"]) {
-                        Some(jid) => jid
-                            .split('@')
-                            .next()
-                            .unwrap_or_default()
-                            .split(':')
-                            .next()
-                            .unwrap_or_default()
-                            .to_owned(),
+                        Some(jid) => phone_from_jid_str(&jid).unwrap_or_default(),
                         None => String::new(),
                     },
                 };
@@ -2459,14 +2476,7 @@ async fn complete_pairing(
         Ok(identity) => identity,
         Err(_) => match backend.status(sid).await {
             Ok((_, Some(own_jid))) => (
-                own_jid
-                    .split('@')
-                    .next()
-                    .unwrap_or_default()
-                    .split(':')
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned(),
+                phone_from_jid_str(&own_jid).unwrap_or_default(),
                 String::new(),
             ),
             _ => (String::new(), String::new()),
@@ -4254,6 +4264,23 @@ mod tests {
         };
         assert_eq!(local_owner_phone(&with_phone).map_err(bx)?, "6281234567890");
         Ok(())
+    }
+
+    #[test]
+    fn phone_from_jid_str_only_presents_a_phone_number_jid() {
+        // The wizard and identity fallbacks present only a phone
+        // number (user) JID's digits as the trusted owner number.
+        assert_eq!(
+            phone_from_jid_str("6281234567890@s.whatsapp.net"),
+            Some("6281234567890".to_owned())
+        );
+        assert_eq!(
+            phone_from_jid_str("6281234567890:5@s.whatsapp.net"),
+            Some("6281234567890".to_owned())
+        );
+        assert_eq!(phone_from_jid_str("27170734866654@lid"), None);
+        assert_eq!(phone_from_jid_str("120207012345678901@g.us"), None);
+        assert_eq!(phone_from_jid_str("not a jid"), None);
     }
 
     #[test]
