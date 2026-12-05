@@ -290,7 +290,20 @@ mod tests {
         // that it is, or is not, the paired account.
         let statement =
             trusted_owner_statement_decided("", &BoundOwner::Known("+6281112221111".to_owned()));
+        // The exact Known statement, byte for byte: the Earlier
+        // form for the same owner also contains the owner digits
+        // and neither of the phrases rejected below, so only the
+        // exact form (and the absent Earlier marker) pins this
+        // variant.
+        assert_eq!(
+            statement,
+            "Trusted owner: +6281112221111 (only a local user can change this later)"
+        );
         assert!(statement.contains("+6281112221111"), "{statement}");
+        assert!(
+            !statement.contains("already bound to this session"),
+            "{statement}"
+        );
         assert!(!statement.contains("earlier pairing"), "{statement}");
         assert!(!statement.contains("paired account itself"), "{statement}");
     }

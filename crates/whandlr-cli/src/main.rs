@@ -5736,6 +5736,20 @@ mod tests {
         )
         .await;
         assert_eq!(fake.session_gets.load(Ordering::SeqCst), 0);
+        // The exact Earlier statement: a different masked owner
+        // classifies as Earlier, never as Known, so the statement
+        // must match the decided Earlier form byte for byte.
+        assert_eq!(
+            statement,
+            wizard::trusted_owner_statement_decided(
+                "6285553332222",
+                &wizard::BoundOwner::Earlier("+62 *** *** 1111".to_owned()),
+            )
+        );
+        assert!(
+            statement.contains("already bound to this session"),
+            "the statement must state the earlier binding: {statement}"
+        );
         assert!(
             statement.contains("+62 *** *** 1111"),
             "the statement must name the bound owner: {statement}"
@@ -5768,6 +5782,20 @@ mod tests {
         let (number, _) = backend.own_identity(&sid).await.map_err(bx)?;
         assert_eq!(number, "6285553332222");
         let statement = wizard_owner_statement(&backend, &sid, &number, None).await;
+        // The exact Earlier statement: a different masked owner
+        // classifies as Earlier, never as Known, so the statement
+        // must match the decided Earlier form byte for byte.
+        assert_eq!(
+            statement,
+            wizard::trusted_owner_statement_decided(
+                &number,
+                &wizard::BoundOwner::Earlier("+62 *** *** 1111".to_owned()),
+            )
+        );
+        assert!(
+            statement.contains("already bound to this session"),
+            "the statement must state the earlier binding: {statement}"
+        );
         assert!(
             statement.contains("+62 *** *** 1111"),
             "the statement must name the bound owner: {statement}"
@@ -5851,6 +5879,21 @@ mod tests {
         let (number, _) = backend.own_identity(&sid).await.map_err(bx)?;
         assert_eq!(number, "6285553332222");
         let statement = wizard_owner_statement(&backend, &sid, &number, None).await;
+        // The exact Known statement: a matching mask classifies
+        // as Known, never as Earlier, so the statement must match
+        // the decided Known form byte for byte.
+        assert_eq!(
+            statement,
+            wizard::trusted_owner_statement_decided(
+                &number,
+                &wizard::BoundOwner::Known("+62 *** *** 2222".to_owned()),
+            )
+        );
+        assert!(
+            !statement.contains("already bound to this session"),
+            "the statement must not classify the bound owner as an earlier, \
+             different account: {statement}"
+        );
         assert!(
             statement.contains("+62 *** *** 2222"),
             "the statement must name the bound owner as read back: {statement}"
@@ -5894,6 +5937,20 @@ mod tests {
         let backend = PairBackend::Local(daemon.clone());
         let statement = wizard_owner_statement(&backend, &sid, "6285553332222", None).await;
         daemon.shutdown().await;
+        // The exact Earlier statement: a different bound owner
+        // classifies as Earlier, never as Known, so the statement
+        // must match the decided Earlier form byte for byte.
+        assert_eq!(
+            statement,
+            wizard::trusted_owner_statement_decided(
+                "6285553332222",
+                &wizard::BoundOwner::Earlier("+6281112221111".to_owned()),
+            )
+        );
+        assert!(
+            statement.contains("already bound to this session"),
+            "the statement must state the earlier binding: {statement}"
+        );
         assert!(
             statement.contains("+6281112221111"),
             "the statement must name the bound owner: {statement}"
@@ -6116,9 +6173,29 @@ mod tests {
         let backend = PairBackend::Local(daemon.clone());
         let statement = wizard_owner_statement(&backend, &sid, "", None).await;
         daemon.shutdown().await;
+        // The exact Known statement for the bound owner: an empty
+        // paired number classifies as Known, never as Earlier, so
+        // the statement must match the decided Known form byte for
+        // byte and must not carry the Earlier marker.
+        assert_eq!(
+            statement,
+            wizard::trusted_owner_statement_decided(
+                "",
+                &wizard::BoundOwner::Known("+6281112221111".to_owned()),
+            )
+        );
+        assert_eq!(
+            statement,
+            "Trusted owner: +6281112221111 (only a local user can change this later)"
+        );
         assert!(
             statement.contains("+6281112221111"),
             "the statement must name the bound owner: {statement}"
+        );
+        assert!(
+            !statement.contains("already bound to this session"),
+            "the statement must not classify the bound owner as an earlier, \
+             different account: {statement}"
         );
         assert!(
             !statement.contains("earlier pairing"),
