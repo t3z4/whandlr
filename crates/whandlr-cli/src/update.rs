@@ -107,9 +107,10 @@ impl From<UpdateError> for CliError {
 }
 
 /// A parsed version: the numeric core plus whether the raw string
-/// carried a prerelease or build suffix (`-rc.1`, `+build`). The
-/// suffix is kept, not stripped, so callers can refuse prereleases
-/// as update targets instead of silently treating them as stable.
+/// carried a prerelease suffix (`-rc.1`). The flag is kept, not
+/// stripped, so callers can refuse prereleases as update targets
+/// instead of silently treating them as stable. Build metadata
+/// (`+build`) is not a prerelease and never sets the flag.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ParsedVersion {
     pub parts: Vec<u64>,
@@ -120,10 +121,13 @@ pub(crate) struct ParsedVersion {
 pub(crate) fn parse_version(raw: &str) -> UpdateResult<ParsedVersion> {
     let trimmed = raw.trim();
     let core = trimmed.strip_prefix('v').unwrap_or(trimmed);
-    let split_at = core.find(['-', '+']);
-    let (core, prerelease) = match split_at {
-        Some(idx) => (core.get(..idx).unwrap_or(""), true),
-        None => (core, false),
+    // Split build metadata off first: per semver it is not a
+    // prerelease and does not affect precedence, so only a `-`
+    // suffix in the part before any `+` marks a prerelease.
+    let before_build = core.split('+').next().unwrap_or("");
+    let (core, prerelease) = match before_build.find('-') {
+        Some(idx) => (before_build.get(..idx).unwrap_or(""), true),
+        None => (before_build, false),
     };
     if core.is_empty() {
         return Err(UpdateError::BadVersion(raw.to_owned()));
@@ -140,14 +144,18 @@ pub(crate) fn parse_version(raw: &str) -> UpdateResult<ParsedVersion> {
 
 /// True when `latest` is strictly newer than `current`. A prerelease
 /// `latest` is an error, never an update target, however large its
-/// numeric core is.
+/// numeric core is. When the numeric cores are equal, a stable
+/// `latest` still outranks a prerelease `current` (semver:
+/// `1.0.0 > 1.0.0-rc.1`), so a prerelease install is offered the
+/// stable release of its own core.
 pub(crate) fn is_newer(current: &str, latest: &str) -> UpdateResult<bool> {
-    let current_parts = parse_version(current)?.parts;
+    let current_parsed = parse_version(current)?;
     let latest_parsed = parse_version(latest)?;
     if latest_parsed.prerelease {
         return Err(UpdateError::PrereleaseTarget(latest.to_owned()));
     }
-    let latest_parts = latest_parsed.parts;
+    let current_parts = &current_parsed.parts;
+    let latest_parts = &latest_parsed.parts;
     let len = current_parts.len().max(latest_parts.len());
     for idx in 0..len {
         let c = current_parts.get(idx).copied().unwrap_or(0);
