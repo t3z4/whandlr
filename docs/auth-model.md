@@ -79,11 +79,11 @@ also binds a trusted owner principal to the session:
   transaction, so an interrupted write cannot leave a new owner
   number recorded next to a previous owner's LID.
 - The pairing wizard states the trusted owner at its save step,
-  before the operator types `yes`. Only the in-process wizard
-  (daemon stopped) shows the full number. The wizard running
-  through REST (daemon running) shows only the masked form. When
-  the bound owner cannot be read back, the wizard states that
-  instead of naming an owner.
+  before the operator types `yes`. In that statement, only the
+  in-process wizard (daemon stopped) shows the full number. The
+  statement from the wizard running through REST (daemon running)
+  shows only the masked form. When the bound owner cannot be read
+  back, the statement says so instead of naming an owner.
 - Session views never disclose the bound owner in full on a token
   surface. Serialized session views (REST session responses and
   session health, and the MCP `session_list`, `session_get_status`,
