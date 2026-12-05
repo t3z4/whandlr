@@ -467,6 +467,18 @@ fn merge_lid_thread(
          WHERE session = ?1 AND chat_jid = ?2 AND sender_jid = ?2",
         params![session, lid, pn],
     )?;
+    // Move the rows that have no phone number duplicate in place,
+    // by rewriting their chat, instead of copying them below: a
+    // copy would be assigned a fresh row id and lose the arrival
+    // order the divergence rule above compares, so a later merge
+    // could take a later stored copy over the first stored one.
+    tx.execute(
+        "UPDATE messages SET chat_jid = ?3 \
+         WHERE session = ?1 AND chat_jid = ?2 \
+           AND id NOT IN (SELECT id FROM messages \
+                          WHERE session = ?1 AND chat_jid = ?3)",
+        params![session, lid, pn],
+    )?;
     tx.execute(
         "INSERT OR IGNORE INTO messages \
          (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
@@ -6549,6 +6561,57 @@ mod tests {
             hits.is_empty(),
             "search must not revive the cleared body: {hits:?}"
         );
+    }
+
+    #[test]
+    fn a_merge_move_does_not_cost_a_message_its_arrival_order() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let lid2 = Jid::parse("19998887776655@lid").unwrap();
+
+        // Copy A is stored first under the first lid form, copy B
+        // later under a second form, with a divergent body and no
+        // edit marker on either. Binding the first form moves A
+        // into the empty pn thread; that move must not cost A its
+        // arrival order, or the later merge would take B over the
+        // first stored body the divergence rule promises to keep.
+        store
+            .upsert_message(
+                &session,
+                &msg("dup1", &lid, &lid, 100, Some("first stored wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg(
+                    "dup1",
+                    &lid2,
+                    &lid2,
+                    100,
+                    Some("later divergent wording"),
+                    false,
+                ),
+            )
+            .unwrap();
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        store.set_owner(&session, &pn, Some(&lid2)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("dup1".to_owned()))
+            .unwrap()
+            .expect("the duplicated message must survive both merges under pn");
+        assert_eq!(
+            fetched.body.as_deref(),
+            Some("first stored wording"),
+            "the first stored body must survive both merges"
+        );
+        let hits = store
+            .search(&session, "first stored", Some(&pn), None, None, None, 50)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "search must match the surviving body");
     }
 
     #[test]
