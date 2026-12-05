@@ -129,7 +129,8 @@ and the result:
   attempt cancelled at the typed confirmation prompt (a denial
   row recording the bound owner and the attempted owner, each
   masked, in the same form as the success row, or just the
-  attempted owner masked when no owner was bound).
+  attempted owner masked when no owner was bound or the bound
+  owner could not be read).
 - `token_create`: a token mint succeeded on the daemon path. The
   raw token and its hash never enter the log.
 - `set_allowlist` and `set_writes_enabled`: a successful change to

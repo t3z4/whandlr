@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 use whandlr_core::{Confirmation, Jid, JidKind, OperationId, OwnInfo, SessionId};
 use whandlr_policy::Caller;
 use whandlr_session::{AdapterMode, Daemon, DaemonConfig, PairingMethod};
-use whandlr_store::{hash_token, AuditEntry, Store};
+use whandlr_store::{hash_token, AuditEntry, PreviousOwnerRead, Store};
 
 mod menu;
 mod spinner;
@@ -3111,7 +3111,11 @@ fn confirm_owner_set(
 /// owner masked when there was no previous owner, or it did not
 /// change), an empty content hash (denials carry no content), and
 /// the confirmation required code as the result, matching the
-/// daemon's audited L4 confirmation refusal. Best effort, like
+/// daemon's audited L4 confirmation refusal. The bound owner is
+/// read inside the append's store transaction, so the row cannot
+/// name a stale owner, and if that read fails the row is still
+/// written with just the new owner masked, the pre-existing
+/// fallback form, with the failure logged. Best effort, like
 /// `audit_deny`: a failed write (for example a store held by a
 /// running daemon) is only logged and never changes the
 /// cancellation outcome.
@@ -3121,26 +3125,32 @@ fn audit_owner_set_cancelled(dir: &Path, sid: &SessionId, new_owner: &Jid) {
         .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
         .unwrap_or(0);
     let written = Store::open(&dir.join("whandlr.db")).and_then(|store| {
-        let previous = store.owner_jid(sid)?;
-        let target = match &previous {
-            Some(old) if *old != *new_owner => {
-                format!("{} -> {}", old.masked(), new_owner.masked())
-            }
-            _ => new_owner.masked(),
-        };
         let entry = AuditEntry {
             id: 0,
             ts_unix,
             caller: Caller::Local.label(),
             session: sid.as_str().to_owned(),
             action: "owner_change".to_owned(),
-            target,
+            // The store computes the target from the bound owner
+            // inside the append transaction; this field is ignored
+            // there and only names the fallback form.
+            target: new_owner.masked(),
             content_hash: String::new(),
             decision: "deny".to_owned(),
             result: "CONFIRMATION_REQUIRED".to_owned(),
             operation_id: None,
         };
-        store.append_audit(&entry)
+        match store.append_audit_with_previous_owner(&entry, sid, new_owner) {
+            Ok(PreviousOwnerRead::Failed) => {
+                tracing::warn!(
+                    "reading the bound owner for the cancelled owner change audit entry \
+                     failed; the entry records the proposed owner alone"
+                );
+                Ok(())
+            }
+            Ok(PreviousOwnerRead::Read) => Ok(()),
+            Err(err) => Err(err),
+        }
     });
     if let Err(err) = written {
         tracing::warn!("writing the cancelled owner change audit entry failed: {err}");
