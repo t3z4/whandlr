@@ -224,10 +224,11 @@ The bundled skills are `check-inbox`, `draft-reply`,
 Pairing binds the session's trusted owner principal: by default the
 paired account itself, recorded in phone number form with its LID
 alongside. Read it with `whandlr session owner <id>`, or from the
-`owner_jid` field of the session status, which token surfaces
-(REST and MCP) always mask; the full number is only shown by the
-local owner view with the daemon stopped. Only a local user can
-change it, with `whandlr session owner-set <id> <number>` in an
+`owner_jid` field of the session status: this bound owner is
+always masked on token surfaces (REST and MCP); the full number
+is only shown by the local owner view with the daemon stopped.
+Only a local user can change it, with
+`whandlr session owner-set <id> <number>` in an
 interactive terminal while the daemon is stopped; token callers are
 refused. The full model is in [auth-model.md](auth-model.md).
 
@@ -245,10 +246,14 @@ surface: the MCP tool `identity_get_own_info`, the REST route
 `GET /v1/sessions/{id}/identity`, and `whandlr session identity <id>`
 all return `configured_owner` (status `configured`, `not_configured`,
 or `invalid`, plus the JID when configured) and
-`own_is_configured_owner`. When the variable is unset the status is
-`not_configured` and the daemon never guesses an owner; when the
-value is not a valid user JID the status is `invalid` and the raw
-value is not echoed anywhere. The `load-context` skill teaches the
+`own_is_configured_owner`. That JID is the `WHANDLR_OWNER_JID`
+env value shown in full by design. It is a separate reporting
+surface from the bound owner principal above, and
+`whandlr session owner-set` does not change it. When the variable
+is unset the status is `not_configured` and the daemon never
+guesses an owner; when the value is not a valid user JID the
+status is `invalid` and the raw value is not echoed anywhere.
+The `load-context` skill teaches the
 agent to read this, the group participants and admins, and the recent
 chat history before replying.
 
