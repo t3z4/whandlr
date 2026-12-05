@@ -2829,13 +2829,16 @@ impl Store {
                 entry.operation_id,
             ],
         )?;
-        // Retention: keep only the newest 10000 audit rows per session.
-        tx.execute(
+        tx.commit()?;
+        // Retention runs after the commit, exactly as in
+        // `append_audit`: a prune failure must not roll back a
+        // denial row that was already inserted, it only surfaces
+        // as an error next to the durable row.
+        conn.execute(
             "DELETE FROM audit WHERE session = ?1 AND id NOT IN \
              (SELECT id FROM audit WHERE session = ?1 ORDER BY id DESC LIMIT 10000)",
             params![entry.session],
         )?;
-        tx.commit()?;
         Ok(read)
     }
 
@@ -5334,6 +5337,48 @@ mod tests {
         assert_eq!(row.caller, "local");
         assert_eq!(row.decision, "deny");
         assert_eq!(row.result, "CONFIRMATION_REQUIRED");
+    }
+
+    #[test]
+    fn append_audit_with_previous_owner_keeps_the_row_when_retention_fails() {
+        // Retention pruning runs after the insert commits, as in
+        // append_audit: a prune failure surfaces as an error but
+        // must not erase the denial row that was just written.
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let old = Jid::parse("15550100001@s.whatsapp.net").unwrap();
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").unwrap();
+        store.set_owner(&session, &old, None).unwrap();
+        {
+            let conn = store.lock();
+            // Seed one row past the retention cap so the prune
+            // after the append really has a row to delete, and
+            // abort any audit delete.
+            conn.execute(
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 10001) \
+                 INSERT INTO audit (ts_unix, caller, session, action, target, content_hash, decision, result, operation_id) \
+                 SELECT 1, 'local', ?1, 'seed', 'seed', '', 'deny', 'seed', NULL FROM cnt",
+                params![session.as_str()],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_audit_delete \
+                 BEFORE DELETE ON audit \
+                 BEGIN SELECT RAISE(ABORT, 'injected audit delete failure'); END",
+            )
+            .unwrap();
+        }
+        let entry = cancelled_owner_change_entry(&session);
+        let result = store.append_audit_with_previous_owner(&entry, &session, &new_owner);
+        assert!(result.is_err(), "the injected prune failure must surface");
+        let rows = store.list_audit(Some(&session), 1).unwrap();
+        let row = rows.first().unwrap();
+        assert_eq!(
+            row.target,
+            format!("{} -> {}", old.masked(), new_owner.masked()),
+            "the denial row must survive a retention prune failure"
+        );
     }
 
     /// Install a trigger that aborts any write of the `owner_lid`
