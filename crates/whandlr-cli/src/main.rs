@@ -5800,6 +5800,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wizard_statement_local_device_suffixed_paired_number_is_the_paired_account(
+    ) -> TestResult {
+        // The adapter reports the paired account from a device
+        // JID, so the number that reaches the wizard still carries
+        // the device suffix (6285553332222:5). The suffix is not
+        // part of the account number: the statement must classify
+        // the fresh pairing as the paired account and name the
+        // bare number, exactly as for a number without a suffix.
+        let cli = Cli {
+            json: false,
+            data_dir: Some(guard_temp_dir("wizard-owner-local-device-suffix")),
+            api_url: None,
+            token: None,
+            command: None,
+        };
+        let daemon = Daemon::start(daemon_config(&cli, Adapter::Fake))
+            .await
+            .map_err(bx)?;
+        let sid = SessionId::new("main").map_err(bx)?;
+        daemon
+            .create_session(&Caller::Local, sid.clone(), false)
+            .map_err(bx)?;
+        let paired = Jid::parse("6285553332222@s.whatsapp.net").map_err(bx)?;
+        daemon.store().bind_owner(&sid, &paired, None).map_err(bx)?;
+        let backend = PairBackend::Local(daemon.clone());
+        let statement = wizard_owner_statement(&backend, &sid, "6285553332222:5").await;
+        daemon.shutdown().await;
+        assert_eq!(statement, wizard::trusted_owner_statement("6285553332222"));
+        assert!(statement.contains("+6285553332222"), "{statement}");
+        assert!(!statement.contains("62855533322225"), "{statement}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_statement_rest_device_suffixed_paired_number_matches_the_bound_owner_mask(
+    ) -> TestResult {
+        // The same device suffixed number through the REST
+        // backend: the identity endpoint reports the phone with
+        // its device suffix, and the bound owner read back matches
+        // the bare number's masked form. The suffix must not
+        // corrupt the mask built from the paired number, so the
+        // statement is the masked known owner statement, not an
+        // earlier different owner.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        fake.serve_identity_phone("6285553332222:5");
+        fake.serve_bound_owner("+62 *** *** 2222");
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        let (number, _) = backend.own_identity(&sid).await.map_err(bx)?;
+        assert_eq!(number, "6285553332222");
+        let statement = wizard_owner_statement(&backend, &sid, &number).await;
+        assert_eq!(
+            statement,
+            wizard::trusted_owner_statement_decided(
+                "6285553332222",
+                &wizard::BoundOwner::Known("+62 *** *** 2222".to_owned()),
+            )
+        );
+        assert!(!statement.contains("already bound"), "{statement}");
+        Ok(())
+    }
+
+    #[test]
+    fn local_owner_phone_strips_a_device_suffix_from_the_explicit_phone() {
+        // UpstreamAdapter::own_info supplies jid.user_part() as
+        // the phone, which keeps the device suffix of a device
+        // JID. The wizard presentation must be the bare account
+        // number, as the JID fallback path already produces.
+        let info = OwnInfo {
+            jid: Jid::parse("6285553332222:5@s.whatsapp.net").unwrap(),
+            lid: None,
+            name: None,
+            phone: Some("6285553332222:5".to_owned()),
+        };
+        assert_eq!(local_owner_phone(&info).unwrap(), "6285553332222");
+        let plain = OwnInfo {
+            jid: Jid::parse("6285553332222@s.whatsapp.net").unwrap(),
+            lid: None,
+            name: None,
+            phone: Some("6285553332222".to_owned()),
+        };
+        assert_eq!(local_owner_phone(&plain).unwrap(), "6285553332222");
+    }
+
+    #[tokio::test]
     async fn wizard_statement_local_unknown_number_names_only_the_bound_owner() -> TestResult {
         // The paired account number could not be read (empty), so
         // the statement must not classify the bound owner as an
