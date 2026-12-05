@@ -2921,6 +2921,7 @@ impl Daemon {
             quoted_id: quote.map(|quote| quote.message_id.clone()),
             sender_alt: None,
             recipient_alt: None,
+            edit_of: None,
         };
         if let Err(err) = self.store.upsert_message(id, &message) {
             tracing::warn!("persisting a sent message failed: {err}");
@@ -5728,6 +5729,7 @@ mod tests {
                 quoted_id: None,
                 sender_alt: None,
                 recipient_alt: None,
+                edit_of: None,
             },
         )?;
         Ok(())

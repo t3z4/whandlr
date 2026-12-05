@@ -415,6 +415,79 @@ fn sticker_message(
     message
 }
 
+/// Detect the edit signal on an incoming message, returning the id
+/// of the message it edits and the edited body when the envelope
+/// itself carries one in readable form.
+///
+/// Three signals, strongest first:
+/// - a protocol message of type MESSAGE_EDIT: its key names the
+///   target and its edited_message carries the new body;
+/// - a secret encrypted edit envelope: its target key names the
+///   target, but the body is encrypted with the edited message's
+///   stored secret, which whandlr does not keep, so no body is
+///   returned and the edit is recognised but not applied;
+/// - the stanza edit attribute (`MessageInfo.edit`): the delivery
+///   is the edited form of the message under its own id, as
+///   history sync and server redelivery present it, and the body
+///   is the message body itself, read by the caller.
+fn detect_edit(
+    msg: &wa::Message,
+    info_edit: &whatsapp_rust::wacore::types::message::EditAttribute,
+    own_id: &str,
+) -> (Option<MessageId>, Option<String>) {
+    use whatsapp_rust::wacore::types::message::EditAttribute;
+    if let Some(protocol) = msg.protocol_message.as_option() {
+        if protocol.r#type == Some(wa::message::protocol_message::Type::MESSAGE_EDIT) {
+            let target = protocol
+                .key
+                .as_option()
+                .and_then(|key| key.id.clone())
+                .map(MessageId);
+            let body = protocol.edited_message.as_option().and_then(|edited| {
+                edited
+                    .conversation
+                    .clone()
+                    .or_else(|| {
+                        edited
+                            .extended_text_message
+                            .as_option()
+                            .and_then(|ext| ext.text.clone())
+                    })
+                    .or_else(|| {
+                        edited
+                            .image_message
+                            .as_option()
+                            .and_then(|image| image.caption.clone())
+                    })
+                    .or_else(|| {
+                        edited
+                            .video_message
+                            .as_option()
+                            .and_then(|video| video.caption.clone())
+                    })
+                    .or_else(|| {
+                        edited
+                            .document_message
+                            .as_option()
+                            .and_then(|doc| doc.caption.clone())
+                    })
+            });
+            if target.is_some() {
+                return (target, body);
+            }
+        }
+    }
+    if let Some(envelope) = whatsapp_rust::features::message_edit::extract_envelope(msg) {
+        if let Some(target) = envelope.target_id() {
+            return (Some(MessageId(target.to_owned())), None);
+        }
+    }
+    if *info_edit == EditAttribute::MessageEdit {
+        return (Some(MessageId(own_id.to_owned())), None);
+    }
+    (None, None)
+}
+
 fn message_key(chat: &Jid, id: &MessageId, target: &MessageTarget) -> wa::MessageKey {
     let mut key = wa::MessageKey::default();
     key.remote_jid = Some(chat.as_str().to_owned());
@@ -732,6 +805,23 @@ impl WaPort for UpstreamAdapter {
                             .recipient_alt
                             .as_ref()
                             .and_then(|alt| Jid::parse(&alt.to_string()).ok());
+                        // An edit signal re-targets this delivery
+                        // at the message it edits; the session actor
+                        // routes such deliveries to the store's edit
+                        // path instead of the plain upsert, so a
+                        // genuine later edit is not dropped as a
+                        // stale replay of a marked row. A protocol
+                        // edit envelope carries the edited body
+                        // inside it, which the extraction above
+                        // never sees, so it is read here.
+                        let (edit_of, edit_body) =
+                            detect_edit(msg, &ctx.info.edit, ctx.info.id.as_ref());
+                        if body.is_none() {
+                            if let Some(edit_body) = edit_body {
+                                body = Some(edit_body);
+                                kind = MessageKind::Text;
+                            }
+                        }
                         let message = NormalizedMessage {
                             id: MessageId(ctx.info.id.to_string()),
                             chat_jid,
@@ -744,6 +834,7 @@ impl WaPort for UpstreamAdapter {
                             quoted_id,
                             sender_alt,
                             recipient_alt,
+                            edit_of,
                         };
                         let mut event = NormalizedEvent::new(
                             session_id,
@@ -2225,6 +2316,59 @@ mod catalog_pager_tests {
         );
         assert_eq!(sticker.media_key.as_deref(), Some(vec![7u8; 32].as_slice()));
         assert_eq!(sticker.file_length, Some(1234));
+    }
+
+    #[test]
+    fn detect_edit_reads_a_protocol_message_edit() {
+        use whatsapp_rust::wacore::types::message::EditAttribute;
+        let mut edited = wa::Message::default();
+        edited.conversation = Some("edited wording".to_owned());
+        let mut protocol = wa::message::ProtocolMessage::default();
+        protocol.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
+        let mut key = wa::MessageKey::default();
+        key.id = Some("m1".to_owned());
+        protocol.key = MessageField::some(key);
+        protocol.edited_message = MessageField::some(edited);
+        let mut msg = wa::Message::default();
+        msg.protocol_message = MessageField::some(protocol);
+        let (target, body) = detect_edit(&msg, &EditAttribute::Empty, "edit-1");
+        assert_eq!(target, Some(MessageId("m1".to_owned())));
+        assert_eq!(body.as_deref(), Some("edited wording"));
+    }
+
+    #[test]
+    fn detect_edit_reads_the_stanza_edit_attribute_as_a_self_edit() {
+        use whatsapp_rust::wacore::types::message::EditAttribute;
+        let mut msg = wa::Message::default();
+        msg.conversation = Some("edited wording".to_owned());
+        let (target, body) = detect_edit(&msg, &EditAttribute::MessageEdit, "m1");
+        assert_eq!(target, Some(MessageId("m1".to_owned())));
+        assert_eq!(body, None, "the body is the message body itself");
+        let (target, _) = detect_edit(&msg, &EditAttribute::Empty, "m1");
+        assert_eq!(target, None, "a plain delivery carries no edit signal");
+    }
+
+    #[test]
+    fn detect_edit_names_the_target_of_a_secret_encrypted_edit() {
+        use whatsapp_rust::wacore::types::message::EditAttribute;
+        let mut secret = wa::message::SecretEncryptedMessage::default();
+        let mut key = wa::MessageKey::default();
+        key.remote_jid = Some("6281234567890@s.whatsapp.net".to_owned());
+        key.from_me = Some(false);
+        key.id = Some("m1".to_owned());
+        secret.target_message_key = MessageField::some(key);
+        secret.enc_payload = Some(vec![7u8; 32]);
+        secret.enc_iv = Some(vec![3u8; 12]);
+        secret.secret_enc_type =
+            Some(wa::message::secret_encrypted_message::SecretEncType::MESSAGE_EDIT);
+        let mut msg = wa::Message::default();
+        msg.secret_encrypted_message = MessageField::some(secret);
+        let (target, body) = detect_edit(&msg, &EditAttribute::MessageEdit, "edit-9");
+        assert_eq!(target, Some(MessageId("m1".to_owned())));
+        assert_eq!(
+            body, None,
+            "an encrypted edit carries no readable body for the caller"
+        );
     }
 
     #[test]
