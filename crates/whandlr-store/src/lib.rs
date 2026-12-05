@@ -340,8 +340,12 @@ fn canonical_chat_conn(conn: &Connection, session: &str, chat: &Jid) -> Jid {
 /// never saw (a first insert has no earlier body to mark an edit
 /// against), so the copy that was stored first wins by rule and
 /// the survivor is marked edited, which makes the choice durable
-/// against later stale replays; identical unmarked bodies keep
-/// the phone number copy as usual.
+/// against later stale replays. Identical bodies keep the first
+/// stored copy's row, so its arrival order survives the collapse
+/// for the same reason. When the edited copy of a duplicate is
+/// the thread's newest message, the surviving chat preview is
+/// recomputed from it, so the preview cannot keep quoting the
+/// pre-edit body the other chat's later timestamp would win with.
 /// A phone number copy whose edit state is unknown (stored
 /// before the edited marker existed and carrying no alias) is
 /// not treated as unedited, so pre-upgrade pairs also keep the
@@ -479,6 +483,46 @@ fn merge_lid_thread(
          WHERE session = ?1 AND chat_jid = ?2 AND sender_jid = ?2",
         params![session, lid, pn],
     )?;
+    // Identical unedited duplicates whose LID copy was stored
+    // first: drop the phone number copy instead of the LID one, so
+    // the move below carries the LID row into the phone number
+    // thread in place, keeping its row id. Deleting the LID copy
+    // and keeping the younger phone number row would cost the
+    // survivor its arrival order, and a later merge of another
+    // form of this contact could then take a later divergent copy
+    // over the first stored body. The copies are identical, so
+    // nothing but the read state (unioned first, as for every
+    // duplicate) and the arrival order depends on which row
+    // survives, and the pair stays unmarked. Edited copies are
+    // excluded: the copy step above already moved an edited LID
+    // body onto the phone number row, whose own timestamp and
+    // read state are the ones that must survive.
+    tx.execute(
+        "UPDATE messages SET read_flag = MAX(read_flag, (\
+             SELECT dup.read_flag FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?3 AND dup.id = messages.id)) \
+         WHERE session = ?1 AND chat_jid = ?2 \
+           AND EXISTS (SELECT 1 FROM messages AS dup \
+                       WHERE dup.session = ?1 AND dup.chat_jid = ?3 \
+                         AND dup.id = messages.id \
+                         AND dup.rowid > messages.rowid \
+                         AND dup.body IS messages.body \
+                         AND dup.edited = 0 \
+                         AND messages.edited = 0)",
+        params![session, lid, pn],
+    )?;
+    tx.execute(
+        "DELETE FROM messages \
+         WHERE session = ?1 AND chat_jid = ?3 \
+           AND EXISTS (SELECT 1 FROM messages AS dup \
+                       WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+                         AND dup.id = messages.id \
+                         AND dup.rowid < messages.rowid \
+                         AND dup.body IS messages.body \
+                         AND dup.edited = 0 \
+                         AND messages.edited = 0)",
+        params![session, lid, pn],
+    )?;
     // Move the rows that have no phone number duplicate in place,
     // by rewriting their chat, instead of copying them below: a
     // copy would be assigned a fresh row id and lose the arrival
@@ -545,6 +589,37 @@ fn merge_lid_thread(
         "DELETE FROM chats WHERE session = ?1 AND jid = ?2",
         params![session, lid],
     )?;
+    // The chat row merge above keeps the phone number preview
+    // whenever its last_ts is the later one, but when the newest
+    // surviving message is the duplicate whose edited LID body was
+    // copied over the phone number row, that preview still quotes
+    // the pre-edit body while the stored body and the search rows
+    // already show the edit. Recompute the preview from that
+    // message. A genuinely newer non-duplicate message is not
+    // edited, so it stays the preview source untouched.
+    tx.execute(
+        "UPDATE chats SET last_ts = (\
+             SELECT ts FROM messages \
+             WHERE session = ?1 AND chat_jid = ?3 \
+             ORDER BY ts DESC, rowid DESC LIMIT 1), \
+             last_preview = (\
+             SELECT SUBSTR(body, 1, 120) FROM messages \
+             WHERE session = ?1 AND chat_jid = ?3 \
+             ORDER BY ts DESC, rowid DESC LIMIT 1) \
+         WHERE session = ?1 AND jid = ?3 \
+           AND EXISTS (SELECT 1 FROM messages AS newest \
+                       WHERE newest.session = ?1 AND newest.chat_jid = ?3 \
+                         AND newest.edited = 1 \
+                         AND newest.rowid = (\
+                           SELECT rowid FROM messages \
+                           WHERE session = ?1 AND chat_jid = ?3 \
+                           ORDER BY ts DESC, rowid DESC LIMIT 1)) \
+           AND COALESCE(chats.last_ts, -1) <= (\
+             SELECT ts FROM messages \
+             WHERE session = ?1 AND chat_jid = ?3 \
+             ORDER BY ts DESC, rowid DESC LIMIT 1)",
+        params![session, lid, pn],
+    )?;
     Ok(())
 }
 
@@ -597,6 +672,7 @@ fn row_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<NormalizedMessage> {
         quoted_id: quoted_raw.map(MessageId),
         sender_alt: None,
         recipient_alt: None,
+        edit_of: None,
     })
 }
 
@@ -1336,13 +1412,14 @@ impl Store {
         } else {
             msg.sender_jid.clone()
         };
-        // Body rule for a conflicting redelivery: an upsert carries
-        // no edit signal of its own (no edit id rides on a delivered
-        // message), so it can never supersede a row that is already
-        // marked edited: a different incoming body for such a row is
-        // a stale redelivery of the pre-edit original and the marked
-        // body stands. A genuine second edit arrives through
-        // apply_edit, which does supersede it. For a row that is not
+        // Body rule for a conflicting redelivery: deliveries that
+        // carry an edit signal are routed to apply_edit by the
+        // session actor and never reach this upsert, so an upsert
+        // can never supersede a row that is already marked edited:
+        // a different incoming body for such a row is a stale
+        // redelivery of the pre-edit original and the marked body
+        // stands. A genuine second edit arrives through apply_edit,
+        // which does supersede it. For a row that is not
         // marked edited, a changed incoming body still updates the
         // row in place, and the change marks the row edited, so a
         // body delivered by upsert counts as an edit when a later
@@ -3116,6 +3193,7 @@ mod tests {
             quoted_id: None,
             sender_alt: None,
             recipient_alt: None,
+            edit_of: None,
         }
     }
 
@@ -6871,6 +6949,194 @@ mod tests {
             .search(&session, "first stored", Some(&pn), None, None, None, 50)
             .unwrap();
         assert_eq!(hits.len(), 1, "search must match the surviving body");
+    }
+
+    #[test]
+    fn identical_duplicate_collapse_keeps_the_first_stored_body() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let lid2 = Jid::parse("19998887776655@lid").unwrap();
+
+        // The same message stored under three forms before any
+        // pairing is learned: first under lid (body A), then under
+        // a second lid form with a divergent body B, then under the
+        // phone number with body A again. The first stored body is
+        // A, so A must survive both merges: collapsing the identical
+        // lid copy must not cost it its arrival order, or the second
+        // merge would compare the later B copy against the phone
+        // number copy's younger row and take B.
+        store
+            .upsert_message(
+                &session,
+                &msg("dup1", &lid, &lid, 100, Some("shared wording alpha"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg(
+                    "dup1",
+                    &lid2,
+                    &lid2,
+                    100,
+                    Some("divergent wording beta"),
+                    false,
+                ),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("dup1", &pn, &pn, 100, Some("shared wording alpha"), false),
+            )
+            .unwrap();
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        store.set_owner(&session, &pn, Some(&lid2)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("dup1".to_owned()))
+            .unwrap()
+            .expect("the duplicated message must survive both merges under pn");
+        assert_eq!(
+            fetched.body.as_deref(),
+            Some("shared wording alpha"),
+            "the first stored body must survive the identical collapse and the second merge"
+        );
+        let hits = store
+            .search(&session, "alpha", Some(&pn), None, None, None, 50)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "search must match the surviving body");
+        let stale = store
+            .search(&session, "beta", Some(&pn), None, None, None, 50)
+            .unwrap();
+        assert!(
+            stale.is_empty(),
+            "search must not keep matching the later divergent body: {stale:?}"
+        );
+    }
+
+    #[test]
+    fn merge_preview_follows_an_edited_duplicate_that_is_the_newest_message() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+
+        // The duplicated message is the newest one in both threads:
+        // the lid copy at ts 100, the phone number copy at ts 200.
+        // The lid copy is edited before the pairing is learned, so
+        // the merge copies the edited body over the phone number
+        // row; the surviving chat preview must follow that body,
+        // not keep the pre-edit preview the phone number chat's
+        // later last_ts would otherwise win with.
+        store
+            .upsert_message(
+                &session,
+                &msg(
+                    "dup1",
+                    &lid,
+                    &lid,
+                    100,
+                    Some("shared original wording"),
+                    false,
+                ),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("dup1", &pn, &pn, 200, Some("shared original wording"), false),
+            )
+            .unwrap();
+        let edit_id = MessageId("edit1".to_owned());
+        assert!(store
+            .apply_edit(
+                &session,
+                &lid,
+                &MessageId("dup1".to_owned()),
+                "edited wording wins",
+                Some(&edit_id),
+            )
+            .unwrap());
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("dup1".to_owned()))
+            .unwrap()
+            .expect("the duplicated message must survive the merge under pn");
+        assert_eq!(fetched.body.as_deref(), Some("edited wording wins"));
+        let chats = store.list_chats(&session, 10, false, None).unwrap();
+        let chat = chats
+            .iter()
+            .find(|chat| chat.jid == pn)
+            .expect("the phone number chat must survive the merge");
+        assert_eq!(chat.last_message_at, Some(200));
+        assert_eq!(
+            chat.last_preview.as_deref(),
+            Some("edited wording wins"),
+            "the preview must follow the edited body of the newest surviving message"
+        );
+    }
+
+    #[test]
+    fn merge_preview_keeps_a_genuinely_newer_pn_message() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+
+        // Same edited duplicate as above, but the phone number
+        // thread also holds a genuinely newer message that is not
+        // a duplicate: it stays the preview source after the merge.
+        store
+            .upsert_message(
+                &session,
+                &msg(
+                    "dup1",
+                    &lid,
+                    &lid,
+                    100,
+                    Some("shared original wording"),
+                    false,
+                ),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("dup1", &pn, &pn, 200, Some("shared original wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("pn2", &pn, &pn, 300, Some("newer pn wording"), false),
+            )
+            .unwrap();
+        assert!(store
+            .apply_edit(
+                &session,
+                &lid,
+                &MessageId("dup1".to_owned()),
+                "edited wording wins",
+                None,
+            )
+            .unwrap());
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        let chats = store.list_chats(&session, 10, false, None).unwrap();
+        let chat = chats
+            .iter()
+            .find(|chat| chat.jid == pn)
+            .expect("the phone number chat must survive the merge");
+        assert_eq!(chat.last_message_at, Some(300));
+        assert_eq!(
+            chat.last_preview.as_deref(),
+            Some("newer pn wording"),
+            "a genuinely newer non-duplicate message stays the preview source"
+        );
     }
 
     #[test]
