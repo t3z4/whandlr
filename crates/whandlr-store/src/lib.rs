@@ -8467,6 +8467,193 @@ mod tests {
     }
 
     #[test]
+    fn r11_two_discarded_edit_bodies_at_one_key_both_stay_refused() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid1 = Jid::parse("27170734866654@lid").unwrap();
+        let lid2 = Jid::parse("19998887776655@lid").unwrap();
+        // The phone number copy carries a confirmed edit; each
+        // lid copy carries a different same id edit at the same
+        // key. Both merges keep the phone number body, and both
+        // discarded bodies must stay refused afterwards.
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "pn edit wording",
+                Some(&MessageId("e-pn".to_owned())),
+                Some(100_000),
+            )
+            .unwrap());
+        for (lid, body) in [
+            (&lid1, "lid one edit wording"),
+            (&lid2, "lid two edit wording"),
+        ] {
+            store
+                .upsert_message(
+                    &session,
+                    &msg("m1", lid, lid, 100, Some("original wording"), false),
+                )
+                .unwrap();
+            assert!(store
+                .apply_edit_at(
+                    &session,
+                    lid,
+                    &MessageId("m1".to_owned()),
+                    body,
+                    None,
+                    Some(300_999),
+                )
+                .unwrap());
+        }
+        store.bind_owner(&session, &pn, Some(&lid1)).unwrap();
+        store.set_owner(&session, &pn, Some(&lid2)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the message must survive under pn");
+        assert_eq!(fetched.body.as_deref(), Some("pn edit wording"));
+        for body in ["lid one edit wording", "lid two edit wording"] {
+            assert_eq!(
+                store
+                    .apply_edit_detailed(
+                        &session,
+                        &pn,
+                        &MessageId("m1".to_owned()),
+                        body,
+                        None,
+                        Some(300_999),
+                    )
+                    .unwrap(),
+                EditOutcome::Duplicate,
+                "the replay of discarded edit {body:?} must be refused"
+            );
+        }
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the message must survive under pn");
+        assert_eq!(fetched.body.as_deref(), Some("pn edit wording"));
+        // A genuinely newer edit still applies.
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "newest wording",
+                Some(&MessageId("e-new".to_owned())),
+                Some(400_000),
+            )
+            .unwrap());
+    }
+
+    #[test]
+    fn r11_a_discarded_body_does_not_block_a_fresh_edit_at_a_later_key() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid1 = Jid::parse("27170734866654@lid").unwrap();
+        let lid2 = Jid::parse("19998887776655@lid").unwrap();
+        // The first merge discards the lid edit body "bravo
+        // wording" at key 200000, keeping the phone number edit.
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "pn edit wording",
+                Some(&MessageId("e-pn".to_owned())),
+                Some(100_000),
+            )
+            .unwrap());
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &lid1, &lid1, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &lid1,
+                &MessageId("m1".to_owned()),
+                "bravo wording",
+                None,
+                Some(200_000),
+            )
+            .unwrap());
+        store.bind_owner(&session, &pn, Some(&lid1)).unwrap();
+        // A second lid copy carries the surviving body at a newer
+        // key, advancing the watermark to 300999.
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &lid2, &lid2, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &lid2,
+                &MessageId("m1".to_owned()),
+                "pn edit wording",
+                None,
+                Some(300_999),
+            )
+            .unwrap());
+        store.set_owner(&session, &pn, Some(&lid2)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the message must survive under pn");
+        assert_eq!(fetched.body.as_deref(), Some("pn edit wording"));
+        // A fresh edit with a distinct id that restores the
+        // discarded body at the new key is a new edit, not a
+        // replay of the discarded one: it applies and its alias
+        // resolves.
+        assert_eq!(
+            store
+                .apply_edit_detailed(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "bravo wording",
+                    Some(&MessageId("e-fresh".to_owned())),
+                    Some(300_999),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "a fresh edit at the advanced key must not be refused as a replay"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the message must survive under pn");
+        assert_eq!(fetched.body.as_deref(), Some("bravo wording"));
+        let via_alias = store
+            .get_message(&session, &pn, &MessageId("e-fresh".to_owned()))
+            .unwrap()
+            .expect("the fresh edit id must resolve as an alias");
+        assert_eq!(via_alias.id.0, "m1");
+    }
+
+    #[test]
     fn merge_preview_follows_an_edited_duplicate_that_is_the_newest_message() {
         let Some((store, session, _chat, _sender)) = fixtures() else {
             return;
