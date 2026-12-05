@@ -2115,9 +2115,25 @@ fn connect_number(phone: Option<String>, jid: Option<String>) -> String {
     }
 }
 
+/// The bare account number for a number that may carry a device
+/// suffix, as `UpstreamAdapter::own_info` supplies it through
+/// `jid.user_part()` (for example `6285553332222:5` for device 5).
+/// The suffix names one linked device, not part of the account
+/// number, so it is removed before the number is compared,
+/// masked, or shown, the same device suffix removal `pn_form`
+/// performs store side. A value in JID string form goes through
+/// `phone_from_jid_str`, so only a phone number JID yields a
+/// number there.
+fn bare_paired_number(raw: &str) -> String {
+    if raw.contains('@') {
+        return phone_from_jid_str(raw).unwrap_or_default();
+    }
+    raw.split(':').next().unwrap_or_default().to_owned()
+}
+
 fn local_owner_phone(info: &OwnInfo) -> CliResult<String> {
     if let Some(phone) = &info.phone {
-        return Ok(phone.clone());
+        return Ok(bare_paired_number(phone));
     }
     // Route through the same helper as the daemon response
     // fallbacks, so a device suffixed JID presents its bare number
@@ -2268,7 +2284,7 @@ impl PairBackend {
                     .await?;
                 let data = data_of(&value);
                 let phone = match field_str(&data, &["phone"]) {
-                    Some(phone) => phone,
+                    Some(phone) => bare_paired_number(&phone),
                     None => match field_str(&data, &["jid", "own_jid"]) {
                         Some(jid) => phone_from_jid_str(&jid).unwrap_or_default(),
                         None => String::new(),
@@ -2540,20 +2556,26 @@ async fn wizard_owner_statement(
     sid: &SessionId,
     paired_number: &str,
 ) -> String {
+    // Normalize the paired number once, here at the entry to the
+    // statement flow: a device suffixed number (from a device
+    // JID's user part) must reach every downstream comparison,
+    // mask construction, and display as the bare account number,
+    // while the comparisons themselves stay exact.
+    let paired_number = bare_paired_number(paired_number);
     // The read back is bounded: a stalled read must not hold the
     // wizard before its save prompt, and a timed out read
     // classifies as unknown, never as a claim about the bound
     // owner.
     let bound = match tokio::time::timeout(
         Duration::from_secs(5),
-        backend.bound_owner(sid, paired_number),
+        backend.bound_owner(sid, &paired_number),
     )
     .await
     {
         Ok(bound) => bound,
         Err(_) => wizard::BoundOwner::Unknown,
     };
-    wizard::trusted_owner_statement_decided(paired_number, &bound)
+    wizard::trusted_owner_statement_decided(&paired_number, &bound)
 }
 
 async fn complete_pairing(
