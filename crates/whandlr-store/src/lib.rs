@@ -2502,15 +2502,19 @@ impl Store {
         // owner through the LID half of the principal.
         let lid = lid.filter(|lid| lid.kind() == JidKind::Lid);
         let conn = self.lock();
+        // Every write of the bind runs in one transaction: a failure
+        // partway must not leave the owner number, the owner LID, and
+        // the LID/PN pairing disagreeing with each other.
+        let tx = conn.unchecked_transaction()?;
         if let Some(lid) = lid {
-            conn.execute(
+            tx.execute(
                 "INSERT OR IGNORE INTO lid_pn_map (session, lid, pn) VALUES (?1, ?2, ?3)",
                 params![session.as_str(), lid.as_str(), pn.as_str()],
             )?;
         }
         let existing = {
             let mut stmt =
-                conn.prepare("SELECT value FROM session_meta WHERE session = ?1 AND key = ?2")?;
+                tx.prepare("SELECT value FROM session_meta WHERE session = ?1 AND key = ?2")?;
             let mut rows = stmt.query_map(params![session.as_str(), "owner_jid"], |row| {
                 row.get::<_, String>(0)
             })?;
@@ -2519,7 +2523,7 @@ impl Store {
                 None => None,
             }
         };
-        if let Some(existing_pn) = existing {
+        let outcome = if let Some(existing_pn) = existing {
             // Set the LID only when this bind is for the bound owner
             // itself: fill a missing one, or replace a stale one when
             // the owner presents a new LID. A bind carrying a
@@ -2529,7 +2533,7 @@ impl Store {
             // match again through the LID half of the principal.
             if existing_pn == pn.as_str() {
                 if let Some(lid) = lid {
-                    conn.execute(
+                    tx.execute(
                         "INSERT INTO session_meta (session, key, value) \
                          VALUES (?1, 'owner_lid', ?2) \
                          ON CONFLICT (session, key) DO UPDATE SET value = excluded.value",
@@ -2537,20 +2541,23 @@ impl Store {
                     )?;
                 }
             }
-            return Ok(OwnerBindOutcome::AlreadyBound);
-        }
-        conn.execute(
-            "INSERT INTO session_meta (session, key, value) VALUES (?1, 'owner_jid', ?2)",
-            params![session.as_str(), pn.as_str()],
-        )?;
-        if let Some(lid) = lid {
-            conn.execute(
-                "INSERT INTO session_meta (session, key, value) VALUES (?1, 'owner_lid', ?2) \
-                 ON CONFLICT (session, key) DO UPDATE SET value = excluded.value",
-                params![session.as_str(), lid.as_str()],
+            OwnerBindOutcome::AlreadyBound
+        } else {
+            tx.execute(
+                "INSERT INTO session_meta (session, key, value) VALUES (?1, 'owner_jid', ?2)",
+                params![session.as_str(), pn.as_str()],
             )?;
-        }
-        Ok(OwnerBindOutcome::NewlyBound)
+            if let Some(lid) = lid {
+                tx.execute(
+                    "INSERT INTO session_meta (session, key, value) VALUES (?1, 'owner_lid', ?2) \
+                     ON CONFLICT (session, key) DO UPDATE SET value = excluded.value",
+                    params![session.as_str(), lid.as_str()],
+                )?;
+            }
+            OwnerBindOutcome::NewlyBound
+        };
+        tx.commit()?;
+        Ok(outcome)
     }
 
     /// Replace the trusted owner principal. This is the write behind
@@ -2570,30 +2577,35 @@ impl Store {
         // value that could match as owner.
         let lid = lid.filter(|lid| lid.kind() == JidKind::Lid);
         let conn = self.lock();
-        conn.execute(
+        // Every write of the owner change runs in one transaction:
+        // a failure partway must not leave the new owner number
+        // persisted next to the previous owner's LID.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO session_meta (session, key, value) VALUES (?1, 'owner_jid', ?2) \
              ON CONFLICT (session, key) DO UPDATE SET value = excluded.value",
             params![session.as_str(), pn.as_str()],
         )?;
         match lid {
             Some(lid) => {
-                conn.execute(
+                tx.execute(
                     "INSERT INTO session_meta (session, key, value) VALUES (?1, 'owner_lid', ?2) \
                      ON CONFLICT (session, key) DO UPDATE SET value = excluded.value",
                     params![session.as_str(), lid.as_str()],
                 )?;
-                conn.execute(
+                tx.execute(
                     "INSERT OR IGNORE INTO lid_pn_map (session, lid, pn) VALUES (?1, ?2, ?3)",
                     params![session.as_str(), lid.as_str(), pn.as_str()],
                 )?;
             }
             None => {
-                conn.execute(
+                tx.execute(
                     "DELETE FROM session_meta WHERE session = ?1 AND key = 'owner_lid'",
                     params![session.as_str()],
                 )?;
             }
         }
+        tx.commit()?;
         Ok(())
     }
 
