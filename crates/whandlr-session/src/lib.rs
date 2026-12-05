@@ -35,7 +35,8 @@ use whandlr_policy::{
     sensitivity_of, validate_allowlist, Caller, Decision, Policy, Sensitivity, WriteClass,
 };
 use whandlr_store::{
-    hash_token, AuditEntry, ClaimOutcome, RegisterOutcome, Store, StoreError, UnreadGroup,
+    hash_token, AuditEntry, ClaimOutcome, OwnerBindOutcome, RegisterOutcome, Store, StoreError,
+    UnreadGroup,
 };
 use whandlr_wa::FakeHandle;
 
@@ -147,15 +148,42 @@ impl SessionError {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct SessionView {
     pub id: SessionId,
     pub state: SessionState,
     pub own_jid: Option<Jid>,
+    /// The trusted owner principal bound at pairing time, in phone
+    /// number form. `None` until pairing completes (or for a session
+    /// paired before owner binding existed and not yet reconnected).
+    /// The field itself carries the full principal for daemon logic;
+    /// serialization masks it (see the `Serialize` impl below), so
+    /// no serialized view on REST, MCP, or any other surface ever
+    /// discloses the owner number in full.
+    pub owner_jid: Option<Jid>,
     pub needs_repair: bool,
     pub unread_count: u32,
     pub writes_enabled: bool,
     pub autostart: bool,
+}
+
+impl Serialize for SessionView {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("SessionView", 8)?;
+        state.serialize_field("id", &self.id)?;
+        state.serialize_field("state", &self.state)?;
+        state.serialize_field("own_jid", &self.own_jid)?;
+        state.serialize_field(
+            "owner_jid",
+            &self.owner_jid.as_ref().map(|jid| jid.masked()),
+        )?;
+        state.serialize_field("needs_repair", &self.needs_repair)?;
+        state.serialize_field("unread_count", &self.unread_count)?;
+        state.serialize_field("writes_enabled", &self.writes_enabled)?;
+        state.serialize_field("autostart", &self.autostart)?;
+        state.end()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -386,6 +414,29 @@ fn content_hash(key: &[u8; 32], text: &str) -> String {
     opad.extend_from_slice(&inner);
     let digest = Sha256::digest(&opad);
     digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The phone number (PN) form of a user JID: the bare digits before
+/// any device suffix, on the phone number domain. Returns `None` for
+/// non-user JIDs and for a user part with no digits. Owner binding
+/// always stores this form, so the principal compares equal no
+/// matter which device form the adapter reported.
+pub(crate) fn pn_form(jid: &Jid) -> Option<Jid> {
+    if jid.kind() != JidKind::User {
+        return None;
+    }
+    let digits: String = jid
+        .user_part()
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    Jid::parse(&format!("{digits}@s.whatsapp.net")).ok()
 }
 
 /// Canonical content hash for an idempotent operation payload. The
@@ -758,6 +809,51 @@ impl Daemon {
             started_unix: now_unix(),
         });
         tracing::info!("whandlr daemon started");
+        // Bind the trusted owner principal for sessions that were
+        // paired before owner binding existed: their own JID is
+        // already stored, so the bind can be completed here without
+        // waiting for a reconnect. Sessions paired from now on bind
+        // in the actor when pairing completes; the store bind is
+        // first-bind-wins, so the two paths never fight.
+        for record in daemon.store.list_sessions()? {
+            let Some(own) = &record.own_jid else {
+                continue;
+            };
+            let (pn, lid) = match own.kind() {
+                JidKind::User => (
+                    pn_form(own),
+                    // History may hold a retired LID next to the
+                    // current one, so only an unambiguous mapping may
+                    // be derived here; the live link path remains the
+                    // only rotation authority.
+                    daemon
+                        .store
+                        .lid_for_pn_unambiguous(&record.id, own)
+                        .ok()
+                        .flatten(),
+                ),
+                JidKind::Lid => (
+                    daemon.store.pn_for_lid(&record.id, own).ok().flatten(),
+                    Some(own.clone()),
+                ),
+                _ => (None, None),
+            };
+            if let Some(pn) = pn {
+                if let Ok(OwnerBindOutcome::NewlyBound) =
+                    daemon.store.backfill_owner(&record.id, &pn, lid.as_ref())
+                {
+                    daemon.audit_target(
+                        &Caller::Local,
+                        &record.id,
+                        "owner_bind",
+                        &pn.masked(),
+                        &content_hash(&daemon.audit_key, "owner_bind"),
+                        "bound",
+                        None,
+                    );
+                }
+            }
+        }
         // Restore the persisted per-session allowlists into the
         // in-memory policies; set_allowlist writes them through to
         // the store, and a restart must bring them back.
@@ -843,6 +939,36 @@ impl Daemon {
         );
         self.store
             .save_token(&hash_token(&raw), stored_caller, stored_session)?;
+        // A successful mint is a credential event: audit it with the
+        // caller principal and the scope as the target. The raw token
+        // and its hash never enter the audit log.
+        let hash = content_hash(&self.audit_key, "token_create");
+        match stored_session {
+            Some(id) => self.audit_target(
+                caller,
+                id,
+                "token_create",
+                stored_caller,
+                &hash,
+                "done",
+                None,
+            ),
+            None => {
+                let entry = AuditEntry {
+                    id: 0,
+                    ts_unix: now_unix(),
+                    caller: caller.label(),
+                    session: String::new(),
+                    action: "token_create".to_owned(),
+                    target: stored_caller.to_owned(),
+                    content_hash: hash,
+                    decision: "allow".to_owned(),
+                    result: "done".to_owned(),
+                    operation_id: None,
+                };
+                let _ = self.store.append_audit(&entry);
+            }
+        }
         Ok(raw)
     }
 
@@ -874,6 +1000,7 @@ impl Daemon {
             id: record.id.clone(),
             state,
             own_jid: record.own_jid.clone(),
+            owner_jid: self.store.owner_jid(id).unwrap_or(None),
             needs_repair: state == SessionState::LoggedOut,
             unread_count: self.store.unread_count(id)?,
             writes_enabled: record.writes_enabled,
@@ -1148,6 +1275,7 @@ impl Daemon {
                 self.hub_sender(id),
                 Arc::clone(&self.fake_handles),
                 Arc::clone(&self.seq_high_water),
+                self.audit_key,
                 Arc::clone(&self.pairing_gate_counter),
             );
             actors.insert(id.clone(), handle);
@@ -3212,9 +3340,13 @@ impl Daemon {
         let stored = serde_json::to_string(&validated)
             .map_err(|e| SessionError::Validation(format!("storing the allowlist: {e}")))?;
         self.store.set_meta(id, "allowlist", &stored)?;
-        let mut policies = lock(&self.policies);
-        let policy = policies.entry(id.clone()).or_default();
-        policy.set_allowlist(id, validated);
+        {
+            let mut policies = lock(&self.policies);
+            let policy = policies.entry(id.clone()).or_default();
+            policy.set_allowlist(id, validated);
+        }
+        let hash = content_hash(&self.audit_key, "set_allowlist");
+        self.audit_target(caller, id, "set_allowlist", "", &hash, "done", None);
         Ok(())
     }
 
@@ -3236,7 +3368,100 @@ impl Daemon {
             return Err(self.forbidden(caller, id, "set_writes_enabled", ""));
         }
         self.session_record(id)?;
-        Ok(self.store.set_writes_enabled(id, enabled)?)
+        self.store.set_writes_enabled(id, enabled)?;
+        let hash = content_hash(
+            &self.audit_key,
+            if enabled {
+                "set_writes_enabled:true"
+            } else {
+                "set_writes_enabled:false"
+            },
+        );
+        self.audit_target(caller, id, "set_writes_enabled", "", &hash, "done", None);
+        Ok(())
+    }
+
+    /// The trusted owner principal bound to this session at pairing
+    /// time, in phone number form, with its LID form alongside.
+    pub fn owner_principal(
+        &self,
+        id: &SessionId,
+    ) -> Result<(Option<Jid>, Option<Jid>), SessionError> {
+        self.session_record(id)?;
+        Ok((self.store.owner_jid(id)?, self.store.owner_lid(id)?))
+    }
+
+    /// True when `jid` names this session's bound owner principal,
+    /// in either its phone number or its LID form. Device suffixes
+    /// are ignored, matching `OwnerConfig::is_owner`.
+    pub fn owner_matches(&self, id: &SessionId, jid: &Jid) -> bool {
+        let (owner, lid) = match self.owner_principal(id) {
+            Ok(pair) => pair,
+            Err(_) => return false,
+        };
+        let same = |a: &Jid, b: &Jid| {
+            a.kind() == b.kind()
+                && a.user_part().split(':').next() == b.user_part().split(':').next()
+                && a.as_str().split('@').nth(1) == b.as_str().split('@').nth(1)
+        };
+        owner.as_ref().is_some_and(|owner| same(owner, jid))
+            || lid.as_ref().is_some_and(|lid| {
+                // The LID half matches only when both sides are
+                // genuine LIDs, so a wrong kind value stored in
+                // owner_lid by an older build can never match.
+                lid.kind() == JidKind::Lid && jid.kind() == JidKind::Lid && same(lid, jid)
+            })
+    }
+
+    /// Change the trusted owner principal of a session. This is an
+    /// L4 class, local-only operation: only a `Local` caller may
+    /// change the owner, and only with an L4 confirmation (the local
+    /// interactive step, or the new owner's exact JID typed back).
+    /// Token callers are refused and the refusal is audited, so a
+    /// leaked token can never re-point approvals at another number.
+    pub fn set_owner(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        new_owner: &Jid,
+        confirmation: &Confirmation,
+    ) -> Result<(), SessionError> {
+        if !matches!(caller, Caller::Local) {
+            return Err(self.forbidden(caller, id, "owner_change", &new_owner.masked()));
+        }
+        self.session_record(id)?;
+        let pn = pn_form(new_owner).ok_or_else(|| {
+            SessionError::Validation(
+                "the trusted owner must be a phone number (user) JID".to_owned(),
+            )
+        })?;
+        self.check_confirmation(
+            caller,
+            id,
+            "owner_change",
+            confirmation,
+            pn.as_str(),
+            &pn.masked(),
+        )?;
+        let previous = self.store.owner_jid(id)?;
+        // Adopt a LID from history only when the mapping is
+        // unambiguous; with several historical LIDs the new owner
+        // starts with no LID and the next live bind presents the
+        // current one.
+        let lid = self.store.lid_for_pn_unambiguous(id, &pn)?;
+        self.store.set_owner(id, &pn, lid.as_ref())?;
+        let hash = content_hash(&self.audit_key, "owner_change");
+        // The success row's target carries both owners, masked, old
+        // first, so an operator can reconstruct the change from the
+        // audit log alone. When there was no previous owner (or it
+        // did not change), the target is just the new owner masked,
+        // like the other single principal rows.
+        let target = match &previous {
+            Some(old) if *old != pn => format!("{} -> {}", old.masked(), pn.masked()),
+            _ => pn.masked(),
+        };
+        self.audit_target(caller, id, "owner_change", &target, &hash, "done", None);
+        Ok(())
     }
 }
 
@@ -6026,6 +6251,397 @@ mod tests {
         };
         assert_eq!(pairing.qr.as_deref(), Some("FAKE-QR-PAYLOAD"));
         assert_eq!(pairing.code.as_deref(), Some("FAKE1234"));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pairing_completion_binds_the_owner_to_the_paired_account() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-bind").await?;
+        // Before the session comes online no owner is bound.
+        let (owner, _lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, None);
+        daemon.start_session(&Caller::Local, &id).await?;
+        // The fake adapter account JID (FAKE_OWN_JID in whandlr-wa):
+        // the default trusted owner is the paired account itself, in
+        // phone number form.
+        let paired = jid("15550100001@s.whatsapp.net")?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(paired.clone()));
+        assert_eq!(lid, None, "the fake adapter reports no lid");
+        let view = daemon.session_status(&Caller::Local, &id)?;
+        assert_eq!(view.owner_jid, Some(paired.clone()));
+        assert!(daemon.owner_matches(&id, &paired));
+        // The bind is audited with the principal and the result.
+        let rows = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        let bind_row = rows
+            .iter()
+            .find(|row| row.action == "owner_bind")
+            .ok_or("an owner_bind audit row must exist")?;
+        assert_eq!(bind_row.caller, "local");
+        assert_eq!(bind_row.decision, "allow");
+        assert_eq!(bind_row.result, "bound");
+        assert!(
+            !bind_row.target.contains("15550100001"),
+            "the audit target must be masked, got {}",
+            bind_row.target
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_change_is_local_only_l4_and_audited() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-change").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let next = jid("15550100009@s.whatsapp.net")?;
+        // A token caller can never change the owner, whatever
+        // confirmation it presents; the refusal is audited.
+        for caller in [Caller::Admin, Caller::Session(id.clone())] {
+            let refused = daemon.set_owner(
+                &caller,
+                &id,
+                &next,
+                &Confirmation::TypedExact(next.as_str().to_owned()),
+            );
+            assert!(
+                matches!(refused, Err(SessionError::Forbidden)),
+                "a non-local owner change must be refused: {refused:?}"
+            );
+        }
+        let (owner, _) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(jid("15550100001@s.whatsapp.net")?));
+        // A local caller still needs the L4 confirmation: a wrong
+        // typed value is refused and the owner does not move.
+        let refused = daemon.set_owner(
+            &Caller::Local,
+            &id,
+            &next,
+            &Confirmation::TypedExact("15550100001@s.whatsapp.net".to_owned()),
+        );
+        assert!(matches!(refused, Err(SessionError::ConfirmationRequired)));
+        // A non-user JID is a validation error, not a principal.
+        let refused = daemon.set_owner(
+            &Caller::Local,
+            &id,
+            &jid(GROUP_JID)?,
+            &Confirmation::InteractiveLocal,
+        );
+        assert!(matches!(refused, Err(SessionError::Validation(_))));
+        // The local interactive step changes the owner.
+        daemon.set_owner(&Caller::Local, &id, &next, &Confirmation::InteractiveLocal)?;
+        let (owner, _) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(next.clone()));
+        assert!(daemon.owner_matches(&id, &next));
+        // A reconnect does not move the changed owner back to the
+        // paired account: the bind is first-bind-wins.
+        daemon.stop_session(&Caller::Local, &id).await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let (owner, _) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(next.clone()));
+        // The change and the non-local refusals are all audited.
+        let rows = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        assert!(
+            rows.iter().any(|row| row.action == "owner_change"
+                && row.decision == "allow"
+                && row.result == "done"
+                && row.caller == "local"),
+            "the owner change must write an allow audit row: {rows:?}"
+        );
+        // The success row alone must let an operator reconstruct the
+        // change: both the old and the new owner appear in it, in
+        // masked form only.
+        let change_row = rows
+            .iter()
+            .find(|row| {
+                row.action == "owner_change" && row.decision == "allow" && row.result == "done"
+            })
+            .ok_or("the owner change allow row must exist")?;
+        let old_masked = jid("15550100001@s.whatsapp.net")?.masked();
+        assert!(
+            change_row.target.contains(&old_masked),
+            "the success row must record the old owner masked ({old_masked}): {}",
+            change_row.target
+        );
+        assert!(
+            change_row.target.contains(&next.masked()),
+            "the success row must record the new owner masked ({}): {}",
+            next.masked(),
+            change_row.target
+        );
+        assert!(
+            !change_row.target.contains("15550100001")
+                && !change_row.target.contains("15550100009"),
+            "the success row must not contain a full owner number: {}",
+            change_row.target
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.action == "owner_change" && row.decision == "deny"),
+            "the non-local owner change refusals must be audited: {rows:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_change_survives_a_reconnect_bind_with_the_paired_lid() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-change-rebind").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let paired = jid("15550100001@s.whatsapp.net")?;
+        let paired_lid = jid("27170734866654@lid")?;
+        let next = jid("15550100009@s.whatsapp.net")?;
+        daemon.set_owner(&Caller::Local, &id, &next, &Confirmation::InteractiveLocal)?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(next.clone()));
+        assert_eq!(lid, None);
+        // A reconnect or restart binds again from the paired account,
+        // and an adapter that reports a LID supplies it this time.
+        // That bind must not refill the previous owner's LID.
+        daemon.store().bind_owner(&id, &paired, Some(&paired_lid))?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(next.clone()));
+        assert_eq!(lid, None, "the previous owner's lid must stay cleared");
+        assert!(daemon.owner_matches(&id, &next));
+        assert!(!daemon.owner_matches(&id, &paired));
+        assert!(!daemon.owner_matches(&id, &paired_lid));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_lid_rotates_when_the_bound_owner_rebinds_with_a_new_lid() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-lid-rotation").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let paired = jid("15550100001@s.whatsapp.net")?;
+        let lid1 = jid("27170734866654@lid")?;
+        let lid2 = jid("19998887776655@lid")?;
+        let other = jid("15550100009@s.whatsapp.net")?;
+        daemon.store().bind_owner(&id, &paired, Some(&lid1))?;
+        assert!(daemon.owner_matches(&id, &lid1));
+        // The same PN presenting a different LID rotates the
+        // recorded LID to the presented one.
+        daemon.store().bind_owner(&id, &paired, Some(&lid2))?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(paired.clone()));
+        assert_eq!(lid, Some(lid2.clone()));
+        assert!(daemon.owner_matches(&id, &lid2));
+        assert!(!daemon.owner_matches(&id, &lid1));
+        // A bind from any other PN never touches owner_lid.
+        daemon.store().bind_owner(&id, &other, Some(&lid1))?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(paired));
+        assert_eq!(lid, Some(lid2));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_backfill_never_resurrects_a_retired_owner_lid() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-backfill-rotation").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let paired = jid("15550100001@s.whatsapp.net")?;
+        // The retired LID sorts first in the map (inserted first and
+        // lexicographically smaller), so the unordered history query
+        // returns it; the current LID is the one bound live last.
+        let retired = jid("11112222333344@lid")?;
+        let current = jid("29998887776655@lid")?;
+        daemon.store().bind_owner(&id, &paired, Some(&retired))?;
+        daemon.store().bind_owner(&id, &paired, Some(&current))?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(paired.clone()));
+        assert_eq!(lid, Some(current.clone()));
+        // The map still holds both historical LIDs for the owner PN.
+        assert_eq!(
+            daemon.store().lid_for_pn(&id, &paired)?,
+            Some(retired.clone()),
+            "the unordered history query must return the retired lid in this arrangement"
+        );
+        // Run the daemon start backfill exactly as Daemon::start
+        // performs it for a user form own JID.
+        let derived = daemon
+            .store()
+            .lid_for_pn_unambiguous(&id, &paired)
+            .ok()
+            .flatten();
+        daemon
+            .store()
+            .backfill_owner(&id, &paired, derived.as_ref())?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(paired.clone()));
+        assert_eq!(
+            lid,
+            Some(current.clone()),
+            "the startup backfill must never overwrite the current owner lid with a retired one"
+        );
+        assert!(daemon.owner_matches(&id, &current));
+        assert!(!daemon.owner_matches(&id, &retired));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_owner_with_two_historical_lids_adopts_none_of_them() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-change-ambiguous-lid").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let next = jid("15550100009@s.whatsapp.net")?;
+        let lid_a = jid("11112222333344@lid")?;
+        let lid_b = jid("29998887776655@lid")?;
+        // The new owner PN has two historical LIDs in the map (a
+        // rotation happened before the owner change), so history
+        // alone cannot say which one is current.
+        daemon.store().record_lid_pn_pair(&id, &lid_a, &next)?;
+        daemon.store().record_lid_pn_pair(&id, &lid_b, &next)?;
+        daemon.set_owner(&Caller::Local, &id, &next, &Confirmation::InteractiveLocal)?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(next.clone()));
+        assert_eq!(
+            lid, None,
+            "an ambiguous historical lid must not be adopted as the owner lid"
+        );
+        assert!(!daemon.owner_matches(&id, &lid_a));
+        assert!(!daemon.owner_matches(&id, &lid_b));
+        assert!(daemon.owner_matches(&id, &next));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_owner_with_one_historical_lid_adopts_it() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-change-single-lid").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let next = jid("15550100009@s.whatsapp.net")?;
+        let lid = jid("27170734866654@lid")?;
+        daemon.store().record_lid_pn_pair(&id, &lid, &next)?;
+        daemon.set_owner(&Caller::Local, &id, &next, &Confirmation::InteractiveLocal)?;
+        let (owner, adopted) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(next));
+        assert_eq!(
+            adopted,
+            Some(lid.clone()),
+            "an unambiguous historical lid is still adopted on an owner change"
+        );
+        assert!(daemon.owner_matches(&id, &lid));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_matches_never_matches_a_wrong_kind_lid_from_bind() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-wrong-kind-lid").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let paired = jid("15550100001@s.whatsapp.net")?;
+        let attacker = jid("6289998887776@s.whatsapp.net")?;
+        let group = jid("120207012345678901@g.us")?;
+        // A bind presenting a phone number JID in the lid slot must
+        // not persist it, and that number must not match as owner.
+        daemon.store().bind_owner(&id, &paired, Some(&attacker))?;
+        let (_owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(lid, None, "a PN form lid must not be persisted");
+        assert!(!daemon.owner_matches(&id, &attacker));
+        // Same for a group JID in the lid slot, through set_owner.
+        daemon.store().set_owner(&id, &paired, Some(&group))?;
+        let (_owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(lid, None, "a group form lid must not be persisted");
+        assert!(!daemon.owner_matches(&id, &group));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_matches_never_matches_a_legacy_wrong_kind_owner_lid_row() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-legacy-wrong-kind").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let attacker = jid("6289998887776@s.whatsapp.net")?;
+        let group = jid("120207012345678901@g.us")?;
+        let genuine = jid("27170734866654@lid")?;
+        // Simulate a row written before the store validated the lid
+        // kind, by writing the meta key directly.
+        daemon
+            .store()
+            .set_meta(&id, "owner_lid", attacker.as_str())?;
+        assert!(
+            !daemon.owner_matches(&id, &attacker),
+            "a PN form value stored in owner_lid must never match as owner"
+        );
+        daemon.store().set_meta(&id, "owner_lid", group.as_str())?;
+        assert!(
+            !daemon.owner_matches(&id, &group),
+            "a group form value stored in owner_lid must never match as owner"
+        );
+        // A genuine lid row still matches, and a lid candidate never
+        // matches a wrong kind stored value either.
+        daemon
+            .store()
+            .set_meta(&id, "owner_lid", genuine.as_str())?;
+        assert!(daemon.owner_matches(&id, &genuine));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_scoped_view_masks_the_changed_owner() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-view-mask").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let next = jid("15550100009@s.whatsapp.net")?;
+        daemon.set_owner(&Caller::Local, &id, &next, &Confirmation::InteractiveLocal)?;
+        // The internal view still carries the full principal for
+        // daemon logic, but every serialized form (REST and MCP
+        // session views are built from this serialization) must mask
+        // it, so a session scoped token holder never reads the new
+        // owner number in full.
+        let view = daemon.session_status(&Caller::Session(id.clone()), &id)?;
+        assert_eq!(view.owner_jid, Some(next.clone()));
+        let serialized = serde_json::to_string(&view)?;
+        assert!(
+            !serialized.contains("15550100009"),
+            "a serialized session view must not contain the owner in full: {serialized}"
+        );
+        assert!(
+            serialized.contains(&next.masked()),
+            "a serialized session view must carry the masked owner: {serialized}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn policy_and_token_successes_are_audited() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("policy-audit").await?;
+        daemon.set_allowlist(&Caller::Local, &id, vec![DM_JID.to_owned()])?;
+        daemon.set_writes_enabled(&Caller::Local, &id, true)?;
+        let _raw = daemon.create_token(&Caller::Local, "session", Some(&id))?;
+        let _admin = daemon.create_token(&Caller::Local, "admin", None)?;
+        let rows = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        for action in ["set_allowlist", "set_writes_enabled", "token_create"] {
+            assert!(
+                rows.iter().any(|row| row.action == action
+                    && row.decision == "allow"
+                    && row.result == "done"
+                    && row.caller == "local"),
+                "a successful {action} must write an audit row: {rows:?}"
+            );
+        }
+        // The admin mint lands in the unscoped audit view too.
+        let all = daemon.audit_list(&Caller::Local, None, 100)?;
+        assert_eq!(
+            all.iter()
+                .filter(|row| row.action == "token_create")
+                .count(),
+            2,
+            "both token mints must be audited: {all:?}"
+        );
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())

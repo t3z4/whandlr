@@ -18,6 +18,8 @@ use std::sync::Mutex;
 
 use serde_json::{json, Value};
 
+use whandlr_core::{Jid, JidKind};
+
 use crate::style::{Style, BULLET, CHECK};
 
 /// Product version shown in the menu header.
@@ -451,10 +453,24 @@ fn state_name(value: &Value) -> Option<String> {
 }
 
 /// Mask a JID or phone for display: keep the first 4 and last 3
-/// characters of the user part, hide the middle.
+/// characters of the user part, hide the middle. A JID that is not
+/// a phone number (user) JID has no presentable number, not even
+/// masked, so it masks to `-`: its digits are not a phone number.
 fn mask_number(raw: &str) -> String {
-    let user = raw.split('@').next().unwrap_or_default();
-    let user = user.split(':').next().unwrap_or_default();
+    let user_owned: String = if raw.contains('@') {
+        match Jid::parse(raw) {
+            Ok(jid) if jid.kind() == JidKind::User => jid
+                .user_part()
+                .split(':')
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
+            _ => return "-".to_owned(),
+        }
+    } else {
+        raw.split(':').next().unwrap_or_default().to_owned()
+    };
+    let user = user_owned.as_str();
     let chars: Vec<char> = user.chars().collect();
     if chars.len() > 7 {
         let head: String = chars.iter().take(4).collect();
@@ -1132,6 +1148,19 @@ async fn doctor_menu<D: MenuData>(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn mask_number_only_masks_a_phone_number_jid() {
+        assert_eq!(mask_number("6281234567890@s.whatsapp.net"), "6281***890");
+        assert_eq!(mask_number("6281234567890:5@s.whatsapp.net"), "6281***890");
+        assert_eq!(mask_number("6281234567890"), "6281***890");
+        // A non phone number identity has no presentable number,
+        // not even masked: its digits are not a phone number.
+        assert_eq!(mask_number("27170734866654@lid"), "-");
+        assert_eq!(mask_number("120207012345678901@g.us"), "-");
+        assert_eq!(mask_number("6281234567890@newsletter"), "-");
+        assert_eq!(mask_number("6281234567890@broadcast"), "-");
+    }
 
     struct FakeMenuData {
         recorded: Mutex<Vec<String>>,

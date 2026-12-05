@@ -2,6 +2,18 @@
 
 ## Unreleased
 
++ fix the owner-set cancellation audit row being lost when the current owner could not be read
++ fix session owner-set starting the daemon before checking the session exists, which bound owners for other sessions and connected them when the session id was mistyped
++ fix a contact's lid and phone number threads staying split forever when the pairing was first recorded by an owner bind or an owner change instead of by a message: the bind and the change now merge the lid thread into the phone number thread in the same transaction as the pairing insert
++ fix a cancelled `session owner-set` audit row recording only the proposed owner: it now records the bound owner and the proposed owner, each masked, in the same form as a successful owner change
++ fix the pairing wizard naming the newly paired account as the trusted owner when the session already had a different owner bound
++ fix a retired owner LID coming back after a restart: historical LID mappings no longer override the current owner LID
++ fix owner changes applying partially if the process stopped mid-write: the owner number and its LID now change in one transaction
++ add trusted owner principal: pairing now binds the paired account itself as the session owner (phone number form, LID recorded alongside), the wizard states the trusted owner before the typed yes, and session status reports it as a masked owner_jid on REST and MCP (the full number is only shown by the local owner view with the daemon stopped)
++ add `whandlr session owner` to show the bound owner and `whandlr session owner-set` to change it: an L4, local-only change that token callers cannot make, with the change and every refusal audited
++ audit successful token mints, allowlist changes, and writes_enabled changes with the caller principal, target, and result (denials were already audited)
++ fix a non LID value presented as the owner LID being persisted and matching as owner: the store now records only a genuine LID as owner_lid, owner matching requires both sides of the LID form to be genuine LIDs, and the pairing wizard and identity fallbacks present only a phone number JID as the trusted owner number
++ fix session connect and the menu session list presenting a non phone number identity's digits as the session number: only a phone number JID yields a number there, other identities show as unknown
 
 ## 0.6.1
 

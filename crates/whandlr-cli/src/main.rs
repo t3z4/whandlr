@@ -27,10 +27,10 @@ use axum::serve::ListenerExt as _;
 use clap::{Parser, Subcommand, ValueEnum};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use whandlr_core::{Confirmation, Jid, OperationId, SessionId};
+use whandlr_core::{Confirmation, Jid, JidKind, OperationId, OwnInfo, SessionId};
 use whandlr_policy::Caller;
 use whandlr_session::{AdapterMode, Daemon, DaemonConfig, PairingMethod};
-use whandlr_store::{hash_token, Store};
+use whandlr_store::{hash_token, AuditEntry, PreviousOwnerRead, Store};
 
 mod menu;
 mod spinner;
@@ -268,6 +268,15 @@ enum SessionCommand {
     Status { id: String },
     /// Show the session identity and the configured owner.
     Identity { id: String },
+    /// Show the trusted owner principal bound to a session at pairing time.
+    Owner { id: String },
+    /// Change the trusted owner principal (local only, L4: type the
+    /// new number back to confirm).
+    OwnerSet {
+        id: String,
+        /// The new trusted owner number, international format digits.
+        phone: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2026,6 +2035,64 @@ fn daemon_lock_held(dir: &std::path::Path) -> bool {
     }
 }
 
+/// The daemon lock state for `dir`, in three values instead of the
+/// boolean `daemon_lock_held` gives its other callers. `Held` and
+/// `Indeterminate` both mean a caller must not proceed as if no
+/// daemon were involved, but they are kept distinct so the reason
+/// stays visible: `Indeterminate` is a lock file that exists yet
+/// cannot be judged, because it is a link, is multiply hard
+/// linked, or is not a regular file (the shapes the guarded
+/// daemon open refuses), or because opening it fails for a
+/// reason other than simple absence. Only a missing lock file,
+/// or a lock that probes free, is `Free`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DaemonLockState {
+    Held,
+    Free,
+    Indeterminate,
+}
+
+fn daemon_lock_state(dir: &std::path::Path) -> DaemonLockState {
+    use fs2::FileExt;
+    let lock_path = dir.join("daemon.lock");
+    match std::fs::symlink_metadata(&lock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return DaemonLockState::Indeterminate;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() > 1 {
+                    return DaemonLockState::Indeterminate;
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return DaemonLockState::Free;
+        }
+        Err(_) => return DaemonLockState::Indeterminate,
+    }
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return DaemonLockState::Free;
+        }
+        Err(_) => return DaemonLockState::Indeterminate,
+    };
+    match file.try_lock_exclusive() {
+        Ok(()) => {
+            let _ = file.unlock();
+            DaemonLockState::Free
+        }
+        Err(_) => DaemonLockState::Held,
+    }
+}
+
 /// Whether the pid recorded in `<data dir>/daemon.pid` names a live
 /// process. A stale pid file (dead pid, corrupt contents, missing file)
 /// is not a running daemon.
@@ -2058,6 +2125,84 @@ fn daemon_pid_alive(dir: &std::path::Path) -> bool {
 /// names a live process.
 fn local_daemon_running(dir: &std::path::Path) -> bool {
     daemon_lock_held(dir) || daemon_pid_alive(dir)
+}
+
+/// The phone number the local wizard presents as the paired
+/// account's own number. An explicit phone from the adapter wins.
+/// Without one, only a phone number (user) JID may stand in for it:
+/// a non-PN JID (for example a LID) has digits that are not a phone
+/// number, and presenting them as the trusted owner number would
+/// state a wrong principal while nothing is bound to it, so the
+/// fallback refuses instead.
+/// The phone number presented for a JID string read back from a
+/// daemon response, or `None` when it is not a phone number (user)
+/// JID. Only a user JID's digits are a phone number: a LID or group
+/// JID's digits must never be presented as the trusted owner
+/// number, so those yield `None` and the caller falls back to its
+/// "could not be read" presentation.
+fn phone_from_jid_str(raw: &str) -> Option<String> {
+    let jid = Jid::parse(raw).ok()?;
+    if jid.kind() != JidKind::User {
+        return None;
+    }
+    let digits = jid
+        .user_part()
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    if digits.is_empty() {
+        None
+    } else {
+        Some(digits)
+    }
+}
+
+/// The number presented by `session connect`: an explicit phone
+/// wins, otherwise the number is derived from the identity JID
+/// through the same kind checked helper as the wizard paths, so
+/// only a phone number (user) JID yields a number and every other
+/// identity yields an empty string, which the caller presents as
+/// `(unknown)`.
+fn connect_number(phone: Option<String>, jid: Option<String>) -> String {
+    match phone {
+        Some(phone) => phone,
+        None => jid
+            .and_then(|jid| phone_from_jid_str(&jid))
+            .unwrap_or_default(),
+    }
+}
+
+/// The bare account number for a number that may carry a device
+/// suffix, as `UpstreamAdapter::own_info` supplies it through
+/// `jid.user_part()` (for example `6285553332222:5` for device 5).
+/// The suffix names one linked device, not part of the account
+/// number, so it is removed before the number is compared,
+/// masked, or shown, the same device suffix removal `pn_form`
+/// performs store side. A value in JID string form goes through
+/// `phone_from_jid_str`, so only a phone number JID yields a
+/// number there.
+fn bare_paired_number(raw: &str) -> String {
+    if raw.contains('@') {
+        return phone_from_jid_str(raw).unwrap_or_default();
+    }
+    raw.split(':').next().unwrap_or_default().to_owned()
+}
+
+fn local_owner_phone(info: &OwnInfo) -> CliResult<String> {
+    if let Some(phone) = &info.phone {
+        return Ok(bare_paired_number(phone));
+    }
+    // Route through the same helper as the daemon response
+    // fallbacks, so a device suffixed JID presents its bare number
+    // and a non phone number identity is refused.
+    phone_from_jid_str(info.jid.as_str()).ok_or_else(|| {
+        CliError::general(
+            "the paired account reported a non phone number identity and no phone number, \
+             so its number cannot be shown as the trusted owner"
+                .to_owned(),
+        )
+    })
 }
 
 /// Pairing backend for the wizard. With the daemon stopped the
@@ -2169,13 +2314,22 @@ impl PairBackend {
         }
     }
 
-    async fn status(&self, sid: &SessionId) -> CliResult<(String, Option<String>)> {
+    /// The session state, its own JID, and the bound owner as
+    /// the status response reports it. The REST surface reports
+    /// the bound owner masked in `owner_jid`; the local view
+    /// carries the owner JID in full, so it is masked here to
+    /// match. Callers that only need the state ignore the rest.
+    async fn status(&self, sid: &SessionId) -> CliResult<(String, Option<String>, Option<String>)> {
         match self {
             Self::Rest(rest) => {
                 let value = rest.get(&format!("/v1/sessions/{}", sid.as_str())).await?;
                 let data = data_of(&value);
                 let state = state_name(&data).unwrap_or_else(|| "?".to_owned());
-                Ok((state, field_str(&data, &["own_jid"])))
+                Ok((
+                    state,
+                    field_str(&data, &["own_jid"]),
+                    field_str(&data, &["owner_jid"]),
+                ))
             }
             Self::Local(daemon) => {
                 let view = daemon
@@ -2184,6 +2338,7 @@ impl PairBackend {
                 Ok((
                     view.state.name().to_owned(),
                     view.own_jid.map(|j| j.as_str().to_owned()),
+                    view.owner_jid.map(|j| j.masked()),
                 ))
             }
         }
@@ -2197,16 +2352,9 @@ impl PairBackend {
                     .await?;
                 let data = data_of(&value);
                 let phone = match field_str(&data, &["phone"]) {
-                    Some(phone) => phone,
+                    Some(phone) => bare_paired_number(&phone),
                     None => match field_str(&data, &["jid", "own_jid"]) {
-                        Some(jid) => jid
-                            .split('@')
-                            .next()
-                            .unwrap_or_default()
-                            .split(':')
-                            .next()
-                            .unwrap_or_default()
-                            .to_owned(),
+                        Some(jid) => phone_from_jid_str(&jid).unwrap_or_default(),
                         None => String::new(),
                     },
                 };
@@ -2218,11 +2366,86 @@ impl PairBackend {
                     .own_info(&Caller::Local, sid)
                     .await
                     .map_err(|e| CliError::general(format!("reading own info failed: {e}")))?;
-                let phone = info
-                    .phone
-                    .clone()
-                    .unwrap_or_else(|| info.jid.user_part().to_owned());
+                let phone = local_owner_phone(&info)?;
                 Ok((phone, info.name.clone().unwrap_or_default()))
+            }
+        }
+    }
+
+    /// Read back the trusted owner bound to this session after
+    /// the pairing bind attempt, relative to the account that just
+    /// paired (`paired_number`). The store bind is first bind
+    /// wins, so a re-pair with a different account leaves the
+    /// earlier owner bound; this read is what keeps the wizard
+    /// statement truthful in that case. The local backend reads
+    /// the principal in full, so its comparison is exact. The
+    /// REST surface only ever reports the bound owner masked, so
+    /// there the classification goes through
+    /// `wizard::bound_owner_from_masked`: a matching mask never
+    /// proves the paired account there, because the read back and
+    /// the bind are not serialized and another pairing can bind a
+    /// different account that shares the mask in between.
+    /// `status_owner` is the masked bound owner a status
+    /// response the caller already received reported, or `None`
+    /// when no such response carried one. The REST branch
+    /// classifies strictly from it, with no extra session read:
+    /// the save is mandatory and the statement is informational,
+    /// so the wizard must never spend a read the mandatory
+    /// post-yes save recheck may need. A `None` therefore maps
+    /// to `BoundOwner::Unknown` for that run (through
+    /// `bound_owner_from_masked` with no current owner), and the
+    /// statement degrades to the could not be read back form.
+    /// The local branch ignores it: its comparison is the exact
+    /// in-process store read below, never the masked form, and
+    /// it spends no rate limited read.
+    async fn bound_owner(
+        &self,
+        sid: &SessionId,
+        paired_number: &str,
+        status_owner: Option<String>,
+    ) -> wizard::BoundOwner {
+        let paired_digits: String = paired_number
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .collect();
+        match self {
+            Self::Rest(_) => {
+                let current_masked = status_owner;
+                let paired_masked = if paired_digits.is_empty() {
+                    None
+                } else {
+                    Jid::parse(&format!("{paired_digits}@s.whatsapp.net"))
+                        .map(|jid| jid.masked())
+                        .ok()
+                };
+                wizard::bound_owner_from_masked(paired_masked.as_deref(), current_masked.as_deref())
+            }
+            Self::Local(daemon) => {
+                let (owner, _) = match daemon.owner_principal(sid) {
+                    Ok(pair) => pair,
+                    Err(_) => return wizard::BoundOwner::Unknown,
+                };
+                let Some(owner) = owner else {
+                    return wizard::BoundOwner::Unknown;
+                };
+                match phone_from_jid_str(owner.as_str()) {
+                    Some(digits) => {
+                        if paired_digits.is_empty() {
+                            // The paired account number could not
+                            // be read, so no sameness claim either
+                            // way: name the bound owner as read.
+                            wizard::BoundOwner::Known(format!("+{digits}"))
+                        } else if digits == paired_digits {
+                            wizard::BoundOwner::PairedAccount
+                        } else {
+                            wizard::BoundOwner::Earlier(format!("+{digits}"))
+                        }
+                    }
+                    // The bound owner is recorded in phone number
+                    // form; a value of any other kind is only ever
+                    // shown masked, never as digits.
+                    None => wizard::BoundOwner::Known(owner.masked()),
+                }
             }
         }
     }
@@ -2273,7 +2496,12 @@ enum WaitOutcome {
 
 /// Poll a session until it is online or the timeout passes. The
 /// second return value is the last state a poll observed, so a caller
-/// timing out can name what it waited for and what it last saw.
+/// timing out can name what it waited for and what it last saw. The
+/// third is the masked bound owner the status response that reported
+/// the session online carried, or `None` when it carried none (or
+/// the wait never saw the session online): the pairing wizard's
+/// trusted owner statement classifies from it instead of spending
+/// another rate limited session read on the owner read back.
 ///
 /// This helper deliberately has no Ctrl-C handling of its own. Its only
 /// caller is the pairing wizard (`complete_pairing`), whose global Ctrl-C
@@ -2288,18 +2516,18 @@ async fn wait_online(
     sid: &SessionId,
     interval: Duration,
     timeout: Duration,
-) -> (WaitOutcome, Option<String>) {
+) -> (WaitOutcome, Option<String>, Option<String>) {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut last_state: Option<String> = None;
     loop {
-        if let Ok((state, _)) = backend.status(sid).await {
+        if let Ok((state, _, owner)) = backend.status(sid).await {
             if state == "online" {
-                return (WaitOutcome::Online, Some(state));
+                return (WaitOutcome::Online, Some(state), owner);
             }
             last_state = Some(state);
         }
         if tokio::time::Instant::now() >= deadline {
-            return (WaitOutcome::TimedOut, last_state);
+            return (WaitOutcome::TimedOut, last_state, None);
         }
         tokio::time::sleep(interval).await;
     }
@@ -2371,7 +2599,7 @@ async fn confirm_session_save(
         }
         println!("That answer was not an exact 'yes'. Type exactly: yes");
     }
-    let (outcome, last_state) = wait_online(backend, sid, verify_interval, verify_timeout).await;
+    let (outcome, last_state, _) = wait_online(backend, sid, verify_interval, verify_timeout).await;
     match outcome {
         WaitOutcome::Online => Ok(()),
         WaitOutcome::TimedOut | WaitOutcome::Cancelled => Err(CliError::rejected(format!(
@@ -2382,6 +2610,52 @@ async fn confirm_session_save(
             not_saved_suffix(is_add)
         ))),
     }
+}
+
+/// The trusted owner statement the pairing wizard prints at its
+/// save step. The pairing bind is first bind wins, so the
+/// statement is decided from the bound owner read back from the
+/// session after the bind attempt, not from the account that just
+/// paired alone: re-pairing a session whose owner is already bound
+/// to a different account must not present the just paired account
+/// as the trusted owner. Extracted from `complete_pairing` so
+/// tests can drive the exact statement the wizard path produces.
+/// `status_owner` is the masked bound owner carried by the
+/// status response that reported the session online, threaded
+/// from `wait_online` by `complete_pairing`. The REST branch
+/// classifies strictly from it and performs no owner read back:
+/// when it is `Some` the statement classifies from it, and when
+/// it is `None` the statement degrades to the unknown form for
+/// that run, because the save is mandatory, the statement is
+/// informational, and the wizard must never spend a read the
+/// mandatory post-yes save recheck may need. The local branch
+/// reads the owner in process and is unaffected.
+async fn wizard_owner_statement(
+    backend: &PairBackend,
+    sid: &SessionId,
+    paired_number: &str,
+    status_owner: Option<String>,
+) -> String {
+    // Normalize the paired number once, here at the entry to the
+    // statement flow: a device suffixed number (from a device
+    // JID's user part) must reach every downstream comparison,
+    // mask construction, and display as the bare account number,
+    // while the comparisons themselves stay exact.
+    let paired_number = bare_paired_number(paired_number);
+    // The classification is bounded: a stalled local read must
+    // not hold the wizard before its save prompt, and a timed
+    // out classification is unknown, never a claim about the
+    // bound owner.
+    let bound = match tokio::time::timeout(
+        Duration::from_secs(5),
+        backend.bound_owner(sid, &paired_number, status_owner),
+    )
+    .await
+    {
+        Ok(bound) => bound,
+        Err(_) => wizard::BoundOwner::Unknown,
+    };
+    wizard::trusted_owner_statement_decided(&paired_number, &bound)
 }
 
 async fn complete_pairing(
@@ -2405,15 +2679,14 @@ async fn complete_pairing(
             code.ok_or_else(|| CliError::general("the adapter did not provide a pairing code"))?;
         println!("{}", wizard::pairing_code_instructions(&code));
     }
-    match wait_online(
+    let (wait_outcome, _, status_owner) = wait_online(
         backend,
         sid,
         Duration::from_secs(2),
         Duration::from_secs(120),
     )
-    .await
-    .0
-    {
+    .await;
+    match wait_outcome {
         WaitOutcome::Online => {}
         WaitOutcome::TimedOut => {
             return Err(CliError::rejected(if is_add {
@@ -2434,15 +2707,8 @@ async fn complete_pairing(
     let (number, name) = match backend.own_identity(sid).await {
         Ok(identity) => identity,
         Err(_) => match backend.status(sid).await {
-            Ok((_, Some(own_jid))) => (
-                own_jid
-                    .split('@')
-                    .next()
-                    .unwrap_or_default()
-                    .split(':')
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned(),
+            Ok((_, Some(own_jid), _)) => (
+                phone_from_jid_str(&own_jid).unwrap_or_default(),
                 String::new(),
             ),
             _ => (String::new(), String::new()),
@@ -2458,6 +2724,12 @@ async fn complete_pairing(
     } else {
         println!("Name: {name}");
     }
+    // State the trusted owner plainly before the typed yes (see
+    // the security model in docs/auth-model.md).
+    println!(
+        "{}",
+        wizard_owner_statement(backend, sid, &number, status_owner).await
+    );
     confirm_session_save(
         backend,
         sid,
@@ -2717,20 +2989,10 @@ async fn cmd_session_connect(cli: &Cli, rest: &Rest, id: &str) -> CliResult<()> 
     {
         Ok(value) => {
             let data = data_of(&value);
-            let number = match field_str(&data, &["phone"]) {
-                Some(phone) => phone,
-                None => match field_str(&data, &["jid", "own_jid"]) {
-                    Some(jid) => jid
-                        .split('@')
-                        .next()
-                        .unwrap_or_default()
-                        .split(':')
-                        .next()
-                        .unwrap_or_default()
-                        .to_owned(),
-                    None => String::new(),
-                },
-            };
+            let number = connect_number(
+                field_str(&data, &["phone"]),
+                field_str(&data, &["jid", "own_jid"]),
+            );
             (
                 number,
                 field_str(&data, &["name", "push_name"]).unwrap_or_default(),
@@ -2742,16 +3004,7 @@ async fn cmd_session_connect(cli: &Cli, rest: &Rest, id: &str) -> CliResult<()> 
                 None => None,
             };
             match own {
-                Some(jid) => (
-                    jid.split('@')
-                        .next()
-                        .unwrap_or_default()
-                        .split(':')
-                        .next()
-                        .unwrap_or_default()
-                        .to_owned(),
-                    String::new(),
-                ),
+                Some(jid) => (connect_number(None, Some(jid)), String::new()),
                 None => (String::new(), String::new()),
             }
         }
@@ -2773,6 +3026,190 @@ async fn cmd_session_connect(cli: &Cli, rest: &Rest, id: &str) -> CliResult<()> 
     println!("Status: Online");
     let _ = cli;
     Ok(())
+}
+
+/// Change a session's trusted owner principal. Changing the owner
+/// is an L4 class, local-only operation: it runs in an in-process
+/// daemon as `Caller::Local` (the same shape as `whandlr pair`), so
+/// the daemon must be stopped, and the operator confirms by typing
+/// the new number back exactly. No token caller can do this over
+/// REST or MCP; the daemon gate refuses them.
+async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()> {
+    if wizard::wizard_rejects_json(cli.json) {
+        return Err(CliError::rejected(
+            "changing the trusted owner does not support --json; run it in an interactive terminal",
+        ));
+    }
+    wizard::ensure_interactive(std::io::stdin().is_terminal()).map_err(CliError::rejected)?;
+    let sid = parse_session(id)?;
+    let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
+    if !(7..=15).contains(&digits.len()) {
+        return Err(CliError::validation(
+            "the trusted owner number must be 7 to 15 digits in international format",
+        ));
+    }
+    let new_owner = Jid::parse(&format!("{digits}@s.whatsapp.net"))
+        .map_err(|e| CliError::validation(format!("invalid owner number: {e}")))?;
+    println!("Session: {sid}");
+    println!("New trusted owner: +{digits}");
+    let line = prompt_line("Type the new owner number to confirm: ")?;
+    confirm_owner_set(&data_dir(cli), &sid, &new_owner, &digits, &line)?;
+    ensure_owner_set_session_exists(&data_dir(cli), &sid)?;
+    let daemon = Daemon::start(daemon_config(cli, Adapter::Upstream))
+        .await
+        .map_err(|e| {
+            CliError::rejected(format!(
+                "could not start an in-process daemon ({e}). If the main daemon is \
+                 already running it holds the session lock; stop it first, then \
+                 run this command again."
+            ))
+        })?;
+    let result = daemon.set_owner(
+        &Caller::Local,
+        &sid,
+        &new_owner,
+        &Confirmation::InteractiveLocal,
+    );
+    daemon.shutdown().await;
+    result.map_err(|e| CliError::general(format!("changing the trusted owner failed: {e}")))?;
+    println!("trusted owner for {sid} is now +{digits}");
+    Ok(())
+}
+
+/// The typed confirmation step of `session owner-set`, split out
+/// of the command so tests can drive it without a terminal. The
+/// typed line must match the new owner number exactly; anything
+/// else cancels the change before any daemon starts. A cancelled
+/// attempt is an owner change refusal, so it is audited before
+/// the cancellation error returns, like the daemon's own
+/// `owner_change` denials.
+fn confirm_owner_set(
+    dir: &Path,
+    sid: &SessionId,
+    new_owner: &Jid,
+    digits: &str,
+    typed: &str,
+) -> CliResult<()> {
+    if wizard::confirm_type_name(typed, digits) {
+        return Ok(());
+    }
+    audit_owner_set_cancelled(dir, sid, new_owner);
+    Err(CliError::rejected(
+        "owner change cancelled: the typed number did not match",
+    ))
+}
+
+/// Write the denial audit row for a cancelled `session owner-set`
+/// attempt. The cancellation happens before an in-process daemon
+/// can start, so the row is written through the local store
+/// directly, in the exact shape of the daemon's `audit_deny` rows
+/// for `owner_change`: caller `local`, the session id as the row's
+/// session key (so the per-session audit listing, the only audit
+/// surface the CLI and REST expose, can reach it), the bound owner
+/// and the attempted owner masked as the target in the same
+/// old -> new form the daemon's success row uses (just the new
+/// owner masked when there was no previous owner, or it did not
+/// change), an empty content hash (denials carry no content), and
+/// the confirmation required code as the result, matching the
+/// daemon's audited L4 confirmation refusal. The bound owner is
+/// read inside the append's store transaction, so the row cannot
+/// name a stale owner, and if that read fails the row is still
+/// written with just the new owner masked, the pre-existing
+/// fallback form, with the failure reported on stderr. Best
+/// effort, like `audit_deny`: a failed write (for example a store
+/// held by a running daemon) is only reported and never changes
+/// the cancellation outcome.
+fn audit_owner_set_cancelled(dir: &Path, sid: &SessionId, new_owner: &Jid) {
+    let ts_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    let written = Store::open(&dir.join("whandlr.db")).and_then(|store| {
+        let entry = AuditEntry {
+            id: 0,
+            ts_unix,
+            caller: Caller::Local.label(),
+            session: sid.as_str().to_owned(),
+            action: "owner_change".to_owned(),
+            // The store computes the target from the bound owner
+            // inside the append transaction; this field is ignored
+            // there and only names the fallback form.
+            target: new_owner.masked(),
+            content_hash: String::new(),
+            decision: "deny".to_owned(),
+            result: "CONFIRMATION_REQUIRED".to_owned(),
+            operation_id: None,
+        };
+        match store.append_audit_with_previous_owner(&entry, sid, new_owner) {
+            Ok(PreviousOwnerRead::Failed) => {
+                // Reported on stderr directly, not through tracing:
+                // this command path never initializes a tracing
+                // subscriber (only daemon serve does), so a tracing
+                // warning here would never reach the operator.
+                eprintln!(
+                    "warning: reading the bound owner for the cancelled owner change \
+                     audit entry failed; the entry records the proposed owner alone"
+                );
+                Ok(())
+            }
+            Ok(PreviousOwnerRead::Read) => Ok(()),
+            Err(err) => Err(err),
+        }
+    });
+    if let Err(err) = written {
+        eprintln!("warning: writing the cancelled owner change audit entry failed: {err}");
+    }
+}
+
+/// Check that the `session owner-set` target session exists,
+/// before the in-process daemon starts. Starting the daemon is not
+/// side effect free: it backfills owners for every stored session
+/// and starts every autostart actor, so a mistyped session id must
+/// fail here instead of after those writes and connections have
+/// already happened. The failure is worded exactly like the one
+/// the daemon path produced for a missing session, so the
+/// command's outcome for a bad id does not change.
+///
+/// The check may only produce that early failure when it can
+/// cleanly decide the session is missing: the daemon lock is
+/// free, the store opens, and the session read succeeds and
+/// finds nothing. In every other uncertain case it defers by
+/// returning `Ok`, so `Daemon::start` reproduces the outcome the
+/// command had before this check existed. The lock state is
+/// judged first, before the store is opened, because opening
+/// the store is itself write capable (it can create the
+/// database, set WAL mode, apply schema initialization, and
+/// update file permissions), and on nightly a held lock stopped
+/// the command before any of that happened. A held lock defers,
+/// because daemon start fails on the lock first, so the lock
+/// outcome wins over session not found. An indeterminate lock
+/// (the lock file exists but is a link, has more than one hard
+/// link, is not a regular file, or cannot be opened for a reason
+/// other than absence) defers
+/// too, because the guarded daemon open produces the daemon
+/// start refusal for those shapes (a multiply hard linked lock
+/// file included). Only with a free lock does the
+/// check open the store; a store that fails to open (corrupt,
+/// symlinked, or otherwise refused) or a session read that
+/// fails defers there as well, because daemon start reaches the
+/// same store open before any backfill, so deferral
+/// reintroduces no side effect.
+fn ensure_owner_set_session_exists(dir: &Path, sid: &SessionId) -> CliResult<()> {
+    match daemon_lock_state(dir) {
+        DaemonLockState::Held | DaemonLockState::Indeterminate => return Ok(()),
+        DaemonLockState::Free => {}
+    }
+    let store = match Store::open(&dir.join("whandlr.db")) {
+        Ok(store) => store,
+        Err(_) => return Ok(()),
+    };
+    match store.session(sid) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(CliError::general(
+            "changing the trusted owner failed: session not found",
+        )),
+        Err(_) => Ok(()),
+    }
 }
 
 async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResult<()> {
@@ -2846,6 +3283,65 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
             print_value(cli, &value, render_generic);
             Ok(())
         }
+        SessionCommand::Owner { id } => {
+            let sid = parse_session(id)?;
+            if rest.health_ok().await {
+                let value = rest.get(&format!("/v1/sessions/{}", sid.as_str())).await?;
+                let data = data_of(&value);
+                let owner = field_str(&data, &["owner_jid"]);
+                if cli.json {
+                    let value = json!({
+                        "ok": true,
+                        "data": { "session": sid.as_str(), "owner_jid": owner },
+                    });
+                    print_value(cli, &value, render_generic);
+                } else {
+                    match owner {
+                        Some(owner) => println!("trusted owner for {sid}: {owner}"),
+                        None => println!(
+                            "trusted owner for {sid}: not bound yet (it is bound when pairing completes)"
+                        ),
+                    }
+                }
+                Ok(())
+            } else {
+                let store = open_store(cli)?;
+                let owner = store
+                    .owner_jid(&sid)
+                    .map_err(|e| CliError::general(format!("reading the owner failed: {e}")))?;
+                let lid = store
+                    .owner_lid(&sid)
+                    .map_err(|e| CliError::general(format!("reading the owner lid failed: {e}")))?;
+                if cli.json {
+                    // This branch reads the store directly with the
+                    // daemon stopped, so it is genuinely local-only
+                    // and may show the full owner number to the
+                    // operator. The LID is masked even here, the
+                    // same way audit targets are, because the local
+                    // owner view has no use for it in full. When the
+                    // daemon is running, the branch above goes through
+                    // REST and the owner arrives already masked.
+                    let value = json!({
+                        "ok": true,
+                        "data": {
+                            "session": sid.as_str(),
+                            "owner_jid": owner.as_ref().map(|j| j.as_str()),
+                            "owner_lid": lid.as_ref().map(|j| j.masked()),
+                        },
+                    });
+                    print_value(cli, &value, render_generic);
+                } else {
+                    match owner {
+                        Some(owner) => println!("trusted owner for {sid}: {owner}"),
+                        None => println!(
+                            "trusted owner for {sid}: not bound yet (it is bound when pairing completes)"
+                        ),
+                    }
+                }
+                Ok(())
+            }
+        }
+        SessionCommand::OwnerSet { id, phone } => cmd_session_owner_set(cli, id, phone).await,
         SessionCommand::Start { id } => {
             let sid = parse_session(id)?;
             rest.require_daemon().await?;
@@ -4088,6 +4584,132 @@ mod tests {
     }
 
     #[test]
+    fn local_owner_phone_refuses_a_lid_identity_without_a_phone() -> TestResult {
+        // An adapter reporting a LID kind JID and no phone number
+        // must not have its LID digits presented as the trusted
+        // owner number.
+        let lid_info = OwnInfo {
+            jid: Jid::parse("27170734866654@lid").map_err(bx)?,
+            lid: None,
+            name: None,
+            phone: None,
+        };
+        assert!(
+            local_owner_phone(&lid_info).is_err(),
+            "a LID identity with no phone must be refused"
+        );
+        // A phone number JID with no separate phone still yields its
+        // own number, and an explicit phone always wins.
+        let user_info = OwnInfo {
+            jid: Jid::parse("6281234567890@s.whatsapp.net").map_err(bx)?,
+            lid: None,
+            name: None,
+            phone: None,
+        };
+        assert_eq!(local_owner_phone(&user_info).map_err(bx)?, "6281234567890");
+        let with_phone = OwnInfo {
+            phone: Some("6281234567890".to_owned()),
+            ..lid_info
+        };
+        assert_eq!(local_owner_phone(&with_phone).map_err(bx)?, "6281234567890");
+        Ok(())
+    }
+
+    #[test]
+    fn local_owner_phone_strips_the_device_suffix_from_a_phone_number_jid() -> TestResult {
+        // A paired account whose JID carries a device suffix must
+        // still be presented by its bare number: the suffix names
+        // one linked device, not part of the trusted owner number.
+        let device_info = OwnInfo {
+            jid: Jid::parse("6281234567890:5@s.whatsapp.net").map_err(bx)?,
+            lid: None,
+            name: None,
+            phone: None,
+        };
+        assert_eq!(
+            local_owner_phone(&device_info).map_err(bx)?,
+            "6281234567890"
+        );
+        // An explicit phone still wins over a device suffixed JID.
+        let with_phone = OwnInfo {
+            phone: Some("6285550001111".to_owned()),
+            ..device_info
+        };
+        assert_eq!(local_owner_phone(&with_phone).map_err(bx)?, "6285550001111");
+        // A group identity with no phone is refused by the same
+        // function, like the LID identity in the test above.
+        let group_info = OwnInfo {
+            jid: Jid::parse("120207012345678901@g.us").map_err(bx)?,
+            lid: None,
+            name: None,
+            phone: None,
+        };
+        assert!(
+            local_owner_phone(&group_info).is_err(),
+            "a group identity with no phone must be refused"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn phone_from_jid_str_only_presents_a_phone_number_jid() {
+        // The wizard and identity fallbacks present only a phone
+        // number (user) JID's digits as the trusted owner number.
+        assert_eq!(
+            phone_from_jid_str("6281234567890@s.whatsapp.net"),
+            Some("6281234567890".to_owned())
+        );
+        assert_eq!(
+            phone_from_jid_str("6281234567890:5@s.whatsapp.net"),
+            Some("6281234567890".to_owned())
+        );
+        assert_eq!(phone_from_jid_str("27170734866654@lid"), None);
+        assert_eq!(phone_from_jid_str("120207012345678901@g.us"), None);
+        assert_eq!(phone_from_jid_str("not a jid"), None);
+    }
+
+    #[test]
+    fn connect_number_only_presents_a_phone_number_jid() {
+        // Only a phone number (user) JID may stand in as the
+        // connected session's number; every other JID kind yields
+        // no presentable number, so the caller shows (unknown).
+        assert_eq!(
+            connect_number(None, Some("27170734866654@lid".to_owned())),
+            ""
+        );
+        assert_eq!(
+            connect_number(None, Some("120207012345678901@g.us".to_owned())),
+            ""
+        );
+        assert_eq!(
+            connect_number(None, Some("6281234567890@newsletter".to_owned())),
+            ""
+        );
+        assert_eq!(
+            connect_number(None, Some("6281234567890@broadcast".to_owned())),
+            ""
+        );
+        assert_eq!(
+            connect_number(None, Some("6281234567890:5@s.whatsapp.net".to_owned())),
+            "6281234567890"
+        );
+        assert_eq!(
+            connect_number(None, Some("6281234567890@s.whatsapp.net".to_owned())),
+            "6281234567890"
+        );
+        // An explicit phone field wins over any JID, even a
+        // non phone number one.
+        assert_eq!(
+            connect_number(
+                Some("6285550001111".to_owned()),
+                Some("27170734866654@lid".to_owned())
+            ),
+            "6285550001111"
+        );
+        assert_eq!(connect_number(None, None), "");
+    }
+
+    #[test]
     fn chmod_session_db_private_tightens_a_regular_file() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("whandlr-chmod-reg-{}", std::process::id()));
@@ -4136,6 +4758,9 @@ mod tests {
         state_script: Mutex<std::collections::VecDeque<String>>,
         last_create_body: Mutex<Option<Value>>,
         last_pair_body: Mutex<Option<Value>>,
+        identity_phone: Mutex<Option<String>>,
+        bound_owner: Mutex<Option<String>>,
+        owner_omit_gets: Mutex<usize>,
     }
 
     impl FakeRest {
@@ -4150,6 +4775,36 @@ mod tests {
                 state_script: Mutex::new(std::collections::VecDeque::new()),
                 last_create_body: Mutex::new(None),
                 last_pair_body: Mutex::new(None),
+                identity_phone: Mutex::new(None),
+                bound_owner: Mutex::new(None),
+                owner_omit_gets: Mutex::new(0),
+            }
+        }
+
+        /// Omit `owner_jid` from the first `count` session GET
+        /// responses, as a session whose owner bind has not landed
+        /// yet in the first status response after linking.
+        fn omit_owner_for_first_gets(&self, count: usize) {
+            if let Ok(mut slot) = self.owner_omit_gets.lock() {
+                *slot = count;
+            }
+        }
+
+        /// Serve this phone number from the identity endpoint, as
+        /// the account the pairing just linked.
+        fn serve_identity_phone(&self, phone: &str) {
+            if let Ok(mut slot) = self.identity_phone.lock() {
+                *slot = Some(phone.to_owned());
+            }
+        }
+
+        /// Report this `owner_jid` value in session GET responses,
+        /// as a session whose trusted owner is already bound. The
+        /// real daemon reports the bound owner masked, so tests pass
+        /// the masked form.
+        fn serve_bound_owner(&self, owner_jid: &str) {
+            if let Ok(mut slot) = self.bound_owner.lock() {
+                *slot = Some(owner_jid.to_owned());
             }
         }
 
@@ -4211,7 +4866,53 @@ mod tests {
                 Err(_) => "pairing".to_owned(),
             },
         };
-        axum::Json(json!({ "ok": true, "data": { "id": id, "state": state } }))
+        let mut data = json!({ "id": id, "state": state });
+        let omit_owner = match fake.owner_omit_gets.lock() {
+            Ok(mut slot) => {
+                if *slot > 0 {
+                    *slot -= 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        if !omit_owner {
+            if let Ok(owner) = fake.bound_owner.lock() {
+                if let Some(owner) = owner.as_ref() {
+                    if let Some(map) = data.as_object_mut() {
+                        map.insert("owner_jid".to_owned(), json!(owner));
+                    }
+                }
+            }
+        }
+        axum::Json(json!({ "ok": true, "data": data }))
+    }
+
+    async fn fake_identity(
+        axum::extract::State(fake): axum::extract::State<Arc<FakeRest>>,
+    ) -> (axum::http::StatusCode, axum::Json<Value>) {
+        let phone = match fake.identity_phone.lock() {
+            Ok(slot) => slot.clone(),
+            Err(_) => None,
+        };
+        match phone {
+            Some(phone) => (
+                axum::http::StatusCode::OK,
+                axum::Json(json!({
+                    "ok": true,
+                    "data": { "phone": phone, "name": "Fake Owner" },
+                })),
+            ),
+            None => (
+                axum::http::StatusCode::NOT_FOUND,
+                axum::Json(json!({
+                    "ok": false,
+                    "error": { "code": "NOT_FOUND", "message": "no identity scripted" },
+                })),
+            ),
+        }
     }
 
     async fn fake_pair_session(
@@ -4242,6 +4943,10 @@ mod tests {
             .route("/v1/health", axum::routing::get(fake_health))
             .route("/v1/sessions", axum::routing::post(fake_create_session))
             .route("/v1/sessions/{id}", axum::routing::get(fake_get_session))
+            .route(
+                "/v1/sessions/{id}/identity",
+                axum::routing::get(fake_identity),
+            )
             .route(
                 "/v1/sessions/{id}/pair",
                 axum::routing::post(fake_pair_session),
@@ -4612,6 +5317,658 @@ mod tests {
         assert!(mode_grants_group_or_other(0o777));
     }
 
+    #[test]
+    fn owner_set_cancellation_is_audited_and_changes_nothing() -> TestResult {
+        // The operator typed a number that does not match the new
+        // owner: the change is cancelled before any daemon starts,
+        // and the cancelled attempt must still land in the audit
+        // log as a denial, the way the daemon audits its own
+        // owner_change refusals.
+        let dir = guard_temp_dir("owner-set-cancel");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-set-cancel").map_err(bx)?;
+        let old = Jid::parse("15550100001@s.whatsapp.net").map_err(bx)?;
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+            store.set_owner(&sid, &old, None).map_err(bx)?;
+        }
+        let cancelled = confirm_owner_set(&dir, &sid, &new_owner, "15550100009", "15550100008");
+        let err = match cancelled {
+            Ok(()) => return Err("a mismatched typed number must cancel the change".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert_eq!(
+            err.message,
+            "owner change cancelled: the typed number did not match"
+        );
+        let store = Store::open(&db).map_err(bx)?;
+        assert_eq!(
+            store.owner_jid(&sid).map_err(bx)?,
+            Some(old.clone()),
+            "a cancelled owner change must not move the owner"
+        );
+        let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
+        let row = rows
+            .iter()
+            .find(|row| row.action == "owner_change" && row.decision == "deny")
+            .ok_or("the cancelled owner change must write a deny audit row")?;
+        assert_eq!(row.caller, "local");
+        assert_eq!(row.session, sid.as_str());
+        assert_eq!(
+            row.target,
+            format!("{} -> {}", old.masked(), new_owner.masked())
+        );
+        assert!(
+            !row.target.contains("15550100009"),
+            "the audit target must mask the attempted owner number: {}",
+            row.target
+        );
+        assert_eq!(row.result, "CONFIRMATION_REQUIRED");
+        assert!(row.content_hash.is_empty());
+        assert!(row.operation_id.is_none());
+        // A matching typed line confirms and writes no denial row.
+        confirm_owner_set(&dir, &sid, &new_owner, "15550100009", "15550100009")?;
+        let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.action == "owner_change" && row.decision == "deny")
+                .count(),
+            1,
+            "a confirmed owner change must not add a denial row"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_missing_session_fails_before_daemon_start_side_effects() -> TestResult {
+        // Board defect B13: `session owner-set` used to start the
+        // daemon before discovering the target session was missing.
+        // Daemon start backfills owners for every stored session, so
+        // a mistyped session id permanently bound owners for other
+        // sessions (and started their autostart actors) as a side
+        // effect of a command that then failed. The existence
+        // pre-check must fail with the exact outcome the old path
+        // produced, before any daemon starts, so the other session
+        // keeps its unbound owner.
+        let dir = guard_temp_dir("owner-set-missing");
+        let db = dir.join("whandlr.db");
+        let other = SessionId::new("owner-set-missing-other").map_err(bx)?;
+        let own_pn = Jid::parse("15550100007@s.whatsapp.net").map_err(bx)?;
+        let own_lid = Jid::parse("27170734866655@lid").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&other, false).map_err(bx)?;
+            store
+                .set_session_state(&other, "created", Some(&own_pn))
+                .map_err(bx)?;
+            store
+                .record_lid_pn_pair(&other, &own_lid, &own_pn)
+                .map_err(bx)?;
+            assert_eq!(
+                store.owner_jid(&other).map_err(bx)?,
+                None,
+                "the other session must start with no owner bound"
+            );
+        }
+        let missing = SessionId::new("owner-set-missing-typo").map_err(bx)?;
+        let checked = ensure_owner_set_session_exists(&dir, &missing);
+        let err = match checked {
+            Ok(()) => return Err("a missing target session must fail the pre-check".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_GENERAL);
+        assert_eq!(
+            err.message,
+            "changing the trusted owner failed: session not found"
+        );
+        let store = Store::open(&db).map_err(bx)?;
+        assert_eq!(
+            store.owner_jid(&other).map_err(bx)?,
+            None,
+            "the failed owner-set must not bind the other session's owner"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_existing_session_passes_the_existence_pre_check() -> TestResult {
+        // The pre-check only refuses a missing target: a registered
+        // session passes whether or not an owner is already bound,
+        // so the valid-target flow is unchanged.
+        let dir = guard_temp_dir("owner-set-exists");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-set-exists").map_err(bx)?;
+        let owner = Jid::parse("15550100001@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+        }
+        ensure_owner_set_session_exists(&dir, &sid)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.set_owner(&sid, &owner, None).map_err(bx)?;
+        }
+        ensure_owner_set_session_exists(&dir, &sid)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_pre_check_defers_on_a_corrupt_store() -> TestResult {
+        // A corrupt store is not the missing session case: on
+        // nightly the typed confirmation never touched the store,
+        // so this failure surfaced inside Daemon::start and the
+        // command mapped it to the exit 4 daemon start refusal. The
+        // pre-check must defer (Ok) so that path reproduces
+        // nightly's outcome instead of inventing an exit 1 here.
+        let dir = guard_temp_dir("owner-set-corrupt");
+        std::fs::write(
+            dir.join("whandlr.db"),
+            b"this is not a sqlite database at all",
+        )?;
+        let sid = SessionId::new("owner-set-corrupt").map_err(bx)?;
+        let checked = ensure_owner_set_session_exists(&dir, &sid);
+        assert!(
+            checked.is_ok(),
+            "a corrupt store must defer to the daemon start failure, got: {checked:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_set_pre_check_defers_on_a_symlinked_store() -> TestResult {
+        // A symlinked store is refused by Store::open, but that is
+        // still not the missing session case: nightly surfaced the
+        // refusal inside Daemon::start as the exit 4 daemon start
+        // failure, so the pre-check must defer.
+        let dir = guard_temp_dir("owner-set-symlink");
+        let outside = guard_temp_dir("owner-set-symlink-outside");
+        let victim = outside.join("victim.db");
+        std::fs::write(&victim, b"victim bytes")?;
+        std::os::unix::fs::symlink(&victim, dir.join("whandlr.db"))?;
+        let sid = SessionId::new("owner-set-symlink").map_err(bx)?;
+        let checked = ensure_owner_set_session_exists(&dir, &sid);
+        assert!(
+            checked.is_ok(),
+            "a symlinked store must defer to the daemon start failure, got: {checked:?}"
+        );
+        assert_eq!(std::fs::read(&victim)?, b"victim bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_pre_check_defers_on_a_session_read_error() -> TestResult {
+        // A store that opens but whose session read fails (here a
+        // sessions table whose stored schema names a column the
+        // session query does not select) is not the missing session
+        // case either: nightly surfaced the failure inside
+        // Daemon::start, so the pre-check must defer.
+        let dir = guard_temp_dir("owner-set-read-error");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-set-read-error").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+        }
+        // Rename the own_jid column in the schema text stored in
+        // the database file. The replacement has the same length,
+        // so the file stays a valid database whose sessions table
+        // simply lacks the column the session read selects.
+        let mut bytes = std::fs::read(&db)?;
+        let needle = b"own_jid";
+        let positions: Vec<usize> = bytes
+            .windows(needle.len())
+            .enumerate()
+            .filter(|(_, window)| *window == needle)
+            .map(|(at, _)| at)
+            .collect();
+        assert!(!positions.is_empty(), "the schema text must name own_jid");
+        for at in positions {
+            if let Some(slot) = bytes.get_mut(at..at + needle.len()) {
+                slot.copy_from_slice(b"own_jix");
+            }
+        }
+        std::fs::write(&db, &bytes)?;
+        let _ = std::fs::remove_file(dir.join("whandlr.db-wal"));
+        let _ = std::fs::remove_file(dir.join("whandlr.db-shm"));
+        // The store opens and the read really is broken, so the
+        // deferral below is caused by the read error, not by a
+        // healthy read that happens to find the session.
+        let store = Store::open(&db).map_err(bx)?;
+        assert!(
+            store.session(&sid).is_err(),
+            "the patched schema must make the session read fail"
+        );
+        drop(store);
+        let checked = ensure_owner_set_session_exists(&dir, &sid);
+        assert!(
+            checked.is_ok(),
+            "a session read error must defer to the daemon start failure, got: {checked:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_pre_check_defers_while_the_daemon_lock_is_held() -> TestResult {
+        use fs2::FileExt;
+        // A running daemon holds daemon.lock, and on nightly
+        // Daemon::start failed on that lock (exit 4) before any
+        // session lookup, so a mistyped id under a running daemon
+        // produced the lock outcome, not session not found. The
+        // pre-check must defer while the lock is held, and must
+        // produce the not found failure again once it is free.
+        let dir = guard_temp_dir("owner-set-lock-held");
+        let db = dir.join("whandlr.db");
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            let other = SessionId::new("owner-set-lock-other").map_err(bx)?;
+            store.register_session(&other, false).map_err(bx)?;
+        }
+        let missing = SessionId::new("owner-set-lock-typo").map_err(bx)?;
+        // Hold daemon.lock exactly the way Daemon::start does.
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("daemon.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        let checked = ensure_owner_set_session_exists(&dir, &missing);
+        assert!(
+            checked.is_ok(),
+            "a held daemon lock must defer to the daemon start lock failure, got: {checked:?}"
+        );
+        lock_file.unlock()?;
+        drop(lock_file);
+        let err = match ensure_owner_set_session_exists(&dir, &missing) {
+            Ok(()) => return Err("a missing session must fail once the lock is free".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_GENERAL);
+        assert_eq!(
+            err.message,
+            "changing the trusted owner failed: session not found"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_pre_check_held_lock_leaves_the_store_untouched() -> TestResult {
+        use fs2::FileExt;
+        // Under a held daemon lock the pre-check must defer
+        // without opening the store at all: nightly stopped at
+        // the lock inside Daemon::start before any store
+        // initialization, so a data dir with no database yet
+        // must still have no database after the pre-check.
+        let dir = guard_temp_dir("owner-set-held-no-store");
+        let db = dir.join("whandlr.db");
+        assert!(!db.exists());
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("daemon.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        let missing = SessionId::new("owner-set-held-no-store-typo").map_err(bx)?;
+        let checked = ensure_owner_set_session_exists(&dir, &missing);
+        assert!(
+            checked.is_ok(),
+            "a held daemon lock must defer, got: {checked:?}"
+        );
+        assert!(
+            !db.exists(),
+            "the pre-check must not open the store while the daemon lock is held"
+        );
+        assert!(!dir.join("whandlr.db-wal").exists());
+        assert!(!dir.join("whandlr.db-shm").exists());
+        lock_file.unlock()?;
+        drop(lock_file);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_set_pre_check_defers_on_an_indeterminate_daemon_lock_file() -> TestResult {
+        // A daemon.lock that exists but is not a plain regular
+        // file (a symlink, or a directory) cannot be judged free:
+        // the guarded daemon open refuses such a path with the
+        // exit 4 daemon start failure, so the pre-check must
+        // defer instead of reporting session not found.
+        let dir = guard_temp_dir("owner-set-lock-symlink");
+        let outside = guard_temp_dir("owner-set-lock-symlink-outside");
+        let victim = outside.join("victim.lock");
+        std::fs::write(&victim, b"")?;
+        std::os::unix::fs::symlink(&victim, dir.join("daemon.lock"))?;
+        let missing = SessionId::new("owner-set-lock-symlink-typo").map_err(bx)?;
+        let checked = ensure_owner_set_session_exists(&dir, &missing);
+        assert!(
+            checked.is_ok(),
+            "a symlinked daemon.lock must defer to the daemon start failure, got: {checked:?}"
+        );
+        assert!(
+            !dir.join("whandlr.db").exists(),
+            "an indeterminate lock must defer before the store is opened"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+        let dir = guard_temp_dir("owner-set-lock-dir");
+        std::fs::create_dir(dir.join("daemon.lock"))?;
+        let missing = SessionId::new("owner-set-lock-dir-typo").map_err(bx)?;
+        let checked = ensure_owner_set_session_exists(&dir, &missing);
+        assert!(
+            checked.is_ok(),
+            "a directory at daemon.lock must defer to the daemon start failure, got: {checked:?}"
+        );
+        assert!(
+            !dir.join("whandlr.db").exists(),
+            "an indeterminate lock must defer before the store is opened"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_set_pre_check_defers_on_a_multiply_linked_daemon_lock_file() -> TestResult {
+        use std::os::unix::fs::MetadataExt;
+        // A daemon.lock that is a plain regular file with more
+        // than one hard link is refused by the guarded daemon
+        // open (the exit 4 daemon start failure), even though a
+        // try-lock probe on it succeeds. The pre-check must
+        // classify it indeterminate and defer, before opening
+        // the store, instead of reporting session not found for
+        // a mistyped id.
+        let dir = guard_temp_dir("owner-set-lock-hardlink");
+        let lock_path = dir.join("daemon.lock");
+        std::fs::write(&lock_path, b"")?;
+        std::fs::hard_link(&lock_path, dir.join("daemon.lock.second"))?;
+        assert_eq!(
+            std::fs::metadata(&lock_path)?.nlink(),
+            2,
+            "the lock file must really carry a second hard link"
+        );
+        let missing = SessionId::new("owner-set-lock-hardlink-typo").map_err(bx)?;
+        let checked = ensure_owner_set_session_exists(&dir, &missing);
+        assert!(
+            checked.is_ok(),
+            "a multiply linked daemon.lock must defer to the daemon start failure, got: {checked:?}"
+        );
+        assert!(
+            !dir.join("whandlr.db").exists(),
+            "an indeterminate lock must defer before the store is opened"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_missing_session_check_creates_no_daemon_lock_file() -> TestResult {
+        // Probing the daemon lock must be non destructive: a
+        // missing lock file means the lock is free, and the check
+        // must not create daemon.lock as a side effect.
+        let dir = guard_temp_dir("owner-set-no-lock-file");
+        let db = dir.join("whandlr.db");
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            let other = SessionId::new("owner-set-no-lock-other").map_err(bx)?;
+            store.register_session(&other, false).map_err(bx)?;
+        }
+        assert!(!dir.join("daemon.lock").exists());
+        let missing = SessionId::new("owner-set-no-lock-typo").map_err(bx)?;
+        let err = match ensure_owner_set_session_exists(&dir, &missing) {
+            Ok(()) => return Err("a missing target session must fail the pre-check".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_GENERAL);
+        assert_eq!(
+            err.message,
+            "changing the trusted owner failed: session not found"
+        );
+        assert!(
+            !dir.join("daemon.lock").exists(),
+            "the pre-check must not create daemon.lock"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_cancellation_audit_records_the_bound_owner_before_the_proposed_one() -> TestResult
+    {
+        // A cancelled owner change leaves the bound owner in place,
+        // so the denial row must name that owner too, in the same
+        // masked old -> new form the daemon writes for a successful
+        // owner change. Otherwise the row cannot say who stayed
+        // bound after the cancelled change.
+        let dir = guard_temp_dir("owner-set-cancel-prev");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-set-cancel-prev").map_err(bx)?;
+        let old = Jid::parse("15550100001@s.whatsapp.net").map_err(bx)?;
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+            store.set_owner(&sid, &old, None).map_err(bx)?;
+        }
+        let cancelled = confirm_owner_set(&dir, &sid, &new_owner, "15550100009", "15550100008");
+        assert!(cancelled.is_err(), "a mismatched typed number must cancel");
+        // A second cancellation writes a second denial row.
+        let cancelled = confirm_owner_set(&dir, &sid, &new_owner, "15550100009", "15550100007");
+        assert!(cancelled.is_err(), "a mismatched typed number must cancel");
+        let store = Store::open(&db).map_err(bx)?;
+        assert_eq!(store.owner_jid(&sid).map_err(bx)?, Some(old.clone()));
+        let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
+        let deny: Vec<_> = rows
+            .iter()
+            .filter(|row| row.action == "owner_change" && row.decision == "deny")
+            .collect();
+        assert_eq!(deny.len(), 2, "each cancellation writes exactly one row");
+        let expected = format!("{} -> {}", old.masked(), new_owner.masked());
+        for row in &deny {
+            assert_eq!(row.target, expected);
+            assert_eq!(row.caller, "local");
+            assert_eq!(row.result, "CONFIRMATION_REQUIRED");
+            assert!(row.content_hash.is_empty());
+        }
+        // No full owner number appears in any audit row field.
+        for row in &rows {
+            for full in ["15550100001", "15550100009"] {
+                assert!(
+                    !row.target.contains(full)
+                        && !row.caller.contains(full)
+                        && !row.content_hash.contains(full),
+                    "the full number {full} must not appear in an audit row"
+                );
+            }
+        }
+        drop(store);
+        // The proposed owner is never stored anywhere (the bound
+        // owner legitimately is, as session metadata), so its full
+        // number must not appear in the raw database bytes (db,
+        // wal, or shm) either.
+        for suffix in ["", "-wal", "-shm"] {
+            let path = dir.join(format!("whandlr.db{suffix}"));
+            if let Ok(bytes) = std::fs::read(&path) {
+                let full = "15550100009";
+                assert!(
+                    !bytes.windows(full.len()).any(|w| w == full.as_bytes()),
+                    "the full proposed number must not appear in {}",
+                    path.display()
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_cancellation_audit_without_a_bound_owner_records_only_the_proposed_one(
+    ) -> TestResult {
+        // With no owner bound yet, the daemon's success row falls
+        // back to just the new owner masked; a cancelled first
+        // owner change follows the same convention.
+        let dir = guard_temp_dir("owner-set-cancel-no-prev");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-set-cancel-no-prev").map_err(bx)?;
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+        }
+        let cancelled = confirm_owner_set(&dir, &sid, &new_owner, "15550100009", "15550100008");
+        assert!(cancelled.is_err(), "a mismatched typed number must cancel");
+        let store = Store::open(&db).map_err(bx)?;
+        assert_eq!(store.owner_jid(&sid).map_err(bx)?, None);
+        let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
+        let row = rows
+            .iter()
+            .find(|row| row.action == "owner_change" && row.decision == "deny")
+            .ok_or("the cancelled owner change must write a deny audit row")?;
+        assert_eq!(row.target, new_owner.masked());
+        assert!(
+            !row.target.contains("->"),
+            "with no previous owner the target is the proposed owner alone: {}",
+            row.target
+        );
+        drop(store);
+        // An unwritable store (here the db path is a directory)
+        // never changes the cancellation outcome: the same
+        // rejection error returns and no row can be written.
+        let blocked = guard_temp_dir("owner-set-cancel-blocked");
+        std::fs::create_dir_all(blocked.join("whandlr.db"))?;
+        let cancelled = confirm_owner_set(&blocked, &sid, &new_owner, "15550100009", "15550100008");
+        let err = match cancelled {
+            Ok(()) => return Err("a mismatched typed number must cancel the change".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert_eq!(
+            err.message,
+            "owner change cancelled: the typed number did not match"
+        );
+        let _ = std::fs::remove_dir_all(&blocked);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_cancellation_audit_survives_a_failed_owner_read() -> TestResult {
+        // B17: the denial row for a cancelled owner change must not
+        // be lost when reading the currently bound owner fails. The
+        // store below has a schema-broken session_meta table (its
+        // value column is renamed in the stored schema text), so the
+        // owner lookup fails, while the audit table stays intact and
+        // an append would succeed. The row must still be written, in
+        // the pre-B15 fallback form: just the proposed owner masked.
+        let dir = guard_temp_dir("owner-set-cancel-read-fails");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-set-cancel-read-fails").map_err(bx)?;
+        let old = Jid::parse("15550100001@s.whatsapp.net").map_err(bx)?;
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+            store.set_owner(&sid, &old, None).map_err(bx)?;
+        }
+        // Rename the value column in the session_meta schema text
+        // stored in the database file. The replacement has the same
+        // length, so the file stays a valid database whose
+        // session_meta table lacks the column the owner read selects.
+        let _ = std::fs::remove_file(dir.join("whandlr.db-wal"));
+        let _ = std::fs::remove_file(dir.join("whandlr.db-shm"));
+        let mut bytes = std::fs::read(&db)?;
+        // Patch every copy of the session_meta schema segment in
+        // the file (stale page copies included), the same way the
+        // session read error test patches every own_jid copy.
+        let needle =
+            b"key TEXT NOT NULL,\n    value TEXT NOT NULL,\n    PRIMARY KEY (session, key)";
+        let positions: Vec<usize> = bytes
+            .windows(needle.len())
+            .enumerate()
+            .filter(|(_, window)| *window == needle)
+            .map(|(at, _)| at)
+            .collect();
+        assert!(
+            !positions.is_empty(),
+            "the schema text must name the session_meta value column"
+        );
+        for at in positions {
+            let value_at = at + "key TEXT NOT NULL,\n    ".len();
+            if let Some(slot) = bytes.get_mut(value_at..value_at + 5) {
+                slot.copy_from_slice(b"valux");
+            }
+        }
+        std::fs::write(&db, &bytes)?;
+        let _ = std::fs::remove_file(dir.join("whandlr.db-wal"));
+        let _ = std::fs::remove_file(dir.join("whandlr.db-shm"));
+        // The owner read really is broken, and the audit append path
+        // really is intact, so a missing row below is caused by the
+        // failed read aborting the audit write, not by a dead store.
+        let store = Store::open(&db).map_err(bx)?;
+        assert!(
+            store.owner_jid(&sid).is_err(),
+            "the patched schema must make the owner read fail"
+        );
+        assert!(
+            store.list_audit(Some(&sid), 100).map_err(bx)?.is_empty(),
+            "no audit row exists before the cancellation"
+        );
+        drop(store);
+        let cancelled = confirm_owner_set(&dir, &sid, &new_owner, "15550100009", "15550100008");
+        let err = match cancelled {
+            Ok(()) => return Err("a mismatched typed number must cancel the change".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert_eq!(
+            err.message,
+            "owner change cancelled: the typed number did not match"
+        );
+        let store = Store::open(&db).map_err(bx)?;
+        let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
+        let row = rows
+            .iter()
+            .find(|row| row.action == "owner_change" && row.decision == "deny")
+            .ok_or("the cancelled owner change must write a deny audit row even when the owner read fails")?;
+        assert_eq!(row.caller, "local");
+        assert_eq!(row.session, sid.as_str());
+        assert_eq!(
+            row.target,
+            new_owner.masked(),
+            "a failed owner read falls back to the proposed owner masked alone"
+        );
+        assert_eq!(row.result, "CONFIRMATION_REQUIRED");
+        assert!(row.content_hash.is_empty());
+        assert!(row.operation_id.is_none());
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = dir.join(format!("whandlr.db{suffix}"));
+            if let Ok(bytes) = std::fs::read(&path) {
+                let full = "15550100009";
+                assert!(
+                    !bytes.windows(full.len()).any(|w| w == full.as_bytes()),
+                    "the full proposed number must not appear in {}",
+                    path.display()
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     fn guard_temp_dir(tag: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("whandlr-cli-guard-{}-{tag}", std::process::id()));
@@ -4822,9 +6179,10 @@ mod tests {
         let sid = SessionId::new("main").map_err(bx)?;
 
         let online_fake = Arc::new(FakeRest::new(None, "online"));
+        online_fake.serve_bound_owner("+62 *** *** 2222");
         let base = spawn_fake_rest(&online_fake).await?;
         let backend = PairBackend::Rest(rest_at(base));
-        let (outcome, last_state) = wait_online(
+        let (outcome, last_state, status_owner) = wait_online(
             &backend,
             &sid,
             Duration::from_millis(5),
@@ -4833,11 +6191,14 @@ mod tests {
         .await;
         assert!(matches!(outcome, WaitOutcome::Online));
         assert_eq!(last_state.as_deref(), Some("online"));
+        // The owner the online status response carried is threaded
+        // out, so the wizard statement needs no second session read.
+        assert_eq!(status_owner.as_deref(), Some("+62 *** *** 2222"));
 
         let pairing_fake = Arc::new(FakeRest::new(None, "pairing"));
         let base = spawn_fake_rest(&pairing_fake).await?;
         let backend = PairBackend::Rest(rest_at(base));
-        let (outcome, last_state) = wait_online(
+        let (outcome, last_state, status_owner) = wait_online(
             &backend,
             &sid,
             Duration::from_millis(5),
@@ -4846,6 +6207,7 @@ mod tests {
         .await;
         assert!(matches!(outcome, WaitOutcome::TimedOut));
         assert_eq!(last_state.as_deref(), Some("pairing"));
+        assert_eq!(status_owner, None);
         assert!(pairing_fake.session_gets.load(Ordering::SeqCst) > 1);
         Ok(())
     }
@@ -4960,6 +6322,666 @@ mod tests {
         complete_pairing_result(&fake, "wizard-save-plain", b"yes\n")
             .await
             .map_err(bx)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_pairing_reads_the_owner_only_after_linking() -> TestResult {
+        // No pre-pairing owner read and no separate owner read
+        // back: complete_pairing must show the pairing payload
+        // without a session GET for the owner first, and the
+        // status response that reports the session online already
+        // carries the masked bound owner, so the wizard statement
+        // classifies from that response instead of spending a
+        // second session GET on the read back. The fake counts
+        // every session GET, and with the identity scripted the
+        // flow needs exactly two: the online wait and the save
+        // recheck after the typed yes (the identity read is a
+        // separate endpoint and is not counted here).
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        fake.serve_identity_phone("6285553332222");
+        fake.serve_bound_owner("+62 *** *** 2222");
+        complete_pairing_result(&fake, "wizard-no-prior-read", b"yes\n")
+            .await
+            .map_err(bx)?;
+        assert_eq!(
+            fake.session_gets.load(Ordering::SeqCst),
+            2,
+            "complete_pairing must classify the owner from the online status response, \
+             with no separate owner read back and no owner read before the payload"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_pairing_without_an_owner_in_the_online_status_saves_with_the_unknown_statement(
+    ) -> TestResult {
+        // The first status response after linking carries no
+        // owner_jid (the bind has not landed in that response
+        // yet). The wizard must not spend an extra session read
+        // on an owner read back: the save is mandatory and the
+        // statement is informational, so the statement degrades
+        // to the unknown form for this run and the session GET
+        // count is exactly two (online wait, save recheck). The
+        // pairing still saves.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        fake.serve_identity_phone("6285553332222");
+        fake.serve_bound_owner("+62 *** *** 2222");
+        fake.omit_owner_for_first_gets(1);
+        complete_pairing_result(&fake, "wizard-owner-no-read-back", b"yes\n")
+            .await
+            .map_err(bx)?;
+        assert_eq!(
+            fake.session_gets.load(Ordering::SeqCst),
+            2,
+            "a status response without owner_jid must not trigger an owner read back GET"
+        );
+        // The exact statement the run above printed: with no
+        // owner threaded from the status response, the REST
+        // statement is the unknown form and performs no GET.
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        let statement = wizard_owner_statement(&backend, &sid, "6285553332222", None).await;
+        assert_eq!(
+            statement,
+            wizard::trusted_owner_statement_decided("6285553332222", &wizard::BoundOwner::Unknown,)
+        );
+        assert_eq!(
+            statement, "Trusted owner: could not be read back for this session",
+            "the statement must degrade to the unknown form: {statement}"
+        );
+        assert_eq!(
+            fake.session_gets.load(Ordering::SeqCst),
+            2,
+            "the unknown statement must perform no session GET"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_pairing_saves_with_a_two_session_get_budget_when_the_online_status_has_no_owner(
+    ) -> TestResult {
+        // Regression test for the saturation band: the per
+        // session read window has room for exactly the two
+        // session GETs this flow needs (the online wait and the
+        // mandatory post-yes save recheck). The fake counts GETs
+        // rather than denying reads past a budget, so the budget
+        // is modelled by the exact count: with the online status
+        // carrying no owner, any extra owner read back GET would
+        // push the count to three and, in the real daemon, take
+        // the slot the save recheck needs. The pairing must save
+        // on exactly two GETs.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        fake.serve_identity_phone("6285553332222");
+        fake.serve_bound_owner("+62 *** *** 2222");
+        fake.omit_owner_for_first_gets(1);
+        complete_pairing_result(&fake, "wizard-owner-two-get-budget", b"yes\n")
+            .await
+            .map_err(bx)?;
+        assert_eq!(
+            fake.session_gets.load(Ordering::SeqCst),
+            2,
+            "the pairing must save within a budget of exactly two session GETs"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_statement_from_the_status_owner_classifies_without_a_get_and_none_is_unknown(
+    ) -> TestResult {
+        // Fresh pairing: the status response that reported the
+        // session online already carried the masked bound owner.
+        // Classifying from that threaded value must perform no
+        // session GET at all and must produce exactly the decided
+        // statement for that owner. With no owner threaded, the
+        // REST statement performs no GET either and degrades to
+        // the unknown form.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        fake.serve_bound_owner("+62 *** *** 2222");
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        let from_status = wizard_owner_statement(
+            &backend,
+            &sid,
+            "6285553332222",
+            Some("+62 *** *** 2222".to_owned()),
+        )
+        .await;
+        assert_eq!(
+            fake.session_gets.load(Ordering::SeqCst),
+            0,
+            "a status owner must classify without any owner read back GET"
+        );
+        assert_eq!(
+            from_status,
+            wizard::trusted_owner_statement_decided(
+                "6285553332222",
+                &wizard::BoundOwner::Known("+62 *** *** 2222".to_owned()),
+            )
+        );
+        let from_none = wizard_owner_statement(&backend, &sid, "6285553332222", None).await;
+        assert_eq!(
+            fake.session_gets.load(Ordering::SeqCst),
+            0,
+            "a missing status owner must classify without any session GET"
+        );
+        assert_eq!(
+            from_none,
+            wizard::trusted_owner_statement_decided("6285553332222", &wizard::BoundOwner::Unknown,)
+        );
+        assert_eq!(
+            from_none, "Trusted owner: could not be read back for this session",
+            "the statement must degrade to the unknown form: {from_none}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_statement_from_the_status_owner_names_the_earlier_bound_owner_on_repair(
+    ) -> TestResult {
+        // Re-pair: the online status response names the owner
+        // bound by the earlier pairing (first bind wins), not the
+        // account that just paired. The statement threaded from
+        // that value names the earlier owner and performs no
+        // session GET.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        fake.serve_bound_owner("+62 *** *** 1111");
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        let statement = wizard_owner_statement(
+            &backend,
+            &sid,
+            "6285553332222",
+            Some("+62 *** *** 1111".to_owned()),
+        )
+        .await;
+        assert_eq!(fake.session_gets.load(Ordering::SeqCst), 0);
+        // The exact Earlier statement: a different masked owner
+        // classifies as Earlier, never as Known, so the statement
+        // must match the decided Earlier form byte for byte.
+        assert_eq!(
+            statement,
+            wizard::trusted_owner_statement_decided(
+                "6285553332222",
+                &wizard::BoundOwner::Earlier("+62 *** *** 1111".to_owned()),
+            )
+        );
+        assert!(
+            statement.contains("already bound to this session"),
+            "the statement must state the earlier binding: {statement}"
+        );
+        assert!(
+            statement.contains("+62 *** *** 1111"),
+            "the statement must name the bound owner: {statement}"
+        );
+        assert!(
+            !statement.contains("6285553332222"),
+            "the statement must not name the just paired account as the trusted owner: {statement}"
+        );
+        assert!(
+            !statement.contains("paired account itself"),
+            "the statement must not claim the paired account is the owner: {statement}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_statement_names_the_earlier_bound_owner_on_repair() -> TestResult {
+        // A session whose trusted owner is already bound to account
+        // A (6281112221111, reported masked by the daemon) is
+        // re-paired with a different account B (6285553332222). The
+        // bind is first bind wins, so A stays the trusted owner;
+        // the statement the wizard prints at its save step must
+        // name A, never present B as the trusted owner.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        fake.serve_identity_phone("6285553332222");
+        fake.serve_bound_owner("+62 *** *** 1111");
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        let (number, _) = backend.own_identity(&sid).await.map_err(bx)?;
+        assert_eq!(number, "6285553332222");
+        let statement =
+            wizard_owner_statement(&backend, &sid, &number, Some("+62 *** *** 1111".to_owned()))
+                .await;
+        // The exact Earlier statement: a different masked owner
+        // classifies as Earlier, never as Known, so the statement
+        // must match the decided Earlier form byte for byte.
+        assert_eq!(
+            statement,
+            wizard::trusted_owner_statement_decided(
+                &number,
+                &wizard::BoundOwner::Earlier("+62 *** *** 1111".to_owned()),
+            )
+        );
+        assert!(
+            statement.contains("already bound to this session"),
+            "the statement must state the earlier binding: {statement}"
+        );
+        assert!(
+            statement.contains("+62 *** *** 1111"),
+            "the statement must name the bound owner: {statement}"
+        );
+        assert!(
+            !statement.contains("6285553332222"),
+            "the statement must not name the just paired account as the trusted owner: {statement}"
+        );
+        assert!(
+            !statement.contains("paired account itself"),
+            "the statement must not claim the paired account is the owner: {statement}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_statement_rest_fresh_pairing_names_the_masked_owner_without_a_sameness_claim(
+    ) -> TestResult {
+        // A fresh pairing through the REST backend: no owner was
+        // bound before, and the bound owner reported in the
+        // online status response matches the
+        // paired account's masked form. The REST surface reports
+        // the owner masked only, and a mask match is not proof of
+        // the same account, so the statement names the
+        // bound owner exactly as read back, masked, with no claim
+        // that it is the paired account (the read back and the
+        // bind are not serialized, so a different account sharing
+        // the mask can be bound in between). The paired account
+        // statement is reserved for the local backend's exact
+        // full number comparison.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        fake.serve_identity_phone("6285553332222");
+        fake.serve_bound_owner("+62 *** *** 2222");
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        let statement = wizard_owner_statement(
+            &backend,
+            &sid,
+            "6285553332222",
+            Some("+62 *** *** 2222".to_owned()),
+        )
+        .await;
+        assert_eq!(
+            statement,
+            wizard::trusted_owner_statement_decided(
+                "6285553332222",
+                &wizard::BoundOwner::Known("+62 *** *** 2222".to_owned()),
+            )
+        );
+        assert!(
+            statement.contains("+62 *** *** 2222"),
+            "the statement must name the bound owner as read back: {statement}"
+        );
+        assert!(
+            !statement.contains("6285553332222"),
+            "the statement must not name the paired account in full: {statement}"
+        );
+        assert!(
+            !statement.contains("paired account itself"),
+            "the statement must not claim the paired account is the owner: {statement}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_statement_rest_concurrent_bind_with_the_same_mask_names_no_paired_account(
+    ) -> TestResult {
+        // The masked owner race: inside the interval before this
+        // wizard's own bind lands, another pairing on the same
+        // session binds account A (62877772222). This wizard then
+        // pairs account B (6285553332222). A and B are different
+        // numbers with the same masked form (+62 *** *** 2222),
+        // and the bind is first bind wins, so A stays the trusted
+        // owner. The statement must name the bound owner as read
+        // back (masked), with no claim that it is the paired
+        // account; it must never present B as the trusted owner.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        // A concurrent pairing binds account A, whose masked form
+        // the session now reports.
+        fake.serve_bound_owner("+62 *** *** 2222");
+        // This wizard pairs account B, a different number that
+        // shares A's masked form.
+        fake.serve_identity_phone("6285553332222");
+        let (number, _) = backend.own_identity(&sid).await.map_err(bx)?;
+        assert_eq!(number, "6285553332222");
+        let statement =
+            wizard_owner_statement(&backend, &sid, &number, Some("+62 *** *** 2222".to_owned()))
+                .await;
+        // The exact Known statement: a matching mask classifies
+        // as Known, never as Earlier, so the statement must match
+        // the decided Known form byte for byte.
+        assert_eq!(
+            statement,
+            wizard::trusted_owner_statement_decided(
+                &number,
+                &wizard::BoundOwner::Known("+62 *** *** 2222".to_owned()),
+            )
+        );
+        assert!(
+            !statement.contains("already bound to this session"),
+            "the statement must not classify the bound owner as an earlier, \
+             different account: {statement}"
+        );
+        assert!(
+            statement.contains("+62 *** *** 2222"),
+            "the statement must name the bound owner as read back: {statement}"
+        );
+        assert!(
+            !statement.contains("6285553332222"),
+            "the statement must not name the just paired account as the trusted owner: {statement}"
+        );
+        assert!(
+            !statement.contains("paired account itself"),
+            "the statement must not claim the paired account is the owner: {statement}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_statement_local_repair_names_the_bound_owner() -> TestResult {
+        // The same re-pair through the in-process backend: owner A
+        // is bound in the store, account B just paired, and the
+        // statement must name A in full (a local read may show the
+        // full number), never B.
+        let cli = Cli {
+            json: false,
+            data_dir: Some(guard_temp_dir("wizard-owner-local-repair")),
+            api_url: None,
+            token: None,
+            command: None,
+        };
+        let daemon = Daemon::start(daemon_config(&cli, Adapter::Fake))
+            .await
+            .map_err(bx)?;
+        let sid = SessionId::new("main").map_err(bx)?;
+        daemon
+            .create_session(&Caller::Local, sid.clone(), false)
+            .map_err(bx)?;
+        let owner_a = Jid::parse("6281112221111@s.whatsapp.net").map_err(bx)?;
+        daemon
+            .store()
+            .bind_owner(&sid, &owner_a, None)
+            .map_err(bx)?;
+        let backend = PairBackend::Local(daemon.clone());
+        let statement = wizard_owner_statement(&backend, &sid, "6285553332222", None).await;
+        daemon.shutdown().await;
+        // The exact Earlier statement: a different bound owner
+        // classifies as Earlier, never as Known, so the statement
+        // must match the decided Earlier form byte for byte.
+        assert_eq!(
+            statement,
+            wizard::trusted_owner_statement_decided(
+                "6285553332222",
+                &wizard::BoundOwner::Earlier("+6281112221111".to_owned()),
+            )
+        );
+        assert!(
+            statement.contains("already bound to this session"),
+            "the statement must state the earlier binding: {statement}"
+        );
+        assert!(
+            statement.contains("+6281112221111"),
+            "the statement must name the bound owner: {statement}"
+        );
+        assert!(
+            !statement.contains("6285553332222"),
+            "the statement must not name the just paired account as the trusted owner: {statement}"
+        );
+        assert!(
+            !statement.contains("paired account itself"),
+            "the statement must not claim the paired account is the owner: {statement}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_statement_local_owner_change_names_the_bound_owner_without_a_pairing_claim(
+    ) -> TestResult {
+        // Regression test: the bound owner was set by a confirmed
+        // local owner change (`session owner-set`), not by any
+        // pairing. Owner A is bound at pairing, a local user then
+        // changes the owner to account C, and a later pairing of
+        // account B reads C back. The read back is identical to
+        // first bind retention, so the statement must name C
+        // without claiming C was bound by an earlier pairing.
+        let cli = Cli {
+            json: false,
+            data_dir: Some(guard_temp_dir("wizard-owner-local-change")),
+            api_url: None,
+            token: None,
+            command: None,
+        };
+        let daemon = Daemon::start(daemon_config(&cli, Adapter::Fake))
+            .await
+            .map_err(bx)?;
+        let sid = SessionId::new("main").map_err(bx)?;
+        daemon
+            .create_session(&Caller::Local, sid.clone(), false)
+            .map_err(bx)?;
+        let owner_a = Jid::parse("6281112221111@s.whatsapp.net").map_err(bx)?;
+        daemon
+            .store()
+            .bind_owner(&sid, &owner_a, None)
+            .map_err(bx)?;
+        let owner_c = Jid::parse("6283334445555@s.whatsapp.net").map_err(bx)?;
+        daemon
+            .set_owner(
+                &Caller::Local,
+                &sid,
+                &owner_c,
+                &Confirmation::InteractiveLocal,
+            )
+            .map_err(bx)?;
+        let backend = PairBackend::Local(daemon.clone());
+        let statement = wizard_owner_statement(&backend, &sid, "6285553332222", None).await;
+        daemon.shutdown().await;
+        assert!(
+            statement.contains("+6283334445555"),
+            "the statement must name the bound owner: {statement}"
+        );
+        assert!(
+            statement.contains("already bound to this session"),
+            "the statement must state the binding without a history claim: {statement}"
+        );
+        assert!(
+            !statement.contains("earlier pairing"),
+            "the statement must not claim the owner was bound by a pairing: {statement}"
+        );
+        assert!(
+            !statement.contains("6285553332222"),
+            "the statement must not name the just paired account as the trusted owner: {statement}"
+        );
+        assert!(
+            !statement.contains("paired account itself"),
+            "the statement must not claim the paired account is the owner: {statement}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_statement_local_fresh_pairing_is_the_paired_account() -> TestResult {
+        // The store bind at link time bound the account that just
+        // paired, so the local statement is the long standing one,
+        // byte for byte.
+        let cli = Cli {
+            json: false,
+            data_dir: Some(guard_temp_dir("wizard-owner-local-fresh")),
+            api_url: None,
+            token: None,
+            command: None,
+        };
+        let daemon = Daemon::start(daemon_config(&cli, Adapter::Fake))
+            .await
+            .map_err(bx)?;
+        let sid = SessionId::new("main").map_err(bx)?;
+        daemon
+            .create_session(&Caller::Local, sid.clone(), false)
+            .map_err(bx)?;
+        let paired = Jid::parse("6285553332222@s.whatsapp.net").map_err(bx)?;
+        daemon.store().bind_owner(&sid, &paired, None).map_err(bx)?;
+        let backend = PairBackend::Local(daemon.clone());
+        let statement = wizard_owner_statement(&backend, &sid, "6285553332222", None).await;
+        daemon.shutdown().await;
+        assert_eq!(statement, wizard::trusted_owner_statement("6285553332222"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_statement_local_device_suffixed_paired_number_is_the_paired_account(
+    ) -> TestResult {
+        // The adapter reports the paired account from a device
+        // JID, so the number that reaches the wizard still carries
+        // the device suffix (6285553332222:5). The suffix is not
+        // part of the account number: the statement must classify
+        // the fresh pairing as the paired account and name the
+        // bare number, exactly as for a number without a suffix.
+        let cli = Cli {
+            json: false,
+            data_dir: Some(guard_temp_dir("wizard-owner-local-device-suffix")),
+            api_url: None,
+            token: None,
+            command: None,
+        };
+        let daemon = Daemon::start(daemon_config(&cli, Adapter::Fake))
+            .await
+            .map_err(bx)?;
+        let sid = SessionId::new("main").map_err(bx)?;
+        daemon
+            .create_session(&Caller::Local, sid.clone(), false)
+            .map_err(bx)?;
+        let paired = Jid::parse("6285553332222@s.whatsapp.net").map_err(bx)?;
+        daemon.store().bind_owner(&sid, &paired, None).map_err(bx)?;
+        let backend = PairBackend::Local(daemon.clone());
+        let statement = wizard_owner_statement(&backend, &sid, "6285553332222:5", None).await;
+        daemon.shutdown().await;
+        assert_eq!(statement, wizard::trusted_owner_statement("6285553332222"));
+        assert!(statement.contains("+6285553332222"), "{statement}");
+        assert!(!statement.contains("62855533322225"), "{statement}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_statement_rest_device_suffixed_paired_number_matches_the_bound_owner_mask(
+    ) -> TestResult {
+        // The same device suffixed number through the REST
+        // backend: the identity endpoint reports the phone with
+        // its device suffix, and the bound owner reported in the
+        // online status response matches
+        // the bare number's masked form. The suffix must not
+        // corrupt the mask built from the paired number, so the
+        // statement is the masked known owner statement, not an
+        // earlier different owner.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        fake.serve_identity_phone("6285553332222:5");
+        fake.serve_bound_owner("+62 *** *** 2222");
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        let (number, _) = backend.own_identity(&sid).await.map_err(bx)?;
+        assert_eq!(number, "6285553332222");
+        let statement =
+            wizard_owner_statement(&backend, &sid, &number, Some("+62 *** *** 2222".to_owned()))
+                .await;
+        assert_eq!(
+            statement,
+            wizard::trusted_owner_statement_decided(
+                "6285553332222",
+                &wizard::BoundOwner::Known("+62 *** *** 2222".to_owned()),
+            )
+        );
+        assert!(!statement.contains("already bound"), "{statement}");
+        Ok(())
+    }
+
+    #[test]
+    fn local_owner_phone_strips_a_device_suffix_from_the_explicit_phone() -> TestResult {
+        // UpstreamAdapter::own_info supplies jid.user_part() as
+        // the phone, which keeps the device suffix of a device
+        // JID. The wizard presentation must be the bare account
+        // number, as the JID fallback path already produces.
+        let info = OwnInfo {
+            jid: Jid::parse("6285553332222:5@s.whatsapp.net").map_err(bx)?,
+            lid: None,
+            name: None,
+            phone: Some("6285553332222:5".to_owned()),
+        };
+        assert_eq!(local_owner_phone(&info).map_err(bx)?, "6285553332222");
+        let plain = OwnInfo {
+            jid: Jid::parse("6285553332222@s.whatsapp.net").map_err(bx)?,
+            lid: None,
+            name: None,
+            phone: Some("6285553332222".to_owned()),
+        };
+        assert_eq!(local_owner_phone(&plain).map_err(bx)?, "6285553332222");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_statement_local_unknown_number_names_only_the_bound_owner() -> TestResult {
+        // The paired account number could not be read (empty), so
+        // the statement must not classify the bound owner as an
+        // earlier, different account: it names the bound owner
+        // with no sameness claim either way.
+        let cli = Cli {
+            json: false,
+            data_dir: Some(guard_temp_dir("wizard-owner-local-unknown")),
+            api_url: None,
+            token: None,
+            command: None,
+        };
+        let daemon = Daemon::start(daemon_config(&cli, Adapter::Fake))
+            .await
+            .map_err(bx)?;
+        let sid = SessionId::new("main").map_err(bx)?;
+        daemon
+            .create_session(&Caller::Local, sid.clone(), false)
+            .map_err(bx)?;
+        let owner_a = Jid::parse("6281112221111@s.whatsapp.net").map_err(bx)?;
+        daemon
+            .store()
+            .bind_owner(&sid, &owner_a, None)
+            .map_err(bx)?;
+        let backend = PairBackend::Local(daemon.clone());
+        let statement = wizard_owner_statement(&backend, &sid, "", None).await;
+        daemon.shutdown().await;
+        // The exact Known statement for the bound owner: an empty
+        // paired number classifies as Known, never as Earlier, so
+        // the statement must match the decided Known form byte for
+        // byte and must not carry the Earlier marker.
+        assert_eq!(
+            statement,
+            wizard::trusted_owner_statement_decided(
+                "",
+                &wizard::BoundOwner::Known("+6281112221111".to_owned()),
+            )
+        );
+        assert_eq!(
+            statement,
+            "Trusted owner: +6281112221111 (only a local user can change this later)"
+        );
+        assert!(
+            statement.contains("+6281112221111"),
+            "the statement must name the bound owner: {statement}"
+        );
+        assert!(
+            !statement.contains("already bound to this session"),
+            "the statement must not classify the bound owner as an earlier, \
+             different account: {statement}"
+        );
+        assert!(
+            !statement.contains("earlier pairing"),
+            "the statement must not claim a different account paired: {statement}"
+        );
+        assert!(
+            !statement.contains("paired account itself"),
+            "the statement must not claim the paired account is the owner: {statement}"
+        );
         Ok(())
     }
 
