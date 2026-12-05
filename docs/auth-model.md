@@ -74,6 +74,10 @@ also binds a trusted owner principal to the session:
   recorded value and the candidate are genuine LIDs, so a wrong
   kind value left in `owner_lid` by an older build can never
   match as owner.
+- Binding and changing the owner write the owner number, the
+  owner LID, and the LID/PN pairing in a single store
+  transaction, so an interrupted write cannot leave a new owner
+  number recorded next to a previous owner's LID.
 - The pairing wizard states the trusted owner plainly at its save
   step, showing the number, before the operator types `yes`.
 - Session views never disclose the bound owner in full on a token
