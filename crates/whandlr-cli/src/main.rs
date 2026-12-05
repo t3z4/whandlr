@@ -2996,6 +2996,7 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
     println!("New trusted owner: +{digits}");
     let line = prompt_line("Type the new owner number to confirm: ")?;
     confirm_owner_set(&data_dir(cli), &sid, &new_owner, &digits, &line)?;
+    ensure_owner_set_session_exists(&data_dir(cli), &sid)?;
     let daemon = Daemon::start(daemon_config(cli, Adapter::Upstream))
         .await
         .map_err(|e| {
@@ -3073,6 +3074,28 @@ fn audit_owner_set_cancelled(dir: &Path, sid: &SessionId, new_owner: &Jid) {
     let written = Store::open(&dir.join("whandlr.db")).and_then(|store| store.append_audit(&entry));
     if let Err(err) = written {
         tracing::warn!("writing the cancelled owner change audit entry failed: {err}");
+    }
+}
+
+/// Check that the `session owner-set` target session exists,
+/// before the in-process daemon starts. Starting the daemon is not
+/// side effect free: it backfills owners for every stored session
+/// and starts every autostart actor, so a mistyped session id must
+/// fail here instead of after those writes and connections have
+/// already happened. The failure is worded exactly like the one
+/// the daemon path produced for a missing session, so the
+/// command's outcome for a bad id does not change.
+fn ensure_owner_set_session_exists(dir: &Path, sid: &SessionId) -> CliResult<()> {
+    let store = Store::open(&dir.join("whandlr.db"))
+        .map_err(|e| CliError::general(format!("changing the trusted owner failed: {e}")))?;
+    match store.session(sid) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(CliError::general(
+            "changing the trusted owner failed: session not found",
+        )),
+        Err(e) => Err(CliError::general(format!(
+            "changing the trusted owner failed: {e}"
+        ))),
     }
 }
 
@@ -5241,6 +5264,82 @@ mod tests {
             "a confirmed owner change must not add a denial row"
         );
         drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_missing_session_fails_before_daemon_start_side_effects() -> TestResult {
+        // Board defect B13: `session owner-set` used to start the
+        // daemon before discovering the target session was missing.
+        // Daemon start backfills owners for every stored session, so
+        // a mistyped session id permanently bound owners for other
+        // sessions (and started their autostart actors) as a side
+        // effect of a command that then failed. The existence
+        // pre-check must fail with the exact outcome the old path
+        // produced, before any daemon starts, so the other session
+        // keeps its unbound owner.
+        let dir = guard_temp_dir("owner-set-missing");
+        let db = dir.join("whandlr.db");
+        let other = SessionId::new("owner-set-missing-other").map_err(bx)?;
+        let own_pn = Jid::parse("15550100007@s.whatsapp.net").map_err(bx)?;
+        let own_lid = Jid::parse("27170734866655@lid").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&other, false).map_err(bx)?;
+            store
+                .set_session_state(&other, "created", Some(&own_pn))
+                .map_err(bx)?;
+            store
+                .record_lid_pn_pair(&other, &own_lid, &own_pn)
+                .map_err(bx)?;
+            assert_eq!(
+                store.owner_jid(&other).map_err(bx)?,
+                None,
+                "the other session must start with no owner bound"
+            );
+        }
+        let missing = SessionId::new("owner-set-missing-typo").map_err(bx)?;
+        let checked = ensure_owner_set_session_exists(&dir, &missing);
+        let err = match checked {
+            Ok(()) => return Err("a missing target session must fail the pre-check".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_GENERAL);
+        assert_eq!(
+            err.message,
+            "changing the trusted owner failed: session not found"
+        );
+        let store = Store::open(&db).map_err(bx)?;
+        assert_eq!(
+            store.owner_jid(&other).map_err(bx)?,
+            None,
+            "the failed owner-set must not bind the other session's owner"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_existing_session_passes_the_existence_pre_check() -> TestResult {
+        // The pre-check only refuses a missing target: a registered
+        // session passes whether or not an owner is already bound,
+        // so the valid-target flow is unchanged.
+        let dir = guard_temp_dir("owner-set-exists");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-set-exists").map_err(bx)?;
+        let owner = Jid::parse("15550100001@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+        }
+        ensure_owner_set_session_exists(&dir, &sid)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.set_owner(&sid, &owner, None).map_err(bx)?;
+        }
+        ensure_owner_set_session_exists(&dir, &sid)?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

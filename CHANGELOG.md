@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ fix session owner-set starting the daemon before checking the session exists, which bound owners for other sessions and connected them when the session id was mistyped
 + fix the pairing wizard naming the newly paired account as the trusted owner when the session already had a different owner bound
 + fix a retired owner LID coming back after a restart: historical LID mappings no longer override the current owner LID
 + fix owner changes applying partially if the process stopped mid-write: the owner number and its LID now change in one transaction
