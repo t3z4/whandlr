@@ -596,12 +596,17 @@ fn persist_incoming_message(
         fallback.edit_of = None;
         // One store operation, one transaction: the insert, the
         // edited marker and the alias commit together, so the
-        // fallback row can never be left unmarked.
-        store.upsert_edited_message(session, &fallback, edit_id)?;
-        return Ok(true);
+        // fallback row can never be left unmarked. The fallback
+        // reports whether this edit's body was stored: a refusal
+        // (a newer edit landed in between, or this edit already
+        // landed) publishes nothing, exactly like the stale path
+        // above.
+        return store.upsert_edited_message(session, &fallback, edit_id);
     }
-    store.upsert_message(session, message)?;
-    Ok(true)
+    // A plain delivery publishes only when its body is the body
+    // now stored: a replay whose body a marked edit rejected must
+    // not be published with a body the store does not hold.
+    store.upsert_message(session, message)
 }
 
 pub fn initial_state_from_persisted(persisted: Option<&str>) -> SessionState {

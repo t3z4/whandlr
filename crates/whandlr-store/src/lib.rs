@@ -1485,11 +1485,16 @@ impl Store {
         Ok(())
     }
 
+    /// Store or update one delivered message. Returns whether
+    /// the delivered body is the body now stored: false exactly
+    /// when a marked edit protected a different stored body
+    /// against this delivery, so the caller can tell a stored
+    /// delivery apart from a rejected replay.
     pub fn upsert_message(
         &self,
         session: &SessionId,
         msg: &NormalizedMessage,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let media_json = match &msg.media {
             Some(media) => Some(serde_json::to_string(media)?),
             None => None,
@@ -1594,7 +1599,7 @@ impl Store {
                 )?;
             }
         }
-        Ok(())
+        Ok(surviving_body == msg.body)
     }
 
     /// Store a message that arrived as an edit whose target was
@@ -1605,13 +1610,17 @@ impl Store {
     /// stop midway cannot leave an unmarked row carrying the
     /// edited body for a later original delivery to overwrite and
     /// claim as the protected edit. The insert otherwise follows
-    /// the same rules as `upsert_message`.
+    /// the same rules as `upsert_message`. Returns whether this
+    /// edit's body is the body now stored: false when the edit
+    /// was refused as stale or is a redelivery of an edit that
+    /// already landed, so the caller can tell a stored edit apart
+    /// from a refused one.
     pub fn upsert_edited_message(
         &self,
         session: &SessionId,
         msg: &NormalizedMessage,
         edit_id: Option<&MessageId>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let media_json = match &msg.media {
             Some(media) => Some(serde_json::to_string(media)?),
             None => None,
@@ -1649,7 +1658,7 @@ impl Store {
                     )
                     .ok();
                 if already.is_some() {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
@@ -1800,7 +1809,7 @@ impl Store {
             }
         }
         tx.commit()?;
-        Ok(())
+        Ok(!stale_edit)
     }
 
     /// Apply a successful edit to a stored message. The body is
