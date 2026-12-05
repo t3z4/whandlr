@@ -3276,7 +3276,12 @@ impl Daemon {
                 && a.as_str().split('@').nth(1) == b.as_str().split('@').nth(1)
         };
         owner.as_ref().is_some_and(|owner| same(owner, jid))
-            || lid.as_ref().is_some_and(|lid| same(lid, jid))
+            || lid.as_ref().is_some_and(|lid| {
+                // The LID half matches only when both sides are
+                // genuine LIDs, so a wrong kind value stored in
+                // owner_lid by an older build can never match.
+                lid.kind() == JidKind::Lid && jid.kind() == JidKind::Lid && same(lid, jid)
+            })
     }
 
     /// Change the trusted owner principal of a session. This is an
@@ -6298,6 +6303,61 @@ mod tests {
         let (owner, lid) = daemon.owner_principal(&id)?;
         assert_eq!(owner, Some(paired));
         assert_eq!(lid, Some(lid2));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_matches_never_matches_a_wrong_kind_lid_from_bind() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-wrong-kind-lid").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let paired = jid("15550100001@s.whatsapp.net")?;
+        let attacker = jid("6289998887776@s.whatsapp.net")?;
+        let group = jid("120207012345678901@g.us")?;
+        // A bind presenting a phone number JID in the lid slot must
+        // not persist it, and that number must not match as owner.
+        daemon.store().bind_owner(&id, &paired, Some(&attacker))?;
+        let (_owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(lid, None, "a PN form lid must not be persisted");
+        assert!(!daemon.owner_matches(&id, &attacker));
+        // Same for a group JID in the lid slot, through set_owner.
+        daemon.store().set_owner(&id, &paired, Some(&group))?;
+        let (_owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(lid, None, "a group form lid must not be persisted");
+        assert!(!daemon.owner_matches(&id, &group));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_matches_never_matches_a_legacy_wrong_kind_owner_lid_row() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-legacy-wrong-kind").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let attacker = jid("6289998887776@s.whatsapp.net")?;
+        let group = jid("120207012345678901@g.us")?;
+        let genuine = jid("27170734866654@lid")?;
+        // Simulate a row written before the store validated the lid
+        // kind, by writing the meta key directly.
+        daemon
+            .store()
+            .set_meta(&id, "owner_lid", attacker.as_str())?;
+        assert!(
+            !daemon.owner_matches(&id, &attacker),
+            "a PN form value stored in owner_lid must never match as owner"
+        );
+        daemon.store().set_meta(&id, "owner_lid", group.as_str())?;
+        assert!(
+            !daemon.owner_matches(&id, &group),
+            "a group form value stored in owner_lid must never match as owner"
+        );
+        // A genuine lid row still matches, and a lid candidate never
+        // matches a wrong kind stored value either.
+        daemon
+            .store()
+            .set_meta(&id, "owner_lid", genuine.as_str())?;
+        assert!(daemon.owner_matches(&id, &genuine));
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
