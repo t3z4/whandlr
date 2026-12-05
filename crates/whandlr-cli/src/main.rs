@@ -2040,10 +2040,11 @@ fn daemon_lock_held(dir: &std::path::Path) -> bool {
 /// `Indeterminate` both mean a caller must not proceed as if no
 /// daemon were involved, but they are kept distinct so the reason
 /// stays visible: `Indeterminate` is a lock file that exists yet
-/// cannot be judged, because it is a link or not a regular file
-/// (the shape the guarded daemon open refuses), or because opening
-/// it fails for a reason other than simple absence. Only a missing
-/// lock file, or a lock that probes free, is `Free`.
+/// cannot be judged, because it is a link, is multiply hard
+/// linked, or is not a regular file (the shapes the guarded
+/// daemon open refuses), or because opening it fails for a
+/// reason other than simple absence. Only a missing lock file,
+/// or a lock that probes free, is `Free`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DaemonLockState {
     Held,
@@ -2058,6 +2059,13 @@ fn daemon_lock_state(dir: &std::path::Path) -> DaemonLockState {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_file() {
                 return DaemonLockState::Indeterminate;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() > 1 {
+                    return DaemonLockState::Indeterminate;
+                }
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -3149,10 +3157,12 @@ fn audit_owner_set_cancelled(dir: &Path, sid: &SessionId, new_owner: &Jid) {
 /// the command before any of that happened. A held lock defers,
 /// because daemon start fails on the lock first, so the lock
 /// outcome wins over session not found. An indeterminate lock
-/// (the lock file exists but is a link, is not a regular file,
-/// or cannot be opened for a reason other than absence) defers
+/// (the lock file exists but is a link, has more than one hard
+/// link, is not a regular file, or cannot be opened for a reason
+/// other than absence) defers
 /// too, because the guarded daemon open produces the daemon
-/// start refusal for that shape. Only with a free lock does the
+/// start refusal for those shapes (a multiply hard linked lock
+/// file included). Only with a free lock does the
 /// check open the store; a store that fails to open (corrupt,
 /// symlinked, or otherwise refused) or a session read that
 /// fails defers there as well, because daemon start reaches the
@@ -5632,6 +5642,40 @@ mod tests {
         assert!(
             checked.is_ok(),
             "a directory at daemon.lock must defer to the daemon start failure, got: {checked:?}"
+        );
+        assert!(
+            !dir.join("whandlr.db").exists(),
+            "an indeterminate lock must defer before the store is opened"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_set_pre_check_defers_on_a_multiply_linked_daemon_lock_file() -> TestResult {
+        use std::os::unix::fs::MetadataExt;
+        // A daemon.lock that is a plain regular file with more
+        // than one hard link is refused by the guarded daemon
+        // open (the exit 4 daemon start failure), even though a
+        // try-lock probe on it succeeds. The pre-check must
+        // classify it indeterminate and defer, before opening
+        // the store, instead of reporting session not found for
+        // a mistyped id.
+        let dir = guard_temp_dir("owner-set-lock-hardlink");
+        let lock_path = dir.join("daemon.lock");
+        std::fs::write(&lock_path, b"")?;
+        std::fs::hard_link(&lock_path, dir.join("daemon.lock.second"))?;
+        assert_eq!(
+            std::fs::metadata(&lock_path)?.nlink(),
+            2,
+            "the lock file must really carry a second hard link"
+        );
+        let missing = SessionId::new("owner-set-lock-hardlink-typo").map_err(bx)?;
+        let checked = ensure_owner_set_session_exists(&dir, &missing);
+        assert!(
+            checked.is_ok(),
+            "a multiply linked daemon.lock must defer to the daemon start failure, got: {checked:?}"
         );
         assert!(
             !dir.join("whandlr.db").exists(),
