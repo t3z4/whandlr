@@ -8238,9 +8238,9 @@ mod tests {
         // The exact replay of the discarded lid edit (same key,
         // same body, no alias) must not replace the surviving
         // body under the equal key rule.
-        assert!(
-            !store
-                .apply_edit_at(
+        assert_eq!(
+            store
+                .apply_edit_detailed(
                     &session,
                     &pn,
                     &MessageId("m1".to_owned()),
@@ -8249,6 +8249,7 @@ mod tests {
                     Some(300_999),
                 )
                 .unwrap(),
+            EditOutcome::Duplicate,
             "the replay of the edit that lost the merge must be refused"
         );
         let fetched = store
