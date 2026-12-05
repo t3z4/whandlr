@@ -6151,10 +6151,8 @@ mod tests {
         // edit left no alias, the lid edit did. After the upgrade
         // the pn copy's edit state is unknown, so the merge must
         // keep its body instead of treating it as unedited.
-        let dir = std::path::PathBuf::from(format!(
-            "/tmp/whandlr-store-upgrade-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::path::PathBuf::from(format!("/tmp/whandlr-store-upgrade-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(std::fs::create_dir_all(&dir).is_ok());
         let db = dir.join("whandlr.db");
