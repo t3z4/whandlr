@@ -8276,6 +8276,161 @@ mod tests {
     }
 
     #[test]
+    fn r10_caption_enrichment_does_not_outrank_a_confirmed_lid_edit() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // The phone number copy is first stored without a
+        // caption, then a plain redelivery supplies one. That
+        // enrichment is not an edit: it must not give the row a
+        // confirmed edit marker.
+        store
+            .upsert_message(&session, &msg("m1", &pn, &pn, 100, None, false))
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("caption wording"), false),
+            )
+            .unwrap();
+        // The lid copy carries a confirmed edit.
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &lid, &lid, 100, Some("caption wording"), false),
+            )
+            .unwrap();
+        assert!(store
+            .apply_edit(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "lid edit wording",
+                Some(&MessageId("e1".to_owned())),
+            )
+            .unwrap());
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the message must survive under pn");
+        assert_eq!(
+            fetched.body.as_deref(),
+            Some("lid edit wording"),
+            "a caption enrichment is not a confirmed edit: the lid edit must win the merge"
+        );
+    }
+
+    #[test]
+    fn r10_replay_of_an_equal_key_edit_that_lost_a_merge_is_refused() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // Both copies carry confirmed edits at the same key with
+        // different bodies: the phone number body wins the merge,
+        // and the discarded lid body is superseded at that key.
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "pn edit wording",
+                Some(&MessageId("e-pn".to_owned())),
+                Some(300_999),
+            )
+            .unwrap());
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &lid, &lid, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "lid edit wording",
+                None,
+                Some(300_999),
+            )
+            .unwrap());
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the message must survive under pn");
+        assert_eq!(fetched.body.as_deref(), Some("pn edit wording"));
+        assert_eq!(
+            store
+                .apply_edit_detailed(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "lid edit wording",
+                    None,
+                    Some(300_999),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the replay of the equal key edit that lost the merge must be refused"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the message must survive under pn");
+        assert_eq!(fetched.body.as_deref(), Some("pn edit wording"));
+    }
+
+    #[test]
+    fn r10_fallback_replay_of_a_same_id_edit_reports_not_stored() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        // A same id edit whose target is not stored yet: the
+        // fallback inserts it. The exact replay (same key, same
+        // body) reaches the fallback update path and must report
+        // not stored, like the normal path's duplicate outcome.
+        let delivery = msg(
+            "m1",
+            &pn,
+            &pn,
+            200,
+            Some("edited wording"),
+            false,
+        );
+        let mut first = delivery.clone();
+        first.edit_of = Some(MessageId("m1".to_owned()));
+        assert!(store
+            .upsert_edited_message(&session, &first, Some(&MessageId("m1".to_owned())))
+            .unwrap());
+        let mut replay = delivery;
+        replay.edit_of = Some(MessageId("m1".to_owned()));
+        assert!(
+            !store
+                .upsert_edited_message(&session, &replay, Some(&MessageId("m1".to_owned())))
+                .unwrap(),
+            "an exact replay through the fallback must report not stored"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("edited wording"));
+    }
+
+    #[test]
     fn merge_preview_follows_an_edited_duplicate_that_is_the_newest_message() {
         let Some((store, session, _chat, _sender)) = fixtures() else {
             return;

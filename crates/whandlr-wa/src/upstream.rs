@@ -2402,6 +2402,27 @@ mod catalog_pager_tests {
     }
 
     #[test]
+    fn detect_edit_reports_a_removed_caption_in_the_stanza_form_as_an_empty_body() {
+        use whatsapp_rust::wacore::types::message::EditAttribute;
+        // The stanza form of the same removal: the delivery is
+        // the edited message itself under its own id, carrying
+        // media and no caption.
+        let mut msg = wa::Message::default();
+        msg.image_message = MessageField::some(wa::message::ImageMessage::default());
+        let (target, body, _) = detect_edit(&msg, &EditAttribute::MessageEdit, "m1");
+        assert_eq!(target, Some(MessageId("m1".to_owned())));
+        assert_eq!(
+            body.as_deref(),
+            Some(""),
+            "a removed caption in the stanza form is an empty body, not a bodyless edit"
+        );
+        // Without the edit attribute the same delivery is not an
+        // edit at all.
+        let (target, _, _) = detect_edit(&msg, &EditAttribute::Empty, "m1");
+        assert_eq!(target, None);
+    }
+
+    #[test]
     fn protocol_edit_timestamp_ms_reads_the_outgoing_edit_key() {
         let mut protocol = wa::message::ProtocolMessage::default();
         protocol.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
