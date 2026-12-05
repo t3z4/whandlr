@@ -75,19 +75,35 @@ pub enum BoundOwner {
     Unknown,
 }
 
+/// What the read of the bound owner before a pairing started
+/// found, as a token surface reports it. A failed read is kept
+/// separate from a confirmed absence: after a failed read, a
+/// matching mask after pairing proves nothing, because an owner
+/// may have been bound all along.
+pub enum PriorBoundOwner {
+    /// The pre-pairing read failed; whether an owner was bound
+    /// before this pairing is unknown.
+    Unread,
+    /// The pre-pairing read succeeded and no owner was bound.
+    Unbound,
+    /// The pre-pairing read succeeded and an owner was bound.
+    Bound,
+}
+
 /// Classify the bound owner from the masked presentations a token
 /// surface reports: `current_masked` is the bound owner read back
-/// after pairing, `prior_masked` the one read before pairing
-/// started, and `paired_masked` the masked form of the account
-/// that just paired. A mask keeps only the first two and last
-/// four digits, so a matching mask proves the paired account is
-/// the bound owner only when no owner was bound before this
-/// pairing (the bind at link time can then only have bound the
-/// account that linked). When an owner was already bound, a
-/// matching mask stays ambiguous and classifies as `Known`.
+/// after pairing, `prior` what the pre-pairing read found, and
+/// `paired_masked` the masked form of the account that just
+/// paired. A mask keeps only the first two and last four digits,
+/// so a matching mask proves the paired account is the bound
+/// owner only when the pre-pairing read confirmed no owner was
+/// bound (the bind at link time can then only have bound the
+/// account that linked). When an owner was already bound, or the
+/// pre-pairing read failed, a matching mask stays ambiguous and
+/// classifies as `Known`.
 pub fn bound_owner_from_masked(
     paired_masked: Option<&str>,
-    prior_masked: Option<&str>,
+    prior: &PriorBoundOwner,
     current_masked: Option<&str>,
 ) -> BoundOwner {
     let Some(current) = current_masked else {
@@ -99,9 +115,9 @@ pub fn bound_owner_from_masked(
     if current != paired {
         return BoundOwner::Earlier(current.to_owned());
     }
-    match prior_masked {
-        None => BoundOwner::PairedAccount,
-        Some(_) => BoundOwner::Known(current.to_owned()),
+    match prior {
+        PriorBoundOwner::Unbound => BoundOwner::PairedAccount,
+        PriorBoundOwner::Bound | PriorBoundOwner::Unread => BoundOwner::Known(current.to_owned()),
     }
 }
 
@@ -289,31 +305,43 @@ mod tests {
         let other = "+62 *** *** 1111";
         // No owner read back after pairing: unknown.
         assert!(matches!(
-            bound_owner_from_masked(Some(paired), None, None),
+            bound_owner_from_masked(Some(paired), &PriorBoundOwner::Unbound, None),
             BoundOwner::Unknown
         ));
         // The paired number itself is unknown: the bound owner is
         // named as read back, with no sameness claim either way.
         assert!(matches!(
-            bound_owner_from_masked(None, None, Some(other)),
+            bound_owner_from_masked(None, &PriorBoundOwner::Unbound, Some(other)),
             BoundOwner::Known(shown) if shown == other
         ));
         // A different masked owner: the earlier, different owner.
         assert!(matches!(
-            bound_owner_from_masked(Some(paired), None, Some(other)),
+            bound_owner_from_masked(Some(paired), &PriorBoundOwner::Unbound, Some(other)),
             BoundOwner::Earlier(shown) if shown == other
         ));
-        // No owner was bound before this pairing and the masks
-        // match: the bind at link time bound the paired account.
+        // The pre-pairing read confirmed no owner was bound and
+        // the masks match: the bind at link time bound the paired
+        // account.
         assert!(matches!(
-            bound_owner_from_masked(Some(paired), None, Some(paired)),
+            bound_owner_from_masked(Some(paired), &PriorBoundOwner::Unbound, Some(paired)),
             BoundOwner::PairedAccount
         ));
         // An owner was already bound before this pairing and the
         // masks match: two different numbers can share a mask, so
         // this is not proof of the same account.
         assert!(matches!(
-            bound_owner_from_masked(Some(paired), Some(paired), Some(paired)),
+            bound_owner_from_masked(
+                Some(paired),
+                &PriorBoundOwner::Bound,
+                Some(paired)
+            ),
+            BoundOwner::Known(shown) if shown == paired
+        ));
+        // The pre-pairing read failed and the masks match: the
+        // failed read proves nothing either, an owner may have
+        // been bound all along.
+        assert!(matches!(
+            bound_owner_from_masked(Some(paired), &PriorBoundOwner::Unread, Some(paired)),
             BoundOwner::Known(shown) if shown == paired
         ));
     }
