@@ -5754,14 +5754,7 @@ mod tests {
         store
             .upsert_message(
                 session,
-                &msg(
-                    "dup1",
-                    pn,
-                    pn,
-                    100,
-                    Some("shared original wording"),
-                    false,
-                ),
+                &msg("dup1", pn, pn, 100, Some("shared original wording"), false),
             )
             .unwrap();
     }
