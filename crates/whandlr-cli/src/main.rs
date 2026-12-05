@@ -5897,20 +5897,14 @@ mod tests {
             name: None,
             phone: Some("6285553332222:5".to_owned()),
         };
-        assert_eq!(
-            local_owner_phone(&info).map_err(bx)?,
-            "6285553332222"
-        );
+        assert_eq!(local_owner_phone(&info).map_err(bx)?, "6285553332222");
         let plain = OwnInfo {
             jid: Jid::parse("6285553332222@s.whatsapp.net").map_err(bx)?,
             lid: None,
             name: None,
             phone: Some("6285553332222".to_owned()),
         };
-        assert_eq!(
-            local_owner_phone(&plain).map_err(bx)?,
-            "6285553332222"
-        );
+        assert_eq!(local_owner_phone(&plain).map_err(bx)?, "6285553332222");
         Ok(())
     }
 
