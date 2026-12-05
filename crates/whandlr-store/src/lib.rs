@@ -589,14 +589,15 @@ fn merge_lid_thread(
         "DELETE FROM chats WHERE session = ?1 AND jid = ?2",
         params![session, lid],
     )?;
-    // The chat row merge above keeps the phone number preview
-    // whenever its last_ts is the later one, but when the newest
-    // surviving message is the duplicate whose edited LID body was
-    // copied over the phone number row, that preview still quotes
-    // the pre-edit body while the stored body and the search rows
-    // already show the edit. Recompute the preview from that
-    // message. A genuinely newer non-duplicate message is not
-    // edited, so it stays the preview source untouched.
+    // The chat row merge above picks a side by last_ts, but the
+    // surviving messages are the only reliable source for the
+    // merged row: the in-place collapse of an identical duplicate
+    // deletes the phone number copy and keeps the LID row at its
+    // earlier timestamp, so the deleted copy's timestamp and
+    // preview would otherwise outlive it, and an edited duplicate
+    // leaves the preview quoting the pre-edit body. Recompute the
+    // row from the newest surviving message, the same source
+    // apply_edit refreshes from.
     tx.execute(
         "UPDATE chats SET last_ts = (\
              SELECT ts FROM messages \
@@ -607,17 +608,8 @@ fn merge_lid_thread(
              WHERE session = ?1 AND chat_jid = ?3 \
              ORDER BY ts DESC, rowid DESC LIMIT 1) \
          WHERE session = ?1 AND jid = ?3 \
-           AND EXISTS (SELECT 1 FROM messages AS newest \
-                       WHERE newest.session = ?1 AND newest.chat_jid = ?3 \
-                         AND newest.edited = 1 \
-                         AND newest.rowid = (\
-                           SELECT rowid FROM messages \
-                           WHERE session = ?1 AND chat_jid = ?3 \
-                           ORDER BY ts DESC, rowid DESC LIMIT 1)) \
-           AND COALESCE(chats.last_ts, -1) <= (\
-             SELECT ts FROM messages \
-             WHERE session = ?1 AND chat_jid = ?3 \
-             ORDER BY ts DESC, rowid DESC LIMIT 1)",
+           AND EXISTS (SELECT 1 FROM messages \
+                       WHERE session = ?1 AND chat_jid = ?3)",
         params![session, lid, pn],
     )?;
     Ok(())
@@ -1052,6 +1044,22 @@ impl Store {
             }
         }
         Ok(forms)
+    }
+
+    /// Record the LID and phone number pairings a delivery
+    /// carries, merging stored threads for each pairing learned
+    /// for the first time. This is the same learn step
+    /// `upsert_message` performs; an edit delivery needs it before
+    /// its target is resolved, because resolving the target in the
+    /// LID thread before the pairing is learned drops the edit
+    /// when the stored copy lives in the phone number thread.
+    pub fn learn_message_pairings(
+        &self,
+        session: &SessionId,
+        msg: &NormalizedMessage,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock();
+        self.learn_lid_pn_pairs(&conn, session, msg)
     }
 
     /// Record the LID and phone number pairings a message carries,
@@ -1525,6 +1533,28 @@ impl Store {
         let resolved = self.canonical_chat(session, chat);
         let chat = &resolved;
         let conn = self.lock();
+        // Edit ordering guard: an edit id is recorded as an alias
+        // when its edit is applied, so an edit delivery whose id
+        // already resolves as an alias is a redelivery of an edit
+        // that already landed. Applying it again would revert the
+        // body to that older edit when a newer edit has since
+        // landed, so it is an idempotent no-op: the current body
+        // stands whether or not a newer edit followed it.
+        if let Some(edit_id) = edit_id {
+            if edit_id != original_id {
+                let already: Option<String> = conn
+                    .query_row(
+                        "SELECT canonical_id FROM message_aliases \
+                         WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+                        params![session.as_str(), chat.as_str(), edit_id.0],
+                        |row| row.get(0),
+                    )
+                    .ok();
+                if already.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
         let canonical = resolve_alias(&conn, session, chat, original_id)?;
         let target = canonical.as_ref().unwrap_or(original_id);
         let changed = conn.execute(
@@ -7150,6 +7180,54 @@ mod tests {
             chat.last_preview.as_deref(),
             Some("newer pn wording"),
             "a genuinely newer non-duplicate message stays the preview source"
+        );
+    }
+
+    #[test]
+    fn r4_collapse_keeps_chat_preview_consistent_with_survivors() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // Identical duplicate M: LID copy ts 100, PN copy ts 200.
+        // A PN-only message N at ts 150. After the collapse the
+        // retained M carries ts 100, so the newest surviving
+        // message is N at ts 150: the chat row must not keep
+        // reporting ts 200 with M's body as the preview.
+        store
+            .upsert_message(
+                &session,
+                &msg("dupm", &lid, &lid, 100, Some("shared wording alpha"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("dupm", &pn, &pn, 200, Some("shared wording alpha"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("pnn", &pn, &pn, 150, Some("pn middle wording"), false),
+            )
+            .unwrap();
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        let chats = store.list_chats(&session, 10, false, None).unwrap();
+        let chat = chats
+            .iter()
+            .find(|chat| chat.jid == pn)
+            .expect("the phone number chat must survive the merge");
+        assert_eq!(
+            chat.last_message_at,
+            Some(150),
+            "the chat timestamp must match the newest surviving message"
+        );
+        assert_eq!(
+            chat.last_preview.as_deref(),
+            Some("pn middle wording"),
+            "the chat preview must match the newest surviving message"
         );
     }
 
