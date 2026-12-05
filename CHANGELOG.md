@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ fix the pairing wizard naming the newly paired account as the trusted owner when the session already had a different owner bound
 + fix a retired owner LID coming back after a restart: historical LID mappings no longer override the current owner LID
 + fix owner changes applying partially if the process stopped mid-write: the owner number and its LID now change in one transaction
 + add trusted owner principal: pairing now binds the paired account itself as the session owner (phone number form, LID recorded alongside), the wizard states the trusted owner before the typed yes, and session status reports it as a masked owner_jid on REST and MCP (the full number is only shown by the local owner view with the daemon stopped)
