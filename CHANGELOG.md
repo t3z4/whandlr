@@ -10,6 +10,7 @@
 + mint a session-scoped MCP token in agentic setup, and record a visible audit row when an admin token is used over MCP
 + fix Cargo.lock so builds with --locked pass again
 + make check-deps.sh executable
++ emit a pairing_success websocket event exactly once when a pairing attempt links a session; plain reconnects of an already linked session do not emit it
 
 ## 0.6.0
 
