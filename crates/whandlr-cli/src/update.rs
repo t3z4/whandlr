@@ -704,8 +704,8 @@ pub(crate) async fn cmd_update(cli: &Cli) -> CliResult<()> {
 mod tests {
     use super::{
         artifact_name, extract_binary, extract_binary_with_limit, is_newer, open_new_file,
-        parse_sums, push_capped, replace_binary, select_artifact_from_sums, sha256_hex,
-        update_report_json, verify_checksum, version_from_artifact,
+        parse_sums, parse_version, push_capped, replace_binary, select_artifact_from_sums,
+        sha256_hex, update_report_json, verify_checksum, version_from_artifact,
     };
     use std::io::Write as _;
 
@@ -852,8 +852,81 @@ cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  whandlr-v0.6.0
         // Regression: parse_version used to strip the suffix, so a
         // mirror serving 99.0.0-rc.1 replaced a stable 0.5.0 install.
         assert!(is_newer("0.5.0", "99.0.0-rc.1").is_err());
-        assert!(is_newer("0.5.0", "0.6.0+build.5").is_err());
         assert_eq!(is_newer("0.5.0", "0.6.0"), Ok(true));
+    }
+
+    #[test]
+    fn mixed_sums_selects_the_stable_artifact() {
+        // A mirror whose SHA256SUMS lists a prerelease build before
+        // the stable one must still select the stable artifact.
+        let mixed = "\
+dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd  whandlr-v0.7.0-rc.1-linux-x86_64.tar.gz
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  whandlr-v0.6.0-linux-x86_64.tar.gz
+";
+        assert_eq!(
+            select_artifact_from_sums(mixed, "linux", "x86_64"),
+            Ok("whandlr-v0.6.0-linux-x86_64.tar.gz".to_owned())
+        );
+    }
+
+    #[test]
+    fn mixed_sums_with_only_a_prerelease_fails_as_prerelease() {
+        let rc_only = "\
+dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd  whandlr-v0.7.0-rc.1-linux-x86_64.tar.gz
+";
+        assert!(matches!(
+            select_artifact_from_sums(rc_only, "linux", "x86_64"),
+            Err(super::UpdateError::PrereleaseTarget(_))
+        ));
+    }
+
+    #[test]
+    fn mixed_sums_prerelease_for_another_arch_does_not_disturb_selection() {
+        let other_arch_first = "\
+dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd  whandlr-v0.7.0-rc.1-linux-aarch64.tar.gz
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  whandlr-v0.6.0-linux-x86_64.tar.gz
+";
+        assert_eq!(
+            select_artifact_from_sums(other_arch_first, "linux", "x86_64"),
+            Ok("whandlr-v0.6.0-linux-x86_64.tar.gz".to_owned())
+        );
+        // The aarch64 pick sees only its own prerelease and refuses.
+        assert!(matches!(
+            select_artifact_from_sums(other_arch_first, "linux", "aarch64"),
+            Err(super::UpdateError::PrereleaseTarget(_))
+        ));
+    }
+
+    #[test]
+    fn prerelease_install_is_offered_the_stable_of_its_core() {
+        // Semver: 1.0.0 > 1.0.0-rc.1, so a prerelease install is not
+        // "already latest" when the stable of the same core ships.
+        assert_eq!(is_newer("1.0.0-rc.1", "1.0.0"), Ok(true));
+        assert_eq!(is_newer("1.0.0-rc.1", "1.0.1"), Ok(true));
+        assert_eq!(is_newer("1.0.0-rc.1", "0.9.9"), Ok(false));
+        // A prerelease target stays ineligible even for a prerelease
+        // install running an earlier prerelease of the same core.
+        assert!(is_newer("1.0.0-rc.1", "1.0.0-rc.2").is_err());
+        assert!(is_newer("1.0.0-rc.1", "1.0.0-rc.1").is_err());
+    }
+
+    #[test]
+    fn build_metadata_is_not_a_prerelease() {
+        // Semver: build metadata (the `+build` suffix) is not a
+        // prerelease and does not affect precedence.
+        let parsed = parse_version("0.6.0+build.5");
+        assert_eq!(parsed.map(|v| v.prerelease), Ok(false));
+        assert_eq!(is_newer("0.5.0", "0.6.0+build.5"), Ok(true));
+        assert_eq!(is_newer("0.6.0+build.5", "0.6.0"), Ok(false));
+        assert_eq!(is_newer("0.6.0", "0.6.0+build.5"), Ok(false));
+        assert_eq!(
+            version_from_artifact("whandlr-v0.6.0+build.5-linux-x86_64.tar.gz", "x86_64"),
+            Ok("0.6.0+build.5".to_owned())
+        );
+        // A prerelease marker before the `+` still counts.
+        let parsed = parse_version("0.6.0-rc.1+build.5");
+        assert_eq!(parsed.map(|v| v.prerelease), Ok(true));
+        assert!(is_newer("0.5.0", "0.6.0-rc.1+build.5").is_err());
     }
 
     #[cfg(unix)]
