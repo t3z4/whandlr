@@ -445,11 +445,8 @@ impl NormalizedMessage {
     /// this key, so an edit made in an earlier second cannot
     /// overwrite one made later whichever order they persist in.
     pub fn edit_order_key(&self) -> i64 {
-        self.edit_timestamp_ms.unwrap_or_else(|| {
-            self.timestamp_unix
-                .saturating_mul(1000)
-                .saturating_add(999)
-        })
+        self.edit_timestamp_ms
+            .unwrap_or_else(|| self.timestamp_unix.saturating_mul(1000).saturating_add(999))
     }
 }
 
