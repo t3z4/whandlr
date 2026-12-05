@@ -5889,7 +5889,8 @@ mod tests {
         // Patch every copy of the session_meta schema segment in
         // the file (stale page copies included), the same way the
         // session read error test patches every own_jid copy.
-        let needle = b"key TEXT NOT NULL,\n    value TEXT NOT NULL,\n    PRIMARY KEY (session, key)";
+        let needle =
+            b"key TEXT NOT NULL,\n    value TEXT NOT NULL,\n    PRIMARY KEY (session, key)";
         let positions: Vec<usize> = bytes
             .windows(needle.len())
             .enumerate()
