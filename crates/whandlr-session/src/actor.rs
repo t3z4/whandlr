@@ -576,8 +576,10 @@ fn persist_incoming_message(
         let mut fallback = message.clone();
         fallback.id = edit_of.clone();
         fallback.edit_of = None;
-        store.upsert_message(session, &fallback)?;
-        store.apply_edit(session, &message.chat_jid, edit_of, body, edit_id)?;
+        // One store operation, one transaction: the insert, the
+        // edited marker and the alias commit together, so the
+        // fallback row can never be left unmarked.
+        store.upsert_edited_message(session, &fallback, edit_id)?;
         return Ok(true);
     }
     store.upsert_message(session, message)?;
