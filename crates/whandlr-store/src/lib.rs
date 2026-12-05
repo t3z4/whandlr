@@ -341,7 +341,10 @@ fn canonical_chat_conn(conn: &Connection, session: &str, chat: &Jid) -> Jid {
 /// never saw (a first insert has no earlier body to mark an edit
 /// against), so the copy that was stored first wins by rule and
 /// the survivor is marked edited, which makes the choice durable
-/// against later stale replays. Identical bodies keep the first
+/// against later stale replays. First stored is judged over
+/// every copy of the id in the phone number and lid threads, so
+/// a contact with two lid forms resolves the same whichever
+/// pairing is learned first. Identical bodies keep the first
 /// stored copy's row, so its arrival order survives the collapse
 /// for the same reason. When the edited copy of a duplicate is
 /// the thread's newest message, the surviving chat preview is
@@ -378,6 +381,9 @@ fn merge_lid_thread(
         "UPDATE messages SET body = (\
              SELECT dup.body FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
+             edit_ts = (\
+             SELECT dup.edit_ts FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
              edited = 1 \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND EXISTS (SELECT 1 FROM messages AS dup \
@@ -404,13 +410,29 @@ fn merge_lid_thread(
     // whichever thread holds it, and the survivor is marked
     // edited, exactly as if the winning copy had been marked: a
     // later merge or stale replay then treats the surviving body
-    // as an edit instead of reverting it. Legacy rows whose edit
-    // state is unknown (edited = -1) are excluded: they keep the
+    // as an edit instead of reverting it. The comparison is over
+    // every stored copy of the id in the phone number thread or
+    // any lid thread, not only the two threads being merged: a
+    // contact can have two lid forms, and choosing the winner
+    // from only the pair at hand would let the order pairings
+    // are learned in defeat the first stored copy in the third
+    // thread. Because the winner is recomputed globally here,
+    // recording the edited marker on it cannot lock in a merely
+    // pairwise winner either: the body set is already the global
+    // first stored one. Legacy rows whose edit state is unknown
+    // (edited = -1) are excluded as candidates: they keep the
     // conservative phone number wins behavior above.
     tx.execute(
         "UPDATE messages SET body = (\
-             SELECT dup.body FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
+             SELECT cand.body FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND cand.edited = 0 \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid LIKE '%@lid') \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY cand.rowid ASC LIMIT 1), \
              edited = 1 \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND messages.edited = 0 \
@@ -418,27 +440,6 @@ fn merge_lid_thread(
                        WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
                          AND dup.id = messages.id \
                          AND dup.edited = 0 \
-                         AND dup.rowid < messages.rowid \
-                         AND dup.body IS NOT messages.body \
-                         AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
-                                         WHERE a.session = ?1 AND a.chat_jid = ?2 \
-                                           AND a.canonical_id = dup.id)) \
-           AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
-                           WHERE a.session = ?1 AND a.chat_jid = ?3 \
-                             AND a.canonical_id = messages.id)",
-        params![session, lid, pn],
-    )?;
-    // The same rule when the phone number copy was stored first:
-    // its body already survives, so only the marker is recorded.
-    tx.execute(
-        "UPDATE messages SET edited = 1 \
-         WHERE session = ?1 AND chat_jid = ?3 \
-           AND messages.edited = 0 \
-           AND EXISTS (SELECT 1 FROM messages AS dup \
-                       WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
-                         AND dup.id = messages.id \
-                         AND dup.edited = 0 \
-                         AND dup.rowid > messages.rowid \
                          AND dup.body IS NOT messages.body \
                          AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
                                          WHERE a.session = ?1 AND a.chat_jid = ?2 \
@@ -539,9 +540,9 @@ fn merge_lid_thread(
     tx.execute(
         "INSERT OR IGNORE INTO messages \
          (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
-          is_from_me, quoted_id, read_flag, edited) \
+          is_from_me, quoted_id, read_flag, edited, edit_ts) \
          SELECT session, ?3, id, sender_jid, ts, kind, body, media_json, \
-          is_from_me, quoted_id, read_flag, edited \
+          is_from_me, quoted_id, read_flag, edited, edit_ts \
          FROM messages WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid, pn],
     )?;
