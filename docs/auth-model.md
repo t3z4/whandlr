@@ -54,6 +54,12 @@ also binds a trusted owner principal to the session:
   move an already bound owner on their own. A session paired before
   owner binding existed is bound from its stored account JID the
   next time the daemon starts or the session reconnects.
+- The recorded LID follows the bound owner: when a bind whose PN
+  equals the bound `owner_jid` presents a LID, `owner_lid` is set
+  to the presented LID, filling a missing one or replacing a stale
+  one, because the bind path is driven by the paired account
+  itself, so the presented LID is the owner's current one. A bind
+  from any other PN never touches `owner_lid`.
 - The pairing wizard states the trusted owner plainly at its save
   step, showing the number, before the operator types `yes`.
 - Session views never disclose the bound owner in full on a token
@@ -98,7 +104,9 @@ and the result:
 
 - `owner_bind`: a session's trusted owner was bound at pairing
   completion (target is the masked owner number, result `bound`).
-- `owner_change`: a local owner change succeeded (result `done`),
+- `owner_change`: a local owner change succeeded (result `done`;
+  the success row records both the old and the new owner, each
+  masked, so the change can be reconstructed from the log alone),
   and every refused non-local attempt (a denial row).
 - `token_create`: a token mint succeeded on the daemon path. The
   raw token and its hash never enter the log.
