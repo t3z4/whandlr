@@ -6,7 +6,7 @@
     allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)
 )]
 
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -51,6 +51,18 @@ pub struct AuditEntry {
 pub enum OwnerBindOutcome {
     NewlyBound,
     AlreadyBound,
+}
+
+/// Whether `Store::append_audit_with_previous_owner` could read
+/// the previously bound owner inside its transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviousOwnerRead {
+    /// The previous owner was read (or there was none); the row
+    /// target follows the usual old -> new form.
+    Read,
+    /// The previous owner read failed; the row was still written
+    /// with the proposed owner masked alone as its target.
+    Failed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2951,6 +2963,88 @@ impl Store {
         Ok(())
     }
 
+    /// Append an audit row whose target names the session's
+    /// currently bound owner and a proposed new owner, each masked
+    /// (`old -> new`), or just the proposed owner masked when no
+    /// different owner is bound. The previous owner read and the
+    /// append run in one transaction under one store lock, so a
+    /// concurrent owner change cannot commit between them and leave
+    /// the row naming a stale previous owner. The entry's target
+    /// field is ignored; every other field is stored as given.
+    ///
+    /// If the previous owner read fails (for example a store whose
+    /// session_meta read is broken while its audit table is intact),
+    /// the row is still appended with the proposed owner masked
+    /// alone, and the outcome reports `PreviousOwnerRead::Failed`
+    /// so the caller can log the failure; the append only fails
+    /// when the audit write itself fails.
+    pub fn append_audit_with_previous_owner(
+        &self,
+        entry: &AuditEntry,
+        session: &SessionId,
+        new_owner: &Jid,
+    ) -> Result<PreviousOwnerRead, StoreError> {
+        let mut conn = self.lock();
+        // An immediate transaction takes the write lock up front:
+        // a deferred transaction's read snapshot could go stale
+        // when a separate connection commits first, and the audit
+        // insert would then fail instead of naming that commit's
+        // owner. With the write lock held from the start, no other
+        // connection can commit between the read and the insert.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous: Result<Option<String>, StoreError> = (|| {
+            let mut stmt =
+                tx.prepare("SELECT value FROM session_meta WHERE session = ?1 AND key = ?2")?;
+            let mut rows = stmt.query_map(params![session.as_str(), "owner_jid"], |row| {
+                row.get::<_, String>(0)
+            })?;
+            match rows.next() {
+                Some(raw) => Ok(Some(raw?)),
+                None => Ok(None),
+            }
+        })();
+        let (target, read) = match previous {
+            Ok(raw) => {
+                let previous = raw.and_then(|value| Jid::parse(&value).ok());
+                let target = match &previous {
+                    Some(old) if *old != *new_owner => {
+                        format!("{} -> {}", old.masked(), new_owner.masked())
+                    }
+                    _ => new_owner.masked(),
+                };
+                (target, PreviousOwnerRead::Read)
+            }
+            Err(_) => (new_owner.masked(), PreviousOwnerRead::Failed),
+        };
+        tx.execute(
+            "INSERT INTO audit \
+             (ts_unix, caller, session, action, target, content_hash, decision, result, operation_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                entry.ts_unix,
+                entry.caller,
+                entry.session,
+                entry.action,
+                target,
+                entry.content_hash,
+                entry.decision,
+                entry.result,
+                entry.operation_id,
+            ],
+        )?;
+        tx.commit()?;
+        // Retention runs after the commit, exactly as in
+        // `append_audit`: a prune failure must not roll back a
+        // denial row that was already inserted, it only surfaces
+        // as an error next to the durable row.
+        conn.execute(
+            "DELETE FROM audit WHERE session = ?1 AND id NOT IN \
+             (SELECT id FROM audit WHERE session = ?1 ORDER BY id DESC LIMIT 10000)",
+            params![entry.session],
+        )?;
+        Ok(read)
+    }
+
     /// List audit rows, newest first. A scoped listing returns the
     /// rows for that session plus the daemon-level rows (stored
     /// with an empty session, for events that are not about one
@@ -5323,6 +5417,171 @@ mod tests {
             "set_owner must never persist a group JID as owner_lid"
         );
         assert_eq!(store.pn_for_lid(&session, &group).unwrap(), None);
+    }
+
+    fn cancelled_owner_change_entry(session: &SessionId) -> AuditEntry {
+        AuditEntry {
+            id: 0,
+            ts_unix: 1,
+            caller: "local".to_owned(),
+            session: session.as_str().to_owned(),
+            action: "owner_change".to_owned(),
+            target: String::new(),
+            content_hash: String::new(),
+            decision: "deny".to_owned(),
+            result: "CONFIRMATION_REQUIRED".to_owned(),
+            operation_id: None,
+        }
+    }
+
+    #[test]
+    fn append_audit_with_previous_owner_names_the_bound_owner() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let old = Jid::parse("15550100001@s.whatsapp.net").unwrap();
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").unwrap();
+        let entry = cancelled_owner_change_entry(&session);
+        // No owner bound: the target is the proposed owner alone.
+        let read = store
+            .append_audit_with_previous_owner(&entry, &session, &new_owner)
+            .unwrap();
+        assert_eq!(read, PreviousOwnerRead::Read);
+        store.set_owner(&session, &old, None).unwrap();
+        let read = store
+            .append_audit_with_previous_owner(&entry, &session, &new_owner)
+            .unwrap();
+        assert_eq!(read, PreviousOwnerRead::Read);
+        // Same owner proposed: the target is the proposed owner alone.
+        let read = store
+            .append_audit_with_previous_owner(&entry, &session, &old)
+            .unwrap();
+        assert_eq!(read, PreviousOwnerRead::Read);
+        let rows = store.list_audit(Some(&session), 100).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].target, new_owner.masked());
+        assert_eq!(
+            rows[1].target,
+            format!("{} -> {}", old.masked(), new_owner.masked())
+        );
+        assert_eq!(rows[0].target, old.masked());
+        for row in &rows {
+            assert_eq!(row.caller, "local");
+            assert_eq!(row.action, "owner_change");
+            assert_eq!(row.decision, "deny");
+            assert_eq!(row.result, "CONFIRMATION_REQUIRED");
+            assert!(!row.target.contains("15550100001"));
+            assert!(!row.target.contains("15550100009"));
+        }
+    }
+
+    #[test]
+    fn append_audit_with_previous_owner_reads_at_append_time() {
+        // A caller that read the owner earlier holds a stale value
+        // once a concurrent owner change commits. The transactional
+        // append must name the owner bound when it runs, not the
+        // stale one, because its read happens inside the append.
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let first = Jid::parse("15550100001@s.whatsapp.net").unwrap();
+        let second = Jid::parse("15550100002@s.whatsapp.net").unwrap();
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").unwrap();
+        store.set_owner(&session, &first, None).unwrap();
+        let stale = store.owner_jid(&session).unwrap();
+        assert_eq!(stale, Some(first.clone()));
+        store.set_owner(&session, &second, None).unwrap();
+        let entry = cancelled_owner_change_entry(&session);
+        store
+            .append_audit_with_previous_owner(&entry, &session, &new_owner)
+            .unwrap();
+        let rows = store.list_audit(Some(&session), 100).unwrap();
+        let row = rows.first().unwrap();
+        assert_eq!(
+            row.target,
+            format!("{} -> {}", second.masked(), new_owner.masked()),
+            "the row must name the owner bound at append time, not a stale earlier read"
+        );
+    }
+
+    #[test]
+    fn append_audit_with_previous_owner_falls_back_when_the_read_fails() {
+        // A schema-broken session_meta table (its value column is
+        // gone) makes the previous owner read fail while the audit
+        // table stays intact: the row must still be appended, with
+        // the proposed owner masked alone, and the outcome must
+        // report the failed read.
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").unwrap();
+        {
+            let conn = store.lock();
+            conn.execute_batch(
+                "DROP TABLE session_meta; \
+                 CREATE TABLE session_meta ( \
+                     session TEXT NOT NULL, \
+                     key TEXT NOT NULL, \
+                     valux TEXT NOT NULL, \
+                     PRIMARY KEY (session, key) \
+                 );",
+            )
+            .unwrap();
+        }
+        assert!(store.owner_jid(&session).is_err());
+        let entry = cancelled_owner_change_entry(&session);
+        let read = store
+            .append_audit_with_previous_owner(&entry, &session, &new_owner)
+            .unwrap();
+        assert_eq!(read, PreviousOwnerRead::Failed);
+        let rows = store.list_audit(Some(&session), 100).unwrap();
+        let row = rows.first().unwrap();
+        assert_eq!(row.target, new_owner.masked());
+        assert_eq!(row.caller, "local");
+        assert_eq!(row.decision, "deny");
+        assert_eq!(row.result, "CONFIRMATION_REQUIRED");
+    }
+
+    #[test]
+    fn append_audit_with_previous_owner_keeps_the_row_when_retention_fails() {
+        // Retention pruning runs after the insert commits, as in
+        // append_audit: a prune failure surfaces as an error but
+        // must not erase the denial row that was just written.
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let old = Jid::parse("15550100001@s.whatsapp.net").unwrap();
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").unwrap();
+        store.set_owner(&session, &old, None).unwrap();
+        {
+            let conn = store.lock();
+            // Seed one row past the retention cap so the prune
+            // after the append really has a row to delete, and
+            // abort any audit delete.
+            conn.execute(
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 10001) \
+                 INSERT INTO audit (ts_unix, caller, session, action, target, content_hash, decision, result, operation_id) \
+                 SELECT 1, 'local', ?1, 'seed', 'seed', '', 'deny', 'seed', NULL FROM cnt",
+                params![session.as_str()],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_audit_delete \
+                 BEFORE DELETE ON audit \
+                 BEGIN SELECT RAISE(ABORT, 'injected audit delete failure'); END",
+            )
+            .unwrap();
+        }
+        let entry = cancelled_owner_change_entry(&session);
+        let result = store.append_audit_with_previous_owner(&entry, &session, &new_owner);
+        assert!(result.is_err(), "the injected prune failure must surface");
+        let rows = store.list_audit(Some(&session), 1).unwrap();
+        let row = rows.first().unwrap();
+        assert_eq!(
+            row.target,
+            format!("{} -> {}", old.masked(), new_owner.masked()),
+            "the denial row must survive a retention prune failure"
+        );
     }
 
     /// Install a trigger that aborts any write of the `owner_lid`
