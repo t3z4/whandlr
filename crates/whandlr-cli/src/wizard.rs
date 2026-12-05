@@ -33,6 +33,22 @@ pub fn confirm_type_name(input: &str, expected: &str) -> bool {
     trim_newline(input) == expected
 }
 
+/// The plain statement of the trusted owner shown at the wizard save
+/// step, before the user types `yes`: pairing binds the paired
+/// account itself as the trusted owner principal of the session.
+/// `phone` is the paired account number, digits with or without a
+/// leading `+`.
+pub fn trusted_owner_statement(phone: &str) -> String {
+    let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return "Trusted owner: the paired account itself (its number could not be read)"
+            .to_owned();
+    }
+    format!(
+        "Trusted owner: +{digits} (the paired account itself; only a local user can change this later)"
+    )
+}
+
 /// Mask a phone number for non-interactive output: first 4 characters,
 /// then `***`, then the last 3. Short values keep only their last 2
 /// characters visible.
@@ -130,6 +146,20 @@ mod tests {
         assert!(!confirm_type_name("", "main"));
         assert!(!confirm_type_name("main ", "main"));
         assert!(!confirm_type_name("other", "main"));
+    }
+
+    #[test]
+    fn wizard_trusted_owner_statement_shows_the_number() {
+        let statement = trusted_owner_statement("6281234567890");
+        assert!(statement.contains("+6281234567890"), "{statement}");
+        assert!(statement.contains("paired account itself"), "{statement}");
+        // A leading plus or spacing in the input does not double it.
+        let statement = trusted_owner_statement("+62 812-3456-7890");
+        assert!(statement.contains("+6281234567890"), "{statement}");
+        assert!(!statement.contains("++"), "{statement}");
+        // No readable number still states the binding, without one.
+        let statement = trusted_owner_statement("");
+        assert!(statement.contains("paired account itself"), "{statement}");
     }
 
     #[test]

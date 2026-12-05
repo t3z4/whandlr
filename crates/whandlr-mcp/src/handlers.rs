@@ -90,6 +90,7 @@ pub(crate) fn session_json(view: &SessionView) -> Value {
     json!({
         "account_id": view.id.as_str(),
         "own_jid": view.own_jid.as_ref().map(|jid| jid.as_str()),
+        "owner_jid": view.owner_jid.as_ref().map(|jid| jid.masked()),
         "state": view.state.name(),
         "connected": view.state.name() == "online",
         "needs_repair": view.needs_repair,

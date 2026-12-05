@@ -27,7 +27,7 @@ use axum::serve::ListenerExt as _;
 use clap::{Parser, Subcommand, ValueEnum};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use whandlr_core::{Confirmation, Jid, OperationId, SessionId};
+use whandlr_core::{Confirmation, Jid, JidKind, OperationId, OwnInfo, SessionId};
 use whandlr_policy::Caller;
 use whandlr_session::{AdapterMode, Daemon, DaemonConfig, PairingMethod};
 use whandlr_store::{hash_token, Store};
@@ -268,6 +268,15 @@ enum SessionCommand {
     Status { id: String },
     /// Show the session identity and the configured owner.
     Identity { id: String },
+    /// Show the trusted owner principal bound to a session at pairing time.
+    Owner { id: String },
+    /// Change the trusted owner principal (local only, L4: type the
+    /// new number back to confirm).
+    OwnerSet {
+        id: String,
+        /// The new trusted owner number, international format digits.
+        phone: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2060,6 +2069,68 @@ fn local_daemon_running(dir: &std::path::Path) -> bool {
     daemon_lock_held(dir) || daemon_pid_alive(dir)
 }
 
+/// The phone number the local wizard presents as the paired
+/// account's own number. An explicit phone from the adapter wins.
+/// Without one, only a phone number (user) JID may stand in for it:
+/// a non-PN JID (for example a LID) has digits that are not a phone
+/// number, and presenting them as the trusted owner number would
+/// state a wrong principal while nothing is bound to it, so the
+/// fallback refuses instead.
+/// The phone number presented for a JID string read back from a
+/// daemon response, or `None` when it is not a phone number (user)
+/// JID. Only a user JID's digits are a phone number: a LID or group
+/// JID's digits must never be presented as the trusted owner
+/// number, so those yield `None` and the caller falls back to its
+/// "could not be read" presentation.
+fn phone_from_jid_str(raw: &str) -> Option<String> {
+    let jid = Jid::parse(raw).ok()?;
+    if jid.kind() != JidKind::User {
+        return None;
+    }
+    let digits = jid
+        .user_part()
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    if digits.is_empty() {
+        None
+    } else {
+        Some(digits)
+    }
+}
+
+/// The number presented by `session connect`: an explicit phone
+/// wins, otherwise the number is derived from the identity JID
+/// through the same kind checked helper as the wizard paths, so
+/// only a phone number (user) JID yields a number and every other
+/// identity yields an empty string, which the caller presents as
+/// `(unknown)`.
+fn connect_number(phone: Option<String>, jid: Option<String>) -> String {
+    match phone {
+        Some(phone) => phone,
+        None => jid
+            .and_then(|jid| phone_from_jid_str(&jid))
+            .unwrap_or_default(),
+    }
+}
+
+fn local_owner_phone(info: &OwnInfo) -> CliResult<String> {
+    if let Some(phone) = &info.phone {
+        return Ok(phone.clone());
+    }
+    // Route through the same helper as the daemon response
+    // fallbacks, so a device suffixed JID presents its bare number
+    // and a non phone number identity is refused.
+    phone_from_jid_str(info.jid.as_str()).ok_or_else(|| {
+        CliError::general(
+            "the paired account reported a non phone number identity and no phone number, \
+             so its number cannot be shown as the trusted owner"
+                .to_owned(),
+        )
+    })
+}
+
 /// Pairing backend for the wizard. With the daemon stopped the
 /// wizard pairs in-process (`Local`); with the daemon running it
 /// drives the daemon pairing endpoints (`Rest`), which return the
@@ -2199,14 +2270,7 @@ impl PairBackend {
                 let phone = match field_str(&data, &["phone"]) {
                     Some(phone) => phone,
                     None => match field_str(&data, &["jid", "own_jid"]) {
-                        Some(jid) => jid
-                            .split('@')
-                            .next()
-                            .unwrap_or_default()
-                            .split(':')
-                            .next()
-                            .unwrap_or_default()
-                            .to_owned(),
+                        Some(jid) => phone_from_jid_str(&jid).unwrap_or_default(),
                         None => String::new(),
                     },
                 };
@@ -2218,10 +2282,7 @@ impl PairBackend {
                     .own_info(&Caller::Local, sid)
                     .await
                     .map_err(|e| CliError::general(format!("reading own info failed: {e}")))?;
-                let phone = info
-                    .phone
-                    .clone()
-                    .unwrap_or_else(|| info.jid.user_part().to_owned());
+                let phone = local_owner_phone(&info)?;
                 Ok((phone, info.name.clone().unwrap_or_default()))
             }
         }
@@ -2435,14 +2496,7 @@ async fn complete_pairing(
         Ok(identity) => identity,
         Err(_) => match backend.status(sid).await {
             Ok((_, Some(own_jid))) => (
-                own_jid
-                    .split('@')
-                    .next()
-                    .unwrap_or_default()
-                    .split(':')
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned(),
+                phone_from_jid_str(&own_jid).unwrap_or_default(),
                 String::new(),
             ),
             _ => (String::new(), String::new()),
@@ -2458,6 +2512,10 @@ async fn complete_pairing(
     } else {
         println!("Name: {name}");
     }
+    // State the trusted owner plainly before the typed yes: saving
+    // this session binds the paired account itself as the trusted
+    // owner principal (see the security model in docs/auth-model.md).
+    println!("{}", wizard::trusted_owner_statement(&number));
     confirm_session_save(
         backend,
         sid,
@@ -2717,20 +2775,10 @@ async fn cmd_session_connect(cli: &Cli, rest: &Rest, id: &str) -> CliResult<()> 
     {
         Ok(value) => {
             let data = data_of(&value);
-            let number = match field_str(&data, &["phone"]) {
-                Some(phone) => phone,
-                None => match field_str(&data, &["jid", "own_jid"]) {
-                    Some(jid) => jid
-                        .split('@')
-                        .next()
-                        .unwrap_or_default()
-                        .split(':')
-                        .next()
-                        .unwrap_or_default()
-                        .to_owned(),
-                    None => String::new(),
-                },
-            };
+            let number = connect_number(
+                field_str(&data, &["phone"]),
+                field_str(&data, &["jid", "own_jid"]),
+            );
             (
                 number,
                 field_str(&data, &["name", "push_name"]).unwrap_or_default(),
@@ -2742,16 +2790,7 @@ async fn cmd_session_connect(cli: &Cli, rest: &Rest, id: &str) -> CliResult<()> 
                 None => None,
             };
             match own {
-                Some(jid) => (
-                    jid.split('@')
-                        .next()
-                        .unwrap_or_default()
-                        .split(':')
-                        .next()
-                        .unwrap_or_default()
-                        .to_owned(),
-                    String::new(),
-                ),
+                Some(jid) => (connect_number(None, Some(jid)), String::new()),
                 None => (String::new(), String::new()),
             }
         }
@@ -2772,6 +2811,57 @@ async fn cmd_session_connect(cli: &Cli, rest: &Rest, id: &str) -> CliResult<()> 
     }
     println!("Status: Online");
     let _ = cli;
+    Ok(())
+}
+
+/// Change a session's trusted owner principal. Changing the owner
+/// is an L4 class, local-only operation: it runs in an in-process
+/// daemon as `Caller::Local` (the same shape as `whandlr pair`), so
+/// the daemon must be stopped, and the operator confirms by typing
+/// the new number back exactly. No token caller can do this over
+/// REST or MCP; the daemon gate refuses them.
+async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()> {
+    if wizard::wizard_rejects_json(cli.json) {
+        return Err(CliError::rejected(
+            "changing the trusted owner does not support --json; run it in an interactive terminal",
+        ));
+    }
+    wizard::ensure_interactive(std::io::stdin().is_terminal()).map_err(CliError::rejected)?;
+    let sid = parse_session(id)?;
+    let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
+    if !(7..=15).contains(&digits.len()) {
+        return Err(CliError::validation(
+            "the trusted owner number must be 7 to 15 digits in international format",
+        ));
+    }
+    let new_owner = Jid::parse(&format!("{digits}@s.whatsapp.net"))
+        .map_err(|e| CliError::validation(format!("invalid owner number: {e}")))?;
+    println!("Session: {sid}");
+    println!("New trusted owner: +{digits}");
+    let line = prompt_line("Type the new owner number to confirm: ")?;
+    if !wizard::confirm_type_name(&line, &digits) {
+        return Err(CliError::rejected(
+            "owner change cancelled: the typed number did not match",
+        ));
+    }
+    let daemon = Daemon::start(daemon_config(cli, Adapter::Upstream))
+        .await
+        .map_err(|e| {
+            CliError::rejected(format!(
+                "could not start an in-process daemon ({e}). If the main daemon is \
+                 already running it holds the session lock; stop it first, then \
+                 run this command again."
+            ))
+        })?;
+    let result = daemon.set_owner(
+        &Caller::Local,
+        &sid,
+        &new_owner,
+        &Confirmation::InteractiveLocal,
+    );
+    daemon.shutdown().await;
+    result.map_err(|e| CliError::general(format!("changing the trusted owner failed: {e}")))?;
+    println!("trusted owner for {sid} is now +{digits}");
     Ok(())
 }
 
@@ -2846,6 +2936,65 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
             print_value(cli, &value, render_generic);
             Ok(())
         }
+        SessionCommand::Owner { id } => {
+            let sid = parse_session(id)?;
+            if rest.health_ok().await {
+                let value = rest.get(&format!("/v1/sessions/{}", sid.as_str())).await?;
+                let data = data_of(&value);
+                let owner = field_str(&data, &["owner_jid"]);
+                if cli.json {
+                    let value = json!({
+                        "ok": true,
+                        "data": { "session": sid.as_str(), "owner_jid": owner },
+                    });
+                    print_value(cli, &value, render_generic);
+                } else {
+                    match owner {
+                        Some(owner) => println!("trusted owner for {sid}: {owner}"),
+                        None => println!(
+                            "trusted owner for {sid}: not bound yet (it is bound when pairing completes)"
+                        ),
+                    }
+                }
+                Ok(())
+            } else {
+                let store = open_store(cli)?;
+                let owner = store
+                    .owner_jid(&sid)
+                    .map_err(|e| CliError::general(format!("reading the owner failed: {e}")))?;
+                let lid = store
+                    .owner_lid(&sid)
+                    .map_err(|e| CliError::general(format!("reading the owner lid failed: {e}")))?;
+                if cli.json {
+                    // This branch reads the store directly with the
+                    // daemon stopped, so it is genuinely local-only
+                    // and may show the full owner number to the
+                    // operator. The LID is masked even here, the
+                    // same way audit targets are, because the local
+                    // owner view has no use for it in full. When the
+                    // daemon is running, the branch above goes through
+                    // REST and the owner arrives already masked.
+                    let value = json!({
+                        "ok": true,
+                        "data": {
+                            "session": sid.as_str(),
+                            "owner_jid": owner.as_ref().map(|j| j.as_str()),
+                            "owner_lid": lid.as_ref().map(|j| j.masked()),
+                        },
+                    });
+                    print_value(cli, &value, render_generic);
+                } else {
+                    match owner {
+                        Some(owner) => println!("trusted owner for {sid}: {owner}"),
+                        None => println!(
+                            "trusted owner for {sid}: not bound yet (it is bound when pairing completes)"
+                        ),
+                    }
+                }
+                Ok(())
+            }
+        }
+        SessionCommand::OwnerSet { id, phone } => cmd_session_owner_set(cli, id, phone).await,
         SessionCommand::Start { id } => {
             let sid = parse_session(id)?;
             rest.require_daemon().await?;
@@ -4085,6 +4234,132 @@ mod tests {
 
     fn bx<E: std::fmt::Display>(e: E) -> Box<dyn std::error::Error> {
         e.to_string().into()
+    }
+
+    #[test]
+    fn local_owner_phone_refuses_a_lid_identity_without_a_phone() -> TestResult {
+        // An adapter reporting a LID kind JID and no phone number
+        // must not have its LID digits presented as the trusted
+        // owner number.
+        let lid_info = OwnInfo {
+            jid: Jid::parse("27170734866654@lid").map_err(bx)?,
+            lid: None,
+            name: None,
+            phone: None,
+        };
+        assert!(
+            local_owner_phone(&lid_info).is_err(),
+            "a LID identity with no phone must be refused"
+        );
+        // A phone number JID with no separate phone still yields its
+        // own number, and an explicit phone always wins.
+        let user_info = OwnInfo {
+            jid: Jid::parse("6281234567890@s.whatsapp.net").map_err(bx)?,
+            lid: None,
+            name: None,
+            phone: None,
+        };
+        assert_eq!(local_owner_phone(&user_info).map_err(bx)?, "6281234567890");
+        let with_phone = OwnInfo {
+            phone: Some("6281234567890".to_owned()),
+            ..lid_info
+        };
+        assert_eq!(local_owner_phone(&with_phone).map_err(bx)?, "6281234567890");
+        Ok(())
+    }
+
+    #[test]
+    fn local_owner_phone_strips_the_device_suffix_from_a_phone_number_jid() -> TestResult {
+        // A paired account whose JID carries a device suffix must
+        // still be presented by its bare number: the suffix names
+        // one linked device, not part of the trusted owner number.
+        let device_info = OwnInfo {
+            jid: Jid::parse("6281234567890:5@s.whatsapp.net").map_err(bx)?,
+            lid: None,
+            name: None,
+            phone: None,
+        };
+        assert_eq!(
+            local_owner_phone(&device_info).map_err(bx)?,
+            "6281234567890"
+        );
+        // An explicit phone still wins over a device suffixed JID.
+        let with_phone = OwnInfo {
+            phone: Some("6285550001111".to_owned()),
+            ..device_info
+        };
+        assert_eq!(local_owner_phone(&with_phone).map_err(bx)?, "6285550001111");
+        // A group identity with no phone is refused by the same
+        // function, like the LID identity in the test above.
+        let group_info = OwnInfo {
+            jid: Jid::parse("120207012345678901@g.us").map_err(bx)?,
+            lid: None,
+            name: None,
+            phone: None,
+        };
+        assert!(
+            local_owner_phone(&group_info).is_err(),
+            "a group identity with no phone must be refused"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn phone_from_jid_str_only_presents_a_phone_number_jid() {
+        // The wizard and identity fallbacks present only a phone
+        // number (user) JID's digits as the trusted owner number.
+        assert_eq!(
+            phone_from_jid_str("6281234567890@s.whatsapp.net"),
+            Some("6281234567890".to_owned())
+        );
+        assert_eq!(
+            phone_from_jid_str("6281234567890:5@s.whatsapp.net"),
+            Some("6281234567890".to_owned())
+        );
+        assert_eq!(phone_from_jid_str("27170734866654@lid"), None);
+        assert_eq!(phone_from_jid_str("120207012345678901@g.us"), None);
+        assert_eq!(phone_from_jid_str("not a jid"), None);
+    }
+
+    #[test]
+    fn connect_number_only_presents_a_phone_number_jid() {
+        // Only a phone number (user) JID may stand in as the
+        // connected session's number; every other JID kind yields
+        // no presentable number, so the caller shows (unknown).
+        assert_eq!(
+            connect_number(None, Some("27170734866654@lid".to_owned())),
+            ""
+        );
+        assert_eq!(
+            connect_number(None, Some("120207012345678901@g.us".to_owned())),
+            ""
+        );
+        assert_eq!(
+            connect_number(None, Some("6281234567890@newsletter".to_owned())),
+            ""
+        );
+        assert_eq!(
+            connect_number(None, Some("6281234567890@broadcast".to_owned())),
+            ""
+        );
+        assert_eq!(
+            connect_number(None, Some("6281234567890:5@s.whatsapp.net".to_owned())),
+            "6281234567890"
+        );
+        assert_eq!(
+            connect_number(None, Some("6281234567890@s.whatsapp.net".to_owned())),
+            "6281234567890"
+        );
+        // An explicit phone field wins over any JID, even a
+        // non phone number one.
+        assert_eq!(
+            connect_number(
+                Some("6285550001111".to_owned()),
+                Some("27170734866654@lid".to_owned())
+            ),
+            "6285550001111"
+        );
+        assert_eq!(connect_number(None, None), "");
     }
 
     #[test]
