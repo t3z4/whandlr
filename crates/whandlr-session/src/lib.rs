@@ -7961,6 +7961,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn r6_local_edit_records_an_ordering_key_against_inbound_edits() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("edit-order-key").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = prepare_writable(&daemon, &id).await?;
+        let original = MessageId("FAKE-M1".to_owned());
+        let receipt = daemon
+            .edit_message(
+                &Caller::Local,
+                &id,
+                &OperationId::new_random(),
+                &dm,
+                &original,
+                "local edit wording",
+                true,
+            )
+            .await?;
+        // An inbound edit keyed one minute before the local edit's
+        // send time is older than the local edit: it must not
+        // revert it.
+        let older_key = (receipt.timestamp_unix - 60) * 1000;
+        assert!(daemon.store().apply_edit_at(
+            &id,
+            &dm,
+            &original,
+            "stale inbound wording",
+            Some(&MessageId("e-stale".to_owned())),
+            Some(older_key),
+        )?);
+        let after = daemon.message_get(&Caller::Local, &id, &dm, &original)?;
+        assert_eq!(
+            after.body.as_deref(),
+            Some("local edit wording"),
+            "an inbound edit older than the local edit must not revert it"
+        );
+        // A genuinely newer inbound edit still supersedes it.
+        let newer_key = (receipt.timestamp_unix + 60) * 1000;
+        assert!(daemon.store().apply_edit_at(
+            &id,
+            &dm,
+            &original,
+            "newer inbound wording",
+            Some(&MessageId("e-newer".to_owned())),
+            Some(newer_key),
+        )?);
+        let after = daemon.message_get(&Caller::Local, &id, &dm, &original)?;
+        assert_eq!(after.body.as_deref(), Some("newer inbound wording"));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn session_send_reply_carries_quote_to_adapter_and_store() -> TestResult {
         let (daemon, cfg, id) = daemon_with_session("send-reply-quote").await?;
         daemon.start_session(&Caller::Local, &id).await?;

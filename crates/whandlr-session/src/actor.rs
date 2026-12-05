@@ -2514,6 +2514,55 @@ mod tests {
     }
 
     #[test]
+    fn r6_stale_edit_delivery_is_not_published() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let mut rx = actor.hub.subscribe();
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "m1",
+            Some("original wording"),
+            None,
+            100,
+        ));
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-new",
+            Some("newer edit wording"),
+            Some("m1"),
+            300,
+        ));
+        // Drain the two published events.
+        let _ = rx.try_recv();
+        let _ = rx.try_recv();
+        // The older edit is refused by the store, so nothing about
+        // it may be published: subscribers must not see a body the
+        // store rejected.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-old",
+            Some("older edit wording"),
+            Some("m1"),
+            200,
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "a stale edit refused by the store must not be published"
+        );
+        let fetched = store
+            .get_message(&id, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("newer edit wording"));
+    }
+
+    #[test]
     fn r4_fallback_edit_insert_must_survive_the_original_delivery() {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let id = SessionId::new("alpha").unwrap();

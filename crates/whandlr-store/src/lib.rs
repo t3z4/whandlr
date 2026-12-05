@@ -7421,6 +7421,223 @@ mod tests {
     }
 
     #[test]
+    fn r6_merge_keeps_the_newest_edit_key_of_both_edited_copies() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("dup1", &pn, &pn, 100, Some("shared wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("dup1", &lid, &lid, 100, Some("shared wording"), false),
+            )
+            .unwrap();
+        // Both copies are edited, the lid edit (key 300_000) newer
+        // than the phone number edit (key 100_000). The phone
+        // number body wins the merge, as for both edited pairs.
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("dup1".to_owned()),
+                "pn edited wording",
+                None,
+                Some(100_000),
+            )
+            .unwrap());
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &lid,
+                &MessageId("dup1".to_owned()),
+                "lid edited wording",
+                None,
+                Some(300_000),
+            )
+            .unwrap());
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("dup1".to_owned()))
+            .unwrap()
+            .expect("the duplicated message must survive under pn");
+        assert_eq!(fetched.body.as_deref(), Some("pn edited wording"));
+        // An edit keyed between the two (200_000) was already
+        // superseded on the lid side before the merge: it must
+        // stay refused after the merge.
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("dup1".to_owned()),
+                "mid edit wording",
+                Some(&MessageId("e-mid".to_owned())),
+                Some(200_000),
+            )
+            .unwrap());
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("dup1".to_owned()))
+            .unwrap()
+            .expect("the duplicated message must survive under pn");
+        assert_eq!(
+            fetched.body.as_deref(),
+            Some("pn edited wording"),
+            "the merged row must keep the newest edit key of either copy"
+        );
+    }
+
+    #[test]
+    fn r6_merge_candidates_exclude_an_unrelated_lid_thread() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let stranger = Jid::parse("555000111222333@lid").unwrap();
+        // An unrelated contact's lid thread holds a message with
+        // the same id, stored first. It is a different conversation
+        // and must never supply the body for this merge.
+        store
+            .upsert_message(
+                &session,
+                &msg(
+                    "dup1",
+                    &stranger,
+                    &stranger,
+                    100,
+                    Some("unrelated wording"),
+                    false,
+                ),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg(
+                    "dup1",
+                    &lid,
+                    &lid,
+                    100,
+                    Some("contact lid wording"),
+                    false,
+                ),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("dup1", &pn, &pn, 100, Some("contact pn wording"), false),
+            )
+            .unwrap();
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("dup1".to_owned()))
+            .unwrap()
+            .expect("the duplicated message must survive under pn");
+        assert_eq!(
+            fetched.body.as_deref(),
+            Some("contact lid wording"),
+            "the first stored copy of this contact must win, not an unrelated thread"
+        );
+    }
+
+    #[test]
+    fn r6_confirmed_edit_displaces_an_inferred_merge_winner() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid1 = Jid::parse("27170734866654@lid").unwrap();
+        let lid2 = Jid::parse("19998887776655@lid").unwrap();
+        // Diverged unmarked copies under lid1 and pn: the merge
+        // infers the first stored (lid1) body as the winner.
+        store
+            .upsert_message(
+                &session,
+                &msg(
+                    "dup1",
+                    &lid1,
+                    &lid1,
+                    100,
+                    Some("first stored wording"),
+                    false,
+                ),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("dup1", &pn, &pn, 100, Some("pn original wording"), false),
+            )
+            .unwrap();
+        store.bind_owner(&session, &pn, Some(&lid1)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("dup1".to_owned()))
+            .unwrap()
+            .expect("the duplicated message must survive under pn");
+        assert_eq!(fetched.body.as_deref(), Some("first stored wording"));
+        // The inferred winner still blocks a plain stale replay of
+        // the losing phone number body.
+        store
+            .upsert_message(
+                &session,
+                &msg("dup1", &pn, &pn, 100, Some("pn original wording"), false),
+            )
+            .unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("dup1".to_owned()))
+            .unwrap()
+            .expect("the duplicated message must survive under pn");
+        assert_eq!(
+            fetched.body.as_deref(),
+            Some("first stored wording"),
+            "a stale replay must not revert an inferred winner"
+        );
+        // A second lid form holds a confirmed edit of the same
+        // message: when its pairing is learned, the confirmed edit
+        // replaces the merely inferred winner.
+        store
+            .upsert_message(
+                &session,
+                &msg(
+                    "dup1",
+                    &lid2,
+                    &lid2,
+                    100,
+                    Some("lid2 original wording"),
+                    false,
+                ),
+            )
+            .unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &lid2,
+                &MessageId("dup1".to_owned()),
+                "confirmed edit wording",
+                None,
+                Some(200_000),
+            )
+            .unwrap());
+        store.set_owner(&session, &pn, Some(&lid2)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("dup1".to_owned()))
+            .unwrap()
+            .expect("the duplicated message must survive under pn");
+        assert_eq!(
+            fetched.body.as_deref(),
+            Some("confirmed edit wording"),
+            "a confirmed edit must displace an inferred merge winner"
+        );
+    }
+
+    #[test]
     fn merge_preview_follows_an_edited_duplicate_that_is_the_newest_message() {
         let Some((store, session, _chat, _sender)) = fixtures() else {
             return;
