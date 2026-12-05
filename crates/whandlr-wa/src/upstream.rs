@@ -530,6 +530,52 @@ fn detect_edit(
     (None, None, None)
 }
 
+/// The media a protocol edit's edited message carries, if any:
+/// a caption edit of a media message describes the media in the
+/// nested message, and the normalized delivery keeps that kind
+/// and metadata instead of collapsing to plain text.
+fn edited_media(msg: &wa::Message) -> Option<(MessageKind, MediaMeta)> {
+    let edited = msg
+        .protocol_message
+        .as_option()?
+        .edited_message
+        .as_option()?;
+    if let Some(image) = edited.image_message.as_option() {
+        return Some((
+            MessageKind::Image,
+            MediaMeta {
+                kind: MessageKind::Image,
+                mime: image.mimetype.clone(),
+                size_bytes: image.file_length,
+                file_name: None,
+            },
+        ));
+    }
+    if let Some(video) = edited.video_message.as_option() {
+        return Some((
+            MessageKind::Video,
+            MediaMeta {
+                kind: MessageKind::Video,
+                mime: video.mimetype.clone(),
+                size_bytes: video.file_length,
+                file_name: None,
+            },
+        ));
+    }
+    if let Some(doc) = edited.document_message.as_option() {
+        return Some((
+            MessageKind::Document,
+            MediaMeta {
+                kind: MessageKind::Document,
+                mime: doc.mimetype.clone(),
+                size_bytes: doc.file_length,
+                file_name: doc.file_name.clone(),
+            },
+        ));
+    }
+    None
+}
+
 fn message_key(chat: &Jid, id: &MessageId, target: &MessageTarget) -> wa::MessageKey {
     let mut key = wa::MessageKey::default();
     key.remote_jid = Some(chat.as_str().to_owned());
@@ -861,7 +907,21 @@ impl WaPort for UpstreamAdapter {
                         if body.is_none() {
                             if let Some(edit_body) = edit_body {
                                 body = Some(edit_body);
-                                kind = MessageKind::Text;
+                                if media.is_none() {
+                                    // A stanza delivery already
+                                    // carries its own kind and
+                                    // media, which stand. A
+                                    // protocol edit describes the
+                                    // media in its nested message;
+                                    // adopt it. Only a plain text
+                                    // edit collapses to text.
+                                    if let Some((media_kind, meta)) = edited_media(msg) {
+                                        kind = media_kind;
+                                        media = Some(meta);
+                                    } else {
+                                        kind = MessageKind::Text;
+                                    }
+                                }
                             }
                         }
                         let message = NormalizedMessage {
@@ -2431,6 +2491,27 @@ mod catalog_pager_tests {
         // edit at all.
         let (target, _, _) = detect_edit(&msg, &EditAttribute::Empty, "m1");
         assert_eq!(target, None);
+    }
+
+    #[test]
+    fn edited_media_reads_the_media_of_a_protocol_edit() {
+        let mut edited = wa::Message::default();
+        let mut image = wa::message::ImageMessage::default();
+        image.mimetype = Some("image/jpeg".to_owned());
+        image.file_length = Some(4321);
+        edited.image_message = MessageField::some(image);
+        let mut protocol = wa::message::ProtocolMessage::default();
+        protocol.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
+        protocol.edited_message = MessageField::some(edited);
+        let mut msg = wa::Message::default();
+        msg.protocol_message = MessageField::some(protocol);
+        let (kind, meta) = edited_media(&msg).expect("the nested image must be read");
+        assert_eq!(kind, MessageKind::Image);
+        assert_eq!(meta.kind, MessageKind::Image);
+        assert_eq!(meta.mime.as_deref(), Some("image/jpeg"));
+        assert_eq!(meta.size_bytes, Some(4321));
+        let plain = wa::Message::default();
+        assert!(edited_media(&plain).is_none());
     }
 
     #[test]
