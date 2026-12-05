@@ -209,7 +209,11 @@ pub(crate) fn parse_sums(text: &str) -> Vec<SumEntry> {
 
 /// Find the artifact in `SHA256SUMS` for a platform suffix such as
 /// `-linux-x86_64.tar.gz`. This mirrors how install.sh resolves the
-/// "latest" asset name from the sums file.
+/// "latest" asset name from the sums file. Prerelease artifacts are
+/// skipped: a stable entry later in the file is the real target.
+/// Only when no stable artifact for the platform exists does the
+/// selection fail, with `PrereleaseTarget` when prereleases were the
+/// only candidates and the missing asset error when nothing matched.
 pub(crate) fn select_artifact_from_sums(sums: &str, os: &str, arch: &str) -> UpdateResult<String> {
     if os != "linux" || !matches!(arch, "x86_64" | "aarch64") {
         return Err(UpdateError::UnsupportedPlatform {
@@ -218,10 +222,23 @@ pub(crate) fn select_artifact_from_sums(sums: &str, os: &str, arch: &str) -> Upd
         });
     }
     let suffix = format!("-linux-{arch}.tar.gz");
+    let mut prerelease_seen: Option<String> = None;
     for entry in parse_sums(sums) {
-        if entry.name.starts_with("whandlr-") && entry.name.ends_with(&suffix) {
-            return Ok(entry.name);
+        if !entry.name.starts_with("whandlr-") || !entry.name.ends_with(&suffix) {
+            continue;
         }
+        match version_from_artifact(&entry.name, arch) {
+            Ok(_) => return Ok(entry.name),
+            Err(UpdateError::PrereleaseTarget(version)) => {
+                if prerelease_seen.is_none() {
+                    prerelease_seen = Some(version);
+                }
+            }
+            Err(_) => continue,
+        }
+    }
+    if let Some(version) = prerelease_seen {
+        return Err(UpdateError::PrereleaseTarget(version));
     }
     Err(UpdateError::MissingAsset(format!(
         "no whandlr build for linux-{arch} in {SUMS_NAME}"
