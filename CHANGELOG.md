@@ -2,6 +2,8 @@
 
 ## Unreleased
 
++ add `whandlr update`: checks the latest GitHub release, downloads the Linux build for the current platform (x86_64 or aarch64), verifies it against the release SHA256SUMS, and replaces the running binary in place; already latest is a no-op, and any checksum mismatch, missing asset, or network error leaves the current binary untouched
+
 ## 0.6.1
 
 + run CI workflows automatically on pushes and pull requests
