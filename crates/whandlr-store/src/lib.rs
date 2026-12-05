@@ -7739,6 +7739,189 @@ mod tests {
     }
 
     #[test]
+    fn r7_fallback_insert_reports_whether_its_body_was_stored() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        // A fresh fallback insert stores its body: reports true.
+        assert!(store
+            .upsert_edited_message(
+                &session,
+                &msg("m1", &pn, &pn, 300, Some("newer fallback wording"), false),
+                Some(&MessageId("e-new".to_owned())),
+            )
+            .unwrap());
+        // An older edit reaching the fallback after the newer one
+        // landed keeps the newer body and reports false.
+        assert!(!store
+            .upsert_edited_message(
+                &session,
+                &msg("m1", &pn, &pn, 200, Some("older fallback wording"), false),
+                Some(&MessageId("e-old".to_owned())),
+            )
+            .unwrap());
+        // A redelivery of the stored edit is a duplicate: false.
+        assert!(!store
+            .upsert_edited_message(
+                &session,
+                &msg("m1", &pn, &pn, 300, Some("newer fallback wording"), false),
+                Some(&MessageId("e-new".to_owned())),
+            )
+            .unwrap());
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("newer fallback wording"));
+    }
+
+    #[test]
+    fn r7_superseded_edit_still_records_its_alias() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "newer inbound wording",
+                Some(&MessageId("e-new".to_owned())),
+                Some(300_000),
+            )
+            .unwrap());
+        // An edit that was genuinely sent (its id was handed out)
+        // but whose body a newer inbound edit already superseded:
+        // the body stands, and the sent edit's id still resolves.
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "superseded sent wording",
+                Some(&MessageId("e-sent".to_owned())),
+                Some(200_000),
+            )
+            .unwrap());
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("newer inbound wording"));
+        let via_alias = store
+            .get_message(&session, &pn, &MessageId("e-sent".to_owned()))
+            .unwrap()
+            .expect("the superseded edit id must still resolve to its target");
+        assert_eq!(via_alias.id.0, "m1");
+    }
+
+    #[test]
+    fn r7_inferred_provenance_follows_an_earlier_copy_with_the_same_body() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid1 = Jid::parse("27170734866654@lid").unwrap();
+        let lid2 = Jid::parse("19998887776655@lid").unwrap();
+        let lid3 = Jid::parse("16667778889900@lid").unwrap();
+        // Arrival order: lid1 A, lid2 C, pn A, lid3 B.
+        store
+            .upsert_message(
+                &session,
+                &msg("dup1", &lid1, &lid1, 100, Some("alpha wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("dup1", &lid2, &lid2, 100, Some("charlie wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("dup1", &pn, &pn, 100, Some("alpha wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("dup1", &lid3, &lid3, 100, Some("bravo wording"), false),
+            )
+            .unwrap();
+        // Learn the pairings in the order lid3, lid1, lid2: the
+        // first stored body (alpha, row 1) must survive all three
+        // merges even though the pn copy that carries it was
+        // stored third.
+        store.bind_owner(&session, &pn, Some(&lid3)).unwrap();
+        store.set_owner(&session, &pn, Some(&lid1)).unwrap();
+        store.set_owner(&session, &pn, Some(&lid2)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("dup1".to_owned()))
+            .unwrap()
+            .expect("the duplicated message must survive under pn");
+        assert_eq!(
+            fetched.body.as_deref(),
+            Some("alpha wording"),
+            "the first stored body must survive every merge order"
+        );
+    }
+
+    #[test]
+    fn r7_moved_nonduplicate_message_stays_searchable_after_a_merge() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // A message that exists only in the lid thread is moved
+        // in place by the merge: it must stay searchable under
+        // the phone number thread.
+        store
+            .upsert_message(
+                &session,
+                &msg(
+                    "solo1",
+                    &lid,
+                    &lid,
+                    100,
+                    Some("solo searchable wording"),
+                    false,
+                ),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("dup1", &lid, &lid, 100, Some("shared wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("dup1", &pn, &pn, 100, Some("shared wording"), false),
+            )
+            .unwrap();
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        let hits = store
+            .search(&session, "solo searchable", Some(&pn), None, None, None, 50)
+            .unwrap();
+        assert_eq!(
+            hits.len(),
+            1,
+            "a moved nonduplicate message must stay searchable: {hits:?}"
+        );
+    }
+
+    #[test]
     fn merge_preview_follows_an_edited_duplicate_that_is_the_newest_message() {
         let Some((store, session, _chat, _sender)) = fixtures() else {
             return;
