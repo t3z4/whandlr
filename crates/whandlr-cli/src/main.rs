@@ -4960,7 +4960,10 @@ mod tests {
             store.set_owner(&sid, &old, None).map_err(bx)?;
         }
         let cancelled = confirm_owner_set(&dir, &sid, &new_owner, "15550100009", "15550100008");
-        let err = cancelled.expect_err("a mismatched typed number must cancel the change");
+        let err = match cancelled {
+            Ok(()) => return Err("a mismatched typed number must cancel the change".into()),
+            Err(err) => err,
+        };
         assert_eq!(err.code, EXIT_REJECTED);
         assert_eq!(
             err.message,
