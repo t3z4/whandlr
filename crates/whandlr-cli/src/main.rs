@@ -2314,28 +2314,6 @@ impl PairBackend {
         }
     }
 
-    /// The bound owner of this session as the REST surface
-    /// reports it (masked), or `None` when no owner is bound.
-    /// The local backend reads the owner in full and never needs
-    /// the masked form, so it reports `None` here. A failed read
-    /// is an error, kept separate from a confirmed absence.
-    async fn owner_masked_result(&self, sid: &SessionId) -> Result<Option<String>, CliError> {
-        match self {
-            Self::Rest(rest) => {
-                let value = rest.get(&format!("/v1/sessions/{}", sid.as_str())).await?;
-                Ok(field_str(&data_of(&value), &["owner_jid"]))
-            }
-            Self::Local(_) => Ok(None),
-        }
-    }
-
-    /// The bound owner of this session as the REST surface
-    /// reports it (masked), or `None` when no owner is bound or
-    /// the read fails.
-    async fn owner_masked(&self, sid: &SessionId) -> Option<String> {
-        self.owner_masked_result(sid).await.ok().flatten()
-    }
-
     /// Read back the trusted owner bound to this session after
     /// the pairing bind attempt, relative to the account that just
     /// paired (`paired_number`). The store bind is first bind
@@ -2352,15 +2330,16 @@ impl PairBackend {
     /// `status_owner` is the masked bound owner a status
     /// response the caller already received reported, or `None`
     /// when no such response carried one. The REST branch
-    /// classifies from it directly when it is `Some`: that
-    /// response is the same session GET the read back below
-    /// would repeat, and spending a second read on it can
-    /// exhaust the per-session read rate window the mandatory
-    /// post-yes save recheck needs. Only a `None` falls back to
-    /// the single read back, so a status response that preceded
-    /// the just landed bind still classifies from a fresh read.
+    /// classifies strictly from it, with no extra session read:
+    /// the save is mandatory and the statement is informational,
+    /// so the wizard must never spend a read the mandatory
+    /// post-yes save recheck may need. A `None` therefore maps
+    /// to `BoundOwner::Unknown` for that run (through
+    /// `bound_owner_from_masked` with no current owner), and the
+    /// statement degrades to the could not be read back form.
     /// The local branch ignores it: its comparison is the exact
-    /// in-process store read below, never the masked form.
+    /// in-process store read below, never the masked form, and
+    /// it spends no rate limited read.
     async fn bound_owner(
         &self,
         sid: &SessionId,
@@ -2373,10 +2352,7 @@ impl PairBackend {
             .collect();
         match self {
             Self::Rest(_) => {
-                let current_masked = match status_owner {
-                    Some(owner) => Some(owner),
-                    None => self.owner_masked(sid).await,
-                };
+                let current_masked = status_owner;
                 let paired_masked = if paired_digits.is_empty() {
                     None
                 } else {
@@ -2588,10 +2564,14 @@ async fn confirm_session_save(
 /// tests can drive the exact statement the wizard path produces.
 /// `status_owner` is the masked bound owner carried by the
 /// status response that reported the session online, threaded
-/// from `wait_online` by `complete_pairing`. When it is `Some`
-/// the statement classifies from it and performs no owner read
-/// back; when it is `None` the statement falls back to the
-/// single read back, exactly as before.
+/// from `wait_online` by `complete_pairing`. The REST branch
+/// classifies strictly from it and performs no owner read back:
+/// when it is `Some` the statement classifies from it, and when
+/// it is `None` the statement degrades to the unknown form for
+/// that run, because the save is mandatory, the statement is
+/// informational, and the wizard must never spend a read the
+/// mandatory post-yes save recheck may need. The local branch
+/// reads the owner in process and is unaffected.
 async fn wizard_owner_statement(
     backend: &PairBackend,
     sid: &SessionId,
@@ -2604,10 +2584,10 @@ async fn wizard_owner_statement(
     // mask construction, and display as the bare account number,
     // while the comparisons themselves stay exact.
     let paired_number = bare_paired_number(paired_number);
-    // The read back is bounded: a stalled read must not hold the
-    // wizard before its save prompt, and a timed out read
-    // classifies as unknown, never as a claim about the bound
-    // owner.
+    // The classification is bounded: a stalled local read must
+    // not hold the wizard before its save prompt, and a timed
+    // out classification is unknown, never a claim about the
+    // bound owner.
     let bound = match tokio::time::timeout(
         Duration::from_secs(5),
         backend.bound_owner(sid, &paired_number, status_owner),
@@ -5650,37 +5630,89 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wizard_pairing_falls_back_to_the_owner_read_back_when_the_online_status_has_no_owner(
+    async fn wizard_pairing_without_an_owner_in_the_online_status_saves_with_the_unknown_statement(
     ) -> TestResult {
         // The first status response after linking carries no
         // owner_jid (the bind has not landed in that response
-        // yet), so the wizard must still perform the single owner
-        // read back before its statement, exactly as before: the
-        // session GET count is three (online wait, read back,
-        // save recheck) and the pairing still saves.
+        // yet). The wizard must not spend an extra session read
+        // on an owner read back: the save is mandatory and the
+        // statement is informational, so the statement degrades
+        // to the unknown form for this run and the session GET
+        // count is exactly two (online wait, save recheck). The
+        // pairing still saves.
         let fake = Arc::new(FakeRest::new(None, "online"));
         fake.serve_identity_phone("6285553332222");
         fake.serve_bound_owner("+62 *** *** 2222");
         fake.omit_owner_for_first_gets(1);
-        complete_pairing_result(&fake, "wizard-owner-fallback", b"yes\n")
+        complete_pairing_result(&fake, "wizard-owner-no-read-back", b"yes\n")
             .await
             .map_err(bx)?;
         assert_eq!(
             fake.session_gets.load(Ordering::SeqCst),
-            3,
-            "a status response without owner_jid must fall back to the single owner read back"
+            2,
+            "a status response without owner_jid must not trigger an owner read back GET"
+        );
+        // The exact statement the run above printed: with no
+        // owner threaded from the status response, the REST
+        // statement is the unknown form and performs no GET.
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        let statement = wizard_owner_statement(&backend, &sid, "6285553332222", None).await;
+        assert_eq!(
+            statement,
+            wizard::trusted_owner_statement_decided("6285553332222", &wizard::BoundOwner::Unknown,)
+        );
+        assert_eq!(
+            statement, "Trusted owner: could not be read back for this session",
+            "the statement must degrade to the unknown form: {statement}"
+        );
+        assert_eq!(
+            fake.session_gets.load(Ordering::SeqCst),
+            2,
+            "the unknown statement must perform no session GET"
         );
         Ok(())
     }
 
     #[tokio::test]
-    async fn wizard_statement_from_the_status_owner_matches_the_read_back_without_a_get(
+    async fn wizard_pairing_saves_with_a_two_session_get_budget_when_the_online_status_has_no_owner(
+    ) -> TestResult {
+        // Regression test for the saturation band: the per
+        // session read window has room for exactly the two
+        // session GETs this flow needs (the online wait and the
+        // mandatory post-yes save recheck). The fake counts GETs
+        // rather than denying reads past a budget, so the budget
+        // is modelled by the exact count: with the online status
+        // carrying no owner, any extra owner read back GET would
+        // push the count to three and, in the real daemon, take
+        // the slot the save recheck needs. The pairing must save
+        // on exactly two GETs.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        fake.serve_identity_phone("6285553332222");
+        fake.serve_bound_owner("+62 *** *** 2222");
+        fake.omit_owner_for_first_gets(1);
+        complete_pairing_result(&fake, "wizard-owner-two-get-budget", b"yes\n")
+            .await
+            .map_err(bx)?;
+        assert_eq!(
+            fake.session_gets.load(Ordering::SeqCst),
+            2,
+            "the pairing must save within a budget of exactly two session GETs"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_statement_from_the_status_owner_classifies_without_a_get_and_none_is_unknown(
     ) -> TestResult {
         // Fresh pairing: the status response that reported the
         // session online already carried the masked bound owner.
         // Classifying from that threaded value must perform no
-        // session GET at all and must produce exactly the
-        // statement the read back produces for the same owner.
+        // session GET at all and must produce exactly the decided
+        // statement for that owner. With no owner threaded, the
+        // REST statement performs no GET either and degrades to
+        // the unknown form.
         let fake = Arc::new(FakeRest::new(None, "online"));
         fake.serve_bound_owner("+62 *** *** 2222");
         let base = spawn_fake_rest(&fake).await?;
@@ -5698,19 +5730,26 @@ mod tests {
             0,
             "a status owner must classify without any owner read back GET"
         );
-        let from_read_back = wizard_owner_statement(&backend, &sid, "6285553332222", None).await;
-        assert_eq!(
-            fake.session_gets.load(Ordering::SeqCst),
-            1,
-            "the fallback path performs exactly the single read back GET"
-        );
-        assert_eq!(from_status, from_read_back);
         assert_eq!(
             from_status,
             wizard::trusted_owner_statement_decided(
                 "6285553332222",
                 &wizard::BoundOwner::Known("+62 *** *** 2222".to_owned()),
             )
+        );
+        let from_none = wizard_owner_statement(&backend, &sid, "6285553332222", None).await;
+        assert_eq!(
+            fake.session_gets.load(Ordering::SeqCst),
+            0,
+            "a missing status owner must classify without any session GET"
+        );
+        assert_eq!(
+            from_none,
+            wizard::trusted_owner_statement_decided("6285553332222", &wizard::BoundOwner::Unknown,)
+        );
+        assert_eq!(
+            from_none, "Trusted owner: could not be read back for this session",
+            "the statement must degrade to the unknown form: {from_none}"
         );
         Ok(())
     }
@@ -5781,7 +5820,9 @@ mod tests {
         let sid = SessionId::new("main").map_err(bx)?;
         let (number, _) = backend.own_identity(&sid).await.map_err(bx)?;
         assert_eq!(number, "6285553332222");
-        let statement = wizard_owner_statement(&backend, &sid, &number, None).await;
+        let statement =
+            wizard_owner_statement(&backend, &sid, &number, Some("+62 *** *** 1111".to_owned()))
+                .await;
         // The exact Earlier statement: a different masked owner
         // classifies as Earlier, never as Known, so the statement
         // must match the decided Earlier form byte for byte.
@@ -5815,7 +5856,8 @@ mod tests {
     async fn wizard_statement_rest_fresh_pairing_names_the_masked_owner_without_a_sameness_claim(
     ) -> TestResult {
         // A fresh pairing through the REST backend: no owner was
-        // bound before, and the bound owner read back matches the
+        // bound before, and the bound owner reported in the
+        // online status response matches the
         // paired account's masked form. The REST surface reports
         // the owner masked only, and a mask match is not proof of
         // the same account, so the statement names the
@@ -5831,7 +5873,13 @@ mod tests {
         let base = spawn_fake_rest(&fake).await?;
         let backend = PairBackend::Rest(rest_at(base));
         let sid = SessionId::new("main").map_err(bx)?;
-        let statement = wizard_owner_statement(&backend, &sid, "6285553332222", None).await;
+        let statement = wizard_owner_statement(
+            &backend,
+            &sid,
+            "6285553332222",
+            Some("+62 *** *** 2222".to_owned()),
+        )
+        .await;
         assert_eq!(
             statement,
             wizard::trusted_owner_statement_decided(
@@ -5878,7 +5926,9 @@ mod tests {
         fake.serve_identity_phone("6285553332222");
         let (number, _) = backend.own_identity(&sid).await.map_err(bx)?;
         assert_eq!(number, "6285553332222");
-        let statement = wizard_owner_statement(&backend, &sid, &number, None).await;
+        let statement =
+            wizard_owner_statement(&backend, &sid, &number, Some("+62 *** *** 2222".to_owned()))
+                .await;
         // The exact Known statement: a matching mask classifies
         // as Known, never as Earlier, so the statement must match
         // the decided Known form byte for byte.
@@ -6097,7 +6147,8 @@ mod tests {
     ) -> TestResult {
         // The same device suffixed number through the REST
         // backend: the identity endpoint reports the phone with
-        // its device suffix, and the bound owner read back matches
+        // its device suffix, and the bound owner reported in the
+        // online status response matches
         // the bare number's masked form. The suffix must not
         // corrupt the mask built from the paired number, so the
         // statement is the masked known owner statement, not an
@@ -6110,7 +6161,9 @@ mod tests {
         let sid = SessionId::new("main").map_err(bx)?;
         let (number, _) = backend.own_identity(&sid).await.map_err(bx)?;
         assert_eq!(number, "6285553332222");
-        let statement = wizard_owner_statement(&backend, &sid, &number, None).await;
+        let statement =
+            wizard_owner_statement(&backend, &sid, &number, Some("+62 *** *** 2222".to_owned()))
+                .await;
         assert_eq!(
             statement,
             wizard::trusted_owner_statement_decided(
