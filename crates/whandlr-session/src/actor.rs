@@ -2854,6 +2854,47 @@ mod tests {
     }
 
     #[test]
+    fn r9_an_edit_with_an_empty_body_clears_the_stored_caption() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "m1",
+            Some("caption wording"),
+            None,
+            100,
+        ));
+        // A readable edit that removed the caption arrives with
+        // an empty body (not a bodyless envelope): it applies and
+        // clears the stored body and its search text.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "e1",
+            Some(""),
+            Some("m1"),
+            200,
+        ));
+        let fetched = store
+            .get_message(&id, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some(""));
+        let hits = store
+            .search(&id, "caption", Some(&chat), None, None, None, 50)
+            .unwrap();
+        assert!(
+            hits.is_empty(),
+            "the removed caption must leave the search index, got {} hits",
+            hits.len()
+        );
+    }
+
+    #[test]
     fn r4_fallback_edit_insert_must_survive_the_original_delivery() {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let id = SessionId::new("alpha").unwrap();

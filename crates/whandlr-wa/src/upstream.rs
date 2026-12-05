@@ -2362,6 +2362,33 @@ mod catalog_pager_tests {
     }
 
     #[test]
+    fn detect_edit_reports_a_removed_media_caption_as_an_empty_body() {
+        use whatsapp_rust::wacore::types::message::EditAttribute;
+        // A readable protocol edit of an image whose caption was
+        // removed: the edited message carries the image and no
+        // caption. That is a removal, not an unreadable edit: the
+        // body is the empty string.
+        let mut edited = wa::Message::default();
+        edited.image_message = MessageField::some(wa::message::ImageMessage::default());
+        let mut protocol = wa::message::ProtocolMessage::default();
+        protocol.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
+        let mut key = wa::MessageKey::default();
+        key.id = Some("m1".to_owned());
+        protocol.key = MessageField::some(key);
+        protocol.edited_message = MessageField::some(edited);
+        protocol.timestamp_ms = Some(1_700_000_300_900);
+        let mut msg = wa::Message::default();
+        msg.protocol_message = MessageField::some(protocol);
+        let (target, body, _) = detect_edit(&msg, &EditAttribute::Empty, "edit-1");
+        assert_eq!(target, Some(MessageId("m1".to_owned())));
+        assert_eq!(
+            body.as_deref(),
+            Some(""),
+            "a removed caption is an empty body, not a bodyless edit"
+        );
+    }
+
+    #[test]
     fn protocol_edit_timestamp_ms_reads_the_outgoing_edit_key() {
         let mut protocol = wa::message::ProtocolMessage::default();
         protocol.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
