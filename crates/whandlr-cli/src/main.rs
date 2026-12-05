@@ -2310,18 +2310,6 @@ impl PairBackend {
         self.owner_masked_result(sid).await.ok().flatten()
     }
 
-    /// What was bound before a pairing started, for the wizard
-    /// statement classification: a failed read stays `Unread`,
-    /// separate from a confirmed absence, because after a failed
-    /// read a matching masked owner proves nothing.
-    async fn prior_bound_owner(&self, sid: &SessionId) -> wizard::PriorBoundOwner {
-        match self.owner_masked_result(sid).await {
-            Ok(Some(_)) => wizard::PriorBoundOwner::Bound,
-            Ok(None) => wizard::PriorBoundOwner::Unbound,
-            Err(_) => wizard::PriorBoundOwner::Unread,
-        }
-    }
-
     /// Read back the trusted owner bound to this session after
     /// the pairing bind attempt, relative to the account that just
     /// paired (`paired_number`). The store bind is first bind
@@ -2331,16 +2319,14 @@ impl PairBackend {
     /// the principal in full, so its comparison is exact. The
     /// REST surface only ever reports the bound owner masked, so
     /// there the classification goes through
-    /// `wizard::bound_owner_from_masked` with what the pre-pairing
-    /// read found (`prior`): a matching mask never proves the
-    /// paired account there, because the pre-pairing read and the
-    /// bind are not serialized and another pairing can bind a
+    /// `wizard::bound_owner_from_masked`: a matching mask never
+    /// proves the paired account there, because the read back and
+    /// the bind are not serialized and another pairing can bind a
     /// different account that shares the mask in between.
     async fn bound_owner(
         &self,
         sid: &SessionId,
         paired_number: &str,
-        prior: &wizard::PriorBoundOwner,
     ) -> wizard::BoundOwner {
         let paired_digits: String = paired_number
             .chars()
@@ -2358,7 +2344,6 @@ impl PairBackend {
                 };
                 wizard::bound_owner_from_masked(
                     paired_masked.as_deref(),
-                    prior,
                     current_masked.as_deref(),
                 )
             }
@@ -2561,15 +2546,14 @@ async fn wizard_owner_statement(
     backend: &PairBackend,
     sid: &SessionId,
     paired_number: &str,
-    prior: &wizard::PriorBoundOwner,
 ) -> String {
-    // The read back is bounded like the pre-pairing read: a
-    // stalled read must not hold the wizard before its save
-    // prompt, and a timed out read classifies as unknown, never
-    // as a claim about the bound owner.
+    // The read back is bounded: a stalled read must not hold the
+    // wizard before its save prompt, and a timed out read
+    // classifies as unknown, never as a claim about the bound
+    // owner.
     let bound = match tokio::time::timeout(
         Duration::from_secs(5),
-        backend.bound_owner(sid, paired_number, prior),
+        backend.bound_owner(sid, paired_number),
     )
     .await
     {
@@ -2589,19 +2573,6 @@ async fn complete_pairing(
     input: &mut impl std::io::BufRead,
 ) -> CliResult<()> {
     let (qr, code) = pairing;
-    // Record what was bound before the link can happen (the
-    // pairing payload is only shown below), so the save step
-    // statement can tell a bind this pairing performs from an
-    // owner that was already bound before it. The read is
-    // bounded: a stalled read must not eat into the pairing
-    // attempt's window while the payload waits to be shown, and
-    // a failed or timed out read is recorded as unread, never
-    // as a confirmed absence.
-    let prior =
-        match tokio::time::timeout(Duration::from_secs(5), backend.prior_bound_owner(sid)).await {
-            Ok(prior) => prior,
-            Err(_) => wizard::PriorBoundOwner::Unread,
-        };
     if use_qr {
         let payload =
             qr.ok_or_else(|| CliError::general("the adapter did not provide a QR payload"))?;
@@ -2663,7 +2634,7 @@ async fn complete_pairing(
     // the security model in docs/auth-model.md).
     println!(
         "{}",
-        wizard_owner_statement(backend, sid, &number, &prior).await
+        wizard_owner_statement(backend, sid, &number).await
     );
     confirm_session_save(
         backend,
@@ -5566,6 +5537,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wizard_pairing_reads_the_owner_only_after_linking() -> TestResult {
+        // No pre-pairing owner read: complete_pairing must show
+        // the pairing payload without a session GET for the owner
+        // first. The fake counts every session GET, and with the
+        // identity scripted the flow needs exactly three: the
+        // online wait, the bound owner read back after linking,
+        // and the save recheck after the typed yes. A prior owner
+        // read before the payload would make it four.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        fake.serve_identity_phone("6285553332222");
+        fake.serve_bound_owner("+62 *** *** 2222");
+        complete_pairing_result(&fake, "wizard-no-prior-read", b"yes\n")
+            .await
+            .map_err(bx)?;
+        assert_eq!(
+            fake.session_gets.load(Ordering::SeqCst),
+            3,
+            "complete_pairing must not read the owner before the pairing payload is shown"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn wizard_statement_names_the_earlier_bound_owner_on_repair() -> TestResult {
         // A session whose trusted owner is already bound to account
         // A (6281112221111, reported masked by the daemon) is
@@ -5581,9 +5575,7 @@ mod tests {
         let sid = SessionId::new("main").map_err(bx)?;
         let (number, _) = backend.own_identity(&sid).await.map_err(bx)?;
         assert_eq!(number, "6285553332222");
-        let statement =
-            wizard_owner_statement(&backend, &sid, &number, &wizard::PriorBoundOwner::Unbound)
-                .await;
+        let statement = wizard_owner_statement(&backend, &sid, &number).await;
         assert!(
             statement.contains("+62 *** *** 1111"),
             "the statement must name the bound owner: {statement}"
@@ -5606,11 +5598,11 @@ mod tests {
         // bound before, and the bound owner read back matches the
         // paired account's masked form. The REST surface reports
         // the owner masked only, and a mask match is not proof of
-        // the same account (the pre-pairing read and the bind are
-        // not serialized, so a different account sharing the mask
-        // can be bound in between), so the statement names the
+        // the same account, so the statement names the
         // bound owner exactly as read back, masked, with no claim
-        // that it is the paired account. The paired account
+        // that it is the paired account (the read back and the
+        // bind are not serialized, so a different account sharing
+        // the mask can be bound in between). The paired account
         // statement is reserved for the local backend's exact
         // full number comparison.
         let fake = Arc::new(FakeRest::new(None, "online"));
@@ -5619,13 +5611,8 @@ mod tests {
         let base = spawn_fake_rest(&fake).await?;
         let backend = PairBackend::Rest(rest_at(base));
         let sid = SessionId::new("main").map_err(bx)?;
-        let statement = wizard_owner_statement(
-            &backend,
-            &sid,
-            "6285553332222",
-            &wizard::PriorBoundOwner::Unbound,
-        )
-        .await;
+        let statement =
+            wizard_owner_statement(&backend, &sid, "6285553332222").await;
         assert_eq!(
             statement,
             wizard::trusted_owner_statement_decided(
@@ -5649,47 +5636,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wizard_statement_rest_mask_match_with_a_prior_owner_is_not_proof() -> TestResult {
-        // The same masked owner was already bound before this
-        // pairing started and is still bound after it. A mask
-        // keeps only the first two and last four digits, so the
-        // match cannot prove the bound owner is the account that
-        // just paired (a different number can share the mask);
-        // the statement names the bound owner as reported, with
-        // no claim that it is the paired account.
-        let fake = Arc::new(FakeRest::new(None, "online"));
-        fake.serve_identity_phone("6285553332222");
-        fake.serve_bound_owner("+62 *** *** 2222");
-        let base = spawn_fake_rest(&fake).await?;
-        let backend = PairBackend::Rest(rest_at(base));
-        let sid = SessionId::new("main").map_err(bx)?;
-        let statement = wizard_owner_statement(
-            &backend,
-            &sid,
-            "6285553332222",
-            &wizard::PriorBoundOwner::Bound,
-        )
-        .await;
-        assert!(
-            statement.contains("+62 *** *** 2222"),
-            "the statement must name the bound owner as reported: {statement}"
-        );
-        assert!(
-            !statement.contains("6285553332222"),
-            "the statement must not name the paired account in full: {statement}"
-        );
-        assert!(
-            !statement.contains("paired account itself"),
-            "the statement must not claim the paired account is the owner: {statement}"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn wizard_statement_rest_concurrent_bind_with_the_same_mask_names_no_paired_account(
     ) -> TestResult {
-        // The masked owner race: the wizard's pre-pairing read
-        // finds no owner bound. Inside the interval before this
+        // The masked owner race: inside the interval before this
         // wizard's own bind lands, another pairing on the same
         // session binds account A (62877772222). This wizard then
         // pairs account B (6285553332222). A and B are different
@@ -5702,20 +5651,15 @@ mod tests {
         let base = spawn_fake_rest(&fake).await?;
         let backend = PairBackend::Rest(rest_at(base));
         let sid = SessionId::new("main").map_err(bx)?;
-        // The pre-pairing read, exactly as complete_pairing
-        // performs it before the pairing payload is shown: no
-        // owner bound yet.
-        let prior = backend.prior_bound_owner(&sid).await;
-        assert!(matches!(prior, wizard::PriorBoundOwner::Unbound));
-        // The interval: a concurrent pairing binds account A,
-        // whose masked form the session now reports.
+        // A concurrent pairing binds account A, whose masked form
+        // the session now reports.
         fake.serve_bound_owner("+62 *** *** 2222");
         // This wizard pairs account B, a different number that
         // shares A's masked form.
         fake.serve_identity_phone("6285553332222");
         let (number, _) = backend.own_identity(&sid).await.map_err(bx)?;
         assert_eq!(number, "6285553332222");
-        let statement = wizard_owner_statement(&backend, &sid, &number, &prior).await;
+        let statement = wizard_owner_statement(&backend, &sid, &number).await;
         assert!(
             statement.contains("+62 *** *** 2222"),
             "the statement must name the bound owner as read back: {statement}"
@@ -5757,13 +5701,8 @@ mod tests {
             .bind_owner(&sid, &owner_a, None)
             .map_err(bx)?;
         let backend = PairBackend::Local(daemon.clone());
-        let statement = wizard_owner_statement(
-            &backend,
-            &sid,
-            "6285553332222",
-            &wizard::PriorBoundOwner::Unbound,
-        )
-        .await;
+        let statement =
+            wizard_owner_statement(&backend, &sid, "6285553332222").await;
         daemon.shutdown().await;
         assert!(
             statement.contains("+6281112221111"),
@@ -5819,13 +5758,8 @@ mod tests {
             )
             .map_err(bx)?;
         let backend = PairBackend::Local(daemon.clone());
-        let statement = wizard_owner_statement(
-            &backend,
-            &sid,
-            "6285553332222",
-            &wizard::PriorBoundOwner::Unbound,
-        )
-        .await;
+        let statement =
+            wizard_owner_statement(&backend, &sid, "6285553332222").await;
         daemon.shutdown().await;
         assert!(
             statement.contains("+6283334445555"),
@@ -5872,13 +5806,8 @@ mod tests {
         let paired = Jid::parse("6285553332222@s.whatsapp.net").map_err(bx)?;
         daemon.store().bind_owner(&sid, &paired, None).map_err(bx)?;
         let backend = PairBackend::Local(daemon.clone());
-        let statement = wizard_owner_statement(
-            &backend,
-            &sid,
-            "6285553332222",
-            &wizard::PriorBoundOwner::Unbound,
-        )
-        .await;
+        let statement =
+            wizard_owner_statement(&backend, &sid, "6285553332222").await;
         daemon.shutdown().await;
         assert_eq!(statement, wizard::trusted_owner_statement("6285553332222"));
         Ok(())
@@ -5911,7 +5840,7 @@ mod tests {
             .map_err(bx)?;
         let backend = PairBackend::Local(daemon.clone());
         let statement =
-            wizard_owner_statement(&backend, &sid, "", &wizard::PriorBoundOwner::Unbound).await;
+            wizard_owner_statement(&backend, &sid, "").await;
         daemon.shutdown().await;
         assert!(
             statement.contains("+6281112221111"),
