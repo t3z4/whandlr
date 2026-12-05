@@ -1511,6 +1511,116 @@ impl Store {
         Ok(())
     }
 
+    /// Store a message that arrived as an edit whose target was
+    /// never stored (the fallback for an edit that precedes its
+    /// original, as history sync presents it), recording it as an
+    /// edit in the same transaction: the row is inserted, marked
+    /// edited, and the edit id alias is recorded atomically, so a
+    /// stop midway cannot leave an unmarked row carrying the
+    /// edited body for a later original delivery to overwrite and
+    /// claim as the protected edit. The insert otherwise follows
+    /// the same rules as `upsert_message`.
+    pub fn upsert_edited_message(
+        &self,
+        session: &SessionId,
+        msg: &NormalizedMessage,
+        edit_id: Option<&MessageId>,
+    ) -> Result<(), StoreError> {
+        let media_json = match &msg.media {
+            Some(media) => Some(serde_json::to_string(media)?),
+            None => None,
+        };
+        let read_flag: i64 = i64::from(msg.is_from_me);
+        let conn = self.lock();
+        self.learn_lid_pn_pairs(&conn, session, msg)?;
+        let chat_jid = canonical_chat_conn(&conn, session.as_str(), &msg.chat_jid);
+        let sender_jid = if chat_kind_of(&msg.chat_jid) == ChatKind::Dm {
+            canonical_chat_conn(&conn, session.as_str(), &msg.sender_jid)
+        } else {
+            msg.sender_jid.clone()
+        };
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO messages \
+             (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
+              is_from_me, quoted_id, read_flag, edited) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1) \
+             ON CONFLICT (session, chat_jid, id) DO UPDATE SET \
+              sender_jid = excluded.sender_jid, ts = excluded.ts, \
+              kind = excluded.kind, \
+              body = CASE WHEN messages.edited = 1 THEN messages.body \
+                          ELSE excluded.body END, \
+              media_json = excluded.media_json, is_from_me = excluded.is_from_me, \
+              quoted_id = excluded.quoted_id, edited = 1, \
+              read_flag = MAX(messages.read_flag, excluded.read_flag)",
+            params![
+                session.as_str(),
+                chat_jid.as_str(),
+                msg.id.0,
+                sender_jid.as_str(),
+                msg.timestamp_unix,
+                kind_str(msg.kind),
+                msg.body,
+                media_json,
+                i64::from(msg.is_from_me),
+                msg.quoted_id.as_ref().map(|q| q.0.as_str()),
+                read_flag,
+            ],
+        )?;
+        if let Some(edit_id) = edit_id {
+            if edit_id.0 != msg.id.0 {
+                tx.execute(
+                    "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                     VALUES (?1, ?2, ?3, ?4) \
+                     ON CONFLICT (session, chat_jid, alias_id) \
+                     DO UPDATE SET canonical_id = excluded.canonical_id",
+                    params![session.as_str(), chat_jid.as_str(), edit_id.0, msg.id.0],
+                )?;
+            }
+        }
+        let surviving_body: Option<String> = tx.query_row(
+            "SELECT body FROM messages \
+             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+            params![session.as_str(), chat_jid.as_str(), msg.id.0],
+            |row| row.get(0),
+        )?;
+        let preview: Option<String> = surviving_body
+            .as_ref()
+            .map(|body| body.chars().take(120).collect());
+        tx.execute(
+            "INSERT INTO chats (session, jid, kind, name, last_ts, last_preview) \
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5) \
+             ON CONFLICT (session, jid) DO UPDATE SET \
+              kind = excluded.kind, \
+              last_ts = CASE WHEN COALESCE(chats.last_ts, -1) <= excluded.last_ts \
+                            THEN excluded.last_ts ELSE chats.last_ts END, \
+              last_preview = CASE WHEN COALESCE(chats.last_ts, -1) <= excluded.last_ts \
+                            THEN excluded.last_preview ELSE chats.last_preview END",
+            params![
+                session.as_str(),
+                chat_jid.as_str(),
+                chat_kind_str(chat_kind_of(&chat_jid)),
+                msg.timestamp_unix,
+                preview,
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
+            params![session.as_str(), chat_jid.as_str(), msg.id.0],
+        )?;
+        if let Some(body) = &surviving_body {
+            if !body.is_empty() {
+                tx.execute(
+                    "INSERT INTO messages_fts (session, chat_jid, msg_id, body) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![session.as_str(), chat_jid.as_str(), msg.id.0, body],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Apply a successful edit to a stored message. The body is
     /// replaced in place, the row is marked as edited, and the
     /// search index follows; the chat preview is recomputed when
