@@ -59,7 +59,13 @@ also binds a trusted owner principal to the session:
   to the presented LID, filling a missing one or replacing a stale
   one, because the bind path is driven by the paired account
   itself, so the presented LID is the owner's current one. A bind
-  from any other PN never touches `owner_lid`.
+  from any other PN never touches `owner_lid`. LIDs derived from
+  history instead of a live bind are adopted only when the recorded
+  mapping is unambiguous (exactly one LID for the number): the
+  daemon start backfill only fills a missing `owner_lid` and never
+  overwrites one, and an owner change adopts no LID when several
+  are recorded, so a retired LID can never come back as the
+  owner's current one.
 - Only a genuine LID is ever recorded as `owner_lid`. A value of
   any other JID kind presented in the LID slot (for example a
   phone number JID or a group JID) is ignored by the store and
@@ -68,6 +74,10 @@ also binds a trusted owner principal to the session:
   recorded value and the candidate are genuine LIDs, so a wrong
   kind value left in `owner_lid` by an older build can never
   match as owner.
+- Binding and changing the owner write the owner number, the
+  owner LID, and the LID/PN pairing in a single store
+  transaction, so an interrupted write cannot leave a new owner
+  number recorded next to a previous owner's LID.
 - The pairing wizard states the trusted owner plainly at its save
   step, showing the number, before the operator types `yes`.
 - Session views never disclose the bound owner in full on a token

@@ -822,7 +822,15 @@ impl Daemon {
             let (pn, lid) = match own.kind() {
                 JidKind::User => (
                     pn_form(own),
-                    daemon.store.lid_for_pn(&record.id, own).ok().flatten(),
+                    // History may hold a retired LID next to the
+                    // current one, so only an unambiguous mapping may
+                    // be derived here; the live link path remains the
+                    // only rotation authority.
+                    daemon
+                        .store
+                        .lid_for_pn_unambiguous(&record.id, own)
+                        .ok()
+                        .flatten(),
                 ),
                 JidKind::Lid => (
                     daemon.store.pn_for_lid(&record.id, own).ok().flatten(),
@@ -832,7 +840,7 @@ impl Daemon {
             };
             if let Some(pn) = pn {
                 if let Ok(OwnerBindOutcome::NewlyBound) =
-                    daemon.store.bind_owner(&record.id, &pn, lid.as_ref())
+                    daemon.store.backfill_owner(&record.id, &pn, lid.as_ref())
                 {
                     daemon.audit_target(
                         &Caller::Local,
@@ -3436,7 +3444,11 @@ impl Daemon {
             &pn.masked(),
         )?;
         let previous = self.store.owner_jid(id)?;
-        let lid = self.store.lid_for_pn(id, &pn)?;
+        // Adopt a LID from history only when the mapping is
+        // unambiguous; with several historical LIDs the new owner
+        // starts with no LID and the next live bind presents the
+        // current one.
+        let lid = self.store.lid_for_pn_unambiguous(id, &pn)?;
         self.store.set_owner(id, &pn, lid.as_ref())?;
         let hash = content_hash(&self.audit_key, "owner_change");
         // The success row's target carries both owners, masked, old
@@ -6424,6 +6436,99 @@ mod tests {
         let (owner, lid) = daemon.owner_principal(&id)?;
         assert_eq!(owner, Some(paired));
         assert_eq!(lid, Some(lid2));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_backfill_never_resurrects_a_retired_owner_lid() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-backfill-rotation").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let paired = jid("15550100001@s.whatsapp.net")?;
+        // The retired LID sorts first in the map (inserted first and
+        // lexicographically smaller), so the unordered history query
+        // returns it; the current LID is the one bound live last.
+        let retired = jid("11112222333344@lid")?;
+        let current = jid("29998887776655@lid")?;
+        daemon.store().bind_owner(&id, &paired, Some(&retired))?;
+        daemon.store().bind_owner(&id, &paired, Some(&current))?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(paired.clone()));
+        assert_eq!(lid, Some(current.clone()));
+        // The map still holds both historical LIDs for the owner PN.
+        assert_eq!(
+            daemon.store().lid_for_pn(&id, &paired)?,
+            Some(retired.clone()),
+            "the unordered history query must return the retired lid in this arrangement"
+        );
+        // Run the daemon start backfill exactly as Daemon::start
+        // performs it for a user form own JID.
+        let derived = daemon
+            .store()
+            .lid_for_pn_unambiguous(&id, &paired)
+            .ok()
+            .flatten();
+        daemon
+            .store()
+            .backfill_owner(&id, &paired, derived.as_ref())?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(paired.clone()));
+        assert_eq!(
+            lid,
+            Some(current.clone()),
+            "the startup backfill must never overwrite the current owner lid with a retired one"
+        );
+        assert!(daemon.owner_matches(&id, &current));
+        assert!(!daemon.owner_matches(&id, &retired));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_owner_with_two_historical_lids_adopts_none_of_them() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-change-ambiguous-lid").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let next = jid("15550100009@s.whatsapp.net")?;
+        let lid_a = jid("11112222333344@lid")?;
+        let lid_b = jid("29998887776655@lid")?;
+        // The new owner PN has two historical LIDs in the map (a
+        // rotation happened before the owner change), so history
+        // alone cannot say which one is current.
+        daemon.store().record_lid_pn_pair(&id, &lid_a, &next)?;
+        daemon.store().record_lid_pn_pair(&id, &lid_b, &next)?;
+        daemon.set_owner(&Caller::Local, &id, &next, &Confirmation::InteractiveLocal)?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(next.clone()));
+        assert_eq!(
+            lid, None,
+            "an ambiguous historical lid must not be adopted as the owner lid"
+        );
+        assert!(!daemon.owner_matches(&id, &lid_a));
+        assert!(!daemon.owner_matches(&id, &lid_b));
+        assert!(daemon.owner_matches(&id, &next));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_owner_with_one_historical_lid_adopts_it() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-change-single-lid").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let next = jid("15550100009@s.whatsapp.net")?;
+        let lid = jid("27170734866654@lid")?;
+        daemon.store().record_lid_pn_pair(&id, &lid, &next)?;
+        daemon.set_owner(&Caller::Local, &id, &next, &Confirmation::InteractiveLocal)?;
+        let (owner, adopted) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(next));
+        assert_eq!(
+            adopted,
+            Some(lid.clone()),
+            "an unambiguous historical lid is still adopted on an owner change"
+        );
+        assert!(daemon.owner_matches(&id, &lid));
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())

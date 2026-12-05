@@ -2440,6 +2440,39 @@ impl Store {
         }
     }
 
+    /// The LID recorded for a phone number (PN) JID in this session,
+    /// but only when the mapping is unambiguous: exactly one distinct
+    /// LID in the D4 `lid_pn_map` table for that PN. After a LID
+    /// rotation the map keeps both the retired and the current LID,
+    /// and `lid_for_pn` returns whichever sorts first, so callers
+    /// that derive trust from history (owner binding, owner changes)
+    /// must use this variant and treat `None` as "no LID can be
+    /// derived"; the current LID can only come from a live bind.
+    pub fn lid_for_pn_unambiguous(
+        &self,
+        session: &SessionId,
+        pn: &Jid,
+    ) -> Result<Option<Jid>, StoreError> {
+        let conn = self.lock();
+        let mut stmt =
+            conn.prepare("SELECT DISTINCT lid FROM lid_pn_map WHERE session = ?1 AND pn = ?2")?;
+        let rows = stmt.query_map(params![session.as_str(), pn.as_str()], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut lids: Vec<Jid> = Vec::new();
+        for raw in rows {
+            if let Ok(jid) = Jid::parse(&raw?) {
+                if !lids.contains(&jid) {
+                    lids.push(jid);
+                }
+            }
+        }
+        match lids.len() {
+            1 => Ok(lids.pop()),
+            _ => Ok(None),
+        }
+    }
+
     /// Record a LID and phone number pairing in the D4 `lid_pn_map`
     /// table, without merging any message threads (the merge is a
     /// message ingestion concern; identity binding only needs the
@@ -2493,6 +2526,35 @@ impl Store {
         pn: &Jid,
         lid: Option<&Jid>,
     ) -> Result<OwnerBindOutcome, StoreError> {
+        self.bind_owner_inner(session, pn, lid, false)
+    }
+
+    /// Bind the trusted owner principal from stored history, as the
+    /// daemon start backfill does for sessions paired before owner
+    /// binding existed. Unlike `bind_owner`, whose presented LID
+    /// comes from the live paired account and is therefore the
+    /// owner's current one, a backfill LID is derived from history
+    /// and may be stale: this variant only fills `owner_lid` when it
+    /// is currently unset and never overwrites an existing one, so a
+    /// restart can never resurrect a retired LID as the owner's. The
+    /// live link path (`bind_owner`) remains the only rotation
+    /// authority.
+    pub fn backfill_owner(
+        &self,
+        session: &SessionId,
+        pn: &Jid,
+        lid: Option<&Jid>,
+    ) -> Result<OwnerBindOutcome, StoreError> {
+        self.bind_owner_inner(session, pn, lid, true)
+    }
+
+    fn bind_owner_inner(
+        &self,
+        session: &SessionId,
+        pn: &Jid,
+        lid: Option<&Jid>,
+        fill_only: bool,
+    ) -> Result<OwnerBindOutcome, StoreError> {
         // Only a genuine LID may be recorded as the owner LID. A
         // wrong kind value in the lid slot (a phone number JID, a
         // group JID, anything else) is ignored rather than
@@ -2502,15 +2564,19 @@ impl Store {
         // owner through the LID half of the principal.
         let lid = lid.filter(|lid| lid.kind() == JidKind::Lid);
         let conn = self.lock();
+        // Every write of the bind runs in one transaction: a failure
+        // partway must not leave the owner number, the owner LID, and
+        // the LID/PN pairing disagreeing with each other.
+        let tx = conn.unchecked_transaction()?;
         if let Some(lid) = lid {
-            conn.execute(
+            tx.execute(
                 "INSERT OR IGNORE INTO lid_pn_map (session, lid, pn) VALUES (?1, ?2, ?3)",
                 params![session.as_str(), lid.as_str(), pn.as_str()],
             )?;
         }
         let existing = {
             let mut stmt =
-                conn.prepare("SELECT value FROM session_meta WHERE session = ?1 AND key = ?2")?;
+                tx.prepare("SELECT value FROM session_meta WHERE session = ?1 AND key = ?2")?;
             let mut rows = stmt.query_map(params![session.as_str(), "owner_jid"], |row| {
                 row.get::<_, String>(0)
             })?;
@@ -2519,7 +2585,7 @@ impl Store {
                 None => None,
             }
         };
-        if let Some(existing_pn) = existing {
+        let outcome = if let Some(existing_pn) = existing {
             // Set the LID only when this bind is for the bound owner
             // itself: fill a missing one, or replace a stale one when
             // the owner presents a new LID. A bind carrying a
@@ -2529,28 +2595,42 @@ impl Store {
             // match again through the LID half of the principal.
             if existing_pn == pn.as_str() {
                 if let Some(lid) = lid {
-                    conn.execute(
-                        "INSERT INTO session_meta (session, key, value) \
-                         VALUES (?1, 'owner_lid', ?2) \
-                         ON CONFLICT (session, key) DO UPDATE SET value = excluded.value",
-                        params![session.as_str(), lid.as_str()],
-                    )?;
+                    if fill_only {
+                        // Fill only: a history derived LID may be a
+                        // retired one, so it must never replace the
+                        // LID the live bind path last recorded.
+                        tx.execute(
+                            "INSERT OR IGNORE INTO session_meta (session, key, value) \
+                             VALUES (?1, 'owner_lid', ?2)",
+                            params![session.as_str(), lid.as_str()],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "INSERT INTO session_meta (session, key, value) \
+                             VALUES (?1, 'owner_lid', ?2) \
+                             ON CONFLICT (session, key) DO UPDATE SET value = excluded.value",
+                            params![session.as_str(), lid.as_str()],
+                        )?;
+                    }
                 }
             }
-            return Ok(OwnerBindOutcome::AlreadyBound);
-        }
-        conn.execute(
-            "INSERT INTO session_meta (session, key, value) VALUES (?1, 'owner_jid', ?2)",
-            params![session.as_str(), pn.as_str()],
-        )?;
-        if let Some(lid) = lid {
-            conn.execute(
-                "INSERT INTO session_meta (session, key, value) VALUES (?1, 'owner_lid', ?2) \
-                 ON CONFLICT (session, key) DO UPDATE SET value = excluded.value",
-                params![session.as_str(), lid.as_str()],
+            OwnerBindOutcome::AlreadyBound
+        } else {
+            tx.execute(
+                "INSERT INTO session_meta (session, key, value) VALUES (?1, 'owner_jid', ?2)",
+                params![session.as_str(), pn.as_str()],
             )?;
-        }
-        Ok(OwnerBindOutcome::NewlyBound)
+            if let Some(lid) = lid {
+                tx.execute(
+                    "INSERT INTO session_meta (session, key, value) VALUES (?1, 'owner_lid', ?2) \
+                     ON CONFLICT (session, key) DO UPDATE SET value = excluded.value",
+                    params![session.as_str(), lid.as_str()],
+                )?;
+            }
+            OwnerBindOutcome::NewlyBound
+        };
+        tx.commit()?;
+        Ok(outcome)
     }
 
     /// Replace the trusted owner principal. This is the write behind
@@ -2570,30 +2650,35 @@ impl Store {
         // value that could match as owner.
         let lid = lid.filter(|lid| lid.kind() == JidKind::Lid);
         let conn = self.lock();
-        conn.execute(
+        // Every write of the owner change runs in one transaction:
+        // a failure partway must not leave the new owner number
+        // persisted next to the previous owner's LID.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO session_meta (session, key, value) VALUES (?1, 'owner_jid', ?2) \
              ON CONFLICT (session, key) DO UPDATE SET value = excluded.value",
             params![session.as_str(), pn.as_str()],
         )?;
         match lid {
             Some(lid) => {
-                conn.execute(
+                tx.execute(
                     "INSERT INTO session_meta (session, key, value) VALUES (?1, 'owner_lid', ?2) \
                      ON CONFLICT (session, key) DO UPDATE SET value = excluded.value",
                     params![session.as_str(), lid.as_str()],
                 )?;
-                conn.execute(
+                tx.execute(
                     "INSERT OR IGNORE INTO lid_pn_map (session, lid, pn) VALUES (?1, ?2, ?3)",
                     params![session.as_str(), lid.as_str(), pn.as_str()],
                 )?;
             }
             None => {
-                conn.execute(
+                tx.execute(
                     "DELETE FROM session_meta WHERE session = ?1 AND key = 'owner_lid'",
                     params![session.as_str()],
                 )?;
             }
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -4797,6 +4882,77 @@ mod tests {
     }
 
     #[test]
+    fn lid_for_pn_unambiguous_requires_exactly_one_distinct_lid() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid1 = Jid::parse("11112222333344@lid").unwrap();
+        let lid2 = Jid::parse("29998887776655@lid").unwrap();
+
+        assert_eq!(store.lid_for_pn_unambiguous(&session, &pn).unwrap(), None);
+        store.record_lid_pn_pair(&session, &lid1, &pn).unwrap();
+        assert_eq!(
+            store.lid_for_pn_unambiguous(&session, &pn).unwrap(),
+            Some(lid1.clone())
+        );
+        // After a rotation the map holds both LIDs and the mapping
+        // is ambiguous: no LID may be derived from it.
+        store.record_lid_pn_pair(&session, &lid2, &pn).unwrap();
+        assert_eq!(store.lid_for_pn_unambiguous(&session, &pn).unwrap(), None);
+    }
+
+    #[test]
+    fn backfill_owner_fills_a_missing_lid_but_never_overwrites_one() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let other = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid1 = Jid::parse("11112222333344@lid").unwrap();
+        let lid2 = Jid::parse("29998887776655@lid").unwrap();
+
+        // An unbound session is bound by the backfill, LID included.
+        assert_eq!(
+            store.backfill_owner(&session, &pn, Some(&lid1)).unwrap(),
+            OwnerBindOutcome::NewlyBound
+        );
+        assert_eq!(store.owner_jid(&session).unwrap(), Some(pn.clone()));
+        assert_eq!(store.owner_lid(&session).unwrap(), Some(lid1.clone()));
+        // The live bind path rotates the LID to the current one.
+        store.bind_owner(&session, &pn, Some(&lid2)).unwrap();
+        assert_eq!(store.owner_lid(&session).unwrap(), Some(lid2.clone()));
+        // A backfill presenting the retired LID must not resurrect
+        // it over the current one.
+        assert_eq!(
+            store.backfill_owner(&session, &pn, Some(&lid1)).unwrap(),
+            OwnerBindOutcome::AlreadyBound
+        );
+        assert_eq!(store.owner_lid(&session).unwrap(), Some(lid2.clone()));
+        // A backfill for a different PN never touches the owner.
+        store.backfill_owner(&session, &other, Some(&lid1)).unwrap();
+        assert_eq!(store.owner_jid(&session).unwrap(), Some(pn.clone()));
+        assert_eq!(store.owner_lid(&session).unwrap(), Some(lid2));
+    }
+
+    #[test]
+    fn backfill_owner_fills_a_bound_owners_missing_lid() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+
+        store.bind_owner(&session, &pn, None).unwrap();
+        assert_eq!(store.owner_lid(&session).unwrap(), None);
+        assert_eq!(
+            store.backfill_owner(&session, &pn, Some(&lid)).unwrap(),
+            OwnerBindOutcome::AlreadyBound
+        );
+        assert_eq!(store.owner_lid(&session).unwrap(), Some(lid));
+    }
+
+    #[test]
     fn set_owner_replaces_the_principal_and_clears_a_stale_lid() {
         let Some((store, session, _chat, _sender)) = fixtures() else {
             return;
@@ -4938,6 +5094,110 @@ mod tests {
             "set_owner must never persist a group JID as owner_lid"
         );
         assert_eq!(store.pn_for_lid(&session, &group).unwrap(), None);
+    }
+
+    /// Install a trigger that aborts any write of the `owner_lid`
+    /// session meta row, so a test can fail an owner write in the
+    /// middle of its statement sequence deterministically.
+    fn fail_owner_lid_writes(store: &Store) {
+        let conn = store.lock();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_owner_lid_write \
+             BEFORE INSERT ON session_meta WHEN NEW.key = 'owner_lid' \
+             BEGIN SELECT RAISE(ABORT, 'injected owner_lid failure'); END",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn set_owner_is_atomic_when_a_later_write_fails() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let next = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let next_lid = Jid::parse("19998887776655@lid").unwrap();
+
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        fail_owner_lid_writes(&store);
+        // The owner_jid upsert runs before the owner_lid write that
+        // the trigger aborts. Without one transaction for the whole
+        // change, the new owner number stays persisted next to the
+        // previous owner's genuine LID, and the previous owner would
+        // still match through the LID half of the principal.
+        let result = store.set_owner(&session, &next, Some(&next_lid));
+        assert!(result.is_err(), "the injected failure must surface");
+        assert_eq!(
+            store.owner_jid(&session).unwrap(),
+            Some(pn),
+            "a failed owner change must not persist the new owner number"
+        );
+        assert_eq!(
+            store.owner_lid(&session).unwrap(),
+            Some(lid),
+            "a failed owner change must keep the previous owner LID state"
+        );
+        assert_eq!(store.pn_for_lid(&session, &next_lid).unwrap(), None);
+    }
+
+    #[test]
+    fn bind_owner_is_atomic_when_a_later_write_fails() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+
+        fail_owner_lid_writes(&store);
+        // The pairing insert and the owner_jid insert both run before
+        // the owner_lid write that the trigger aborts. Without one
+        // transaction, the session is left bound to the owner number
+        // with no owner LID and a pairing the bind never completed.
+        let result = store.bind_owner(&session, &pn, Some(&lid));
+        assert!(result.is_err(), "the injected failure must surface");
+        assert_eq!(
+            store.owner_jid(&session).unwrap(),
+            None,
+            "a failed bind must not persist the owner number"
+        );
+        assert_eq!(store.owner_lid(&session).unwrap(), None);
+        assert_eq!(
+            store.pn_for_lid(&session, &lid).unwrap(),
+            None,
+            "a failed bind must not persist the LID pairing"
+        );
+        assert_eq!(store.lid_for_pn(&session, &pn).unwrap(), None);
+    }
+
+    #[test]
+    fn bind_owner_rotation_is_atomic_when_a_later_write_fails() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let next_lid = Jid::parse("19998887776655@lid").unwrap();
+
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        fail_owner_lid_writes(&store);
+        // The rotation records the new pairing before the owner_lid
+        // write the trigger aborts. Without one transaction, the new
+        // pairing stays persisted while owner_lid still names the
+        // previous LID.
+        let result = store.bind_owner(&session, &pn, Some(&next_lid));
+        assert!(result.is_err(), "the injected failure must surface");
+        assert_eq!(store.owner_jid(&session).unwrap(), Some(pn));
+        assert_eq!(
+            store.owner_lid(&session).unwrap(),
+            Some(lid),
+            "a failed rotation must keep the previous owner LID"
+        );
+        assert_eq!(
+            store.pn_for_lid(&session, &next_lid).unwrap(),
+            None,
+            "a failed rotation must not persist the new LID pairing"
+        );
     }
 
     #[test]
