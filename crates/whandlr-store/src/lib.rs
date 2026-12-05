@@ -172,6 +172,7 @@ CREATE TABLE IF NOT EXISTS messages (
     read_flag INTEGER NOT NULL DEFAULT 0,
     edited INTEGER NOT NULL DEFAULT 0,
     edit_ts INTEGER NOT NULL DEFAULT 0,
+    winner_rowid INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session, chat_jid, id)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_chat_ts
@@ -354,11 +355,14 @@ fn canonical_chat_conn(conn: &Connection, session: &str, chat: &Jid) -> Jid {
 /// one copy was delivered already carrying edited text the other
 /// never saw (a first insert has no earlier body to mark an edit
 /// against), so the copy that was stored first wins by rule and
-/// the survivor is marked edited, which makes the choice durable
-/// against later stale replays. First stored is judged over
-/// every copy of the id in the phone number and lid threads, so
-/// a contact with two lid forms resolves the same whichever
-/// pairing is learned first. Identical bodies keep the first
+/// the survivor is marked as an inferred winner, which makes
+/// the choice durable against later stale replays without
+/// outranking a confirmed edit learned later. First stored is
+/// judged over every copy of the id in this contact's threads
+/// (the phone number thread, the lid thread being merged, and
+/// lid threads already paired to the same number), so a contact
+/// with two lid forms resolves the same whichever pairing is
+/// learned first. Identical bodies keep the first
 /// stored copy's row, so its arrival order survives the collapse
 /// for the same reason. When the edited copy of a duplicate is
 /// the thread's newest message, the surviving chat preview is
@@ -380,6 +384,21 @@ fn merge_lid_thread(
     lid: &str,
     pn: &str,
 ) -> Result<(), StoreError> {
+    // The surviving row keeps the newest edit ordering key of
+    // either copy, whichever body wins below: an edit that was
+    // already superseded on one side before the merge must stay
+    // refused after it, so the key is raised before any body
+    // rule runs and no rule below may lower it.
+    tx.execute(
+        "UPDATE messages SET edit_ts = MAX(edit_ts, (\
+             SELECT dup.edit_ts FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id)) \
+         WHERE session = ?1 AND chat_jid = ?3 \
+           AND EXISTS (SELECT 1 FROM messages AS dup \
+                       WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+                         AND dup.id = messages.id)",
+        params![session, lid, pn],
+    )?;
     // An edit marks its row (and usually leaves an alias row
     // pointing at the edited message), so a duplicated id whose
     // LID copy carries an edit marker and whose phone number copy
@@ -390,15 +409,21 @@ fn merge_lid_thread(
     // report an edit id, so the alias alone cannot prove a copy
     // was never edited. The marker follows the body so a later
     // merge of another form of this contact still sees the
-    // surviving copy as edited.
+    // surviving copy as edited. A phone number row carrying only
+    // an inferred winner (marker 2, from the divergence rule
+    // below) is displaced by a confirmed edit exactly like an
+    // unedited row: inference never outranks a real edit. A row
+    // with a confirmed edit of its own (marker 1) is not
+    // displaced: the phone number copy keeps precedence when
+    // both copies carry confirmed edits.
     tx.execute(
         "UPDATE messages SET body = (\
              SELECT dup.body FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
-             edit_ts = (\
+             edit_ts = MAX(edit_ts, (\
              SELECT dup.edit_ts FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
-             edited = 1 \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id)), \
+             edited = 1, winner_rowid = 0 \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND EXISTS (SELECT 1 FROM messages AS dup \
                        WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
@@ -407,7 +432,7 @@ fn merge_lid_thread(
                               SELECT 1 FROM message_aliases AS a \
                               WHERE a.session = ?1 AND a.chat_jid = ?2 \
                                 AND a.canonical_id = dup.id))) \
-           AND messages.edited = 0 \
+           AND messages.edited IN (0, 2) \
            AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
                            WHERE a.session = ?1 AND a.chat_jid = ?3 \
                              AND a.canonical_id = messages.id)",
@@ -421,35 +446,62 @@ fn merge_lid_thread(
     // first is the one that arrived carrying its text first, and
     // the later copy is a redelivery of the other form. The
     // deterministic rule is that the first stored copy wins,
-    // whichever thread holds it, and the survivor is marked
-    // edited, exactly as if the winning copy had been marked: a
-    // later merge or stale replay then treats the surviving body
-    // as an edit instead of reverting it. The comparison is over
-    // every stored copy of the id in the phone number thread or
-    // any lid thread, not only the two threads being merged: a
-    // contact can have two lid forms, and choosing the winner
-    // from only the pair at hand would let the order pairings
-    // are learned in defeat the first stored copy in the third
-    // thread. Because the winner is recomputed globally here,
-    // recording the edited marker on it cannot lock in a merely
-    // pairwise winner either: the body set is already the global
-    // first stored one. Legacy rows whose edit state is unknown
-    // (edited = -1) are excluded as candidates: they keep the
-    // conservative phone number wins behavior above.
+    // whichever thread holds it. The comparison is over every
+    // stored copy of the id in this contact's threads: the phone
+    // number thread, the lid thread being merged, and any lid
+    // thread already paired to this phone number. A contact can
+    // have two lid forms, and choosing the winner from only the
+    // pair at hand would let the order pairings are learned in
+    // defeat the first stored copy in the third thread, while a
+    // copy in an unrelated contact's thread is a different
+    // conversation and never a candidate. The survivor is marked
+    // as an inferred winner (edited = 2), a weaker marker than a
+    // confirmed edit: it protects the body against stale replays
+    // exactly like a confirmed edit, but a later merge can still
+    // displace it, either with the globally first stored copy
+    // once another pairing is learned (this rule reruns, and the
+    // survivor competes with the arrival order recorded in
+    // winner_rowid, since its source row is deleted by the
+    // merge) or with a confirmed edit (the rule above). Legacy
+    // rows whose edit state is unknown (edited = -1) are
+    // excluded as candidates: they keep the conservative phone
+    // number wins behavior above.
     tx.execute(
         "UPDATE messages SET body = (\
              SELECT cand.body FROM messages AS cand \
              WHERE cand.session = ?1 AND cand.id = messages.id \
-               AND cand.edited = 0 \
-               AND (cand.chat_jid = ?3 OR cand.chat_jid LIKE '%@lid') \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
                AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
                                WHERE a.session = ?1 \
                                  AND a.chat_jid = cand.chat_jid \
                                  AND a.canonical_id = cand.id) \
-             ORDER BY cand.rowid ASC LIMIT 1), \
-             edited = 1 \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1), \
+             winner_rowid = (\
+             SELECT CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                         THEN cand.winner_rowid ELSE cand.rowid END \
+             FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1), \
+             edited = 2 \
          WHERE session = ?1 AND chat_jid = ?3 \
-           AND messages.edited = 0 \
+           AND messages.edited IN (0, 2) \
            AND EXISTS (SELECT 1 FROM messages AS dup \
                        WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
                          AND dup.id = messages.id \
@@ -554,9 +606,9 @@ fn merge_lid_thread(
     tx.execute(
         "INSERT OR IGNORE INTO messages \
          (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
-          is_from_me, quoted_id, read_flag, edited, edit_ts) \
+          is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid) \
          SELECT session, ?3, id, sender_jid, ts, kind, body, media_json, \
-          is_from_me, quoted_id, read_flag, edited, edit_ts \
+          is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid \
          FROM messages WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid, pn],
     )?;
@@ -984,6 +1036,12 @@ impl Store {
         // the row, so any timestamped edit applies over it.
         let _ = conn.execute(
             "ALTER TABLE messages ADD COLUMN edit_ts INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        // Same for the inferred merge winner provenance column:
+        // the default 0 means the row is not an inferred winner.
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN winner_rowid INTEGER NOT NULL DEFAULT 0",
             [],
         );
         // Same for the edited marker on messages, which databases
@@ -1451,7 +1509,10 @@ impl Store {
         // can never supersede a row that is already marked edited:
         // a different incoming body for such a row is a stale
         // redelivery of the pre-edit original and the marked body
-        // stands. A genuine second edit arrives through apply_edit,
+        // stands. The marker has two strengths: 1 is a confirmed
+        // edit, 2 is a merge inferred winner (see merge_lid_thread);
+        // both protect the body here, and a replay never promotes
+        // an inferred winner to a confirmed edit. A genuine second edit arrives through apply_edit,
         // which does supersede it. For a row that is not
         // marked edited, a changed incoming body still updates the
         // row in place, and the change marks the row edited, so a
@@ -1465,11 +1526,11 @@ impl Store {
              ON CONFLICT (session, chat_jid, id) DO UPDATE SET \
               sender_jid = excluded.sender_jid, ts = excluded.ts, \
               kind = excluded.kind, \
-              body = CASE WHEN messages.edited = 1 THEN messages.body \
+              body = CASE WHEN messages.edited IN (1, 2) THEN messages.body \
                           ELSE excluded.body END, \
               media_json = excluded.media_json, is_from_me = excluded.is_from_me, \
               quoted_id = excluded.quoted_id, \
-              edited = CASE WHEN messages.edited = 1 THEN 1 \
+              edited = CASE WHEN messages.edited IN (1, 2) THEN messages.edited \
                             WHEN excluded.body IS NOT messages.body THEN 1 \
                             ELSE messages.edited END, \
               read_flag = MAX(messages.read_flag, excluded.read_flag)",
