@@ -326,7 +326,11 @@ fn canonical_chat_conn(conn: &Connection, session: &str, chat: &Jid) -> Jid {
 /// A phone number copy whose edit state is unknown (stored
 /// before the edited marker existed and carrying no alias) is
 /// not treated as unedited, so pre-upgrade pairs also keep the
-/// phone number body. The caller owns the transaction, so the
+/// phone number body. That includes a pair whose LID copy was
+/// edited only after the upgrade: with the phone number copy's
+/// history unknown, the phone number body still wins and that
+/// later LID edit is discarded, the conservative pre-marker
+/// behavior for legacy pairs. The caller owns the transaction, so the
 /// mapping insert and the move commit together and a failure
 /// midway cannot leave a half merged pair of threads behind.
 fn merge_lid_thread(
@@ -813,24 +817,31 @@ impl Store {
         // so pre-upgrade duplicates keep the phone number body
         // exactly as they did before the marker existed, while
         // edits recorded after the upgrade carry the marker and
-        // are preserved.
-        if conn
-            .execute(
-                "ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .is_ok()
-        {
-            let _ = conn.execute("UPDATE messages SET edited = -1", []);
-            let _ = conn.execute(
-                "UPDATE messages SET edited = 1 WHERE EXISTS (\
-                     SELECT 1 FROM message_aliases AS a \
-                     WHERE a.session = messages.session \
-                       AND a.chat_jid = messages.chat_jid \
-                       AND a.canonical_id = messages.id)",
-                [],
-            );
+        // are preserved. The column and both markings commit in
+        // one transaction, so an interrupted upgrade leaves the
+        // column absent and the next open retries the whole
+        // migration instead of keeping unmarked legacy rows.
+        let migration = conn.unchecked_transaction()?;
+        match migration.execute(
+            "ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0",
+            [],
+        ) {
+            Ok(_) => {
+                migration.execute("UPDATE messages SET edited = -1", [])?;
+                migration.execute(
+                    "UPDATE messages SET edited = 1 WHERE EXISTS (\
+                         SELECT 1 FROM message_aliases AS a \
+                         WHERE a.session = messages.session \
+                           AND a.chat_jid = messages.chat_jid \
+                           AND a.canonical_id = messages.id)",
+                    [],
+                )?;
+            }
+            // The column already exists: this migration committed
+            // with it, so there is nothing to redo.
+            Err(_) => {}
         }
+        migration.commit()?;
         Ok(Self {
             conn: Mutex::new(conn),
             db_anchor: None,
