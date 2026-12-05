@@ -6,7 +6,7 @@ older guides that show a `whandlr_` prefix are outdated).
 
 Transport: the daemon serves MCP over HTTP only, at
 `POST http://127.0.0.1:9741/mcp` with an `Authorization: Bearer <token>`
-header, under the server name `whandlr`. There is no stdio mode in 0.5.0.
+header, under the server name `whandlr`. There is no stdio mode in 0.6.1.
 Connection and agent setup details are in [agents.md](agents.md).
 
 Classes:
@@ -90,7 +90,9 @@ The REST surface uses the `x-whandlr-confirm` header for confirmations:
 | `session_remove` | Remove a session and its local data | confirmed |
 
 `session_logout` and `session_remove` are L4 destructive and run only
-after the double elicitation described above. The rest of the session
+after the double elicitation described above, and only for admin or
+local callers: a session-scoped token is refused for both, even for
+its own session. The rest of the session
 lifecycle (pairing, start, token management) is deliberately not
 exposed as MCP tools. Use the CLI for those.
 
@@ -181,18 +183,18 @@ The same fields are on the REST identity route
 | `group_get_participants` | List group participants and admin flags; with `admins_only` set, only the admins | read |
 | `group_get_invite_link` | Current group invite link | read |
 | `group_create` | Create a group with initial participants | confirmed |
-| `group_add_participants` | Add participants to a group | write |
+| `group_add_participants` | Add participants to a group | confirmed |
 | `group_remove_participants` | Remove participants from a group | confirmed |
-| `group_promote_participants` | Promote participants to admin | write |
-| `group_demote_participants` | Demote participants from admin | write |
+| `group_promote_participants` | Promote participants to admin | confirmed |
+| `group_demote_participants` | Demote participants from admin | confirmed |
 | `group_set_name` | Set the group subject (name) | write |
 | `group_set_description` | Set the group description | write |
 | `group_set_picture` | Set the group picture from a media file | confirmed |
-| `group_revoke_invite_link` | Revoke the invite link and issue a new one | write |
-| `group_join` | Join a group from an invite link or code | write |
+| `group_revoke_invite_link` | Revoke the invite link and issue a new one | confirmed |
+| `group_join` | Join a group from an invite link or code | confirmed |
 | `group_leave` | Leave a group | confirmed |
-| `group_set_announce` | Toggle announcement only mode (admins post) | write |
-| `group_set_locked` | Toggle whether only admins can edit group info | write |
+| `group_set_announce` | Toggle announcement only mode (admins post) | confirmed |
+| `group_set_locked` | Toggle whether only admins can edit group info | confirmed |
 
 ## Presence
 
@@ -251,7 +253,8 @@ Agents do not need to poll. The daemon pushes events over the WebSocket
 surface (`/v1/ws`) the moment they happen. Each push is a JSON object with
 `type: "event"`; the event itself sits in `data`, and `data.kind` names it:
 `message_new` for incoming messages, with other kinds covering receipts for
-delivery and read state. The design target
+delivery and read state, and `pairing_success` when a pairing attempt links
+a session (exactly once per link; plain reconnects do not emit it). The design target
 is under 1 second from arrival to push on a local network. That figure is a
 target, not a measured guarantee.
 
@@ -278,9 +281,9 @@ It never replies on its own.
 - MCP: the daemon caps the number of concurrent MCP sessions and
   refuses new MCP sessions once the cap is reached.
 
-## Honest limits in 0.5.0
+## Honest limits in 0.6.1
 
-- The live adapter wires most operations in 0.5.0. Five operations are
+- The live adapter wires most operations in 0.6.1. Five operations are
   not available on the live path and return a clear upstream error
   instead: forwarding a message, downloading media, listing quick
   replies, and posting a text or media status. Business profile updates

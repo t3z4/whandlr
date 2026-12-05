@@ -17,7 +17,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -173,8 +173,9 @@ fn prune_idle_sessions(sessions: &mut HashMap<String, Arc<McpSession>>) {
 
 /// Fingerprint of a presented Bearer token: the first 16 hex chars of
 /// its SHA-256 digest. The raw token is never stored or logged, and
-/// neither is the full digest; the truncated fingerprint only ever
-/// lives inside in-memory ownership keys.
+/// neither is the full digest; the truncated fingerprint lives in
+/// in-memory ownership keys and, for an admin token used over MCP,
+/// in that warning's audit row so the token stays identifiable.
 fn token_fingerprint(raw_token: &str) -> String {
     let digest = Sha256::digest(raw_token.as_bytes());
     let mut out = String::with_capacity(16);
@@ -231,6 +232,10 @@ struct Shared {
     daemon: Arc<Daemon>,
     cfg: McpConfig,
     sessions: Mutex<HashMap<String, Arc<McpSession>>>,
+    /// Owner keys of admin tokens that already got the
+    /// admin-over-MCP warning, so one token warns once per daemon
+    /// lifetime instead of on every request it makes.
+    warned_admin_owners: Mutex<HashSet<String>>,
 }
 
 impl Shared {
@@ -274,6 +279,7 @@ fn build_router(
         daemon,
         cfg,
         sessions: Mutex::new(HashMap::new()),
+        warned_admin_owners: Mutex::new(HashSet::new()),
     });
     if let Some(sender) = shutdown {
         let mut receiver = sender.subscribe();
@@ -328,11 +334,40 @@ fn authenticate(shared: &Shared, headers: &HeaderMap) -> Result<(Caller, String)
         Some(token) if !token.is_empty() => match shared.daemon.authenticate(token) {
             Some(caller) => {
                 let owner = owner_key(&caller, Some(token));
+                warn_admin_over_mcp_once(shared, &caller, &owner);
                 Ok((caller, owner))
             }
             None => Err(unauthorized_response()),
         },
         _ => Err(unauthorized_response()),
+    }
+}
+
+/// Emit the admin-over-MCP warning the first time a given admin
+/// token authenticates over MCP. The daemon writes the log line
+/// and the audit row; session-scoped tokens never warn. The owner
+/// key carries the token fingerprint, so distinct admin tokens
+/// each warn once and repeats from the same token do not spam
+/// the audit log on every request.
+fn warn_admin_over_mcp_once(shared: &Shared, caller: &Caller, owner: &str) {
+    if !matches!(caller, Caller::Admin) {
+        return;
+    }
+    let first_use = {
+        let mut warned = shared
+            .warned_admin_owners
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        warned.insert(owner.to_owned())
+    };
+    if first_use {
+        // The owner key is "<caller label>:<token fingerprint>";
+        // pass the fingerprint on so the audit row identifies the
+        // exact token without storing it.
+        let fingerprint = owner.rsplit(':').next().unwrap_or_default();
+        shared
+            .daemon
+            .record_mcp_admin_token_warning(caller, fingerprint);
     }
 }
 
@@ -951,6 +986,7 @@ mod tests {
             daemon,
             cfg: McpConfig::default(),
             sessions: Mutex::new(HashMap::new()),
+            warned_admin_owners: Mutex::new(HashSet::new()),
         };
         let session = test_session(Caller::Admin);
         let (tx, mut rx) = mpsc::channel::<Event>(4);
@@ -981,6 +1017,84 @@ mod tests {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn bearer_headers(raw: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {raw}").parse().unwrap(),
+        );
+        headers
+    }
+
+    fn admin_warning_rows(daemon: &Daemon) -> usize {
+        daemon
+            .audit_list(&Caller::Admin, None, 100)
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.action == "mcp_admin_token")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn admin_token_over_mcp_warns_once_and_session_token_does_not_warn() {
+        let dir = std::env::temp_dir().join(format!(
+            "whandlr-mcp-admin-warning-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let daemon = Daemon::new_fake(&dir).await.unwrap();
+        let shared = Shared {
+            daemon: Arc::clone(&daemon),
+            cfg: McpConfig::default(),
+            sessions: Mutex::new(HashMap::new()),
+            warned_admin_owners: Mutex::new(HashSet::new()),
+        };
+        let session_id = whandlr_core::SessionId::new("alpha").unwrap();
+        daemon
+            .create_session(&Caller::Local, session_id.clone(), false)
+            .unwrap();
+        let admin_raw = daemon.create_token(&Caller::Local, "admin", None).unwrap();
+        let session_raw = daemon
+            .create_token(&Caller::Local, "session", Some(&session_id))
+            .unwrap();
+
+        // A session-scoped token authenticates with no warning row.
+        let (caller, _) = match authenticate(&shared, &bearer_headers(&session_raw)) {
+            Ok(pair) => pair,
+            Err(_) => panic!("session token must authenticate over MCP"),
+        };
+        assert!(matches!(caller, Caller::Session(_)));
+        assert_eq!(admin_warning_rows(&daemon), 0);
+
+        // An admin token warns on first MCP use, exactly once even
+        // when it authenticates again.
+        let (caller, _) = match authenticate(&shared, &bearer_headers(&admin_raw)) {
+            Ok(pair) => pair,
+            Err(_) => panic!("admin token must authenticate over MCP"),
+        };
+        assert_eq!(caller, Caller::Admin);
+        assert_eq!(admin_warning_rows(&daemon), 1);
+        let audit = daemon.audit_list(&Caller::Admin, None, 100).unwrap();
+        let row = audit
+            .iter()
+            .find(|entry| entry.action == "mcp_admin_token")
+            .unwrap();
+        assert_eq!(row.caller, "admin");
+        assert_eq!(row.result, "admin_token_over_mcp");
+        assert_eq!(row.content_hash, token_fingerprint(&admin_raw));
+        // The row is daemon-level, but a per-session listing (the
+        // REST and CLI audit surface) must show it too.
+        let scoped = daemon
+            .audit_list(&Caller::Local, Some(&session_id), 100)
+            .unwrap();
+        assert!(
+            scoped.iter().any(|entry| entry.action == "mcp_admin_token"),
+            "the warning row must appear in the per-session audit list: {scoped:?}"
+        );
+        let _ = authenticate(&shared, &bearer_headers(&admin_raw));
+        assert_eq!(admin_warning_rows(&daemon), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

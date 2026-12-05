@@ -1,12 +1,20 @@
 name: Release
 
-# Manual only, per project policy: releases are cut by hand with
-# workflow_dispatch, never from a push or a tag push.
+# Builds run automatically on every push to main and on every
+# version tag push (v*). A push to main only builds and uploads
+# artifacts. Publishing a GitHub Release stays with the tag push
+# and workflow_dispatch paths. workflow_dispatch takes an
+# explicit tag and publishes the same way a tag push does.
 on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and publish (for example 0.5.0)"
+        description: "Release tag to build and publish (for example v0.6.1)"
         required: true
         type: string
 
@@ -17,6 +25,11 @@ jobs:
   build:
     name: Build ${{ matrix.artifact_os }}-${{ matrix.artifact_arch }}
     runs-on: ${{ matrix.runner }}
+    env:
+      # This repository uses SHA-256 object format. Without this,
+      # actions/checkout initializes a SHA-1 repo and its fetch fails
+      # with "mismatched algorithms: client sha1; server sha256".
+      GIT_DEFAULT_HASH: sha256
     strategy:
       fail-fast: false
       matrix:
@@ -29,11 +42,11 @@ jobs:
             target: aarch64-unknown-linux-gnu
             artifact_os: linux
             artifact_arch: aarch64
-          - runner: macos-13
+          - runner: macos-15-intel
             target: x86_64-apple-darwin
             artifact_os: macos
             artifact_arch: x86_64
-          - runner: macos-14
+          - runner: macos-15
             target: aarch64-apple-darwin
             artifact_os: macos
             artifact_arch: aarch64
@@ -44,7 +57,9 @@ jobs:
     steps:
       - name: Validate the release tag
         env:
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
         shell: bash
         run: |
           set -eu
@@ -54,11 +69,20 @@ jobs:
               exit 1
               ;;
           esac
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$REF_TYPE" = "tag" ]; then
+            case "$TAG" in
+              v*) ;;
+              *)
+                echo "release tag must match v*: $TAG" >&2
+                exit 1
+                ;;
+            esac
+          fi
 
       - name: Check out the release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ inputs.tag || github.ref_name }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -71,7 +95,7 @@ jobs:
       - name: Package (unix)
         if: runner.os != 'Windows'
         env:
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         shell: bash
         run: |
           set -eu
@@ -85,7 +109,7 @@ jobs:
       - name: Package (windows)
         if: runner.os == 'Windows'
         env:
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         shell: pwsh
         run: |
           $archive = "whandlr-$env:TAG-windows-x86_64.zip"
@@ -99,20 +123,23 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: whandlr-${{ inputs.tag }}-${{ matrix.artifact_os }}-${{ matrix.artifact_arch }}
+          name: whandlr-${{ inputs.tag || github.ref_name }}-${{ matrix.artifact_os }}-${{ matrix.artifact_arch }}
           path: ${{ env.ARCHIVE }}
           if-no-files-found: error
 
   release:
     name: Publish release
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
+    env:
+      GIT_DEFAULT_HASH: sha256
     permissions:
       contents: write
     steps:
       - name: Validate the release tag
         env:
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         shell: bash
         run: |
           set -eu
@@ -122,11 +149,18 @@ jobs:
               exit 1
               ;;
           esac
+          case "$TAG" in
+            v*) ;;
+            *)
+              echo "release tag must match v*: $TAG" >&2
+              exit 1
+              ;;
+          esac
 
       - name: Check out the release tag
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ inputs.tag || github.ref_name }}
 
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
@@ -147,7 +181,7 @@ jobs:
       # from the matching section of CHANGELOG.md.
       - name: Extract release notes from CHANGELOG.md
         env:
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         shell: bash
         run: |
           set -eu
@@ -166,7 +200,7 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         shell: bash
         run: |
           set -eu

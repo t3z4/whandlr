@@ -19,7 +19,7 @@ set -u
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(dirname "$SCRIPT_DIR")
 INSTALL_SH="$REPO_ROOT/install.sh"
-TEST_VERSION="0.5.0"
+TEST_VERSION="0.6.1"
 PORT="${WHANDLR_TEST_PORT:-8791}"
 
 FAILURES=0
@@ -77,7 +77,7 @@ mkdir -p "$TEST_HOME" "$INSTALL_DIR_TEST" "$ART_DIR/stage"
 cat > "$ART_DIR/stage/whandlr" <<'EOF'
 #!/bin/sh
 if [ "${1:-}" = "--version" ]; then
-    echo "whandlr 0.5.0"
+    echo "whandlr 0.6.1"
     exit 0
 fi
 echo "whandlr dummy binary"
@@ -132,7 +132,7 @@ RC_FILE="$TEST_HOME/.bashrc"
 # Case 1: fresh install.
 if run_installer --version "$TEST_VERSION" > "$WORK/case1.log" 2>&1 \
     && [ -x "$INSTALL_DIR_TEST/whandlr" ] \
-    && [ "$("$INSTALL_DIR_TEST/whandlr" --version)" = "whandlr 0.5.0" ] \
+    && [ "$("$INSTALL_DIR_TEST/whandlr" --version)" = "whandlr 0.6.1" ] \
     && [ "$(count_in_file "$INSTALL_DIR_TEST" "$RC_FILE")" = "1" ]; then
     pass "fresh install: binary installed, version prints, PATH block added once"
 else
@@ -153,7 +153,7 @@ fi
 # Case 3: default install (no --version) resolves the asset from SHA256SUMS.
 if run_installer > "$WORK/case3.log" 2>&1 \
     && [ -x "$INSTALL_DIR_TEST/whandlr" ] \
-    && [ "$("$INSTALL_DIR_TEST/whandlr" --version)" = "whandlr 0.5.0" ]; then
+    && [ "$("$INSTALL_DIR_TEST/whandlr" --version)" = "whandlr 0.6.1" ]; then
     pass "default install: versioned asset resolved from SHA256SUMS, binary installed"
 else
     fail "default install (see $WORK/case3.log while debugging)"

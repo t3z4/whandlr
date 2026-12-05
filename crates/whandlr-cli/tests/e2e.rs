@@ -699,7 +699,7 @@ async fn e2e_mcp_initialize_tools_and_confirmation_gate() -> TestResult {
             "params": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": { "name": "whandlr-cli-e2e", "version": "0.5.0" }
+                "clientInfo": { "name": "whandlr-cli-e2e", "version": "0.6.1" }
             }
         }),
     )

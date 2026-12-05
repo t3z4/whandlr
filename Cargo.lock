@@ -3175,7 +3175,7 @@ dependencies = [
 
 [[package]]
 name = "whandlr-api"
-version = "0.5.0"
+version = "0.6.1"
 dependencies = [
  "axum",
  "serde",
@@ -3191,7 +3191,7 @@ dependencies = [
 
 [[package]]
 name = "whandlr-cli"
-version = "0.5.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -3224,16 +3224,17 @@ dependencies = [
 
 [[package]]
 name = "whandlr-core"
-version = "0.5.0"
+version = "0.6.1"
 dependencies = [
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "uuid",
 ]
 
 [[package]]
 name = "whandlr-mcp"
-version = "0.5.0"
+version = "0.6.1"
 dependencies = [
  "axum",
  "serde",
@@ -3252,7 +3253,7 @@ dependencies = [
 
 [[package]]
 name = "whandlr-policy"
-version = "0.5.0"
+version = "0.6.1"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -3261,7 +3262,7 @@ dependencies = [
 
 [[package]]
 name = "whandlr-session"
-version = "0.5.0"
+version = "0.6.1"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -3283,7 +3284,7 @@ dependencies = [
 
 [[package]]
 name = "whandlr-store"
-version = "0.5.0"
+version = "0.6.1"
 dependencies = [
  "libc",
  "rusqlite",
@@ -3296,7 +3297,7 @@ dependencies = [
 
 [[package]]
 name = "whandlr-wa"
-version = "0.5.0"
+version = "0.6.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3309,7 +3310,7 @@ dependencies = [
 
 [[package]]
 name = "whandlr-ws"
-version = "0.5.0"
+version = "0.6.1"
 dependencies = [
  "axum",
  "futures-util",

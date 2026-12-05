@@ -4,6 +4,18 @@
 
 + add `whandlr update`: checks the latest GitHub release, downloads the Linux build for the current platform (x86_64 or aarch64), verifies it against the release SHA256SUMS, and replaces the running binary in place; already latest is a no-op, and any checksum mismatch, missing asset, or network error leaves the current binary untouched
 
+## 0.6.1
+
++ run CI workflows automatically on pushes and pull requests
++ fix session logout accepting a session-scoped token for its own session: logout now requires an admin or local caller, like session remove
++ require confirmation for group writes that change membership
++ mint a session-scoped MCP token in agentic setup, and record a visible audit row when an admin token is used over MCP
++ fix Cargo.lock so builds with --locked pass again
++ make check-deps.sh executable
++ emit a pairing_success websocket event exactly once when a pairing attempt links a session; plain reconnects of an already linked session do not emit it
+
+## 0.6.0
+
 + add daemon driven pairing: an admin token can start a pairing attempt over REST by phone number (returns the 8 digit pairing code) or by QR (returns the QR payload), with status and long poll wait routes; attempts expire after 120 seconds, a new attempt replaces the previous code, and starts are rate limited per session
 + change `whandlr session add` to drive the daemon pairing endpoints when the daemon is running, keeping the in-process wizard when it is stopped
 + remove a group from the group list after the account leaves it, without deleting its stored message history
@@ -19,6 +31,7 @@
 + add configured owner on the identity surface: set WHANDLR_OWNER_JID before starting the daemon and identity_get_own_info, the REST identity route, and whandlr session identity report it as configured, not_configured, or invalid
 + add admins_only filter to group participants on REST, MCP, and a new whandlr groups participants CLI command
 + add load-context agent Skill: load own identity and configured owner, group participants and admins, and recent history before replying
++ add screenshots of the terminal interface to the README
 
 ## 0.5.0
 

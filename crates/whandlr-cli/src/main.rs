@@ -1798,7 +1798,7 @@ fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
             {
                 let _ = pid;
                 Err(CliError::general(
-                    "daemon stop is only supported on unix in 0.5.0; stop the daemon with Ctrl-C instead",
+                    "daemon stop is only supported on unix in 0.6.1; stop the daemon with Ctrl-C instead",
                 ))
             }
         }
@@ -4062,8 +4062,12 @@ async fn cmd_menu(cli: &Cli) -> CliResult<()> {
         token: rest.token.clone(),
     };
     let input = StdinLineReader::stdin();
+    // Pass the stdout handle itself, not a lock on it: menu jobs run
+    // on a worker thread and print through println!, which takes the
+    // stdout lock per call. Holding the lock for the whole menu
+    // session would deadlock the first job that prints.
     let stdout = std::io::stdout();
-    let code = menu::run_menu(&data, input, stdout.lock(), style, &actions).await;
+    let code = menu::run_menu(&data, input, stdout, style, &actions).await;
     if code != 0 {
         std::process::exit(code);
     }
