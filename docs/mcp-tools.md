@@ -253,7 +253,8 @@ Agents do not need to poll. The daemon pushes events over the WebSocket
 surface (`/v1/ws`) the moment they happen. Each push is a JSON object with
 `type: "event"`; the event itself sits in `data`, and `data.kind` names it:
 `message_new` for incoming messages, with other kinds covering receipts for
-delivery and read state. The design target
+delivery and read state, and `pairing_success` when a pairing attempt links
+a session (exactly once per link; plain reconnects do not emit it). The design target
 is under 1 second from arrival to push on a local network. That figure is a
 target, not a measured guarantee.
 

@@ -231,6 +231,23 @@ impl PairingAttemptStatus {
 #[derive(Clone, Debug)]
 struct PairingAttempt {
     generation: u64,
+    /// The generation this attempt armed in the actor's pairing
+    /// gate, captured when its start returned. The daemon's own
+    /// `generation` above is a daemon wide counter for status
+    /// views; this is the gate's counter, and it is the one a
+    /// settle must veto. Gate generations are minted from a
+    /// counter the daemon shares with every gate it spawns, so a
+    /// generation is unique for the daemon's lifetime and never
+    /// restarts on an actor respawn. The two are recorded side by
+    /// side here so every settle targets exactly its own attempt:
+    /// a veto scoped to a generation that is no longer live in the
+    /// gate it is delivered to is a no-op, so a late settle can
+    /// never kill a replacement attempt, not even one armed on a
+    /// respawned actor after the settled attempt's actor died.
+    /// Zero means no gate generation was live when the start
+    /// returned (for example the session was already online)
+    /// or none has been captured yet, and vetoing it is a no-op.
+    gate_generation: u64,
     method: PairingMethod,
     payload: PairingInfo,
     status: PairingAttemptStatus,
@@ -637,6 +654,12 @@ pub struct Daemon {
     hub: Mutex<HashMap<SessionId, broadcast::Sender<NormalizedEvent>>>,
     pairing_attempts: Mutex<HashMap<SessionId, PairingAttempt>>,
     pairing_generation: Mutex<u64>,
+    /// Source of pairing gate generations for every actor this
+    /// daemon spawns. Shared across respawns, so a gate generation
+    /// is unique for the daemon's lifetime: a veto captured from an
+    /// attempt on a dead actor can never alias the live generation
+    /// of an attempt armed on a respawned actor.
+    pairing_gate_counter: Arc<std::sync::atomic::AtomicU64>,
     fake_handles: Arc<Mutex<HashMap<SessionId, FakeHandle>>>,
     seq_high_water: Arc<Mutex<HashMap<SessionId, u64>>>,
     daemon_lock_file: std::fs::File,
@@ -724,6 +747,7 @@ impl Daemon {
             hub: Mutex::new(HashMap::new()),
             pairing_attempts: Mutex::new(HashMap::new()),
             pairing_generation: Mutex::new(0),
+            pairing_gate_counter: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             fake_handles: Arc::new(Mutex::new(HashMap::new())),
             seq_high_water: Arc::new(Mutex::new(HashMap::new())),
             daemon_lock_file: lock_file,
@@ -1124,6 +1148,7 @@ impl Daemon {
                 self.hub_sender(id),
                 Arc::clone(&self.fake_handles),
                 Arc::clone(&self.seq_high_water),
+                Arc::clone(&self.pairing_gate_counter),
             );
             actors.insert(id.clone(), handle);
         }
@@ -1133,7 +1158,8 @@ impl Daemon {
     /// Send a lifecycle command (Start or Pair) to a spawned actor,
     /// dropping a dead handle so a later call can retry.
     async fn lifecycle_command(&self, id: &SessionId, pair: bool) -> Result<(), SessionError> {
-        self.lifecycle_command_mode(id, pair, false, None).await
+        self.lifecycle_command_mode(id, pair, false, None, None)
+            .await
     }
 
     async fn lifecycle_command_mode(
@@ -1142,13 +1168,22 @@ impl Daemon {
         pair: bool,
         restart: bool,
         phone: Option<String>,
+        started_unix: Option<i64>,
     ) -> Result<(), SessionError> {
         let sent = if pair && restart {
-            self.send_command(id, |reply| Command::PairRestart { phone, reply })
-                .await
+            self.send_command(id, |reply| Command::PairRestart {
+                phone,
+                started_unix,
+                reply,
+            })
+            .await
         } else if pair {
-            self.send_command(id, |reply| Command::Pair { phone, reply })
-                .await
+            self.send_command(id, |reply| Command::Pair {
+                phone,
+                started_unix,
+                reply,
+            })
+            .await
         } else {
             self.send_command(id, |reply| Command::Start { reply })
                 .await
@@ -1411,7 +1446,8 @@ impl Daemon {
         caller: &Caller,
         id: &SessionId,
     ) -> Result<PairingStart, SessionError> {
-        self.pair_session_locked_mode(caller, id, false, None).await
+        self.pair_session_locked_mode(caller, id, false, None, None)
+            .await
     }
 
     async fn pair_session_locked_mode(
@@ -1420,6 +1456,7 @@ impl Daemon {
         id: &SessionId,
         restart: bool,
         phone: Option<String>,
+        started_unix: Option<i64>,
     ) -> Result<PairingStart, SessionError> {
         // Starting a pairing flow needs a local or admin caller, and
         // only those caller classes ever receive the pairing payload.
@@ -1440,7 +1477,7 @@ impl Daemon {
         // a logged out session, while Pair is the legal re-pair path
         // out of LoggedOut.
         self.ensure_actor(id)?;
-        self.lifecycle_command_mode(id, true, restart, phone)
+        self.lifecycle_command_mode(id, true, restart, phone, started_unix)
             .await?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         // The first moment the poll loop observes the session Online
@@ -1608,6 +1645,12 @@ impl Daemon {
             previous.failure_reason = None;
             previous.method = method;
             previous.generation = generation;
+            // The replacement has not armed its gate generation yet;
+            // a settle of this placeholder must not veto the previous
+            // attempt's generation a second time under the new
+            // attempt's identity. The finished attempt below records
+            // the real gate generation.
+            previous.gate_generation = 0;
             previous.started_unix = started;
             previous.expires_unix = started + PAIRING_TTL_SECS;
             previous.starting = true;
@@ -1637,11 +1680,12 @@ impl Daemon {
             None
         };
         let start = match self
-            .pair_session_locked_mode(caller, id, restart, pair_phone)
+            .pair_session_locked_mode(caller, id, restart, pair_phone, Some(started))
             .await
         {
             Ok(start) => start,
             Err(err) => {
+                self.sync_attempt_gate_generation(id);
                 self.fail_pending_pairing_attempt(id, "pairing start failed");
                 return Err(err);
             }
@@ -1652,6 +1696,7 @@ impl Daemon {
             _ => (None, None),
         };
         if start.pairing.is_some() && code.is_none() && qr.is_none() {
+            self.sync_attempt_gate_generation(id);
             self.fail_pending_pairing_attempt(id, "pairing start failed");
             return Err(SessionError::Wa(WaError::Upstream(format!(
                 "the adapter did not provide a {} pairing payload",
@@ -1659,8 +1704,20 @@ impl Daemon {
             ))));
         }
         let linked = start.state == SessionState::Online && start.pairing.is_none();
+        // The actor armed this attempt in its pairing gate before
+        // answering the start command, so the gate's live generation
+        // now is this attempt's. Record it on the attempt: every
+        // later settle vetoes exactly this generation. A session
+        // that was already online armed nothing (or consumed its
+        // generation at the link), so this reads 0 there, which a
+        // veto treats as a no-op.
+        let gate_generation = self
+            .actor_handle(id)
+            .map(|handle| handle.pairing_gate.live_generation())
+            .unwrap_or(0);
         let attempt = PairingAttempt {
             generation,
+            gate_generation,
             method,
             payload: start.pairing.clone().unwrap_or_default(),
             status: if linked {
@@ -1684,12 +1741,46 @@ impl Daemon {
     /// flow (stop, logout, a failed replacement start) so the
     /// reported attempt result never depends on when a status poll
     /// happens to run. Terminal attempts are left untouched.
+    /// Record the gate generation currently live in the actor on
+    /// the pending attempt for the session, if any. Used on the
+    /// failed start paths of `start_pairing`: the placeholder those
+    /// paths settle carries no gate generation of its own, but the
+    /// start it belongs to may already have armed one in the actor,
+    /// and that is the generation its settle must veto.
+    fn sync_attempt_gate_generation(&self, id: &SessionId) {
+        let Some(handle) = self.actor_handle(id) else {
+            return;
+        };
+        let live = handle.pairing_gate.live_generation();
+        if let Some(attempt) = lock(&self.pairing_attempts).get_mut(id) {
+            if attempt.status == PairingAttemptStatus::Pending {
+                attempt.gate_generation = live;
+            }
+        }
+    }
+
     fn fail_pending_pairing_attempt(&self, id: &SessionId, reason: &str) {
+        let mut settled_generation = None;
         if let Some(attempt) = lock(&self.pairing_attempts).get_mut(id) {
             if attempt.status == PairingAttemptStatus::Pending {
                 attempt.status = PairingAttemptStatus::Failed;
                 attempt.failure_reason = Some(reason.to_owned());
                 attempt.payload = PairingInfo::default();
+                settled_generation = Some(attempt.gate_generation);
+            }
+        }
+        if let Some(generation) = settled_generation {
+            // The attempt is dead: veto its own gate generation in
+            // the actor so a link that still arrives cannot fire
+            // pairing_success for it. The veto is scoped to that
+            // generation, and gate generations are unique for the
+            // daemon's lifetime, so if the handle re-resolved here
+            // belongs to a replacement attempt, or even to a
+            // respawned actor after the settled attempt's actor
+            // died, this is a no-op instead of killing the fresh
+            // attempt.
+            if let Some(handle) = self.actor_handle(id) {
+                handle.pairing_gate.veto(generation);
             }
         }
     }
@@ -1711,6 +1802,8 @@ impl Daemon {
         self.check_read(caller, id)?;
         let mut attempts = lock(&self.pairing_attempts);
         let attempt = attempts.get_mut(id).ok_or(SessionError::NoPairingAttempt)?;
+        let mut settled_dead = false;
+        let mut settled_gate_generation = 0;
         if attempt.status == PairingAttemptStatus::Pending && !attempt.starting {
             let failure = self
                 .fake_handle(id)
@@ -1741,8 +1834,36 @@ impl Daemon {
                     _ => {}
                 }
             }
+            settled_dead = matches!(
+                attempt.status,
+                PairingAttemptStatus::Failed | PairingAttemptStatus::Expired
+            );
+            if settled_dead {
+                // Capture the settled attempt's gate generation
+                // while the attempts lock is still held, before any
+                // replacement can overwrite the attempt.
+                settled_gate_generation = attempt.gate_generation;
+            }
         }
-        Ok(attempt_view(id, attempt))
+        let view = attempt_view(id, attempt);
+        drop(attempts);
+        if settled_dead {
+            // The attempt is dead: a link that still arrives later
+            // must not publish pairing_success for it. This read
+            // holds no lifecycle lock, so a replacement start can
+            // complete between the settle above and this veto, and
+            // the settled attempt's actor can even be gone and
+            // respawned in that window; the veto is scoped to the
+            // settled attempt's own gate generation, and gate
+            // generations are unique for the daemon's lifetime, so
+            // in either interleaving it finds a different live
+            // generation and is a no-op instead of killing the
+            // fresh attempt.
+            if let Some(handle) = self.actor_handle(id) {
+                handle.pairing_gate.veto(settled_gate_generation);
+            }
+        }
+        Ok(view)
     }
 
     /// Long poll form of `pairing_status`: blocks until the attempt
@@ -5983,6 +6104,496 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_pairing_success_event_fires_once_when_pairing_links() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pair-success-event").await?;
+        daemon.ensure_actor(&id)?;
+        let handle = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after actor spawn")?;
+        handle.hold_pairing();
+        let mut receiver = match daemon.subscribe(&id) {
+            Some(receiver) => receiver,
+            None => unreachable!("session must be subscribable"),
+        };
+        let start = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(start.view.status, PairingAttemptStatus::Pending);
+        handle.complete_pairing();
+        let view = daemon.wait_pairing(&Caller::Admin, &id, 10).await?;
+        assert_eq!(view.status, PairingAttemptStatus::Linked);
+        // Collect everything the hub publishes in a bounded window:
+        // exactly one pairing_success, with the plain envelope and no
+        // pairing payload on it.
+        let mut successes: Vec<NormalizedEvent> = Vec::new();
+        let collect = async {
+            while let Ok(event) = receiver.recv().await {
+                if event.kind == EventKind::PairingSuccess {
+                    successes.push(event);
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), collect).await;
+        assert_eq!(successes.len(), 1, "exactly one pairing_success event");
+        let event = &successes[0];
+        assert_eq!(event.session_id, id);
+        assert!(event.seq.0 > 0, "event carries a sequence number");
+        assert!(event.text.is_none(), "no pairing payload on the event");
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn critic_late_settle_veto_for_replaced_attempt_keeps_fresh_link() -> TestResult {
+        // Daemon level form of the late veto race: attempt 1 starts
+        // and presents, a replacement attempt starts and presents,
+        // and only then does the veto for attempt 1's settle land.
+        // The daemon records each attempt's gate generation at
+        // start, so the late veto can be aimed at attempt 1 exactly;
+        // scoped to that generation it must leave the replacement
+        // live, and the replacement's link must emit exactly one
+        // pairing_success.
+        let (daemon, cfg, id) = daemon_with_session("critic-late-veto").await?;
+        daemon.ensure_actor(&id)?;
+        let handle = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after actor spawn")?;
+        handle.hold_pairing();
+        let mut receiver = match daemon.subscribe(&id) {
+            Some(receiver) => receiver,
+            None => unreachable!("session must be subscribable"),
+        };
+        let first = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(first.view.status, PairingAttemptStatus::Pending);
+        let first_gate_generation = lock(&daemon.pairing_attempts)
+            .get(&id)
+            .map(|attempt| attempt.gate_generation)
+            .unwrap_or(0);
+        assert_ne!(
+            first_gate_generation, 0,
+            "the first attempt's gate generation must be recorded"
+        );
+        let second = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(second.view.status, PairingAttemptStatus::Pending);
+        let second_gate_generation = lock(&daemon.pairing_attempts)
+            .get(&id)
+            .map(|attempt| attempt.gate_generation)
+            .unwrap_or(0);
+        assert_ne!(
+            second_gate_generation, first_gate_generation,
+            "the replacement must arm its own gate generation"
+        );
+        // Attempt 1's settle veto lands late, after the replacement
+        // is live: this is the veto pairing_status_at issues for a
+        // settled attempt, aimed at attempt 1's recorded generation.
+        let actor_handle = daemon
+            .actor_handle(&id)
+            .ok_or("actor handle missing after pairing starts")?;
+        assert!(
+            !actor_handle.pairing_gate.veto(first_gate_generation),
+            "the late veto for attempt 1 must not clear the replacement's generation"
+        );
+        assert_eq!(
+            actor_handle.pairing_gate.live_generation(),
+            second_gate_generation,
+            "the replacement's generation must still be live"
+        );
+        handle.complete_pairing();
+        let view = daemon.wait_pairing(&Caller::Admin, &id, 10).await?;
+        assert_eq!(view.status, PairingAttemptStatus::Linked);
+        let mut successes = 0;
+        let collect = async {
+            while let Ok(event) = receiver.recv().await {
+                if event.kind == EventKind::PairingSuccess {
+                    successes += 1;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), collect).await;
+        assert_eq!(
+            successes, 1,
+            "exactly one pairing_success for the replacement attempt"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn critic_r3_respawn_stale_veto_kills_fresh_link() -> TestResult {
+        // Respawn form of the stale veto race: attempt 1 starts on
+        // actor A and is settled Expired by a status read, which
+        // captures its gate generation for the post-lock veto. In
+        // the open window after that settle, stop_session removes
+        // actor A and a fresh start_pairing respawns actor B, whose
+        // attempt 2 arms a generation in B's brand new gate. The
+        // stale veto for attempt 1 is then delivered through the
+        // re-resolved current handle, exactly the way
+        // pairing_status_at delivers it. Gate generations restart
+        // at 1 on a fresh gate, so on the broken code attempt 2
+        // records the same generation as attempt 1 and the stale
+        // veto clears its live mark: its link then emits no
+        // pairing_success at all.
+        let (daemon, cfg, id) = daemon_with_session("critic-r3-respawn").await?;
+        daemon.ensure_actor(&id)?;
+        let handle_a = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after actor spawn")?;
+        handle_a.hold_pairing();
+        let mut receiver = match daemon.subscribe(&id) {
+            Some(receiver) => receiver,
+            None => unreachable!("session must be subscribable"),
+        };
+        let first = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(first.view.status, PairingAttemptStatus::Pending);
+        let first_gate_generation = lock(&daemon.pairing_attempts)
+            .get(&id)
+            .map(|attempt| attempt.gate_generation)
+            .unwrap_or(0);
+        assert_ne!(
+            first_gate_generation, 0,
+            "the first attempt's gate generation must be recorded"
+        );
+        // Settle attempt 1 the way a status poll at its deadline
+        // does; the veto it issues lands on actor A's gate here.
+        let expired = daemon.pairing_status_at(&Caller::Admin, &id, first.view.expires_unix)?;
+        assert_eq!(expired.status, PairingAttemptStatus::Expired);
+        // The open window: the session stops, actor A is removed,
+        // and a fresh pairing start respawns actor B.
+        daemon.stop_session(&Caller::Admin, &id).await?;
+        daemon.ensure_actor(&id)?;
+        let handle_b = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after actor respawn")?;
+        handle_b.hold_pairing();
+        let second = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(second.view.status, PairingAttemptStatus::Pending);
+        let second_gate_generation = lock(&daemon.pairing_attempts)
+            .get(&id)
+            .map(|attempt| attempt.gate_generation)
+            .unwrap_or(0);
+        assert_ne!(
+            second_gate_generation, 0,
+            "the respawned attempt's gate generation must be recorded"
+        );
+        assert_ne!(
+            second_gate_generation, first_gate_generation,
+            "a respawned actor must never reuse a settled attempt's gate generation"
+        );
+        // The stale veto for attempt 1 lands now, delivered via
+        // the current (respawned) actor handle, as pairing_status_at
+        // delivers it after re-resolving the handle.
+        let current_handle = daemon
+            .actor_handle(&id)
+            .ok_or("actor handle missing after respawn")?;
+        assert!(
+            !current_handle.pairing_gate.veto(first_gate_generation),
+            "the stale veto for attempt 1 must not clear attempt 2's live generation"
+        );
+        assert_eq!(
+            current_handle.pairing_gate.live_generation(),
+            second_gate_generation,
+            "attempt 2's generation must still be live after the stale veto"
+        );
+        handle_b.complete_pairing();
+        let view = daemon.wait_pairing(&Caller::Admin, &id, 10).await?;
+        assert_eq!(view.status, PairingAttemptStatus::Linked);
+        let mut successes = 0;
+        let collect = async {
+            while let Ok(event) = receiver.recv().await {
+                if event.kind == EventKind::PairingSuccess {
+                    successes += 1;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), collect).await;
+        assert_eq!(
+            successes, 1,
+            "exactly one pairing_success for the respawned attempt"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pairing_success_event_fires_once_for_pair_session_flow() -> TestResult {
+        // The plain pair flow: the fake connect presents its payloads
+        // and links in one pass, and the adapter emits no success
+        // event of its own on this path, so any pairing_success a
+        // subscriber sees here is published by the actor.
+        let (daemon, cfg, id) = daemon_with_session("pair-success-flow").await?;
+        let mut receiver = match daemon.subscribe(&id) {
+            Some(receiver) => receiver,
+            None => unreachable!("session must be subscribable"),
+        };
+        let start = daemon.pair_session(&Caller::Local, &id).await?;
+        assert!(start.pairing.is_some(), "pair flow presents a payload");
+        let mut successes = 0;
+        let collect = async {
+            while let Ok(event) = receiver.recv().await {
+                if event.kind == EventKind::PairingSuccess {
+                    successes += 1;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), collect).await;
+        assert_eq!(successes, 1, "exactly one pairing_success event");
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_reconnect_without_pairing_emits_no_pairing_success() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("pair-success-reconnect").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let mut receiver = match daemon.subscribe(&id) {
+            Some(receiver) => receiver,
+            None => unreachable!("session must be subscribable"),
+        };
+        while receiver.try_recv().is_ok() {}
+        let handle = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after session start")?;
+        // A reconnect of the live, already linked adapter: it reports
+        // online again without presenting any pairing payload, so no
+        // pairing_success may follow.
+        handle.inject_connection();
+        let mut successes = 0;
+        let collect = async {
+            while let Ok(event) = receiver.recv().await {
+                if event.kind == EventKind::PairingSuccess {
+                    successes += 1;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), collect).await;
+        assert_eq!(successes, 0, "a plain reconnect emits no pairing_success");
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pairing_success_not_emitted_for_failed_attempt() -> TestResult {
+        // A rejected attempt settles Failed. The actor's own backoff
+        // retry then reconnects and comes online with fresh payloads,
+        // but that connect is not a daemon attempt: no pairing_success
+        // may be published for the failed attempt.
+        let (daemon, cfg, id) = daemon_with_session("pair-success-failed").await?;
+        daemon.ensure_actor(&id)?;
+        let handle = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after actor spawn")?;
+        handle.hold_pairing();
+        let mut receiver = match daemon.subscribe(&id) {
+            Some(receiver) => receiver,
+            None => unreachable!("session must be subscribable"),
+        };
+        let start = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(start.view.status, PairingAttemptStatus::Pending);
+        handle.fail_pairing("link rejected by phone");
+        let view = daemon.wait_pairing(&Caller::Admin, &id, 10).await?;
+        assert_eq!(view.status, PairingAttemptStatus::Failed);
+        // Wait for the actor retry to bring the session online: the
+        // zero count below is only meaningful once it has.
+        let mut online = false;
+        for _ in 0..100 {
+            if daemon.session_view(&id)?.state == SessionState::Online {
+                online = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(online, "actor retry brings the session online");
+        let mut successes = 0;
+        let collect = async {
+            while let Ok(event) = receiver.recv().await {
+                if event.kind == EventKind::PairingSuccess {
+                    successes += 1;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), collect).await;
+        assert_eq!(successes, 0, "no pairing_success for a failed attempt");
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_pairing_success_not_emitted_after_attempt_expired() -> TestResult {
+        // The attempt settles Expired at its deadline. A link signal
+        // that still arrives afterwards brings the session online,
+        // but the attempt is dead: no pairing_success may follow.
+        let (daemon, cfg, id) = daemon_with_session("pair-success-expired").await?;
+        daemon.ensure_actor(&id)?;
+        let handle = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after actor spawn")?;
+        handle.hold_pairing();
+        let mut receiver = match daemon.subscribe(&id) {
+            Some(receiver) => receiver,
+            None => unreachable!("session must be subscribable"),
+        };
+        let start = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(start.view.status, PairingAttemptStatus::Pending);
+        let expired = daemon.pairing_status_at(&Caller::Admin, &id, start.view.expires_unix)?;
+        assert_eq!(expired.status, PairingAttemptStatus::Expired);
+        handle.complete_pairing();
+        // The link really happened; only the event is suppressed.
+        let mut online = false;
+        for _ in 0..50 {
+            if daemon.session_view(&id)?.state == SessionState::Online {
+                online = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(online, "late link brings the session online");
+        let mut successes = 0;
+        let collect = async {
+            while let Ok(event) = receiver.recv().await {
+                if event.kind == EventKind::PairingSuccess {
+                    successes += 1;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), collect).await;
+        assert_eq!(successes, 0, "no pairing_success for an expired attempt");
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn critic_expired_attempt_emits_after_pair_session_rearm() -> TestResult {
+        // An attempt that expired and was settled by a status read is
+        // dead. A later plain pair_session must not re-arm that same
+        // attempt: when its held connect finally links, no
+        // pairing_success may be published for it.
+        let (daemon, cfg, id) = daemon_with_session("critic-expired-rearm").await?;
+        daemon.ensure_actor(&id)?;
+        let handle = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after actor spawn")?;
+        handle.hold_pairing();
+        let mut receiver = match daemon.subscribe(&id) {
+            Some(receiver) => receiver,
+            None => unreachable!("session must be subscribable"),
+        };
+        let start = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(start.view.status, PairingAttemptStatus::Pending);
+        let expired = daemon.pairing_status_at(&Caller::Admin, &id, start.view.expires_unix)?;
+        assert_eq!(expired.status, PairingAttemptStatus::Expired);
+        let _ = daemon.pair_session(&Caller::Local, &id).await?;
+        handle.complete_pairing();
+        let mut online = false;
+        for _ in 0..50 {
+            if daemon.session_view(&id)?.state == SessionState::Online {
+                online = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(online, "late link brings the session online");
+        let mut successes = 0;
+        let collect = async {
+            while let Ok(event) = receiver.recv().await {
+                if event.kind == EventKind::PairingSuccess {
+                    successes += 1;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), collect).await;
+        assert_eq!(
+            successes, 0,
+            "no pairing_success for an expired attempt re-armed by pair_session"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pairing_success_after_restart_is_once_ordered_and_not_duplicated() -> TestResult {
+        // The PairRestart path (a replacement start_pairing) must
+        // still emit: exactly one pairing_success, immediately after
+        // the connection event that links the session (consecutive
+        // seq), and a duplicate Online report must not emit a second.
+        let (daemon, cfg, id) = daemon_with_session("critic-restart-emits").await?;
+        daemon.ensure_actor(&id)?;
+        let handle = daemon
+            .fake_handle(&id)
+            .ok_or("fake handle missing after actor spawn")?;
+        handle.hold_pairing();
+        let mut receiver = match daemon.subscribe(&id) {
+            Some(receiver) => receiver,
+            None => unreachable!("session must be subscribable"),
+        };
+        let first = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(first.view.status, PairingAttemptStatus::Pending);
+        let second = daemon
+            .start_pairing(&Caller::Admin, &id, PairingMethod::Qr, None)
+            .await?;
+        assert_eq!(second.view.status, PairingAttemptStatus::Pending);
+        assert_ne!(second.view.generation, first.view.generation);
+        handle.complete_pairing();
+        let view = daemon.wait_pairing(&Caller::Admin, &id, 10).await?;
+        assert_eq!(view.status, PairingAttemptStatus::Linked);
+        handle.inject_connection();
+        let mut events: Vec<NormalizedEvent> = Vec::new();
+        let collect = async {
+            while let Ok(event) = receiver.recv().await {
+                events.push(event);
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), collect).await;
+        let successes: Vec<&NormalizedEvent> = events
+            .iter()
+            .filter(|event| event.kind == EventKind::PairingSuccess)
+            .collect();
+        assert_eq!(
+            successes.len(),
+            1,
+            "exactly one pairing_success: {events:?}"
+        );
+        let success = successes[0];
+        let connection = events
+            .iter()
+            .find(|event| {
+                event.kind == EventKind::Connection && event.state == Some(SessionState::Online)
+            })
+            .ok_or("the linking connection event must be published")?;
+        assert_eq!(
+            success.seq.0,
+            connection.seq.0 + 1,
+            "pairing_success follows the connection event with the next seq"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn session_pairing_attempt_failed_carries_fake_reason() -> TestResult {
         let (daemon, cfg, id) = daemon_with_session("pair-fail").await?;
         daemon.ensure_actor(&id)?;
@@ -6271,6 +6882,7 @@ mod tests {
             cmd_tx,
             state,
             pairing,
+            pairing_gate: Arc::new(actor::PairingGate::new()),
             join: Arc::new(Mutex::new(Some(join))),
         };
         actor::lock(&daemon.actors).insert(id.clone(), handle);
@@ -6333,6 +6945,7 @@ mod tests {
             cmd_tx,
             state,
             pairing,
+            pairing_gate: Arc::new(actor::PairingGate::new()),
             join: Arc::new(Mutex::new(Some(join))),
         };
         actor::lock(&daemon.actors).insert(id.clone(), handle);
@@ -6392,6 +7005,7 @@ mod tests {
             cmd_tx,
             state,
             pairing,
+            pairing_gate: Arc::new(actor::PairingGate::new()),
             join: Arc::new(Mutex::new(Some(join))),
         };
         actor::lock(&daemon.actors).insert(id.clone(), handle);
@@ -8516,6 +9130,7 @@ mod tests {
             cmd_tx,
             state,
             pairing,
+            pairing_gate: Arc::new(actor::PairingGate::new()),
             join: Arc::new(Mutex::new(Some(join))),
         };
         actor::lock(&daemon.actors).insert(id.clone(), handle);

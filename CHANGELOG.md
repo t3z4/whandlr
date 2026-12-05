@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ emit a pairing_success websocket event exactly once when a pairing attempt links a session; plain reconnects of an already linked session do not emit it
 + fix session logout accepting a session-scoped token for its own session: logout now requires an admin or local caller, like session remove
 
 ## 0.6.0
