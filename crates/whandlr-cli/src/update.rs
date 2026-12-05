@@ -164,7 +164,7 @@ pub(crate) fn is_newer(current: &str, latest: &str) -> UpdateResult<bool> {
             return Ok(l > c);
         }
     }
-    Ok(false)
+    Ok(current_parsed.prerelease)
 }
 
 /// The artifact file name for a release tag and a Rust `ARCH` value, or
