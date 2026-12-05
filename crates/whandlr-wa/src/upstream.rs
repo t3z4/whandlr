@@ -493,9 +493,9 @@ fn detect_edit(
                         // reaches the store instead of taking the
                         // bodyless path reserved for encrypted
                         // envelopes.
-                        let has_media = edited.image_message.is_some()
-                            || edited.video_message.is_some()
-                            || edited.document_message.is_some();
+                        let has_media = edited.image_message.as_option().is_some()
+                            || edited.video_message.as_option().is_some()
+                            || edited.document_message.as_option().is_some();
                         has_media.then(String::new)
                     })
             });
