@@ -4940,6 +4940,110 @@ mod tests {
         assert_eq!(store.pn_for_lid(&session, &group).unwrap(), None);
     }
 
+    /// Install a trigger that aborts any write of the `owner_lid`
+    /// session meta row, so a test can fail an owner write in the
+    /// middle of its statement sequence deterministically.
+    fn fail_owner_lid_writes(store: &Store) {
+        let conn = store.lock();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_owner_lid_write \
+             BEFORE INSERT ON session_meta WHEN NEW.key = 'owner_lid' \
+             BEGIN SELECT RAISE(ABORT, 'injected owner_lid failure'); END",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn set_owner_is_atomic_when_a_later_write_fails() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let next = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let next_lid = Jid::parse("19998887776655@lid").unwrap();
+
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        fail_owner_lid_writes(&store);
+        // The owner_jid upsert runs before the owner_lid write that
+        // the trigger aborts. Without one transaction for the whole
+        // change, the new owner number stays persisted next to the
+        // previous owner's genuine LID, and the previous owner would
+        // still match through the LID half of the principal.
+        let result = store.set_owner(&session, &next, Some(&next_lid));
+        assert!(result.is_err(), "the injected failure must surface");
+        assert_eq!(
+            store.owner_jid(&session).unwrap(),
+            Some(pn),
+            "a failed owner change must not persist the new owner number"
+        );
+        assert_eq!(
+            store.owner_lid(&session).unwrap(),
+            Some(lid),
+            "a failed owner change must keep the previous owner LID state"
+        );
+        assert_eq!(store.pn_for_lid(&session, &next_lid).unwrap(), None);
+    }
+
+    #[test]
+    fn bind_owner_is_atomic_when_a_later_write_fails() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+
+        fail_owner_lid_writes(&store);
+        // The pairing insert and the owner_jid insert both run before
+        // the owner_lid write that the trigger aborts. Without one
+        // transaction, the session is left bound to the owner number
+        // with no owner LID and a pairing the bind never completed.
+        let result = store.bind_owner(&session, &pn, Some(&lid));
+        assert!(result.is_err(), "the injected failure must surface");
+        assert_eq!(
+            store.owner_jid(&session).unwrap(),
+            None,
+            "a failed bind must not persist the owner number"
+        );
+        assert_eq!(store.owner_lid(&session).unwrap(), None);
+        assert_eq!(
+            store.pn_for_lid(&session, &lid).unwrap(),
+            None,
+            "a failed bind must not persist the LID pairing"
+        );
+        assert_eq!(store.lid_for_pn(&session, &pn).unwrap(), None);
+    }
+
+    #[test]
+    fn bind_owner_rotation_is_atomic_when_a_later_write_fails() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let next_lid = Jid::parse("19998887776655@lid").unwrap();
+
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        fail_owner_lid_writes(&store);
+        // The rotation records the new pairing before the owner_lid
+        // write the trigger aborts. Without one transaction, the new
+        // pairing stays persisted while owner_lid still names the
+        // previous LID.
+        let result = store.bind_owner(&session, &pn, Some(&next_lid));
+        assert!(result.is_err(), "the injected failure must surface");
+        assert_eq!(store.owner_jid(&session).unwrap(), Some(pn));
+        assert_eq!(
+            store.owner_lid(&session).unwrap(),
+            Some(lid),
+            "a failed rotation must keep the previous owner LID"
+        );
+        assert_eq!(
+            store.pn_for_lid(&session, &next_lid).unwrap(),
+            None,
+            "a failed rotation must not persist the new LID pairing"
+        );
+    }
+
     #[test]
     fn remove_session_forgets_the_lid_pn_mapping() {
         let Some((store, session, _group, _sender)) = fixtures() else {
