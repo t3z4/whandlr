@@ -78,8 +78,12 @@ also binds a trusted owner principal to the session:
   owner LID, and the LID/PN pairing in a single store
   transaction, so an interrupted write cannot leave a new owner
   number recorded next to a previous owner's LID.
-- The pairing wizard states the trusted owner plainly at its save
-  step, showing the number, before the operator types `yes`.
+- The pairing wizard states the trusted owner at its save step,
+  before the operator types `yes`. In that statement, only the
+  in-process wizard (daemon stopped) shows the full number. The
+  statement from the wizard running through REST (daemon running)
+  shows only the masked form. When the bound owner cannot be read
+  back, the statement says so instead of naming an owner.
 - Session views never disclose the bound owner in full on a token
   surface. Serialized session views (REST session responses and
   session health, and the MCP `session_list`, `session_get_status`,
@@ -123,13 +127,16 @@ and the result:
 - `owner_bind`: a session's trusted owner was bound at pairing
   completion (target is the masked owner number, result `bound`).
 - `owner_change`: a local owner change succeeded (result `done`;
-  the success row records both the old and the new owner, each
-  masked, so the change can be reconstructed from the log alone),
-  every refused non-local attempt (a denial row), and a local
-  attempt cancelled at the typed confirmation prompt (a denial
-  row recording the bound owner and the attempted owner, each
-  masked, in the same form as the success row, or just the
-  attempted owner masked when no owner was bound).
+  the success row records the old and the new owner, each masked,
+  in `old -> new` form, so the change can be reconstructed from
+  the log alone, or just the new owner masked when there was no
+  bound owner or the new owner equals the bound owner), every
+  refused non-local attempt (a denial row), and a local attempt
+  cancelled at the typed confirmation prompt (a denial row in the
+  same form as the success row: the bound owner and the attempted
+  owner, each masked, in `old -> new` form, or just the attempted
+  owner masked when no owner was bound or the attempted owner
+  equals the bound owner).
 - `token_create`: a token mint succeeded on the daemon path. The
   raw token and its hash never enter the log.
 - `set_allowlist` and `set_writes_enabled`: a successful change to
