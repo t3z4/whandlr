@@ -1811,8 +1811,7 @@ impl Store {
             let no_distinct_id = edit_id.is_none_or(|edit| edit.0 == target_id);
             exact_replay = no_distinct_id
                 && order_key == stored_edit_ts
-                && (msg.body == stored_body
-                    || (msg.body.is_some() && msg.body == superseded_body));
+                && (msg.body == stored_body || (msg.body.is_some() && msg.body == superseded_body));
             order_key < stored_edit_ts
         } else {
             false
@@ -8446,14 +8445,7 @@ mod tests {
         // fallback inserts it. The exact replay (same key, same
         // body) reaches the fallback update path and must report
         // not stored, like the normal path's duplicate outcome.
-        let delivery = msg(
-            "m1",
-            &pn,
-            &pn,
-            200,
-            Some("edited wording"),
-            false,
-        );
+        let delivery = msg("m1", &pn, &pn, 200, Some("edited wording"), false);
         let mut first = delivery.clone();
         first.edit_of = Some(MessageId("m1".to_owned()));
         assert!(store
