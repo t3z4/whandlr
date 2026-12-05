@@ -27,7 +27,7 @@ use axum::serve::ListenerExt as _;
 use clap::{Parser, Subcommand, ValueEnum};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use whandlr_core::{Confirmation, Jid, OperationId, SessionId};
+use whandlr_core::{Confirmation, Jid, JidKind, OperationId, OwnInfo, SessionId};
 use whandlr_policy::Caller;
 use whandlr_session::{AdapterMode, Daemon, DaemonConfig, PairingMethod};
 use whandlr_store::{hash_token, Store};
@@ -2066,6 +2066,27 @@ fn local_daemon_running(dir: &std::path::Path) -> bool {
     daemon_lock_held(dir) || daemon_pid_alive(dir)
 }
 
+/// The phone number the local wizard presents as the paired
+/// account's own number. An explicit phone from the adapter wins.
+/// Without one, only a phone number (user) JID may stand in for it:
+/// a non-PN JID (for example a LID) has digits that are not a phone
+/// number, and presenting them as the trusted owner number would
+/// state a wrong principal while nothing is bound to it, so the
+/// fallback refuses instead.
+fn local_owner_phone(info: &OwnInfo) -> CliResult<String> {
+    if let Some(phone) = &info.phone {
+        return Ok(phone.clone());
+    }
+    if info.jid.kind() != JidKind::User {
+        return Err(CliError::general(
+            "the paired account reported a non phone number identity and no phone number, \
+             so its number cannot be shown as the trusted owner"
+                .to_owned(),
+        ));
+    }
+    Ok(info.jid.user_part().to_owned())
+}
+
 /// Pairing backend for the wizard. With the daemon stopped the
 /// wizard pairs in-process (`Local`); with the daemon running it
 /// drives the daemon pairing endpoints (`Rest`), which return the
@@ -2224,10 +2245,7 @@ impl PairBackend {
                     .own_info(&Caller::Local, sid)
                     .await
                     .map_err(|e| CliError::general(format!("reading own info failed: {e}")))?;
-                let phone = info
-                    .phone
-                    .clone()
-                    .unwrap_or_else(|| info.jid.user_part().to_owned());
+                let phone = local_owner_phone(&info)?;
                 Ok((phone, info.name.clone().unwrap_or_default()))
             }
         }
@@ -4204,6 +4222,38 @@ mod tests {
 
     fn bx<E: std::fmt::Display>(e: E) -> Box<dyn std::error::Error> {
         e.to_string().into()
+    }
+
+    #[test]
+    fn local_owner_phone_refuses_a_lid_identity_without_a_phone() -> TestResult {
+        // An adapter reporting a LID kind JID and no phone number
+        // must not have its LID digits presented as the trusted
+        // owner number.
+        let lid_info = OwnInfo {
+            jid: Jid::parse("27170734866654@lid").map_err(bx)?,
+            lid: None,
+            name: None,
+            phone: None,
+        };
+        assert!(
+            local_owner_phone(&lid_info).is_err(),
+            "a LID identity with no phone must be refused"
+        );
+        // A phone number JID with no separate phone still yields its
+        // own number, and an explicit phone always wins.
+        let user_info = OwnInfo {
+            jid: Jid::parse("6281234567890@s.whatsapp.net").map_err(bx)?,
+            lid: None,
+            name: None,
+            phone: None,
+        };
+        assert_eq!(local_owner_phone(&user_info).map_err(bx)?, "6281234567890");
+        let with_phone = OwnInfo {
+            phone: Some("6281234567890".to_owned()),
+            ..lid_info
+        };
+        assert_eq!(local_owner_phone(&with_phone).map_err(bx)?, "6281234567890");
+        Ok(())
     }
 
     #[test]
