@@ -5,9 +5,19 @@
 + add trusted owner principal: pairing now binds the paired account itself as the session owner (phone number form, LID recorded alongside), the wizard states the trusted owner before the typed yes, and session status reports it as a masked owner_jid on REST and MCP (the full number is only shown by the local owner view with the daemon stopped)
 + add `whandlr session owner` to show the bound owner and `whandlr session owner-set` to change it: an L4, local-only change that token callers cannot make, with the change and every refusal audited
 + audit successful token mints, allowlist changes, and writes_enabled changes with the caller principal, target, and result (denials were already audited)
-+ fix session logout accepting a session-scoped token for its own session: logout now requires an admin or local caller, like session remove
 + fix a non LID value presented as the owner LID being persisted and matching as owner: the store now records only a genuine LID as owner_lid, owner matching requires both sides of the LID form to be genuine LIDs, and the pairing wizard and identity fallbacks present only a phone number JID as the trusted owner number
 + fix session connect and the menu session list presenting a non phone number identity's digits as the session number: only a phone number JID yields a number there, other identities show as unknown
++ add `whandlr update`: checks the latest GitHub release, downloads the Linux build for the current platform (x86_64 or aarch64), verifies it against the release SHA256SUMS, and replaces the running binary in place; already latest is a no-op, and any checksum mismatch, missing asset, or network error leaves the current binary untouched
+
+## 0.6.1
+
++ run CI workflows automatically on pushes and pull requests
++ fix session logout accepting a session-scoped token for its own session: logout now requires an admin or local caller, like session remove
++ require confirmation for group writes that change membership
++ mint a session-scoped MCP token in agentic setup, and record a visible audit row when an admin token is used over MCP
++ fix Cargo.lock so builds with --locked pass again
++ make check-deps.sh executable
++ emit a pairing_success websocket event exactly once when a pairing attempt links a session; plain reconnects of an already linked session do not emit it
 
 ## 0.6.0
 

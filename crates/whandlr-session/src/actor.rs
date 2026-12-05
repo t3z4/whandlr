@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ use whandlr_core::{
 use whandlr_store::{AuditEntry, OwnerBindOutcome, Store};
 use whandlr_wa::{AdapterConfig, FakeHandle, WaAdapter};
 
-use crate::{AdapterMode, PairingInfo};
+use crate::{AdapterMode, PairingInfo, PAIRING_TTL_SECS};
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -32,10 +33,16 @@ pub enum Command {
     },
     Pair {
         phone: Option<String>,
+        /// Start time of the daemon attempt this command belongs to,
+        /// when the caller holds one. The actor binds its attempt
+        /// lifetime to this instant so the actor and daemon TTL
+        /// clocks share one start.
+        started_unix: Option<i64>,
         reply: oneshot::Sender<Result<(), WaError>>,
     },
     PairRestart {
         phone: Option<String>,
+        started_unix: Option<i64>,
         reply: oneshot::Sender<Result<(), WaError>>,
     },
     Stop {
@@ -341,11 +348,101 @@ pub enum Command {
     },
 }
 
+/// Shared identity of the live pairing attempt, held by both the
+/// actor and the daemon. Every attempt the actor arms mints a new
+/// generation here; the daemon vetoes that specific generation
+/// when it settles that attempt failed or expired. A link only publishes
+/// `pairing_success` when its generation is still the live one, so
+/// a settled attempt can never be re-armed by a later command that
+/// does not mint a generation of its own, and a fresh attempt never
+/// inherits a settled attempt's presentation stamp or start time.
+///
+/// The generation counter is not the gate's own: the daemon owns
+/// one counter and hands a clone to every gate it spawns, so
+/// generations are unique for the daemon's whole lifetime and never
+/// restart when an actor respawns. A veto captured from a settled
+/// attempt on a dead actor therefore can never match the live mark
+/// of an attempt armed on a respawned actor, even when the veto is
+/// delivered through the respawned actor's re-resolved handle.
+#[derive(Debug, Default)]
+pub struct PairingGate {
+    next_generation: Arc<AtomicU64>,
+    live_generation: AtomicU64,
+}
+
+impl PairingGate {
+    /// A gate with its own private counter. Only tests build one
+    /// of these: production gates always share the daemon counter
+    /// through `with_shared_counter`, so their generations can
+    /// never restart at an actor respawn.
+    #[cfg(test)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A gate that mints generations from a shared counter, so no
+    /// two gates built on it ever mint the same generation.
+    pub fn with_shared_counter(next_generation: Arc<AtomicU64>) -> Self {
+        Self {
+            next_generation,
+            live_generation: AtomicU64::new(0),
+        }
+    }
+
+    /// Mint a new live generation, replacing any previous one.
+    fn arm(&self) -> u64 {
+        let generation = self.next_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.live_generation.store(generation, Ordering::SeqCst);
+        generation
+    }
+
+    fn is_live(&self, generation: u64) -> bool {
+        generation != 0 && self.live_generation.load(Ordering::SeqCst) == generation
+    }
+
+    /// The generation that is live right now, or 0 when none is.
+    /// The daemon reads this right after an attempt's start returns
+    /// (the actor arms the attempt before answering its command, so
+    /// the live generation at that point is that attempt's) and
+    /// stores it on the attempt, so a later settle can veto exactly
+    /// that generation and no other.
+    pub fn live_generation(&self) -> u64 {
+        self.live_generation.load(Ordering::SeqCst)
+    }
+
+    /// Consume the live mark for `generation`: returns true when it
+    /// was still live, and clears it either way it matched.
+    fn consume(&self, generation: u64) -> bool {
+        self.live_generation
+            .compare_exchange(generation, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// Veto one specific generation: clear the live mark only when
+    /// `generation` is still the live one. Returns true when it was.
+    /// A veto that lands late, after a replacement attempt has armed
+    /// its own generation, finds a different live generation and is
+    /// a no-op, so a settle for a dead attempt can never kill the
+    /// fresh attempt that replaced it. Generation 0 is never live,
+    /// so vetoing it is always a no-op.
+    pub fn veto(&self, generation: u64) -> bool {
+        if generation == 0 {
+            return false;
+        }
+        self.live_generation
+            .compare_exchange(generation, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+}
+
 #[derive(Clone)]
 pub struct ActorHandle {
     pub cmd_tx: mpsc::Sender<Command>,
     pub state: Arc<Mutex<SessionState>>,
     pub pairing: Arc<Mutex<PairingInfo>>,
+    /// Shared attempt identity and veto for the `pairing_success`
+    /// event; see `PairingGate`.
+    pub pairing_gate: Arc<PairingGate>,
     /// Join handle of the actor task, shared so the daemon can wait for
     /// the actor to finish (and abort it when it does not) on stop.
     pub join: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -373,6 +470,37 @@ pub struct SessionActor {
     pairing_shared: Arc<Mutex<PairingInfo>>,
     adapter: Option<WaAdapter>,
     pair_phone: Option<String>,
+    /// True while a daemon pairing attempt is in flight: set by the
+    /// Pair and PairRestart commands, which are the only commands
+    /// that begin an attempt. The actor's own reconnects never set
+    /// this, so a retry after a failed attempt cannot re-arm it.
+    pairing_armed: bool,
+    /// Generation of the current attempt in the shared gate. The
+    /// presentation stamp and the start time below belong to this
+    /// generation only: arming a new attempt replaces the generation
+    /// and clears both, so nothing stale can leak across attempts.
+    pairing_generation: u64,
+    /// When the current attempt began. The actor turns a link into
+    /// the single `pairing_success` event subscribers wait for, and
+    /// only inside the attempt lifetime (PAIRING_TTL_SECS from this
+    /// start): after that the daemon may already report the attempt
+    /// expired, so a late link must not fire it. The daemon binds
+    /// its attempt to the same start: `start_pairing` passes its
+    /// `started_unix` into the Pair and PairRestart commands, so
+    /// both TTL clocks run from one instant instead of the actor
+    /// clock running from whenever a payload happened to land.
+    pairing_started_at: Option<i64>,
+    /// When the current attempt's connect first presented a pairing
+    /// payload. Only its presence matters: a link with no
+    /// presentation for its own generation is a plain reconnect.
+    pairing_presented_at: Option<i64>,
+    /// Shared attempt identity: the actor mints a generation when
+    /// an attempt is armed, and the daemon vetoes it when it
+    /// settles that attempt failed or expired, so a link that
+    /// arrives after the settle cannot fire `pairing_success` for
+    /// a dead attempt, and no later command can revive the settled
+    /// generation.
+    pairing_gate: Arc<PairingGate>,
     state: SessionState,
     seq: u64,
     seq_high_water: Arc<Mutex<HashMap<SessionId, u64>>>,
@@ -419,6 +547,7 @@ impl SessionActor {
         fake_handles: Arc<Mutex<HashMap<SessionId, FakeHandle>>>,
         seq_high_water: Arc<Mutex<HashMap<SessionId, u64>>>,
         audit_key: [u8; 32],
+        pairing_gate_counter: Arc<AtomicU64>,
     ) -> ActorHandle {
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (event_tx, event_rx) = mpsc::channel(256);
@@ -432,6 +561,7 @@ impl SessionActor {
         );
         let state_shared = Arc::new(Mutex::new(initial_state));
         let pairing_shared = Arc::new(Mutex::new(PairingInfo::default()));
+        let pairing_gate = Arc::new(PairingGate::with_shared_counter(pairing_gate_counter));
         // Resume the event sequence where the previous actor (or daemon
         // process) left it, so seq stays monotonic across respawns.
         // The daemon's in-memory high-water mark covers the case where
@@ -450,6 +580,11 @@ impl SessionActor {
             pairing_shared: Arc::clone(&pairing_shared),
             adapter: None,
             pair_phone: None,
+            pairing_armed: false,
+            pairing_generation: 0,
+            pairing_started_at: None,
+            pairing_presented_at: None,
+            pairing_gate: Arc::clone(&pairing_gate),
             state: initial_state,
             seq,
             seq_high_water,
@@ -473,8 +608,33 @@ impl SessionActor {
             cmd_tx,
             state: state_shared,
             pairing: pairing_shared,
+            pairing_gate,
             join: Arc::new(Mutex::new(Some(join))),
         }
+    }
+
+    /// Begin a new pairing attempt: mint a fresh generation in the
+    /// shared gate and clear every per attempt mark, so the new
+    /// attempt can never inherit a predecessor's presentation stamp
+    /// or start time. `started_unix` is the daemon attempt's start
+    /// when the caller holds one, binding both TTL clocks to it.
+    fn arm_new_attempt(&mut self, started_unix: Option<i64>) {
+        let started = started_unix.unwrap_or_else(now_unix);
+        self.pairing_generation = self.pairing_gate.arm();
+        self.pairing_armed = true;
+        self.pairing_started_at = Some(started);
+        self.pairing_presented_at = None;
+    }
+
+    /// End the current attempt without linking, and veto its
+    /// generation so a late link for it can never fire.
+    fn end_attempt(&mut self) {
+        let generation = self.pairing_generation;
+        self.pairing_armed = false;
+        self.pairing_generation = 0;
+        self.pairing_started_at = None;
+        self.pairing_presented_at = None;
+        self.pairing_gate.veto(generation);
     }
 
     fn set_state(&mut self, state: SessionState) {
@@ -612,16 +772,67 @@ impl SessionActor {
                 self.publish(event);
             }
             EventKind::Connection => {
-                if let Some(state) = event.state {
+                let reported = event.state;
+                if let Some(state) = reported {
                     self.set_state(state);
                 }
                 self.publish(event);
+                if reported == Some(SessionState::Online) && self.state == SessionState::Online {
+                    // The connect that presented a payload for a
+                    // daemon pairing attempt has linked. Publish
+                    // exactly one pairing_success, and only when this
+                    // link's generation is still the live one: a
+                    // generation the daemon settled can never fire,
+                    // and no command can revive it. The lifetime runs
+                    // from the attempt start, the same instant the
+                    // daemon TTL runs from, so the two clocks cannot
+                    // disagree about expiry. The mark is consumed
+                    // here either way, and a reconnect of an already
+                    // linked session never arms it, so this cannot
+                    // fire twice or for a plain reconnect.
+                    let generation = self.pairing_generation;
+                    let started_at = self.pairing_started_at.take();
+                    let presented_at = self.pairing_presented_at.take();
+                    let armed = std::mem::replace(&mut self.pairing_armed, false);
+                    self.pairing_generation = 0;
+                    let live = armed && self.pairing_gate.consume(generation);
+                    if live
+                        && presented_at.is_some()
+                        && started_at.is_some_and(|at| now_unix() - at <= PAIRING_TTL_SECS)
+                    {
+                        let success = NormalizedEvent::new(
+                            self.id.clone(),
+                            EventKind::PairingSuccess,
+                            now_unix(),
+                        );
+                        self.publish(success);
+                    }
+                }
+                if matches!(
+                    reported,
+                    Some(SessionState::Backoff { .. })
+                        | Some(SessionState::LoggedOut)
+                        | Some(SessionState::Stopped { .. })
+                ) {
+                    // The attempt is over without linking: a failure
+                    // backoff, a logout, or a stop ends it. The
+                    // actor's own retry is a new connect the daemon
+                    // never began an attempt for, so it must not
+                    // re-arm the mark.
+                    self.end_attempt();
+                }
             }
             EventKind::PairingQr => {
+                if self.pairing_armed && self.pairing_presented_at.is_none() {
+                    self.pairing_presented_at = Some(now_unix());
+                }
                 lock(&self.pairing_shared).qr = event.text.clone();
                 self.publish(event);
             }
             EventKind::PairingCode => {
+                if self.pairing_armed && self.pairing_presented_at.is_none() {
+                    self.pairing_presented_at = Some(now_unix());
+                }
                 lock(&self.pairing_shared).code = event.text.clone();
                 self.publish(event);
             }
@@ -912,7 +1123,11 @@ impl SessionActor {
                 let _ = reply.send(result);
                 false
             }
-            Command::PairRestart { phone, reply } => {
+            Command::PairRestart {
+                phone,
+                started_unix,
+                reply,
+            } => {
                 self.pair_phone = phone;
                 // A fresh attempt replaces the previous one: shut the
                 // in-flight connect down and run a new one so the
@@ -920,6 +1135,10 @@ impl SessionActor {
                 // stops working at once.
                 self.shutdown_adapter().await;
                 *lock(&self.pairing_shared) = PairingInfo::default();
+                // The replacement attempt starts clean: a new
+                // generation is armed here, and only payloads the new
+                // connect presents may stamp it.
+                self.arm_new_attempt(started_unix);
                 if self.state == SessionState::LoggedOut {
                     // The only legal exit from LoggedOut is into
                     // Pairing; a direct move to Connecting is rejected
@@ -931,28 +1150,69 @@ impl SessionActor {
                 let _ = reply.send(result);
                 false
             }
-            Command::Pair { phone, reply } => {
+            Command::Pair {
+                phone,
+                started_unix,
+                reply,
+            } => {
                 self.pair_phone = phone;
                 let result = match self.state {
                     SessionState::Online => Ok(()),
                     SessionState::Connecting => {
+                        if self.pairing_armed && self.pairing_gate.is_live(self.pairing_generation)
+                        {
+                            // Re-entrant Pair for the live in-flight
+                            // attempt: same generation, and the
+                            // presentation the in-flight connect may
+                            // already have made still counts.
+                        } else if self.pairing_armed {
+                            // The in-flight attempt was settled by
+                            // the daemon (its generation was vetoed).
+                            // Pair must not resurrect it: minting or
+                            // re-arming here would let the dead
+                            // attempt's link fire pairing_success. A
+                            // genuinely new attempt goes through
+                            // PairRestart or a Pair once this connect
+                            // has ended.
+                        } else {
+                            // No attempt yet: a plain connect is in
+                            // flight, and this Pair adopts it as a new
+                            // attempt, including a presentation it may
+                            // already have made into the pairing slot.
+                            self.arm_new_attempt(started_unix);
+                            let presented = {
+                                let slot = lock(&self.pairing_shared);
+                                slot.qr.is_some() || slot.code.is_some()
+                            };
+                            if presented {
+                                self.pairing_presented_at = Some(now_unix());
+                            }
+                        }
                         // Same re-entrant guard as Start: the
                         // in-flight connect will drive the state.
                         Ok(())
                     }
                     SessionState::LoggedOut => {
+                        // A fresh attempt begins: a new generation,
+                        // with no stamp or start inherited from any
+                        // predecessor.
+                        self.arm_new_attempt(started_unix);
                         // The one legal exit from LoggedOut is into
                         // Pairing; from there the connect flow runs and
                         // the adapter produces fresh pairing events.
                         self.set_state(SessionState::Pairing);
                         self.try_connect().await
                     }
-                    _ => self.try_connect().await,
+                    _ => {
+                        self.arm_new_attempt(started_unix);
+                        self.try_connect().await
+                    }
                 };
                 let _ = reply.send(result);
                 false
             }
             Command::Stop { reply } => {
+                self.end_attempt();
                 self.shutdown_adapter().await;
                 self.set_state(SessionState::Stopped {
                     reason: StopReason::User,
@@ -962,6 +1222,7 @@ impl SessionActor {
                 true
             }
             Command::Logout { reply } => {
+                self.end_attempt();
                 self.shutdown_adapter().await;
                 if self.state == SessionState::Created {
                     // Nothing was ever paired or connected, so there is
@@ -1675,6 +1936,11 @@ mod tests {
             pairing_shared: Arc::new(Mutex::new(PairingInfo::default())),
             adapter: None,
             pair_phone: None,
+            pairing_armed: false,
+            pairing_generation: 0,
+            pairing_started_at: None,
+            pairing_presented_at: None,
+            pairing_gate: Arc::new(PairingGate::new()),
             state: SessionState::Created,
             seq: 0,
             seq_high_water: Arc::new(Mutex::new(HashMap::new())),
@@ -1830,6 +2096,7 @@ mod tests {
         let exits = actor
             .handle_command(Command::Pair {
                 phone: None,
+                started_unix: None,
                 reply: reply_tx,
             })
             .await;
@@ -1838,6 +2105,142 @@ mod tests {
         assert_eq!(actor.attempt, 0, "Pair while Connecting reconnected");
         assert!(actor.adapter.is_none());
         assert_eq!(actor.state, SessionState::Connecting);
+    }
+
+    #[tokio::test]
+    async fn critic_pair_resurrects_vetoed_attempt() {
+        // The daemon vetoed the in-flight attempt (its generation
+        // was cleared from the gate). A Pair command for the same
+        // in-flight connect must not re-arm it: its link emits no
+        // pairing_success.
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(store, id.clone());
+        actor.state = SessionState::Connecting;
+        *lock(&actor.state_shared) = SessionState::Connecting;
+        actor.pairing_generation = actor.pairing_gate.arm();
+        actor.pairing_armed = true;
+        actor.pairing_started_at = Some(now_unix());
+        actor.pairing_presented_at = Some(now_unix());
+        // The daemon settle vetoes the attempt's own generation.
+        let generation = actor.pairing_generation;
+        assert!(actor.pairing_gate.veto(generation));
+        let mut receiver = actor.hub.subscribe();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let exits = actor
+            .handle_command(Command::Pair {
+                phone: None,
+                started_unix: None,
+                reply: reply_tx,
+            })
+            .await;
+        assert!(!exits);
+        assert!(matches!(reply_rx.await, Ok(Ok(()))));
+        let mut connection = NormalizedEvent::new(id.clone(), EventKind::Connection, now_unix());
+        connection.state = Some(SessionState::Online);
+        actor.handle_event(connection);
+        let mut successes = 0;
+        while let Ok(event) = receiver.try_recv() {
+            if event.kind == EventKind::PairingSuccess {
+                successes += 1;
+            }
+        }
+        assert_eq!(successes, 0, "a vetoed attempt must stay dead");
+    }
+
+    #[tokio::test]
+    async fn critic_late_veto_for_replaced_attempt_must_not_kill_fresh_link() {
+        // Attempt 1 arms and presents. A replacement attempt arms
+        // and presents. Only then does attempt 1's settle veto land:
+        // the daemon settled attempt 1 (for example a status read
+        // found it expired) without holding anything that blocks the
+        // replacement start, so its veto can arrive after the fresh
+        // attempt is already live. The veto is for attempt 1 only:
+        // the fresh attempt's genuine link must still emit exactly
+        // one pairing_success.
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(store, id.clone());
+        actor.state = SessionState::Connecting;
+        *lock(&actor.state_shared) = SessionState::Connecting;
+        // Attempt 1 arms and presents.
+        actor.arm_new_attempt(Some(now_unix()));
+        let first_generation = actor.pairing_generation;
+        actor.pairing_presented_at = Some(now_unix());
+        // The replacement attempt arms and presents.
+        actor.arm_new_attempt(Some(now_unix()));
+        assert_ne!(actor.pairing_generation, first_generation);
+        actor.pairing_presented_at = Some(now_unix());
+        // Attempt 1's veto lands late, after the replacement is live.
+        // Scoped to attempt 1's generation, it must be a no-op: the
+        // live generation belongs to the replacement now.
+        assert!(
+            !actor.pairing_gate.veto(first_generation),
+            "a veto for a replaced generation must not clear the live one"
+        );
+        assert!(actor.pairing_gate.is_live(actor.pairing_generation));
+        let mut receiver = actor.hub.subscribe();
+        // The replacement links.
+        let mut connection = NormalizedEvent::new(id.clone(), EventKind::Connection, now_unix());
+        connection.state = Some(SessionState::Online);
+        actor.handle_event(connection);
+        let mut successes = 0;
+        while let Ok(event) = receiver.try_recv() {
+            if event.kind == EventKind::PairingSuccess {
+                successes += 1;
+            }
+        }
+        assert_eq!(
+            successes, 1,
+            "a late veto for the replaced attempt must not kill the fresh link"
+        );
+    }
+
+    #[tokio::test]
+    async fn critic_pair_stale_stamp_suppresses_fresh_link() {
+        // A predecessor attempt presented long past the TTL and
+        // never linked. A fresh Pair flow starts a new connect; the
+        // stale stamp must not suppress the fresh link's
+        // pairing_success.
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(store, id.clone());
+        let stale = now_unix() - PAIRING_TTL_SECS - 60;
+        actor.pairing_generation = actor.pairing_gate.arm();
+        actor.pairing_armed = true;
+        actor.pairing_started_at = Some(stale);
+        actor.pairing_presented_at = Some(stale);
+        let mut receiver = actor.hub.subscribe();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let exits = actor
+            .handle_command(Command::Pair {
+                phone: None,
+                started_unix: None,
+                reply: reply_tx,
+            })
+            .await;
+        assert!(!exits);
+        assert!(matches!(reply_rx.await, Ok(Ok(()))));
+        // Drain the fresh connect's queued adapter events through
+        // the actor, as the run loop would.
+        let mut queued = Vec::new();
+        while let Ok(event) = actor.event_rx.try_recv() {
+            queued.push(event);
+        }
+        assert!(!queued.is_empty(), "the fresh connect queued events");
+        for event in queued {
+            actor.handle_event(event);
+        }
+        let mut successes = 0;
+        while let Ok(event) = receiver.try_recv() {
+            if event.kind == EventKind::PairingSuccess {
+                successes += 1;
+            }
+        }
+        assert_eq!(successes, 1, "the fresh link must emit pairing_success");
     }
 
     #[test]

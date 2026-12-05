@@ -6,7 +6,7 @@ older guides that show a `whandlr_` prefix are outdated).
 
 Transport: the daemon serves MCP over HTTP only, at
 `POST http://127.0.0.1:9741/mcp` with an `Authorization: Bearer <token>`
-header, under the server name `whandlr`. There is no stdio mode in 0.6.0.
+header, under the server name `whandlr`. There is no stdio mode in 0.6.1.
 Connection and agent setup details are in [agents.md](agents.md).
 
 Classes:
@@ -253,7 +253,8 @@ Agents do not need to poll. The daemon pushes events over the WebSocket
 surface (`/v1/ws`) the moment they happen. Each push is a JSON object with
 `type: "event"`; the event itself sits in `data`, and `data.kind` names it:
 `message_new` for incoming messages, with other kinds covering receipts for
-delivery and read state. The design target
+delivery and read state, and `pairing_success` when a pairing attempt links
+a session (exactly once per link; plain reconnects do not emit it). The design target
 is under 1 second from arrival to push on a local network. That figure is a
 target, not a measured guarantee.
 
@@ -280,9 +281,9 @@ It never replies on its own.
 - MCP: the daemon caps the number of concurrent MCP sessions and
   refuses new MCP sessions once the cap is reached.
 
-## Honest limits in 0.6.0
+## Honest limits in 0.6.1
 
-- The live adapter wires most operations in 0.6.0. Five operations are
+- The live adapter wires most operations in 0.6.1. Five operations are
   not available on the live path and return a clear upstream error
   instead: forwarding a message, downloading media, listing quick
   replies, and posting a text or media status. Business profile updates

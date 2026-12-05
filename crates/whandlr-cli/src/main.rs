@@ -36,6 +36,7 @@ mod menu;
 mod spinner;
 mod style;
 mod tls;
+mod update;
 mod wizard;
 
 const EXIT_GENERAL: i32 = 1;
@@ -181,6 +182,8 @@ enum Command {
     },
     /// Check local state and daemon health.
     Doctor,
+    /// Update the whandlr binary to the latest GitHub release.
+    Update,
     /// Read or replace the per-session write allowlist.
     Allowlist {
         #[command(subcommand)]
@@ -1804,7 +1807,7 @@ fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
             {
                 let _ = pid;
                 Err(CliError::general(
-                    "daemon stop is only supported on unix in 0.6.0; stop the daemon with Ctrl-C instead",
+                    "daemon stop is only supported on unix in 0.6.1; stop the daemon with Ctrl-C instead",
                 ))
             }
         }
@@ -3820,6 +3823,7 @@ async fn run_command(cli: &Cli, rest: &Rest, command: &Command) -> CliResult<()>
         Command::Send { action } => cmd_send(cli, rest, action).await,
         Command::Events { session } => cmd_events(cli, session).await,
         Command::Doctor => cmd_doctor(cli, rest).await,
+        Command::Update => update::cmd_update(cli).await,
         Command::Allowlist { action } => cmd_allowlist(cli, rest, action).await,
         Command::Audit { action } => cmd_audit(cli, rest, action).await,
         Command::Util { action } => cmd_util(cli, rest, action).await,

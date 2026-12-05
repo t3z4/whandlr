@@ -189,7 +189,7 @@ async fn mcp_initialize_returns_session_header_and_server_info() {
     assert!(!session.is_empty());
     assert_eq!(body["result"]["protocolVersion"], json!("2025-06-18"));
     assert_eq!(body["result"]["serverInfo"]["name"], json!("whandlr"));
-    assert_eq!(body["result"]["serverInfo"]["version"], json!("0.6.0"));
+    assert_eq!(body["result"]["serverInfo"]["version"], json!("0.6.1"));
     assert!(body["result"]["capabilities"]["tools"].is_object());
 }
 

@@ -23,7 +23,7 @@ use whandlr_core::{Jid, JidKind};
 use crate::style::{Style, BULLET, CHECK};
 
 /// Product version shown in the menu header.
-pub const MENU_VERSION: &str = "0.6.0";
+pub const MENU_VERSION: &str = "0.6.1";
 
 /// MCP tool categories, shown in the MCP submenu. Static: the category
 /// list is part of the product contract (see docs/mcp-tools.md).
@@ -1351,7 +1351,7 @@ mod tests {
         };
         let text = main_menu_text(&Style::plain(), &header, 2, 5);
         let expected =
-            "whandlr v0.6.0 | daemon: running | api: http://127.0.0.1:9741 (local) | mcp: on\n\
+            "whandlr v0.6.1 | daemon: running | api: http://127.0.0.1:9741 (local) | mcp: on\n\
                         1. Sessions (2)\n\
                         2. Documentation\n\
                         3. Messages (5)\n\

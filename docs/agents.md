@@ -82,13 +82,50 @@ Pairing is never an MCP tool. The interactive alternative is
 `whandlr session add <name>`, which drives the same daemon endpoints
 when the daemon is running and pairs in-process when it is stopped.
 
+## Updating whandlr
+
+When the user asks you to update whandlr to the new version, run:
+
+```sh
+whandlr update
+```
+
+It checks the latest GitHub release of whandlr and, when a newer
+version exists, downloads the build for the current platform, verifies
+it against the release `SHA256SUMS`, and replaces the running binary
+in place, printing the version before and after. When the installed
+version is already the latest it says so and exits without changing
+anything. A checksum mismatch, a missing build, or a network error
+stops the update and leaves the current binary untouched; report the
+error instead of working around it. Release builds are Linux (x86_64
+and aarch64) only, so on other platforms the command reports that no
+build exists. After a successful update, restart the daemon so it
+runs the new binary.
+
+A prerelease (a version with a prerelease suffix such as `-rc.1`) is
+never an update target: the command refuses it and leaves the current
+binary untouched. A prerelease install is offered the stable release
+of its own version when it ships: `1.0.0-rc.1` updates to `1.0.0`.
+Build metadata (a suffix such as `+build.5`) is not a prerelease and
+is ignored when versions are compared. Downloads are size capped and
+time out rather than running forever.
+
+With `--json`, the command prints the standard envelope
+`{"ok":true,"data":{...}}` like every other command. The `data`
+fields are `previous` (the version installed when the command
+started), `current` (the version installed when it finished),
+`latest` (the newest stable version offered), `updated` (whether
+the binary was replaced), and, only after a successful update,
+`path` (the replaced binary). Errors print
+`{"ok":false,"error":{"code":...,"message":...}}` as usual.
+
 ## Connect over MCP (HTTP only)
 
 The daemon serves MCP over HTTP only. Clients send requests to
 `POST http://127.0.0.1:9741/mcp` with an
 `Authorization: Bearer <token>` header.
 
-There is no stdio mode in 0.6.0. The daemon is the MCP server; do not
+There is no stdio mode in 0.6.1. The daemon is the MCP server; do not
 configure your harness to launch a whandlr command as a stdio server. A
 stdio shim is a roadmap item, not a feature of this release.
 

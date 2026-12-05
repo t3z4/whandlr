@@ -463,6 +463,9 @@ impl FakeHandle {
 
     /// Complete a held pairing attempt: the account links and the
     /// session comes online through the sink, as a real link would.
+    /// The adapter only reports the link; the session actor publishes
+    /// the `pairing_success` event for it, the same way it does for
+    /// the upstream adapter, which has no success event of its own.
     pub fn complete_pairing(&self) {
         let (sink, session_id) = {
             let mut state = lock_state(&self.inner);
@@ -471,11 +474,6 @@ impl FakeHandle {
             (state.sink.clone(), state.session_id.clone())
         };
         if let Some(sink) = sink {
-            sink(NormalizedEvent::new(
-                session_id.clone(),
-                EventKind::PairingSuccess,
-                now_unix(),
-            ));
             let mut event = NormalizedEvent::new(session_id, EventKind::Connection, now_unix());
             event.state = Some(SessionState::Online);
             sink(event);
@@ -2365,7 +2363,13 @@ mod tests {
         assert_eq!(adapter.adapter_state(), SessionState::Online);
         {
             let events = events.lock().unwrap();
-            assert!(events.iter().any(|e| e.kind == EventKind::PairingSuccess));
+            // The adapter reports the link as a connection event only:
+            // pairing_success is published by the session actor, so it
+            // must not appear on the adapter sink.
+            assert!(!events.iter().any(|e| e.kind == EventKind::PairingSuccess));
+            assert!(events.iter().any(|e| {
+                e.kind == EventKind::Connection && e.state == Some(SessionState::Online)
+            }));
         }
 
         let (mut adapter, handle) = WaAdapter::fake(test_config());
