@@ -5886,25 +5886,32 @@ mod tests {
     }
 
     #[test]
-    fn local_owner_phone_strips_a_device_suffix_from_the_explicit_phone() {
+    fn local_owner_phone_strips_a_device_suffix_from_the_explicit_phone() -> TestResult {
         // UpstreamAdapter::own_info supplies jid.user_part() as
         // the phone, which keeps the device suffix of a device
         // JID. The wizard presentation must be the bare account
         // number, as the JID fallback path already produces.
         let info = OwnInfo {
-            jid: Jid::parse("6285553332222:5@s.whatsapp.net").unwrap(),
+            jid: Jid::parse("6285553332222:5@s.whatsapp.net").map_err(bx)?,
             lid: None,
             name: None,
             phone: Some("6285553332222:5".to_owned()),
         };
-        assert_eq!(local_owner_phone(&info).unwrap(), "6285553332222");
+        assert_eq!(
+            local_owner_phone(&info).map_err(bx)?,
+            "6285553332222"
+        );
         let plain = OwnInfo {
-            jid: Jid::parse("6285553332222@s.whatsapp.net").unwrap(),
+            jid: Jid::parse("6285553332222@s.whatsapp.net").map_err(bx)?,
             lid: None,
             name: None,
             phone: Some("6285553332222".to_owned()),
         };
-        assert_eq!(local_owner_phone(&plain).unwrap(), "6285553332222");
+        assert_eq!(
+            local_owner_phone(&plain).map_err(bx)?,
+            "6285553332222"
+        );
+        Ok(())
     }
 
     #[tokio::test]
