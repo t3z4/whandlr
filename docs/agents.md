@@ -89,10 +89,13 @@ and aarch64) only, so on other platforms the command reports that no
 build exists. After a successful update, restart the daemon so it
 runs the new binary.
 
-A prerelease (a version with a suffix such as `0.6.0-rc.1`) is never
-an update target: the command refuses it and leaves the current
-binary untouched. Downloads are size capped and time out rather than
-running forever.
+A prerelease (a version with a prerelease suffix such as `-rc.1`) is
+never an update target: the command refuses it and leaves the current
+binary untouched. A prerelease install is offered the stable release
+of its own version when it ships: `1.0.0-rc.1` updates to `1.0.0`.
+Build metadata (a suffix such as `+build.5`) is not a prerelease and
+is ignored when versions are compared. Downloads are size capped and
+time out rather than running forever.
 
 With `--json`, the command prints the standard envelope
 `{"ok":true,"data":{...}}` like every other command. The `data`
