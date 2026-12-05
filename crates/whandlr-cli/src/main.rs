@@ -4641,7 +4641,9 @@ mod tests {
         let mut data = json!({ "id": id, "state": state });
         if let Ok(owner) = fake.bound_owner.lock() {
             if let Some(owner) = owner.as_ref() {
-                data["owner_jid"] = json!(owner);
+                if let Some(map) = data.as_object_mut() {
+                    map.insert("owner_jid".to_owned(), json!(owner));
+                }
             }
         }
         axum::Json(json!({ "ok": true, "data": data }))
