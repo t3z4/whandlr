@@ -7048,7 +7048,14 @@ mod tests {
         store
             .upsert_message(
                 &session,
-                &msg("dup1", &pn, &pn, 200, Some("shared original wording"), false),
+                &msg(
+                    "dup1",
+                    &pn,
+                    &pn,
+                    200,
+                    Some("shared original wording"),
+                    false,
+                ),
             )
             .unwrap();
         let edit_id = MessageId("edit1".to_owned());
@@ -7107,7 +7114,14 @@ mod tests {
         store
             .upsert_message(
                 &session,
-                &msg("dup1", &pn, &pn, 200, Some("shared original wording"), false),
+                &msg(
+                    "dup1",
+                    &pn,
+                    &pn,
+                    200,
+                    Some("shared original wording"),
+                    false,
+                ),
             )
             .unwrap();
         store
