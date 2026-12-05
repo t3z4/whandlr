@@ -1698,12 +1698,7 @@ impl Store {
                     "UPDATE messages SET edited = 1, \
                      edit_ts = MAX(edit_ts, ?4) \
                      WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
-                    params![
-                        session.as_str(),
-                        chat_jid.as_str(),
-                        msg.id.0,
-                        order_key
-                    ],
+                    params![session.as_str(), chat_jid.as_str(), msg.id.0, order_key],
                 )?;
             }
         } else {
@@ -1829,7 +1824,6 @@ impl Store {
     ) -> Result<bool, StoreError> {
         self.apply_edit_at(session, chat, original_id, new_body, edit_id, None)
     }
-
 
     /// `apply_edit` with the edit's own ordering key, in
     /// milliseconds: the protocol edit timestamp when the envelope
@@ -2000,8 +1994,10 @@ impl Store {
         edit_id: Option<&MessageId>,
         edit_ts: Option<i64>,
     ) -> Result<bool, StoreError> {
-        Ok(self.apply_edit_inner(session, chat, original_id, new_body, edit_id, edit_ts)?
-            != EditOutcome::Missing)
+        Ok(
+            self.apply_edit_inner(session, chat, original_id, new_body, edit_id, edit_ts)?
+                != EditOutcome::Missing,
+        )
     }
 
     /// `apply_edit_inner` with its full outcome, for callers that
@@ -7631,14 +7627,7 @@ mod tests {
         store
             .upsert_message(
                 &session,
-                &msg(
-                    "dup1",
-                    &lid,
-                    &lid,
-                    100,
-                    Some("contact lid wording"),
-                    false,
-                ),
+                &msg("dup1", &lid, &lid, 100, Some("contact lid wording"), false),
             )
             .unwrap();
         store
