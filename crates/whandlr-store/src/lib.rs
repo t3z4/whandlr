@@ -322,7 +322,11 @@ fn canonical_chat_conn(conn: &Connection, session: &str, chat: &Jid) -> Jid {
 /// number copy was not: the edited LID body wins, because the
 /// phone number copy is the pre-edit original and keeping it
 /// would silently discard the edit. When both copies carry an
-/// edit, or neither does, the phone number copy wins as usual. The caller owns the transaction, so the
+/// edit, or neither does, the phone number copy wins as usual.
+/// A phone number copy whose edit state is unknown (stored
+/// before the edited marker existed and carrying no alias) is
+/// not treated as unedited, so pre-upgrade pairs also keep the
+/// phone number body. The caller owns the transaction, so the
 /// mapping insert and the move commit together and a failure
 /// midway cannot leave a half merged pair of threads behind.
 fn merge_lid_thread(
@@ -800,11 +804,33 @@ impl Store {
             [],
         );
         // Same for the edited marker on messages, which databases
-        // created before it existed do not have yet.
-        let _ = conn.execute(
-            "ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
+        // created before it existed do not have yet. When the
+        // column is genuinely new, every stored row predates the
+        // marker, so its edit state is unknown rather than
+        // unedited: mark those rows -1, then restore 1 for the
+        // rows an edit id alias proves were edited. A merge treats
+        // an unknown phone number copy as not safely replaceable,
+        // so pre-upgrade duplicates keep the phone number body
+        // exactly as they did before the marker existed, while
+        // edits recorded after the upgrade carry the marker and
+        // are preserved.
+        if conn
+            .execute(
+                "ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .is_ok()
+        {
+            let _ = conn.execute("UPDATE messages SET edited = -1", []);
+            let _ = conn.execute(
+                "UPDATE messages SET edited = 1 WHERE EXISTS (\
+                     SELECT 1 FROM message_aliases AS a \
+                     WHERE a.session = messages.session \
+                       AND a.chat_jid = messages.chat_jid \
+                       AND a.canonical_id = messages.id)",
+                [],
+            );
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             db_anchor: None,
@@ -6116,5 +6142,62 @@ mod tests {
             .search(&session, "edited wording", Some(&pn), None, None, None, 50)
             .unwrap();
         assert_eq!(hits.len(), 1, "search must match the surviving body");
+    }
+
+    #[test]
+    fn merge_after_upgrade_keeps_the_pn_body_for_a_legacy_both_edited_pair() {
+        // Simulate a database written before the edited marker
+        // existed: both copies of a duplicate were edited, the pn
+        // edit left no alias, the lid edit did. After the upgrade
+        // the pn copy's edit state is unknown, so the merge must
+        // keep its body instead of treating it as unedited.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-upgrade-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("alpha").unwrap();
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        {
+            let store = Store::open(&db).unwrap();
+            store.register_session(&session, false).unwrap();
+            seed_duplicated_message(&store, &session, &lid, &pn);
+            assert!(store
+                .apply_edit(
+                    &session,
+                    &pn,
+                    &MessageId("dup1".to_owned()),
+                    "pn edited wording",
+                    None,
+                )
+                .unwrap());
+            let lid_edit = MessageId("edit-lid".to_owned());
+            assert!(store
+                .apply_edit(
+                    &session,
+                    &lid,
+                    &MessageId("dup1".to_owned()),
+                    "lid edited wording",
+                    Some(&lid_edit),
+                )
+                .unwrap());
+        }
+        // Roll the schema back to the pre-marker shape.
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute("ALTER TABLE messages DROP COLUMN edited", [])
+            .unwrap();
+        drop(raw);
+
+        let store = Store::open(&db).unwrap();
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("dup1".to_owned()))
+            .unwrap()
+            .expect("the duplicated message must survive the merge under pn");
+        assert_eq!(fetched.body.as_deref(), Some("pn edited wording"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
