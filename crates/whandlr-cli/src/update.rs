@@ -895,6 +895,45 @@ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  whandlr-v0.6.0
     }
 
     #[test]
+    fn mixed_sums_selects_the_newest_stable_artifact() {
+        // A mirror whose SHA256SUMS lists two stable builds for the
+        // same arch must select the newest one, whichever order the
+        // entries appear in: "latest" means the newest stable.
+        let oldest_first = "\
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  whandlr-v0.6.0-linux-x86_64.tar.gz
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  whandlr-v0.9.0-linux-x86_64.tar.gz
+";
+        let newest_first = "\
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  whandlr-v0.9.0-linux-x86_64.tar.gz
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  whandlr-v0.6.0-linux-x86_64.tar.gz
+";
+        assert_eq!(
+            select_artifact_from_sums(oldest_first, "linux", "x86_64"),
+            Ok("whandlr-v0.9.0-linux-x86_64.tar.gz".to_owned())
+        );
+        assert_eq!(
+            select_artifact_from_sums(newest_first, "linux", "x86_64"),
+            Ok("whandlr-v0.9.0-linux-x86_64.tar.gz".to_owned())
+        );
+    }
+
+    #[test]
+    fn mixed_sums_newest_stable_wins_with_a_prerelease_between() {
+        // A prerelease entry between stable ones is skipped and does
+        // not disturb the newest stable selection.
+        let mixed = "\
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  whandlr-v0.9.0-linux-x86_64.tar.gz
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  whandlr-v0.6.0-linux-x86_64.tar.gz
+dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd  whandlr-v0.7.0-rc.1-linux-x86_64.tar.gz
+cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc  whandlr-v0.8.0-linux-x86_64.tar.gz
+";
+        assert_eq!(
+            select_artifact_from_sums(mixed, "linux", "x86_64"),
+            Ok("whandlr-v0.9.0-linux-x86_64.tar.gz".to_owned())
+        );
+    }
+
+    #[test]
     fn mixed_sums_with_only_a_prerelease_fails_as_prerelease() {
         let rc_only = "\
 dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd  whandlr-v0.7.0-rc.1-linux-x86_64.tar.gz
