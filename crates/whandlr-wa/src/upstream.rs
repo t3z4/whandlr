@@ -443,7 +443,9 @@ fn sticker_message(
 /// - the stanza edit attribute (`MessageInfo.edit`): the delivery
 ///   is the edited form of the message under its own id, as
 ///   history sync and server redelivery present it, and the body
-///   is the message body itself, read by the caller.
+///   is the message body itself, read by the caller. In both
+///   readable forms, an edited message carrying media but no
+///   caption is a caption removal and reports an empty body.
 fn detect_edit(
     msg: &wa::Message,
     info_edit: &whatsapp_rust::wacore::types::message::EditAttribute,
@@ -514,7 +516,16 @@ fn detect_edit(
         }
     }
     if *info_edit == EditAttribute::MessageEdit {
-        return (Some(MessageId(own_id.to_owned())), None, None);
+        // The same caption removal rule as the protocol form:
+        // a readable delivery carrying media but no caption is a
+        // removal, reported as an empty body; anything else in
+        // this form carries its body as the message body itself,
+        // read by the caller.
+        let has_media = msg.image_message.as_option().is_some()
+            || msg.video_message.as_option().is_some()
+            || msg.document_message.as_option().is_some();
+        let body = has_media.then(String::new);
+        return (Some(MessageId(own_id.to_owned())), body, None);
     }
     (None, None, None)
 }

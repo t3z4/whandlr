@@ -397,7 +397,10 @@ fn merge_lid_thread(
     // discards the other copy's differing body, that body is
     // recorded as superseded at the raised key, so an exact
     // replay of the discarded edit is recognised as a duplicate
-    // instead of winning under the equal key rule.
+    // instead of winning under the equal key rule. The same
+    // record is made when both keys are equal and the phone
+    // number precedence below discards the other copy's body at
+    // that shared key.
     tx.execute(
         "UPDATE messages SET edit_ts = MAX(edit_ts, (\
              SELECT dup.edit_ts FROM messages AS dup \
@@ -405,7 +408,7 @@ fn merge_lid_thread(
              superseded_body = CASE \
                WHEN (SELECT dup.edit_ts FROM messages AS dup \
                      WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
-                       AND dup.id = messages.id) > messages.edit_ts \
+                       AND dup.id = messages.id) >= messages.edit_ts \
                 AND (SELECT dup.body FROM messages AS dup \
                      WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
                        AND dup.id = messages.id) IS NOT messages.body \
@@ -1586,7 +1589,12 @@ impl Store {
         // marked edited, a changed incoming body still updates the
         // row in place, and the change marks the row edited, so a
         // body delivered by upsert counts as an edit when a later
-        // thread merge or replay decides which copy survives.
+        // thread merge or replay decides which copy survives. One
+        // exception: filling a body that was stored empty (a media
+        // caption arriving on a redelivery of a message first
+        // stored without one) is enrichment, not an edit, and does
+        // not mark the row, so it cannot outrank a confirmed edit
+        // in a later merge.
         conn.execute(
             "INSERT INTO messages \
              (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
@@ -1600,7 +1608,8 @@ impl Store {
               media_json = excluded.media_json, is_from_me = excluded.is_from_me, \
               quoted_id = excluded.quoted_id, \
               edited = CASE WHEN messages.edited IN (1, 2) THEN messages.edited \
-                            WHEN excluded.body IS NOT messages.body THEN 1 \
+                            WHEN messages.body IS NOT NULL \
+                             AND excluded.body IS NOT messages.body THEN 1 \
                             ELSE messages.edited END, \
               read_flag = MAX(messages.read_flag, excluded.read_flag)",
             params![
@@ -1752,10 +1761,29 @@ impl Store {
                 }
             }
         }
+        // The target is resolved again inside this transaction:
+        // the caller's miss and this write are separate store
+        // operations, so the edit this delivery's target names
+        // may have landed through the fallback in between and
+        // recorded the target as an alias of the row it inserted.
+        // Writing to the canonical row keeps one row per message
+        // instead of inserting a second row under the edit id.
+        let canonical_target: Option<String> = tx
+            .query_row(
+                "SELECT canonical_id FROM message_aliases \
+                 WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+                params![session.as_str(), chat_jid.as_str(), msg.id.0],
+                |row| row.get(0),
+            )
+            .ok();
+        let target_id: &str = match &canonical_target {
+            Some(canonical) if canonical != &msg.id.0 => canonical.as_str(),
+            _ => msg.id.0.as_str(),
+        };
         let target_exists: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM messages \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3)",
-            params![session.as_str(), chat_jid.as_str(), msg.id.0],
+            params![session.as_str(), chat_jid.as_str(), target_id],
             |row| row.get::<_, i64>(0),
         )? != 0;
         // Edit ordering guard, the same rule apply_edit_at enforces:
@@ -1765,17 +1793,33 @@ impl Store {
         // recorded below, so its redelivery no-ops on the alias
         // check instead of being re-evaluated.
         let order_key = msg.edit_order_key();
+        let mut exact_replay = false;
         let stale_edit = if target_exists {
-            let stored_edit_ts: i64 = tx.query_row(
-                "SELECT edit_ts FROM messages \
+            let stored_row: (i64, Option<String>, Option<String>) = tx.query_row(
+                "SELECT edit_ts, body, superseded_body FROM messages \
                  WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
-                params![session.as_str(), chat_jid.as_str(), msg.id.0],
-                |row| row.get(0),
+                params![session.as_str(), chat_jid.as_str(), target_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
+            let (stored_edit_ts, stored_body, superseded_body) = stored_row;
+            // The same exact replay rules the normal edit path
+            // applies: a delivery with no distinct edit id whose
+            // key and body match what is already stored (or the
+            // body a merge superseded at that key) changed
+            // nothing, so it reports not stored instead of being
+            // presented as a new change.
+            let no_distinct_id = edit_id.is_none_or(|edit| edit.0 == target_id);
+            exact_replay = no_distinct_id
+                && order_key == stored_edit_ts
+                && (msg.body == stored_body
+                    || (msg.body.is_some() && msg.body == superseded_body));
             order_key < stored_edit_ts
         } else {
             false
         };
+        if exact_replay {
+            return Ok(false);
+        }
         if target_exists {
             if stale_edit {
                 // No body or marker change: the newer edit stands.
@@ -1787,7 +1831,7 @@ impl Store {
                     params![
                         session.as_str(),
                         chat_jid.as_str(),
-                        msg.id.0,
+                        target_id,
                         body,
                         order_key
                     ],
@@ -1797,7 +1841,7 @@ impl Store {
                     "UPDATE messages SET edited = 1, \
                      edit_ts = MAX(edit_ts, ?4) \
                      WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
-                    params![session.as_str(), chat_jid.as_str(), msg.id.0, order_key],
+                    params![session.as_str(), chat_jid.as_str(), target_id, order_key],
                 )?;
             }
         } else {
@@ -1809,7 +1853,7 @@ impl Store {
                 params![
                     session.as_str(),
                     chat_jid.as_str(),
-                    msg.id.0,
+                    target_id,
                     sender_jid.as_str(),
                     msg.timestamp_unix,
                     kind_str(msg.kind),
@@ -1829,14 +1873,14 @@ impl Store {
                      VALUES (?1, ?2, ?3, ?4) \
                      ON CONFLICT (session, chat_jid, alias_id) \
                      DO UPDATE SET canonical_id = excluded.canonical_id",
-                    params![session.as_str(), chat_jid.as_str(), edit_id.0, msg.id.0],
+                    params![session.as_str(), chat_jid.as_str(), edit_id.0, target_id],
                 )?;
             }
         }
         let surviving_body: Option<String> = tx.query_row(
             "SELECT body FROM messages \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
-            params![session.as_str(), chat_jid.as_str(), msg.id.0],
+            params![session.as_str(), chat_jid.as_str(), target_id],
             |row| row.get(0),
         )?;
         let preview: Option<String> = surviving_body
@@ -1887,14 +1931,14 @@ impl Store {
         }
         tx.execute(
             "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
-            params![session.as_str(), chat_jid.as_str(), msg.id.0],
+            params![session.as_str(), chat_jid.as_str(), target_id],
         )?;
         if let Some(body) = &surviving_body {
             if !body.is_empty() {
                 tx.execute(
                     "INSERT INTO messages_fts (session, chat_jid, msg_id, body) \
                      VALUES (?1, ?2, ?3, ?4)",
-                    params![session.as_str(), chat_jid.as_str(), msg.id.0, body],
+                    params![session.as_str(), chat_jid.as_str(), target_id, body],
                 )?;
             }
         }
