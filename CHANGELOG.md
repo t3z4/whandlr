@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+## 0.6.1
+
++ run CI workflows automatically on pushes and pull requests
++ fix session logout accepting a session-scoped token for its own session: logout now requires an admin or local caller, like session remove
++ require confirmation for group writes that change membership
++ mint a session-scoped MCP token in agentic setup, and record a visible audit row when an admin token is used over MCP
++ fix Cargo.lock so builds with --locked pass again
++ make check-deps.sh executable
++ emit a pairing_success websocket event exactly once when a pairing attempt links a session; plain reconnects of an already linked session do not emit it
+
 ## 0.6.0
 
 + add daemon driven pairing: an admin token can start a pairing attempt over REST by phone number (returns the 8 digit pairing code) or by QR (returns the QR payload), with status and long poll wait routes; attempts expire after 120 seconds, a new attempt replaces the previous code, and starts are rate limited per session

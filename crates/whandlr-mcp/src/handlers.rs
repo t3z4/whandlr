@@ -847,7 +847,10 @@ pub(crate) async fn call_tool(
             "group_add_participants" => {
                 let (account, group) = args.account_group()?;
                 let participants = args.jid_array("participant_jids")?;
-                daemon.group_add_participants(caller, &account, &group, &participants).await?;
+                let confirmed = elicit_action(shared, session.as_ref(), account.as_str(),
+                    "add participants to the group", group.as_str(),
+                    &format!("{} participant(s) will be added to the group and will see this account in it.", participants.len())).await?;
+                daemon.group_add_participants(caller, &account, &group, &participants, confirmed).await?;
                 Ok(ok_flag("added"))
             }
             "group_remove_participants" => {
@@ -875,13 +878,19 @@ pub(crate) async fn call_tool(
             "group_promote_participants" => {
                 let (account, group) = args.account_group()?;
                 let participants = args.jid_array("participant_jids")?;
-                daemon.group_set_admin(caller, &account, &group, &participants, true).await?;
+                let confirmed = elicit_action(shared, session.as_ref(), account.as_str(),
+                    "promote participants to group admin in", group.as_str(),
+                    &format!("{} participant(s) will become group admins.", participants.len())).await?;
+                daemon.group_set_admin(caller, &account, &group, &participants, true, confirmed).await?;
                 Ok(ok_flag("promoted"))
             }
             "group_demote_participants" => {
                 let (account, group) = args.account_group()?;
                 let participants = args.jid_array("participant_jids")?;
-                daemon.group_set_admin(caller, &account, &group, &participants, false).await?;
+                let confirmed = elicit_action(shared, session.as_ref(), account.as_str(),
+                    "demote participants from group admin in", group.as_str(),
+                    &format!("{} participant(s) will stop being group admins.", participants.len())).await?;
+                daemon.group_set_admin(caller, &account, &group, &participants, false, confirmed).await?;
                 Ok(ok_flag("demoted"))
             }
             "group_set_name" => {
@@ -907,13 +916,19 @@ pub(crate) async fn call_tool(
             }
             "group_revoke_invite_link" => {
                 let (account, group) = args.account_group()?;
-                let link = daemon.group_revoke_invite_link(caller, &account, &group).await?;
+                let confirmed = elicit_action(shared, session.as_ref(), account.as_str(),
+                    "revoke the invite link of the group", group.as_str(),
+                    "The current invite link stops working and a new one is issued.").await?;
+                let link = daemon.group_revoke_invite_link(caller, &account, &group, confirmed).await?;
                 Ok(json!({ "invite_link": link }))
             }
             "group_join" => {
                 let account = args.account()?;
                 let target = args.str_required("target")?;
-                let outcome = daemon.group_join(caller, &account, &target).await?;
+                let confirmed = elicit_action(shared, session.as_ref(), account.as_str(),
+                    "join a group", &target,
+                    "This account joins the group and its number becomes visible to the other members.").await?;
+                let outcome = daemon.group_join(caller, &account, &target, confirmed).await?;
                 Ok(json!({
                     "joined": !outcome.pending_approval,
                     "pending_approval": outcome.pending_approval
@@ -936,12 +951,20 @@ pub(crate) async fn call_tool(
             }
             "group_set_announce" => {
                 let (account, group) = args.account_group()?;
-                daemon.group_set_announce(caller, &account, &group, args.bool_or("announce", true)?).await?;
+                let announce = args.bool_or("announce", true)?;
+                let confirmed = elicit_action(shared, session.as_ref(), account.as_str(),
+                    "change the announce mode of the group", group.as_str(),
+                    if announce { "Only admins will be able to send messages in the group." } else { "Everyone will be able to send messages in the group." }).await?;
+                daemon.group_set_announce(caller, &account, &group, announce, confirmed).await?;
                 Ok(ok_flag("updated"))
             }
             "group_set_locked" => {
                 let (account, group) = args.account_group()?;
-                daemon.group_set_locked(caller, &account, &group, args.bool_or("locked", true)?).await?;
+                let locked = args.bool_or("locked", true)?;
+                let confirmed = elicit_action(shared, session.as_ref(), account.as_str(),
+                    "change the locked mode of the group", group.as_str(),
+                    if locked { "Only admins will be able to edit the group info." } else { "Everyone will be able to edit the group info." }).await?;
+                daemon.group_set_locked(caller, &account, &group, locked, confirmed).await?;
                 Ok(ok_flag("updated"))
             }
             // ---- presence ---------------------------------------------------

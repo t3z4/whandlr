@@ -1,6 +1,14 @@
 name: CI
 
 on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - nightly
+      - beta
+      - main
   workflow_dispatch:
 
 permissions:
@@ -9,6 +17,11 @@ permissions:
 jobs:
   gate:
     runs-on: ubuntu-latest
+    env:
+      # This repository uses SHA-256 object format. Without this,
+      # actions/checkout initializes a SHA-1 repo and its fetch fails
+      # with "mismatched algorithms: client sha1; server sha256".
+      GIT_DEFAULT_HASH: sha256
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

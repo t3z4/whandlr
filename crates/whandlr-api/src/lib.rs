@@ -741,22 +741,22 @@ async fn openapi(State(state): State<ApiState>, req: axum::extract::Request) -> 
                 "get": { "summary": "list groups" },
                 "post": { "summary": "create a group (confirmed)" }
             },
-            "/v1/sessions/{id}/groups/join": { "post": { "summary": "join a group by invite link or code" } },
+            "/v1/sessions/{id}/groups/join": { "post": { "summary": "join a group by invite link or code (confirmed)" } },
             "/v1/sessions/{id}/groups/{jid}/participants": {
                 "get": { "summary": "list group participants, admins only with admins_only=true" },
-                "post": { "summary": "add group participants" }
+                "post": { "summary": "add group participants (confirmed)" }
             },
             "/v1/sessions/{id}/groups/{jid}/participants/remove": { "post": { "summary": "remove group participants (confirmed)" } },
-            "/v1/sessions/{id}/groups/{jid}/promote": { "post": { "summary": "promote participants to admin" } },
-            "/v1/sessions/{id}/groups/{jid}/demote": { "post": { "summary": "demote participants from admin" } },
+            "/v1/sessions/{id}/groups/{jid}/promote": { "post": { "summary": "promote participants to admin (confirmed)" } },
+            "/v1/sessions/{id}/groups/{jid}/demote": { "post": { "summary": "demote participants from admin (confirmed)" } },
             "/v1/sessions/{id}/groups/{jid}/name": { "post": { "summary": "set the group subject" } },
             "/v1/sessions/{id}/groups/{jid}/description": { "post": { "summary": "set the group description" } },
             "/v1/sessions/{id}/groups/{jid}/picture": { "post": { "summary": "set the group picture (confirmed)" } },
             "/v1/sessions/{id}/groups/{jid}/invite-link": { "get": { "summary": "current group invite link" } },
-            "/v1/sessions/{id}/groups/{jid}/invite-link/revoke": { "post": { "summary": "revoke and regenerate the group invite link" } },
+            "/v1/sessions/{id}/groups/{jid}/invite-link/revoke": { "post": { "summary": "revoke and regenerate the group invite link (confirmed)" } },
             "/v1/sessions/{id}/groups/{jid}/leave": { "post": { "summary": "leave a group (confirmed)" } },
-            "/v1/sessions/{id}/groups/{jid}/announce": { "post": { "summary": "toggle announcement only mode" } },
-            "/v1/sessions/{id}/groups/{jid}/locked": { "post": { "summary": "toggle group info lock" } },
+            "/v1/sessions/{id}/groups/{jid}/announce": { "post": { "summary": "toggle announcement only mode (confirmed)" } },
+            "/v1/sessions/{id}/groups/{jid}/locked": { "post": { "summary": "toggle group info lock (confirmed)" } },
             "/v1/sessions/{id}/presence": { "post": { "summary": "set own availability" } },
             "/v1/sessions/{id}/presence/subscribe": { "post": { "summary": "subscribe to a contact presence" } },
             "/v1/sessions/{id}/presence/recording": { "post": { "summary": "send a recording indicator" } },
@@ -2488,9 +2488,10 @@ async fn group_add_participants_route(
     let jid = parse_jid(&jid)?;
     require_group(&jid)?;
     let participants = parse_jid_list(&body.participants)?;
+    let confirmed = confirmed_flag(&headers);
     state
         .daemon
-        .group_add_participants(&caller, &id, &jid, &participants)
+        .group_add_participants(&caller, &id, &jid, &participants, confirmed)
         .await?;
     ok(json!({ "added": participants.len() }))
 }
@@ -2530,9 +2531,10 @@ async fn group_promote_route(
     let jid = parse_jid(&jid)?;
     require_group(&jid)?;
     let participants = parse_jid_list(&body.participants)?;
+    let confirmed = confirmed_flag(&headers);
     state
         .daemon
-        .group_set_admin(&caller, &id, &jid, &participants, true)
+        .group_set_admin(&caller, &id, &jid, &participants, true, confirmed)
         .await?;
     ok(json!({ "promoted": participants.len() }))
 }
@@ -2548,9 +2550,10 @@ async fn group_demote_route(
     let jid = parse_jid(&jid)?;
     require_group(&jid)?;
     let participants = parse_jid_list(&body.participants)?;
+    let confirmed = confirmed_flag(&headers);
     state
         .daemon
-        .group_set_admin(&caller, &id, &jid, &participants, false)
+        .group_set_admin(&caller, &id, &jid, &participants, false, confirmed)
         .await?;
     ok(json!({ "demoted": participants.len() }))
 }
@@ -2645,9 +2648,10 @@ async fn group_revoke_invite_route(
     let id = parse_session(&id)?;
     let jid = parse_jid(&jid)?;
     require_group(&jid)?;
+    let confirmed = confirmed_flag(&headers);
     let link = state
         .daemon
-        .group_revoke_invite_link(&caller, &id, &jid)
+        .group_revoke_invite_link(&caller, &id, &jid, confirmed)
         .await?;
     ok(json!({ "invite_link": link }))
 }
@@ -2665,7 +2669,11 @@ async fn group_join_route(
 ) -> ApiResult<Response> {
     let caller = authenticate(&state, &headers)?;
     let id = parse_session(&id)?;
-    let outcome = state.daemon.group_join(&caller, &id, &body.target).await?;
+    let confirmed = confirmed_flag(&headers);
+    let outcome = state
+        .daemon
+        .group_join(&caller, &id, &body.target, confirmed)
+        .await?;
     ok(json!({
         "joined": !outcome.pending_approval,
         "pending_approval": outcome.pending_approval
@@ -2700,9 +2708,10 @@ async fn group_announce_route(
     let jid = parse_jid(&jid)?;
     require_group(&jid)?;
     let enabled = bool_field(&body, "enabled")?;
+    let confirmed = confirmed_flag(&headers);
     state
         .daemon
-        .group_set_announce(&caller, &id, &jid, enabled)
+        .group_set_announce(&caller, &id, &jid, enabled, confirmed)
         .await?;
     ok(json!({ "announce": enabled }))
 }
@@ -2718,9 +2727,10 @@ async fn group_locked_route(
     let jid = parse_jid(&jid)?;
     require_group(&jid)?;
     let enabled = bool_field(&body, "enabled")?;
+    let confirmed = confirmed_flag(&headers);
     state
         .daemon
-        .group_set_locked(&caller, &id, &jid, enabled)
+        .group_set_locked(&caller, &id, &jid, enabled, confirmed)
         .await?;
     ok(json!({ "locked": enabled }))
 }
