@@ -2101,14 +2101,16 @@ fn local_owner_phone(info: &OwnInfo) -> CliResult<String> {
     if let Some(phone) = &info.phone {
         return Ok(phone.clone());
     }
-    if info.jid.kind() != JidKind::User {
-        return Err(CliError::general(
+    // Route through the same helper as the daemon response
+    // fallbacks, so a device suffixed JID presents its bare number
+    // and a non phone number identity is refused.
+    phone_from_jid_str(info.jid.as_str()).ok_or_else(|| {
+        CliError::general(
             "the paired account reported a non phone number identity and no phone number, \
              so its number cannot be shown as the trusted owner"
                 .to_owned(),
-        ));
-    }
-    Ok(info.jid.user_part().to_owned())
+        )
+    })
 }
 
 /// Pairing backend for the wizard. With the daemon stopped the
@@ -4263,6 +4265,42 @@ mod tests {
             ..lid_info
         };
         assert_eq!(local_owner_phone(&with_phone).map_err(bx)?, "6281234567890");
+        Ok(())
+    }
+
+    #[test]
+    fn local_owner_phone_strips_the_device_suffix_from_a_phone_number_jid() -> TestResult {
+        // A paired account whose JID carries a device suffix must
+        // still be presented by its bare number: the suffix names
+        // one linked device, not part of the trusted owner number.
+        let device_info = OwnInfo {
+            jid: Jid::parse("6281234567890:5@s.whatsapp.net").map_err(bx)?,
+            lid: None,
+            name: None,
+            phone: None,
+        };
+        assert_eq!(
+            local_owner_phone(&device_info).map_err(bx)?,
+            "6281234567890"
+        );
+        // An explicit phone still wins over a device suffixed JID.
+        let with_phone = OwnInfo {
+            phone: Some("6285550001111".to_owned()),
+            ..device_info
+        };
+        assert_eq!(local_owner_phone(&with_phone).map_err(bx)?, "6285550001111");
+        // A group identity with no phone is refused by the same
+        // function, like the LID identity in the test above.
+        let group_info = OwnInfo {
+            jid: Jid::parse("120207012345678901@g.us").map_err(bx)?,
+            lid: None,
+            name: None,
+            phone: None,
+        };
+        assert!(
+            local_owner_phone(&group_info).is_err(),
+            "a group identity with no phone must be refused"
+        );
         Ok(())
     }
 
