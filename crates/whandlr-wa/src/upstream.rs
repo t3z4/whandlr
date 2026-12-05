@@ -485,6 +485,19 @@ fn detect_edit(
                             .as_option()
                             .and_then(|doc| doc.caption.clone())
                     })
+                    .or_else(|| {
+                        // A readable edited message that carries
+                        // media but no caption is a caption
+                        // removal, not an unreadable edit: the
+                        // body is the empty string, so the removal
+                        // reaches the store instead of taking the
+                        // bodyless path reserved for encrypted
+                        // envelopes.
+                        let has_media = edited.image_message.is_some()
+                            || edited.video_message.is_some()
+                            || edited.document_message.is_some();
+                        has_media.then(String::new)
+                    })
             });
             if target.is_some() {
                 // The protocol envelope carries the moment the

@@ -177,6 +177,7 @@ CREATE TABLE IF NOT EXISTS messages (
     edited INTEGER NOT NULL DEFAULT 0,
     edit_ts INTEGER NOT NULL DEFAULT 0,
     winner_rowid INTEGER NOT NULL DEFAULT 0,
+    superseded_body TEXT,
     PRIMARY KEY (session, chat_jid, id)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_chat_ts
@@ -392,11 +393,26 @@ fn merge_lid_thread(
     // either copy, whichever body wins below: an edit that was
     // already superseded on one side before the merge must stay
     // refused after it, so the key is raised before any body
-    // rule runs and no rule below may lower it.
+    // rule runs and no rule below may lower it. When the raise
+    // discards the other copy's differing body, that body is
+    // recorded as superseded at the raised key, so an exact
+    // replay of the discarded edit is recognised as a duplicate
+    // instead of winning under the equal key rule.
     tx.execute(
         "UPDATE messages SET edit_ts = MAX(edit_ts, (\
              SELECT dup.edit_ts FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id)) \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id)), \
+             superseded_body = CASE \
+               WHEN (SELECT dup.edit_ts FROM messages AS dup \
+                     WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+                       AND dup.id = messages.id) > edit_ts \
+                AND (SELECT dup.body FROM messages AS dup \
+                     WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+                       AND dup.id = messages.id) IS NOT body \
+               THEN (SELECT dup.body FROM messages AS dup \
+                     WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+                       AND dup.id = messages.id) \
+               ELSE superseded_body END \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND EXISTS (SELECT 1 FROM messages AS dup \
                        WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
@@ -1075,6 +1091,10 @@ impl Store {
             "ALTER TABLE messages ADD COLUMN winner_rowid INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        // Same for the superseded edit body column: null means no
+        // edit body was discarded by a merge at the row's current
+        // ordering key.
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN superseded_body TEXT", []);
         // Same for the edited marker on messages, which databases
         // created before it existed do not have yet. When the
         // column is genuinely new, every stored row predates the
@@ -1975,15 +1995,15 @@ impl Store {
         // is a first time edit id that no alias records yet (two
         // distinct edits of one target can persist in either order
         // through the actor route and the overflow sink).
-        let stored_row: Option<(i64, Option<String>)> = tx
+        let stored_row: Option<(i64, Option<String>, Option<String>)> = tx
             .query_row(
-                "SELECT edit_ts, body FROM messages \
+                "SELECT edit_ts, body, superseded_body FROM messages \
                  WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                 params![session.as_str(), chat.as_str(), target.0],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .ok();
-        let Some((stored_edit_ts, stored_body)) = stored_row else {
+        let Some((stored_edit_ts, stored_body, superseded_body)) = stored_row else {
             return Ok(EditOutcome::Missing);
         };
         // A same id delivery (it carries no distinct edit id)
@@ -1997,6 +2017,18 @@ impl Store {
                 if edit_ts == stored_edit_ts && stored_body.as_deref() == Some(new_body) {
                     return Ok(EditOutcome::Duplicate);
                 }
+            }
+        }
+        // A keyed delivery at exactly the stored key whose body
+        // is the body a merge recorded as superseded at that key
+        // is an exact replay of the edit that lost the merge: a
+        // duplicate, not an equal key win.
+        if let Some(edit_ts) = edit_ts {
+            if edit_ts == stored_edit_ts
+                && superseded_body.as_deref() == Some(new_body)
+                && stored_body.as_deref() != Some(new_body)
+            {
+                return Ok(EditOutcome::Duplicate);
             }
         }
         if let Some(edit_ts) = edit_ts {
@@ -2026,7 +2058,8 @@ impl Store {
             None => stored_edit_ts,
         };
         let changed = tx.execute(
-            "UPDATE messages SET body = ?4, edited = 1, edit_ts = ?5 \
+            "UPDATE messages SET body = ?4, edited = 1, edit_ts = ?5, \
+             superseded_body = NULL \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
             params![
                 session.as_str(),
