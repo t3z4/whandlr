@@ -2445,6 +2445,18 @@ async fn confirm_session_save(
     }
 }
 
+/// The trusted owner statement the pairing wizard prints at its
+/// save step, for the account that just paired (`paired_number`).
+/// Extracted from `complete_pairing` so tests can drive the exact
+/// statement the wizard path produces.
+async fn wizard_owner_statement(
+    _backend: &PairBackend,
+    _sid: &SessionId,
+    paired_number: &str,
+) -> String {
+    wizard::trusted_owner_statement(paired_number)
+}
+
 async fn complete_pairing(
     cli: &Cli,
     backend: &PairBackend,
@@ -2512,10 +2524,9 @@ async fn complete_pairing(
     } else {
         println!("Name: {name}");
     }
-    // State the trusted owner plainly before the typed yes: saving
-    // this session binds the paired account itself as the trusted
-    // owner principal (see the security model in docs/auth-model.md).
-    println!("{}", wizard::trusted_owner_statement(&number));
+    // State the trusted owner plainly before the typed yes (see
+    // the security model in docs/auth-model.md).
+    println!("{}", wizard_owner_statement(backend, sid, &number).await);
     confirm_session_save(
         backend,
         sid,
@@ -4466,6 +4477,8 @@ mod tests {
         state_script: Mutex<std::collections::VecDeque<String>>,
         last_create_body: Mutex<Option<Value>>,
         last_pair_body: Mutex<Option<Value>>,
+        identity_phone: Mutex<Option<String>>,
+        bound_owner: Mutex<Option<String>>,
     }
 
     impl FakeRest {
@@ -4480,6 +4493,26 @@ mod tests {
                 state_script: Mutex::new(std::collections::VecDeque::new()),
                 last_create_body: Mutex::new(None),
                 last_pair_body: Mutex::new(None),
+                identity_phone: Mutex::new(None),
+                bound_owner: Mutex::new(None),
+            }
+        }
+
+        /// Serve this phone number from the identity endpoint, as
+        /// the account the pairing just linked.
+        fn serve_identity_phone(&self, phone: &str) {
+            if let Ok(mut slot) = self.identity_phone.lock() {
+                *slot = Some(phone.to_owned());
+            }
+        }
+
+        /// Report this `owner_jid` value in session GET responses,
+        /// as a session whose trusted owner is already bound. The
+        /// real daemon reports the bound owner masked, so tests pass
+        /// the masked form.
+        fn serve_bound_owner(&self, owner_jid: &str) {
+            if let Ok(mut slot) = self.bound_owner.lock() {
+                *slot = Some(owner_jid.to_owned());
             }
         }
 
@@ -4541,7 +4574,38 @@ mod tests {
                 Err(_) => "pairing".to_owned(),
             },
         };
-        axum::Json(json!({ "ok": true, "data": { "id": id, "state": state } }))
+        let mut data = json!({ "id": id, "state": state });
+        if let Ok(owner) = fake.bound_owner.lock() {
+            if let Some(owner) = owner.as_ref() {
+                data["owner_jid"] = json!(owner);
+            }
+        }
+        axum::Json(json!({ "ok": true, "data": data }))
+    }
+
+    async fn fake_identity(
+        axum::extract::State(fake): axum::extract::State<Arc<FakeRest>>,
+    ) -> (axum::http::StatusCode, axum::Json<Value>) {
+        let phone = match fake.identity_phone.lock() {
+            Ok(slot) => slot.clone(),
+            Err(_) => None,
+        };
+        match phone {
+            Some(phone) => (
+                axum::http::StatusCode::OK,
+                axum::Json(json!({
+                    "ok": true,
+                    "data": { "phone": phone, "name": "Fake Owner" },
+                })),
+            ),
+            None => (
+                axum::http::StatusCode::NOT_FOUND,
+                axum::Json(json!({
+                    "ok": false,
+                    "error": { "code": "NOT_FOUND", "message": "no identity scripted" },
+                })),
+            ),
+        }
     }
 
     async fn fake_pair_session(
@@ -4572,6 +4636,10 @@ mod tests {
             .route("/v1/health", axum::routing::get(fake_health))
             .route("/v1/sessions", axum::routing::post(fake_create_session))
             .route("/v1/sessions/{id}", axum::routing::get(fake_get_session))
+            .route(
+                "/v1/sessions/{id}/identity",
+                axum::routing::get(fake_identity),
+            )
             .route(
                 "/v1/sessions/{id}/pair",
                 axum::routing::post(fake_pair_session),
@@ -5354,6 +5422,125 @@ mod tests {
         complete_pairing_result(&fake, "wizard-save-plain", b"yes\n")
             .await
             .map_err(bx)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_statement_names_the_earlier_bound_owner_on_repair() -> TestResult {
+        // A session whose trusted owner is already bound to account
+        // A (6281112221111, reported masked by the daemon) is
+        // re-paired with a different account B (6285553332222). The
+        // bind is first bind wins, so A stays the trusted owner;
+        // the statement the wizard prints at its save step must
+        // name A, never present B as the trusted owner.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        fake.serve_identity_phone("6285553332222");
+        fake.serve_bound_owner("+62 *** *** 1111");
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        let (number, _) = backend.own_identity(&sid).await.map_err(bx)?;
+        assert_eq!(number, "6285553332222");
+        let statement = wizard_owner_statement(&backend, &sid, &number).await;
+        assert!(
+            statement.contains("+62 *** *** 1111"),
+            "the statement must name the bound owner: {statement}"
+        );
+        assert!(
+            !statement.contains("6285553332222"),
+            "the statement must not name the just paired account as the trusted owner: {statement}"
+        );
+        assert!(
+            !statement.contains("paired account itself"),
+            "the statement must not claim the paired account is the owner: {statement}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_statement_for_a_fresh_pairing_is_the_paired_account() -> TestResult {
+        // The bound owner read back is the account that just
+        // paired, so the statement is the long standing one,
+        // byte for byte.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        fake.serve_identity_phone("6285553332222");
+        fake.serve_bound_owner("+62 *** *** 2222");
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        let statement = wizard_owner_statement(&backend, &sid, "6285553332222").await;
+        assert_eq!(statement, wizard::trusted_owner_statement("6285553332222"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_statement_local_repair_names_the_bound_owner() -> TestResult {
+        // The same re-pair through the in-process backend: owner A
+        // is bound in the store, account B just paired, and the
+        // statement must name A in full (a local read may show the
+        // full number), never B.
+        let cli = Cli {
+            json: false,
+            data_dir: Some(guard_temp_dir("wizard-owner-local-repair")),
+            api_url: None,
+            token: None,
+            command: None,
+        };
+        let daemon = Daemon::start(daemon_config(&cli, Adapter::Fake))
+            .await
+            .map_err(bx)?;
+        let sid = SessionId::new("main").map_err(bx)?;
+        daemon
+            .create_session(&Caller::Local, sid.clone(), false)
+            .map_err(bx)?;
+        let owner_a = Jid::parse("6281112221111@s.whatsapp.net").map_err(bx)?;
+        daemon
+            .store()
+            .bind_owner(&sid, &owner_a, None)
+            .map_err(bx)?;
+        let backend = PairBackend::Local(daemon.clone());
+        let statement = wizard_owner_statement(&backend, &sid, "6285553332222").await;
+        daemon.shutdown().await;
+        assert!(
+            statement.contains("+6281112221111"),
+            "the statement must name the bound owner: {statement}"
+        );
+        assert!(
+            !statement.contains("6285553332222"),
+            "the statement must not name the just paired account as the trusted owner: {statement}"
+        );
+        assert!(
+            !statement.contains("paired account itself"),
+            "the statement must not claim the paired account is the owner: {statement}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_statement_local_fresh_pairing_is_the_paired_account() -> TestResult {
+        // The store bind at link time bound the account that just
+        // paired, so the local statement is the long standing one,
+        // byte for byte.
+        let cli = Cli {
+            json: false,
+            data_dir: Some(guard_temp_dir("wizard-owner-local-fresh")),
+            api_url: None,
+            token: None,
+            command: None,
+        };
+        let daemon = Daemon::start(daemon_config(&cli, Adapter::Fake))
+            .await
+            .map_err(bx)?;
+        let sid = SessionId::new("main").map_err(bx)?;
+        daemon
+            .create_session(&Caller::Local, sid.clone(), false)
+            .map_err(bx)?;
+        let paired = Jid::parse("6285553332222@s.whatsapp.net").map_err(bx)?;
+        daemon.store().bind_owner(&sid, &paired, None).map_err(bx)?;
+        let backend = PairBackend::Local(daemon.clone());
+        let statement = wizard_owner_statement(&backend, &sid, "6285553332222").await;
+        daemon.shutdown().await;
+        assert_eq!(statement, wizard::trusted_owner_statement("6285553332222"));
         Ok(())
     }
 
