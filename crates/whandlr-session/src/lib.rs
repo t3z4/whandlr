@@ -3309,18 +3309,20 @@ impl Daemon {
             pn.as_str(),
             &pn.masked(),
         )?;
+        let previous = self.store.owner_jid(id)?;
         let lid = self.store.lid_for_pn(id, &pn)?;
         self.store.set_owner(id, &pn, lid.as_ref())?;
         let hash = content_hash(&self.audit_key, "owner_change");
-        self.audit_target(
-            caller,
-            id,
-            "owner_change",
-            &pn.masked(),
-            &hash,
-            "done",
-            None,
-        );
+        // The success row's target carries both owners, masked, old
+        // first, so an operator can reconstruct the change from the
+        // audit log alone. When there was no previous owner (or it
+        // did not change), the target is just the new owner masked,
+        // like the other single principal rows.
+        let target = match &previous {
+            Some(old) if *old != pn => format!("{} -> {}", old.masked(), pn.masked()),
+            _ => pn.masked(),
+        };
+        self.audit_target(caller, id, "owner_change", &target, &hash, "done", None);
         Ok(())
     }
 }
@@ -6200,7 +6202,7 @@ mod tests {
         daemon.stop_session(&Caller::Local, &id).await?;
         daemon.start_session(&Caller::Local, &id).await?;
         let (owner, _) = daemon.owner_principal(&id)?;
-        assert_eq!(owner, Some(next));
+        assert_eq!(owner, Some(next.clone()));
         // The change and the non-local refusals are all audited.
         let rows = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
         assert!(
@@ -6209,6 +6211,33 @@ mod tests {
                 && row.result == "done"
                 && row.caller == "local"),
             "the owner change must write an allow audit row: {rows:?}"
+        );
+        // The success row alone must let an operator reconstruct the
+        // change: both the old and the new owner appear in it, in
+        // masked form only.
+        let change_row = rows
+            .iter()
+            .find(|row| {
+                row.action == "owner_change" && row.decision == "allow" && row.result == "done"
+            })
+            .ok_or("the owner change allow row must exist")?;
+        let old_masked = jid("15550100001@s.whatsapp.net")?.masked();
+        assert!(
+            change_row.target.contains(&old_masked),
+            "the success row must record the old owner masked ({old_masked}): {}",
+            change_row.target
+        );
+        assert!(
+            change_row.target.contains(&next.masked()),
+            "the success row must record the new owner masked ({}): {}",
+            next.masked(),
+            change_row.target
+        );
+        assert!(
+            !change_row.target.contains("15550100001")
+                && !change_row.target.contains("15550100009"),
+            "the success row must not contain a full owner number: {}",
+            change_row.target
         );
         assert!(
             rows.iter()
@@ -6234,15 +6263,41 @@ mod tests {
         // A reconnect or restart binds again from the paired account,
         // and an adapter that reports a LID supplies it this time.
         // That bind must not refill the previous owner's LID.
-        daemon
-            .store()
-            .bind_owner(&id, &paired, Some(&paired_lid))?;
+        daemon.store().bind_owner(&id, &paired, Some(&paired_lid))?;
         let (owner, lid) = daemon.owner_principal(&id)?;
         assert_eq!(owner, Some(next.clone()));
         assert_eq!(lid, None, "the previous owner's lid must stay cleared");
         assert!(daemon.owner_matches(&id, &next));
         assert!(!daemon.owner_matches(&id, &paired));
         assert!(!daemon.owner_matches(&id, &paired_lid));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_lid_rotates_when_the_bound_owner_rebinds_with_a_new_lid() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-lid-rotation").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let paired = jid("15550100001@s.whatsapp.net")?;
+        let lid1 = jid("27170734866654@lid")?;
+        let lid2 = jid("19998887776655@lid")?;
+        let other = jid("15550100009@s.whatsapp.net")?;
+        daemon.store().bind_owner(&id, &paired, Some(&lid1))?;
+        assert!(daemon.owner_matches(&id, &lid1));
+        // The same PN presenting a different LID rotates the
+        // recorded LID to the presented one.
+        daemon.store().bind_owner(&id, &paired, Some(&lid2))?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(paired.clone()));
+        assert_eq!(lid, Some(lid2.clone()));
+        assert!(daemon.owner_matches(&id, &lid2));
+        assert!(!daemon.owner_matches(&id, &lid1));
+        // A bind from any other PN never touches owner_lid.
+        daemon.store().bind_owner(&id, &other, Some(&lid1))?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(paired));
+        assert_eq!(lid, Some(lid2));
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
