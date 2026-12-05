@@ -2288,39 +2288,63 @@ impl PairBackend {
         }
     }
 
+    /// The bound owner of this session as the REST surface
+    /// reports it (masked), or `None` when no owner is bound or
+    /// the read fails. The local backend reads the owner in full
+    /// and never needs the masked form, so it reports `None` here;
+    /// the wizard uses this only to record what was bound before
+    /// a pairing started.
+    async fn owner_masked(&self, sid: &SessionId) -> Option<String> {
+        match self {
+            Self::Rest(rest) => {
+                let value = rest
+                    .get(&format!("/v1/sessions/{}", sid.as_str()))
+                    .await
+                    .ok()?;
+                field_str(&data_of(&value), &["owner_jid"])
+            }
+            Self::Local(_) => None,
+        }
+    }
+
     /// Read back the trusted owner bound to this session after
     /// the pairing bind attempt, relative to the account that just
     /// paired (`paired_number`). The store bind is first bind
     /// wins, so a re-pair with a different account leaves the
     /// earlier owner bound; this read is what keeps the wizard
     /// statement truthful in that case. The local backend reads
-    /// the principal in full. The REST surface only ever reports
-    /// the bound owner masked, so there the paired account is
-    /// recognized by comparing masked forms, and a different owner
-    /// is presented in that same masked form.
-    async fn bound_owner(&self, sid: &SessionId, paired_number: &str) -> wizard::BoundOwner {
+    /// the principal in full, so its comparison is exact. The
+    /// REST surface only ever reports the bound owner masked, so
+    /// there the classification goes through
+    /// `wizard::bound_owner_from_masked` with the owner masked
+    /// form recorded before pairing started (`prior_masked`): a
+    /// matching mask proves the paired account only when no owner
+    /// was bound before this pairing.
+    async fn bound_owner(
+        &self,
+        sid: &SessionId,
+        paired_number: &str,
+        prior_masked: Option<&str>,
+    ) -> wizard::BoundOwner {
         let paired_digits: String = paired_number
             .chars()
             .filter(|c| c.is_ascii_digit())
             .collect();
         match self {
-            Self::Rest(rest) => {
-                let value = match rest.get(&format!("/v1/sessions/{}", sid.as_str())).await {
-                    Ok(value) => value,
-                    Err(_) => return wizard::BoundOwner::Unknown,
-                };
-                let data = data_of(&value);
-                let Some(masked) = field_str(&data, &["owner_jid"]) else {
-                    return wizard::BoundOwner::Unknown;
-                };
-                if !paired_digits.is_empty()
-                    && Jid::parse(&format!("{paired_digits}@s.whatsapp.net"))
-                        .is_ok_and(|jid| jid.masked() == masked)
-                {
-                    wizard::BoundOwner::PairedAccount
+            Self::Rest(_) => {
+                let current_masked = self.owner_masked(sid).await;
+                let paired_masked = if paired_digits.is_empty() {
+                    None
                 } else {
-                    wizard::BoundOwner::Earlier(masked)
-                }
+                    Jid::parse(&format!("{paired_digits}@s.whatsapp.net"))
+                        .map(|jid| jid.masked())
+                        .ok()
+                };
+                wizard::bound_owner_from_masked(
+                    paired_masked.as_deref(),
+                    prior_masked,
+                    current_masked.as_deref(),
+                )
             }
             Self::Local(daemon) => {
                 let (owner, _) = match daemon.owner_principal(sid) {
@@ -2332,7 +2356,12 @@ impl PairBackend {
                 };
                 match phone_from_jid_str(owner.as_str()) {
                     Some(digits) => {
-                        if digits == paired_digits {
+                        if paired_digits.is_empty() {
+                            // The paired account number could not
+                            // be read, so no sameness claim either
+                            // way: name the bound owner as read.
+                            wizard::BoundOwner::Known(format!("+{digits}"))
+                        } else if digits == paired_digits {
                             wizard::BoundOwner::PairedAccount
                         } else {
                             wizard::BoundOwner::Earlier(format!("+{digits}"))
@@ -2341,7 +2370,7 @@ impl PairBackend {
                     // The bound owner is recorded in phone number
                     // form; a value of any other kind is only ever
                     // shown masked, never as digits.
-                    None => wizard::BoundOwner::Earlier(owner.masked()),
+                    None => wizard::BoundOwner::Known(owner.masked()),
                 }
             }
         }
@@ -2516,8 +2545,9 @@ async fn wizard_owner_statement(
     backend: &PairBackend,
     sid: &SessionId,
     paired_number: &str,
+    prior_masked: Option<&str>,
 ) -> String {
-    let bound = backend.bound_owner(sid, paired_number).await;
+    let bound = backend.bound_owner(sid, paired_number, prior_masked).await;
     wizard::trusted_owner_statement_decided(paired_number, &bound)
 }
 
@@ -2531,6 +2561,11 @@ async fn complete_pairing(
     input: &mut impl std::io::BufRead,
 ) -> CliResult<()> {
     let (qr, code) = pairing;
+    // Record the bound owner as reported before the link can
+    // happen (the pairing payload is only shown below), so the
+    // save step statement can tell a bind this pairing performs
+    // from an owner that was already bound before it.
+    let prior_masked = backend.owner_masked(sid).await;
     if use_qr {
         let payload =
             qr.ok_or_else(|| CliError::general("the adapter did not provide a QR payload"))?;
@@ -2590,7 +2625,10 @@ async fn complete_pairing(
     }
     // State the trusted owner plainly before the typed yes (see
     // the security model in docs/auth-model.md).
-    println!("{}", wizard_owner_statement(backend, sid, &number).await);
+    println!(
+        "{}",
+        wizard_owner_statement(backend, sid, &number, prior_masked.as_deref()).await
+    );
     confirm_session_save(
         backend,
         sid,
@@ -5507,7 +5545,7 @@ mod tests {
         let sid = SessionId::new("main").map_err(bx)?;
         let (number, _) = backend.own_identity(&sid).await.map_err(bx)?;
         assert_eq!(number, "6285553332222");
-        let statement = wizard_owner_statement(&backend, &sid, &number).await;
+        let statement = wizard_owner_statement(&backend, &sid, &number, None).await;
         assert!(
             statement.contains("+62 *** *** 1111"),
             "the statement must name the bound owner: {statement}"
@@ -5534,8 +5572,40 @@ mod tests {
         let base = spawn_fake_rest(&fake).await?;
         let backend = PairBackend::Rest(rest_at(base));
         let sid = SessionId::new("main").map_err(bx)?;
-        let statement = wizard_owner_statement(&backend, &sid, "6285553332222").await;
+        let statement = wizard_owner_statement(&backend, &sid, "6285553332222", None).await;
         assert_eq!(statement, wizard::trusted_owner_statement("6285553332222"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_statement_rest_mask_match_with_a_prior_owner_is_not_proof() -> TestResult {
+        // The same masked owner was already bound before this
+        // pairing started and is still bound after it. A mask
+        // keeps only the first two and last four digits, so the
+        // match cannot prove the bound owner is the account that
+        // just paired (a different number can share the mask);
+        // the statement names the bound owner as reported, with
+        // no claim that it is the paired account.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        fake.serve_identity_phone("6285553332222");
+        fake.serve_bound_owner("+62 *** *** 2222");
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        let statement =
+            wizard_owner_statement(&backend, &sid, "6285553332222", Some("+62 *** *** 2222")).await;
+        assert!(
+            statement.contains("+62 *** *** 2222"),
+            "the statement must name the bound owner as reported: {statement}"
+        );
+        assert!(
+            !statement.contains("6285553332222"),
+            "the statement must not name the paired account in full: {statement}"
+        );
+        assert!(
+            !statement.contains("paired account itself"),
+            "the statement must not claim the paired account is the owner: {statement}"
+        );
         Ok(())
     }
 
@@ -5565,7 +5635,7 @@ mod tests {
             .bind_owner(&sid, &owner_a, None)
             .map_err(bx)?;
         let backend = PairBackend::Local(daemon.clone());
-        let statement = wizard_owner_statement(&backend, &sid, "6285553332222").await;
+        let statement = wizard_owner_statement(&backend, &sid, "6285553332222", None).await;
         daemon.shutdown().await;
         assert!(
             statement.contains("+6281112221111"),
@@ -5604,9 +5674,52 @@ mod tests {
         let paired = Jid::parse("6285553332222@s.whatsapp.net").map_err(bx)?;
         daemon.store().bind_owner(&sid, &paired, None).map_err(bx)?;
         let backend = PairBackend::Local(daemon.clone());
-        let statement = wizard_owner_statement(&backend, &sid, "6285553332222").await;
+        let statement = wizard_owner_statement(&backend, &sid, "6285553332222", None).await;
         daemon.shutdown().await;
         assert_eq!(statement, wizard::trusted_owner_statement("6285553332222"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_statement_local_unknown_number_names_only_the_bound_owner() -> TestResult {
+        // The paired account number could not be read (empty), so
+        // the statement must not classify the bound owner as an
+        // earlier, different account: it names the bound owner
+        // with no sameness claim either way.
+        let cli = Cli {
+            json: false,
+            data_dir: Some(guard_temp_dir("wizard-owner-local-unknown")),
+            api_url: None,
+            token: None,
+            command: None,
+        };
+        let daemon = Daemon::start(daemon_config(&cli, Adapter::Fake))
+            .await
+            .map_err(bx)?;
+        let sid = SessionId::new("main").map_err(bx)?;
+        daemon
+            .create_session(&Caller::Local, sid.clone(), false)
+            .map_err(bx)?;
+        let owner_a = Jid::parse("6281112221111@s.whatsapp.net").map_err(bx)?;
+        daemon
+            .store()
+            .bind_owner(&sid, &owner_a, None)
+            .map_err(bx)?;
+        let backend = PairBackend::Local(daemon.clone());
+        let statement = wizard_owner_statement(&backend, &sid, "", None).await;
+        daemon.shutdown().await;
+        assert!(
+            statement.contains("+6281112221111"),
+            "the statement must name the bound owner: {statement}"
+        );
+        assert!(
+            !statement.contains("earlier pairing"),
+            "the statement must not claim a different account paired: {statement}"
+        );
+        assert!(
+            !statement.contains("paired account itself"),
+            "the statement must not claim the paired account is the owner: {statement}"
+        );
         Ok(())
     }
 
