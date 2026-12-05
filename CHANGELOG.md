@@ -7,7 +7,6 @@
 + audit successful token mints, allowlist changes, and writes_enabled changes with the caller principal, target, and result (denials were already audited)
 + fix a non LID value presented as the owner LID being persisted and matching as owner: the store now records only a genuine LID as owner_lid, owner matching requires both sides of the LID form to be genuine LIDs, and the pairing wizard and identity fallbacks present only a phone number JID as the trusted owner number
 + fix session connect and the menu session list presenting a non phone number identity's digits as the session number: only a phone number JID yields a number there, other identities show as unknown
-+ add `whandlr update`: checks the latest GitHub release, downloads the Linux build for the current platform (x86_64 or aarch64), verifies it against the release SHA256SUMS, and replaces the running binary in place; already latest is a no-op, and any checksum mismatch, missing asset, or network error leaves the current binary untouched
 
 ## 0.6.1
 
@@ -18,6 +17,7 @@
 + fix Cargo.lock so builds with --locked pass again
 + make check-deps.sh executable
 + emit a pairing_success websocket event exactly once when a pairing attempt links a session; plain reconnects of an already linked session do not emit it
++ add `whandlr update`: checks the latest GitHub release, downloads the Linux build for the current platform (x86_64 or aarch64), verifies it against the release SHA256SUMS, and replaces the running binary in place; already latest is a no-op, and any checksum mismatch, missing asset, or network error leaves the current binary untouched
 
 ## 0.6.0
 
