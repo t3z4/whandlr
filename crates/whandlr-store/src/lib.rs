@@ -822,24 +822,24 @@ impl Store {
         // column absent and the next open retries the whole
         // migration instead of keeping unmarked legacy rows.
         let migration = conn.unchecked_transaction()?;
-        match migration.execute(
-            "ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0",
-            [],
-        ) {
-            Ok(_) => {
-                migration.execute("UPDATE messages SET edited = -1", [])?;
-                migration.execute(
-                    "UPDATE messages SET edited = 1 WHERE EXISTS (\
-                         SELECT 1 FROM message_aliases AS a \
-                         WHERE a.session = messages.session \
-                           AND a.chat_jid = messages.chat_jid \
-                           AND a.canonical_id = messages.id)",
-                    [],
-                )?;
-            }
-            // The column already exists: this migration committed
-            // with it, so there is nothing to redo.
-            Err(_) => {}
+        // When the ALTER fails the column already exists, and this
+        // migration committed with it, so there is nothing to redo.
+        if migration
+            .execute(
+                "ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .is_ok()
+        {
+            migration.execute("UPDATE messages SET edited = -1", [])?;
+            migration.execute(
+                "UPDATE messages SET edited = 1 WHERE EXISTS (\
+                     SELECT 1 FROM message_aliases AS a \
+                     WHERE a.session = messages.session \
+                       AND a.chat_jid = messages.chat_jid \
+                       AND a.canonical_id = messages.id)",
+                [],
+            )?;
         }
         migration.commit()?;
         Ok(Self {
