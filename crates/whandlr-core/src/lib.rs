@@ -436,13 +436,20 @@ pub struct NormalizedMessage {
 impl NormalizedMessage {
     /// The ordering key of an edit delivery, in milliseconds: the
     /// protocol edit timestamp when the envelope carries one, else
-    /// the stanza timestamp scaled to milliseconds. Two edits of
-    /// one message are ordered by this key, so an edit made
-    /// earlier cannot overwrite one made later whichever order
-    /// they persist in.
+    /// the stanza timestamp at second precision. A second
+    /// precision key is taken as the end of its second: a stanza
+    /// form edit made anywhere in the same second as a protocol
+    /// edit cannot be shown to be older, so the coarser key is
+    /// given the benefit of its whole second and the two forms
+    /// stay comparable. Two edits of one message are ordered by
+    /// this key, so an edit made in an earlier second cannot
+    /// overwrite one made later whichever order they persist in.
     pub fn edit_order_key(&self) -> i64 {
-        self.edit_timestamp_ms
-            .unwrap_or_else(|| self.timestamp_unix.saturating_mul(1000))
+        self.edit_timestamp_ms.unwrap_or_else(|| {
+            self.timestamp_unix
+                .saturating_mul(1000)
+                .saturating_add(999)
+        })
     }
 }
 
@@ -631,6 +638,12 @@ pub enum WaError {
 pub struct SendOutcome {
     pub message_id: MessageId,
     pub timestamp_unix: i64,
+    /// For an edit send, the ordering key of the edit that was
+    /// built and sent, in milliseconds: the protocol edit
+    /// timestamp the send pipeline stamped on the outgoing edit.
+    /// `None` for other sends and for adapters that cannot report
+    /// it; callers then fall back to `timestamp_unix`.
+    pub edit_timestamp_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

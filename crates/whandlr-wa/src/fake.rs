@@ -825,6 +825,7 @@ impl FakeWaAdapter {
         SendOutcome {
             message_id: MessageId(format!("FAKE-OUT-{}", state.out_counter)),
             timestamp_unix: now_unix(),
+            edit_timestamp_ms: None,
         }
     }
 }

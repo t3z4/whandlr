@@ -385,10 +385,24 @@ fn core_jid(raw: &str) -> Option<Jid> {
     Jid::parse(raw).ok()
 }
 
+/// The ordering key an outgoing edit carries: the send result
+/// holds the message exactly as the pipeline built it, and an
+/// edit built by the pipeline is a protocol MESSAGE_EDIT whose
+/// timestamp_ms is the moment the edit was made, in milliseconds.
+fn protocol_edit_timestamp_ms(msg: &wa::Message) -> Option<i64> {
+    let protocol = msg.protocol_message.as_option()?;
+    if protocol.r#type == Some(wa::message::protocol_message::Type::MESSAGE_EDIT) {
+        protocol.timestamp_ms
+    } else {
+        None
+    }
+}
+
 fn send_outcome(result: &SendResult) -> SendOutcome {
     SendOutcome {
         message_id: MessageId(result.message_id.to_string()),
         timestamp_unix: now_unix(),
+        edit_timestamp_ms: protocol_edit_timestamp_ms(&result.message),
     }
 }
 
@@ -2345,6 +2359,22 @@ mod catalog_pager_tests {
             Some(1_700_000_300_900),
             "the protocol edit timestamp is the ordering key"
         );
+    }
+
+    #[test]
+    fn protocol_edit_timestamp_ms_reads_the_outgoing_edit_key() {
+        let mut protocol = wa::message::ProtocolMessage::default();
+        protocol.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
+        protocol.timestamp_ms = Some(1_700_000_300_900);
+        let mut msg = wa::Message::default();
+        msg.protocol_message = MessageField::some(protocol);
+        assert_eq!(
+            protocol_edit_timestamp_ms(&msg),
+            Some(1_700_000_300_900),
+            "an outgoing protocol edit reports its own ordering key"
+        );
+        let plain = wa::Message::default();
+        assert_eq!(protocol_edit_timestamp_ms(&plain), None);
     }
 
     #[test]

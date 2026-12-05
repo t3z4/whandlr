@@ -193,6 +193,11 @@ pub struct SendReceipt {
     pub message_id: Option<String>,
     pub chat_jid: String,
     pub timestamp_unix: i64,
+    /// For an edit send, the edit's ordering key in milliseconds
+    /// when the adapter reported one. Receipts stored before this
+    /// field existed deserialize with `None`.
+    #[serde(default)]
+    pub edit_timestamp_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -2622,6 +2627,7 @@ impl Daemon {
             message_id: Some(outcome.message_id.0.clone()),
             chat_jid: chat.as_str().to_owned(),
             timestamp_unix: outcome.timestamp_unix,
+            edit_timestamp_ms: outcome.edit_timestamp_ms,
         };
         let json =
             serde_json::to_string(&receipt).map_err(|e| SessionError::Validation(e.to_string()))?;
@@ -4864,18 +4870,27 @@ impl Daemon {
             .message_id
             .as_ref()
             .map(|raw| MessageId(raw.clone()));
-        // The receipt carries the send time: record it as the
-        // edit's ordering key (in milliseconds, the scale inbound
-        // edit keys use), so a delayed inbound edit made before
-        // this local edit cannot revert it, while a genuinely
-        // newer inbound edit still supersedes it.
+        // The receipt carries the edit's own ordering key when
+        // the adapter reported one (the protocol timestamp the
+        // send pipeline stamped on the outgoing edit); record it
+        // so a delayed inbound edit made before this local edit
+        // cannot revert it, while a genuinely newer inbound edit
+        // still supersedes it. Without a reported key, the send
+        // time at second precision is used with the same
+        // end of second convention as inbound stanza keys.
+        let order_key = receipt.edit_timestamp_ms.unwrap_or_else(|| {
+            receipt
+                .timestamp_unix
+                .saturating_mul(1000)
+                .saturating_add(999)
+        });
         if let Err(err) = self.store.apply_edit_at(
             id,
             chat,
             message_id,
             text,
             edit_id.as_ref(),
-            Some(receipt.timestamp_unix.saturating_mul(1000)),
+            Some(order_key),
         ) {
             tracing::warn!("persisting a message edit failed: {err}");
         }

@@ -117,6 +117,10 @@ pub enum EditOutcome {
     /// edit applied to it: nothing changed and the current body
     /// stands.
     Stale,
+    /// The edit id is already recorded as an alias: this delivery
+    /// is a redelivery of an edit that already landed, and
+    /// nothing changed.
+    Duplicate,
     /// The target is not stored.
     Missing,
 }
@@ -436,6 +440,28 @@ fn merge_lid_thread(
            AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
                            WHERE a.session = ?1 AND a.chat_jid = ?3 \
                              AND a.canonical_id = messages.id)",
+        params![session, lid, pn],
+    )?;
+    // An inferred winner whose body also arrived in this lid
+    // thread in an earlier stored copy: the provenance follows
+    // the earliest copy carrying the winning body, even though
+    // that copy is identical and the divergence rule below does
+    // not fire for it. Without this, a later merge would compare
+    // the next divergent copy against the phone number copy's
+    // younger arrival and could displace a body that was in fact
+    // stored first.
+    tx.execute(
+        "UPDATE messages SET winner_rowid = (\
+             SELECT MIN(dup.rowid) FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.id = messages.id AND dup.body IS messages.body) \
+         WHERE session = ?1 AND chat_jid = ?3 \
+           AND messages.edited = 2 AND messages.winner_rowid > 0 \
+           AND EXISTS (SELECT 1 FROM messages AS dup \
+                       WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+                         AND dup.id = messages.id \
+                         AND dup.body IS messages.body \
+                         AND dup.rowid < messages.winner_rowid)",
         params![session, lid, pn],
     )?;
     // Diverged unmarked duplicates: neither copy carries an edit
@@ -1886,7 +1912,7 @@ impl Store {
                     )
                     .ok();
                 if already.is_some() {
-                    return Ok(EditOutcome::Applied);
+                    return Ok(EditOutcome::Duplicate);
                 }
             }
         }
@@ -1918,6 +1944,23 @@ impl Store {
         };
         if let Some(edit_ts) = edit_ts {
             if edit_ts < stored_edit_ts {
+                // The body stands, but the edit was genuinely made
+                // and its id was handed out by the send that made
+                // it: record the alias before returning, so the id
+                // still resolves to its target instead of reporting
+                // not found for a successful edit.
+                if let Some(edit_id) = edit_id {
+                    if edit_id != target {
+                        tx.execute(
+                            "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                             VALUES (?1, ?2, ?3, ?4) \
+                             ON CONFLICT (session, chat_jid, alias_id) \
+                             DO UPDATE SET canonical_id = excluded.canonical_id",
+                            params![session.as_str(), chat.as_str(), edit_id.0, target.0],
+                        )?;
+                    }
+                }
+                tx.commit()?;
                 return Ok(EditOutcome::Stale);
             }
         }

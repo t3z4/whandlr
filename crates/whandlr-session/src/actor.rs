@@ -585,10 +585,12 @@ fn persist_incoming_message(
             Some(message.edit_order_key()),
         )? {
             whandlr_store::EditOutcome::Applied => return Ok(true),
-            // A stale edit changed nothing in the store, so the
-            // delivery is not published either: subscribers must
-            // not see a body the store refused.
+            // A stale or duplicate edit changed nothing in the
+            // store, so the delivery is not published either:
+            // subscribers must not see a body the store refused
+            // or already had.
             whandlr_store::EditOutcome::Stale => return Ok(false),
+            whandlr_store::EditOutcome::Duplicate => return Ok(false),
             whandlr_store::EditOutcome::Missing => {}
         }
         let mut fallback = message.clone();
