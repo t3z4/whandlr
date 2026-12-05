@@ -5850,6 +5850,110 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn owner_set_cancellation_audit_survives_a_failed_owner_read() -> TestResult {
+        // B17: the denial row for a cancelled owner change must not
+        // be lost when reading the currently bound owner fails. The
+        // store below has a schema-broken session_meta table (its
+        // value column is renamed in the stored schema text), so the
+        // owner lookup fails, while the audit table stays intact and
+        // an append would succeed. The row must still be written, in
+        // the pre-B15 fallback form: just the proposed owner masked.
+        let dir = guard_temp_dir("owner-set-cancel-read-fails");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-set-cancel-read-fails").map_err(bx)?;
+        let old = Jid::parse("15550100001@s.whatsapp.net").map_err(bx)?;
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+            store.set_owner(&sid, &old, None).map_err(bx)?;
+        }
+        // Rename the value column in the session_meta schema text
+        // stored in the database file. The replacement has the same
+        // length, so the file stays a valid database whose
+        // session_meta table lacks the column the owner read selects.
+        let _ = std::fs::remove_file(dir.join("whandlr.db-wal"));
+        let _ = std::fs::remove_file(dir.join("whandlr.db-shm"));
+        let mut bytes = std::fs::read(&db)?;
+        // Patch every copy of the session_meta schema segment in
+        // the file (stale page copies included), the same way the
+        // session read error test patches every own_jid copy.
+        let needle = b"key TEXT NOT NULL,\n    value TEXT NOT NULL,\n    PRIMARY KEY (session, key)";
+        let positions: Vec<usize> = bytes
+            .windows(needle.len())
+            .enumerate()
+            .filter(|(_, window)| *window == needle)
+            .map(|(at, _)| at)
+            .collect();
+        assert!(
+            !positions.is_empty(),
+            "the schema text must name the session_meta value column"
+        );
+        for at in positions {
+            let value_at = at + "key TEXT NOT NULL,\n    ".len();
+            if let Some(slot) = bytes.get_mut(value_at..value_at + 5) {
+                slot.copy_from_slice(b"valux");
+            }
+        }
+        std::fs::write(&db, &bytes)?;
+        let _ = std::fs::remove_file(dir.join("whandlr.db-wal"));
+        let _ = std::fs::remove_file(dir.join("whandlr.db-shm"));
+        // The owner read really is broken, and the audit append path
+        // really is intact, so a missing row below is caused by the
+        // failed read aborting the audit write, not by a dead store.
+        let store = Store::open(&db).map_err(bx)?;
+        assert!(
+            store.owner_jid(&sid).is_err(),
+            "the patched schema must make the owner read fail"
+        );
+        assert!(
+            store.list_audit(Some(&sid), 100).map_err(bx)?.is_empty(),
+            "no audit row exists before the cancellation"
+        );
+        drop(store);
+        let cancelled = confirm_owner_set(&dir, &sid, &new_owner, "15550100009", "15550100008");
+        let err = match cancelled {
+            Ok(()) => return Err("a mismatched typed number must cancel the change".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert_eq!(
+            err.message,
+            "owner change cancelled: the typed number did not match"
+        );
+        let store = Store::open(&db).map_err(bx)?;
+        let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
+        let row = rows
+            .iter()
+            .find(|row| row.action == "owner_change" && row.decision == "deny")
+            .ok_or("the cancelled owner change must write a deny audit row even when the owner read fails")?;
+        assert_eq!(row.caller, "local");
+        assert_eq!(row.session, sid.as_str());
+        assert_eq!(
+            row.target,
+            new_owner.masked(),
+            "a failed owner read falls back to the proposed owner masked alone"
+        );
+        assert_eq!(row.result, "CONFIRMATION_REQUIRED");
+        assert!(row.content_hash.is_empty());
+        assert!(row.operation_id.is_none());
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let path = dir.join(format!("whandlr.db{suffix}"));
+            if let Ok(bytes) = std::fs::read(&path) {
+                let full = "15550100009";
+                assert!(
+                    !bytes.windows(full.len()).any(|w| w == full.as_bytes()),
+                    "the full proposed number must not appear in {}",
+                    path.display()
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     fn guard_temp_dir(tag: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("whandlr-cli-guard-{}-{tag}", std::process::id()));
