@@ -405,10 +405,10 @@ fn merge_lid_thread(
              superseded_body = CASE \
                WHEN (SELECT dup.edit_ts FROM messages AS dup \
                      WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
-                       AND dup.id = messages.id) > edit_ts \
+                       AND dup.id = messages.id) > messages.edit_ts \
                 AND (SELECT dup.body FROM messages AS dup \
                      WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
-                       AND dup.id = messages.id) IS NOT body \
+                       AND dup.id = messages.id) IS NOT messages.body \
                THEN (SELECT dup.body FROM messages AS dup \
                      WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
                        AND dup.id = messages.id) \
