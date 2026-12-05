@@ -144,6 +144,7 @@ CREATE TABLE IF NOT EXISTS messages (
     is_from_me INTEGER NOT NULL DEFAULT 0,
     quoted_id TEXT,
     read_flag INTEGER NOT NULL DEFAULT 0,
+    edited INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session, chat_jid, id)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_chat_ts
@@ -316,12 +317,12 @@ fn canonical_chat_conn(conn: &Connection, session: &str, chat: &Jid) -> Jid {
 /// which is the union of both copies: a message read in either
 /// thread must not come back as unread after the merge. A second
 /// exception covers a duplicated id whose LID copy was edited
-/// before the pairing was learned (an edit id alias points at the
-/// LID copy) while the phone number copy was not: the edited LID
-/// body wins, because the phone number copy is the pre-edit
-/// original and keeping it would silently discard the edit. When
-/// both copies carry an edit, or neither does, the phone number
-/// copy wins as usual. The caller owns the transaction, so the
+/// before the pairing was learned (its row carries the edited
+/// marker, or an edit id alias points at it) while the phone
+/// number copy was not: the edited LID body wins, because the
+/// phone number copy is the pre-edit original and keeping it
+/// would silently discard the edit. When both copies carry an
+/// edit, or neither does, the phone number copy wins as usual. The caller owns the transaction, so the
 /// mapping insert and the move commit together and a failure
 /// midway cannot leave a half merged pair of threads behind.
 fn merge_lid_thread(
@@ -330,11 +331,15 @@ fn merge_lid_thread(
     lid: &str,
     pn: &str,
 ) -> Result<(), StoreError> {
-    // An edit is recorded as an alias row pointing at the edited
-    // message, so a duplicated id whose LID copy has such an alias
-    // and whose phone number copy has none is a message edited
-    // under the LID only: copy its body over the phone number row
-    // before the insert-or-ignore below would keep the original.
+    // An edit marks its row (and usually leaves an alias row
+    // pointing at the edited message), so a duplicated id whose
+    // LID copy carries an edit marker and whose phone number copy
+    // carries none is a message edited under the LID only: copy
+    // its body over the phone number row before the
+    // insert-or-ignore below would keep the original. The marker
+    // is checked directly because an edit does not always report
+    // an edit id, so the alias alone cannot prove a copy was
+    // never edited.
     tx.execute(
         "UPDATE messages SET body = (\
              SELECT dup.body FROM messages AS dup \
@@ -342,10 +347,12 @@ fn merge_lid_thread(
          WHERE session = ?1 AND chat_jid = ?3 \
            AND EXISTS (SELECT 1 FROM messages AS dup \
                        WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
-                         AND dup.id = messages.id) \
-           AND EXISTS (SELECT 1 FROM message_aliases AS a \
-                       WHERE a.session = ?1 AND a.chat_jid = ?2 \
-                         AND a.canonical_id = messages.id) \
+                         AND dup.id = messages.id \
+                         AND (dup.edited = 1 OR EXISTS (\
+                              SELECT 1 FROM message_aliases AS a \
+                              WHERE a.session = ?1 AND a.chat_jid = ?2 \
+                                AND a.canonical_id = dup.id))) \
+           AND messages.edited = 0 \
            AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
                            WHERE a.session = ?1 AND a.chat_jid = ?3 \
                              AND a.canonical_id = messages.id)",
@@ -357,14 +364,20 @@ fn merge_lid_thread(
     // the phone number thread, so search follows the kept body.
     tx.execute(
         "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?3 \
-         AND msg_id IN (SELECT id FROM messages \
-                        WHERE session = ?1 AND chat_jid = ?2) \
-         AND EXISTS (SELECT 1 FROM message_aliases AS a \
-                     WHERE a.session = ?1 AND a.chat_jid = ?2 \
-                       AND a.canonical_id = messages_fts.msg_id) \
-         AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
-                         WHERE a.session = ?1 AND a.chat_jid = ?3 \
-                           AND a.canonical_id = messages_fts.msg_id)",
+         AND EXISTS (SELECT 1 FROM messages AS dup \
+                     WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+                       AND dup.id = messages_fts.msg_id \
+                       AND (dup.edited = 1 OR EXISTS (\
+                            SELECT 1 FROM message_aliases AS a \
+                            WHERE a.session = ?1 AND a.chat_jid = ?2 \
+                              AND a.canonical_id = dup.id))) \
+         AND NOT EXISTS (SELECT 1 FROM messages AS pm \
+                         WHERE pm.session = ?1 AND pm.chat_jid = ?3 \
+                           AND pm.id = messages_fts.msg_id \
+                           AND (pm.edited = 1 OR EXISTS (\
+                                SELECT 1 FROM message_aliases AS a \
+                                WHERE a.session = ?1 AND a.chat_jid = ?3 \
+                                  AND a.canonical_id = pm.id)))",
         params![session, lid, pn],
     )?;
     tx.execute(
@@ -385,9 +398,9 @@ fn merge_lid_thread(
     tx.execute(
         "INSERT OR IGNORE INTO messages \
          (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
-          is_from_me, quoted_id, read_flag) \
+          is_from_me, quoted_id, read_flag, edited) \
          SELECT session, ?3, id, sender_jid, ts, kind, body, media_json, \
-          is_from_me, quoted_id, read_flag \
+          is_from_me, quoted_id, read_flag, edited \
          FROM messages WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid, pn],
     )?;
@@ -782,6 +795,12 @@ impl Store {
         // current databases, which is expected and ignored.
         let _ = conn.execute(
             "ALTER TABLE operations ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        // Same for the edited marker on messages, which databases
+        // created before it existed do not have yet.
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN edited INTEGER NOT NULL DEFAULT 0",
             [],
         );
         Ok(Self {
@@ -1255,9 +1274,9 @@ impl Store {
     }
 
     /// Apply a successful edit to a stored message. The body is
-    /// replaced in place and the search index follows; the chat
-    /// preview is recomputed when the edited message is the newest
-    /// one in its chat. The message keeps its original id: that is
+    /// replaced in place, the row is marked as edited, and the
+    /// search index follows; the chat preview is recomputed when
+    /// the edited message is the newest one in its chat. The message keeps its original id: that is
     /// the id WhatsApp clients keep showing for an edited message.
     /// `edit_id` (the id of the edit protocol message the send
     /// returned, when the adapter reports one) is recorded as an
@@ -1279,7 +1298,7 @@ impl Store {
         let canonical = resolve_alias(&conn, session, chat, original_id)?;
         let target = canonical.as_ref().unwrap_or(original_id);
         let changed = conn.execute(
-            "UPDATE messages SET body = ?4 \
+            "UPDATE messages SET body = ?4, edited = 1 \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
             params![session.as_str(), chat.as_str(), target.0, new_body],
         )?;
@@ -5938,6 +5957,85 @@ mod tests {
                 &MessageId("dup1".to_owned()),
                 "pn edited wording",
                 Some(&pn_edit),
+            )
+            .unwrap());
+
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("dup1".to_owned()))
+            .unwrap()
+            .expect("the duplicated message must survive the merge under pn");
+        assert_eq!(fetched.body.as_deref(), Some("pn edited wording"));
+        let hits = store
+            .search(&session, "pn edited", Some(&pn), None, None, None, 50)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "search must match the surviving pn body");
+    }
+
+    #[test]
+    fn merge_preserves_a_lid_edit_recorded_without_an_edit_id() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        seed_duplicated_message(&store, &session, &lid, &pn);
+
+        // An edit whose send reported no edit id leaves no alias,
+        // only the edited marker on the row; the merge must still
+        // treat the lid copy as the edited one.
+        let applied = store
+            .apply_edit(
+                &session,
+                &lid,
+                &MessageId("dup1".to_owned()),
+                "edited wording wins",
+                None,
+            )
+            .unwrap();
+        assert!(applied, "the edit must land on the lid copy");
+
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("dup1".to_owned()))
+            .unwrap()
+            .expect("the duplicated message must survive the merge under pn");
+        assert_eq!(fetched.body.as_deref(), Some("edited wording wins"));
+        let hits = store
+            .search(&session, "edited", Some(&pn), None, None, None, 50)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "search must find the edited text");
+    }
+
+    #[test]
+    fn merge_with_a_pn_edit_without_an_edit_id_keeps_the_pn_body() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        seed_duplicated_message(&store, &session, &lid, &pn);
+
+        // Both copies were edited, but the pn edit reported no edit
+        // id, so only the lid copy has an alias. The pn copy is
+        // still edited, so the deterministic rule keeps its body.
+        let lid_edit = MessageId("edit-lid".to_owned());
+        assert!(store
+            .apply_edit(
+                &session,
+                &lid,
+                &MessageId("dup1".to_owned()),
+                "lid edited wording",
+                Some(&lid_edit),
+            )
+            .unwrap());
+        assert!(store
+            .apply_edit(
+                &session,
+                &pn,
+                &MessageId("dup1".to_owned()),
+                "pn edited wording",
+                None,
             )
             .unwrap());
 
