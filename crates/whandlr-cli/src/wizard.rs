@@ -80,7 +80,7 @@ pub fn trusted_owner_statement_decided(paired_phone: &str, bound: &BoundOwner) -
             "Trusted owner: {shown} (bound from an earlier pairing; pairing a different account does not change it, only a local user can change it later)"
         ),
         BoundOwner::Unknown => {
-            "Trusted owner: not bound yet (it is bound when pairing completes)".to_owned()
+            "Trusted owner: could not be read back for this session".to_owned()
         }
     }
 }
@@ -224,10 +224,14 @@ mod tests {
         assert!(statement.contains("+62 *** *** 1111"), "{statement}");
         assert!(!statement.contains("6285553332222"), "{statement}");
         assert!(!statement.contains("paired account itself"), "{statement}");
-        // Nothing read back: no account is named as the owner.
+        // Nothing read back: no account is named as the owner,
+        // and the statement does not claim the session is unbound
+        // either, since the read itself may have failed while an
+        // owner is bound.
         let statement = trusted_owner_statement_decided("6285553332222", &BoundOwner::Unknown);
         assert!(!statement.contains("6285553332222"), "{statement}");
         assert!(!statement.contains("paired account itself"), "{statement}");
+        assert!(!statement.contains("not bound"), "{statement}");
     }
 
     #[test]
