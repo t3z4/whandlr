@@ -3,6 +3,7 @@
 ## Unreleased
 
 + fix a contact's lid and phone number threads staying split forever when the pairing was first recorded by an owner bind or an owner change instead of by a message: the bind and the change now merge the lid thread into the phone number thread in the same transaction as the pairing insert
++ fix a cancelled `session owner-set` audit row recording only the proposed owner: it now records the bound owner and the proposed owner, each masked, in the same form as a successful owner change
 + fix the pairing wizard naming the newly paired account as the trusted owner when the session already had a different owner bound
 + fix a retired owner LID coming back after a restart: historical LID mappings no longer override the current owner LID
 + fix owner changes applying partially if the process stopped mid-write: the owner number and its LID now change in one transaction
