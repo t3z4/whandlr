@@ -115,7 +115,9 @@ and the result:
 - `owner_change`: a local owner change succeeded (result `done`;
   the success row records both the old and the new owner, each
   masked, so the change can be reconstructed from the log alone),
-  and every refused non-local attempt (a denial row).
+  every refused non-local attempt (a denial row), and a local
+  attempt cancelled at the typed confirmation prompt (a denial
+  row with the attempted owner masked).
 - `token_create`: a token mint succeeded on the daemon path. The
   raw token and its hash never enter the log.
 - `set_allowlist` and `set_writes_enabled`: a successful change to

@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 use whandlr_core::{Confirmation, Jid, JidKind, OperationId, OwnInfo, SessionId};
 use whandlr_policy::Caller;
 use whandlr_session::{AdapterMode, Daemon, DaemonConfig, PairingMethod};
-use whandlr_store::{hash_token, Store};
+use whandlr_store::{hash_token, AuditEntry, Store};
 
 mod menu;
 mod spinner;
@@ -2864,7 +2864,10 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
 /// The typed confirmation step of `session owner-set`, split out
 /// of the command so tests can drive it without a terminal. The
 /// typed line must match the new owner number exactly; anything
-/// else cancels the change before any daemon starts.
+/// else cancels the change before any daemon starts. A cancelled
+/// attempt is an owner change refusal, so it is audited before
+/// the cancellation error returns, like the daemon's own
+/// `owner_change` denials.
 fn confirm_owner_set(
     dir: &Path,
     sid: &SessionId,
@@ -2875,10 +2878,46 @@ fn confirm_owner_set(
     if wizard::confirm_type_name(typed, digits) {
         return Ok(());
     }
-    let _ = (dir, sid, new_owner);
+    audit_owner_set_cancelled(dir, sid, new_owner);
     Err(CliError::rejected(
         "owner change cancelled: the typed number did not match",
     ))
+}
+
+/// Write the denial audit row for a cancelled `session owner-set`
+/// attempt. The cancellation happens before an in-process daemon
+/// can start, so the row is written through the local store
+/// directly, in the exact shape of the daemon's `audit_deny` rows
+/// for `owner_change`: caller `local`, the session id as the row's
+/// session key (so the per-session audit listing, the only audit
+/// surface the CLI and REST expose, can reach it), the attempted
+/// owner masked as the target, an empty content hash (denials
+/// carry no content), and the confirmation required code as the
+/// result, matching the daemon's audited L4 confirmation refusal.
+/// Best effort, like `audit_deny`: a failed write (for example a
+/// store held by a running daemon) is only logged and never
+/// changes the cancellation outcome.
+fn audit_owner_set_cancelled(dir: &Path, sid: &SessionId, new_owner: &Jid) {
+    let ts_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    let entry = AuditEntry {
+        id: 0,
+        ts_unix,
+        caller: Caller::Local.label(),
+        session: sid.as_str().to_owned(),
+        action: "owner_change".to_owned(),
+        target: new_owner.masked(),
+        content_hash: String::new(),
+        decision: "deny".to_owned(),
+        result: "CONFIRMATION_REQUIRED".to_owned(),
+        operation_id: None,
+    };
+    let written = Store::open(&dir.join("whandlr.db")).and_then(|store| store.append_audit(&entry));
+    if let Err(err) = written {
+        tracing::warn!("writing the cancelled owner change audit entry failed: {err}");
+    }
 }
 
 async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResult<()> {
