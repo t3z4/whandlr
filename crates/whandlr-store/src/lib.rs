@@ -2129,13 +2129,7 @@ impl Store {
                         "SELECT EXISTS (SELECT 1 FROM superseded_edits \
                          WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
                            AND edit_ts = ?4 AND body = ?5)",
-                        params![
-                            session.as_str(),
-                            chat.as_str(),
-                            target.0,
-                            edit_ts,
-                            new_body
-                        ],
+                        params![session.as_str(), chat.as_str(), target.0, edit_ts, new_body],
                         |row| row.get::<_, i64>(0),
                     )? != 0;
                     if superseded {
