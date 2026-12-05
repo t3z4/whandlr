@@ -2332,9 +2332,10 @@ impl PairBackend {
     /// REST surface only ever reports the bound owner masked, so
     /// there the classification goes through
     /// `wizard::bound_owner_from_masked` with what the pre-pairing
-    /// read found (`prior`): a matching mask proves the paired
-    /// account only when that read confirmed no owner was bound
-    /// before this pairing.
+    /// read found (`prior`): a matching mask never proves the
+    /// paired account there, because the pre-pairing read and the
+    /// bind are not serialized and another pairing can bind a
+    /// different account that shares the mask in between.
     async fn bound_owner(
         &self,
         sid: &SessionId,
@@ -5599,10 +5600,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wizard_statement_for_a_fresh_pairing_is_the_paired_account() -> TestResult {
-        // The bound owner read back is the account that just
-        // paired, so the statement is the long standing one,
-        // byte for byte.
+    async fn wizard_statement_rest_fresh_pairing_names_the_masked_owner_without_a_sameness_claim(
+    ) -> TestResult {
+        // A fresh pairing through the REST backend: no owner was
+        // bound before, and the bound owner read back matches the
+        // paired account's masked form. The REST surface reports
+        // the owner masked only, and a mask match is not proof of
+        // the same account (the pre-pairing read and the bind are
+        // not serialized, so a different account sharing the mask
+        // can be bound in between), so the statement names the
+        // bound owner exactly as read back, masked, with no claim
+        // that it is the paired account. The paired account
+        // statement is reserved for the local backend's exact
+        // full number comparison.
         let fake = Arc::new(FakeRest::new(None, "online"));
         fake.serve_identity_phone("6285553332222");
         fake.serve_bound_owner("+62 *** *** 2222");
@@ -5616,7 +5626,25 @@ mod tests {
             &wizard::PriorBoundOwner::Unbound,
         )
         .await;
-        assert_eq!(statement, wizard::trusted_owner_statement("6285553332222"));
+        assert_eq!(
+            statement,
+            wizard::trusted_owner_statement_decided(
+                "6285553332222",
+                &wizard::BoundOwner::Known("+62 *** *** 2222".to_owned()),
+            )
+        );
+        assert!(
+            statement.contains("+62 *** *** 2222"),
+            "the statement must name the bound owner as read back: {statement}"
+        );
+        assert!(
+            !statement.contains("6285553332222"),
+            "the statement must not name the paired account in full: {statement}"
+        );
+        assert!(
+            !statement.contains("paired account itself"),
+            "the statement must not claim the paired account is the owner: {statement}"
+        );
         Ok(())
     }
 
@@ -5649,6 +5677,52 @@ mod tests {
         assert!(
             !statement.contains("6285553332222"),
             "the statement must not name the paired account in full: {statement}"
+        );
+        assert!(
+            !statement.contains("paired account itself"),
+            "the statement must not claim the paired account is the owner: {statement}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wizard_statement_rest_concurrent_bind_with_the_same_mask_names_no_paired_account(
+    ) -> TestResult {
+        // The masked owner race: the wizard's pre-pairing read
+        // finds no owner bound. Inside the interval before this
+        // wizard's own bind lands, another pairing on the same
+        // session binds account A (62877772222). This wizard then
+        // pairs account B (6285553332222). A and B are different
+        // numbers with the same masked form (+62 *** *** 2222),
+        // and the bind is first bind wins, so A stays the trusted
+        // owner. The statement must name the bound owner as read
+        // back (masked), with no claim that it is the paired
+        // account; it must never present B as the trusted owner.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        // The pre-pairing read, exactly as complete_pairing
+        // performs it before the pairing payload is shown: no
+        // owner bound yet.
+        let prior = backend.prior_bound_owner(&sid).await;
+        assert!(matches!(prior, wizard::PriorBoundOwner::Unbound));
+        // The interval: a concurrent pairing binds account A,
+        // whose masked form the session now reports.
+        fake.serve_bound_owner("+62 *** *** 2222");
+        // This wizard pairs account B, a different number that
+        // shares A's masked form.
+        fake.serve_identity_phone("6285553332222");
+        let (number, _) = backend.own_identity(&sid).await.map_err(bx)?;
+        assert_eq!(number, "6285553332222");
+        let statement = wizard_owner_statement(&backend, &sid, &number, &prior).await;
+        assert!(
+            statement.contains("+62 *** *** 2222"),
+            "the statement must name the bound owner as read back: {statement}"
+        );
+        assert!(
+            !statement.contains("6285553332222"),
+            "the statement must not name the just paired account as the trusted owner: {statement}"
         );
         assert!(
             !statement.contains("paired account itself"),
