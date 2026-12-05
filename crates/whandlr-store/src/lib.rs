@@ -314,16 +314,59 @@ fn canonical_chat_conn(conn: &Connection, session: &str, chat: &Jid) -> Jid {
 /// and the chat row. Rows that already exist in the phone number
 /// thread win, except the read state of a duplicated message id,
 /// which is the union of both copies: a message read in either
-/// thread must not come back as unread after the merge. The caller
-/// owns the transaction, so the mapping insert and the move commit
-/// together and a failure midway cannot leave a half merged pair of
-/// threads behind.
+/// thread must not come back as unread after the merge. A second
+/// exception covers a duplicated id whose LID copy was edited
+/// before the pairing was learned (an edit id alias points at the
+/// LID copy) while the phone number copy was not: the edited LID
+/// body wins, because the phone number copy is the pre-edit
+/// original and keeping it would silently discard the edit. When
+/// both copies carry an edit, or neither does, the phone number
+/// copy wins as usual. The caller owns the transaction, so the
+/// mapping insert and the move commit together and a failure
+/// midway cannot leave a half merged pair of threads behind.
 fn merge_lid_thread(
     tx: &Transaction,
     session: &str,
     lid: &str,
     pn: &str,
 ) -> Result<(), StoreError> {
+    // An edit is recorded as an alias row pointing at the edited
+    // message, so a duplicated id whose LID copy has such an alias
+    // and whose phone number copy has none is a message edited
+    // under the LID only: copy its body over the phone number row
+    // before the insert-or-ignore below would keep the original.
+    tx.execute(
+        "UPDATE messages SET body = (\
+             SELECT dup.body FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) \
+         WHERE session = ?1 AND chat_jid = ?3 \
+           AND EXISTS (SELECT 1 FROM messages AS dup \
+                       WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+                         AND dup.id = messages.id) \
+           AND EXISTS (SELECT 1 FROM message_aliases AS a \
+                       WHERE a.session = ?1 AND a.chat_jid = ?2 \
+                         AND a.canonical_id = messages.id) \
+           AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                           WHERE a.session = ?1 AND a.chat_jid = ?3 \
+                             AND a.canonical_id = messages.id)",
+        params![session, lid, pn],
+    )?;
+    // Drop the phone number copy's search row for the same ids:
+    // the dedupe below then spares the LID copy's row, which
+    // already holds the edited text, and the move reassigns it to
+    // the phone number thread, so search follows the kept body.
+    tx.execute(
+        "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?3 \
+         AND msg_id IN (SELECT id FROM messages \
+                        WHERE session = ?1 AND chat_jid = ?2) \
+         AND EXISTS (SELECT 1 FROM message_aliases AS a \
+                     WHERE a.session = ?1 AND a.chat_jid = ?2 \
+                       AND a.canonical_id = messages_fts.msg_id) \
+         AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                         WHERE a.session = ?1 AND a.chat_jid = ?3 \
+                           AND a.canonical_id = messages_fts.msg_id)",
+        params![session, lid, pn],
+    )?;
     tx.execute(
         "UPDATE messages SET read_flag = MAX(read_flag, (\
              SELECT dup.read_flag FROM messages AS dup \
