@@ -412,6 +412,18 @@ pub struct NormalizedMessage {
     /// Alternate form of the recipient JID, same pairing as
     /// `sender_alt`, for messages the account sent.
     pub recipient_alt: Option<Jid>,
+    /// The id of the message this delivery edits, when the inbound
+    /// signal marks it as an edit: the stanza edit attribute, a
+    /// protocol message of type MESSAGE_EDIT (whose key names the
+    /// target), or a secret encrypted edit envelope (whose target
+    /// key names it). `Some` of this message's own id means the
+    /// delivery is the edited form of the message it carries, as
+    /// history sync and server redelivery present it. An edit
+    /// envelope carries no readable body here (its body is `None`):
+    /// decrypting it needs the edited message's stored secret,
+    /// which whandlr does not keep, so such edits are recognised
+    /// and reported but not applied. Plain deliveries carry `None`.
+    pub edit_of: Option<MessageId>,
 }
 
 /// Reference to the message a reply quotes: its id, its author, and
@@ -1533,6 +1545,7 @@ mod tests {
             quoted_id: None,
             sender_alt: None,
             recipient_alt: None,
+            edit_of: None,
         };
         let target = MessageTarget::from_message(&message, &group);
         assert_eq!(target.sender, Some(sender.clone()));
