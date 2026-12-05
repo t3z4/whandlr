@@ -335,15 +335,18 @@ fn merge_lid_thread(
     // pointing at the edited message), so a duplicated id whose
     // LID copy carries an edit marker and whose phone number copy
     // carries none is a message edited under the LID only: copy
-    // its body over the phone number row before the
-    // insert-or-ignore below would keep the original. The marker
-    // is checked directly because an edit does not always report
-    // an edit id, so the alias alone cannot prove a copy was
-    // never edited.
+    // its body, and the marker, over the phone number row before
+    // the insert-or-ignore below would keep the original. The
+    // marker is checked directly because an edit does not always
+    // report an edit id, so the alias alone cannot prove a copy
+    // was never edited. The marker follows the body so a later
+    // merge of another form of this contact still sees the
+    // surviving copy as edited.
     tx.execute(
         "UPDATE messages SET body = (\
              SELECT dup.body FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
+             edited = 1 \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND EXISTS (SELECT 1 FROM messages AS dup \
                        WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
@@ -358,26 +361,25 @@ fn merge_lid_thread(
                              AND a.canonical_id = messages.id)",
         params![session, lid, pn],
     )?;
-    // Drop the phone number copy's search row for the same ids:
-    // the dedupe below then spares the LID copy's row, which
-    // already holds the edited text, and the move reassigns it to
-    // the phone number thread, so search follows the kept body.
+    // Rebuild the search rows of every duplicated id from the
+    // surviving phone number body, whichever copy won: the kept
+    // text is then searchable exactly as stored, even if one
+    // copy's search row had drifted from its body.
     tx.execute(
-        "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?3 \
-         AND EXISTS (SELECT 1 FROM messages AS dup \
-                     WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
-                       AND dup.id = messages_fts.msg_id \
-                       AND (dup.edited = 1 OR EXISTS (\
-                            SELECT 1 FROM message_aliases AS a \
-                            WHERE a.session = ?1 AND a.chat_jid = ?2 \
-                              AND a.canonical_id = dup.id))) \
-         AND NOT EXISTS (SELECT 1 FROM messages AS pm \
-                         WHERE pm.session = ?1 AND pm.chat_jid = ?3 \
-                           AND pm.id = messages_fts.msg_id \
-                           AND (pm.edited = 1 OR EXISTS (\
-                                SELECT 1 FROM message_aliases AS a \
-                                WHERE a.session = ?1 AND a.chat_jid = ?3 \
-                                  AND a.canonical_id = pm.id)))",
+        "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid IN (?2, ?3) \
+         AND msg_id IN (SELECT id FROM messages \
+                        WHERE session = ?1 AND chat_jid = ?2) \
+         AND msg_id IN (SELECT id FROM messages \
+                        WHERE session = ?1 AND chat_jid = ?3)",
+        params![session, lid, pn],
+    )?;
+    tx.execute(
+        "INSERT INTO messages_fts (session, chat_jid, msg_id, body) \
+         SELECT session, ?3, id, body FROM messages \
+         WHERE session = ?1 AND chat_jid = ?3 \
+           AND body IS NOT NULL AND body <> '' \
+           AND id IN (SELECT id FROM messages \
+                      WHERE session = ?1 AND chat_jid = ?2)",
         params![session, lid, pn],
     )?;
     tx.execute(
@@ -6049,5 +6051,70 @@ mod tests {
             .search(&session, "pn edited", Some(&pn), None, None, None, 50)
             .unwrap();
         assert_eq!(hits.len(), 1, "search must match the surviving pn body");
+    }
+
+    #[test]
+    fn a_second_merge_still_sees_the_surviving_copy_as_edited() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        seed_duplicated_message(&store, &session, &lid, &pn);
+
+        // The first merge keeps a lid edit that reported no edit
+        // id, so the surviving pn copy has no alias, only the
+        // edited marker the merge must carry over with the body.
+        assert!(store
+            .apply_edit(
+                &session,
+                &lid,
+                &MessageId("dup1".to_owned()),
+                "edited wording wins",
+                None,
+            )
+            .unwrap());
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+
+        // A second form of the same contact merges later, carrying
+        // its own edited copy of the same message. Both surviving
+        // copies are edited, so the pn body wins as usual; if the
+        // first merge had dropped the marker, the second edit
+        // would wrongly overwrite the first one.
+        let lid2 = Jid::parse("19998887776655@lid").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg(
+                    "dup1",
+                    &lid2,
+                    &lid2,
+                    100,
+                    Some("shared original wording"),
+                    false,
+                ),
+            )
+            .unwrap();
+        let lid2_edit = MessageId("edit-lid2".to_owned());
+        assert!(store
+            .apply_edit(
+                &session,
+                &lid2,
+                &MessageId("dup1".to_owned()),
+                "second lid edit",
+                Some(&lid2_edit),
+            )
+            .unwrap());
+        store.set_owner(&session, &pn, Some(&lid2)).unwrap();
+
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("dup1".to_owned()))
+            .unwrap()
+            .expect("the duplicated message must survive both merges under pn");
+        assert_eq!(fetched.body.as_deref(), Some("edited wording wins"));
+        let hits = store
+            .search(&session, "edited wording", Some(&pn), None, None, None, 50)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "search must match the surviving body");
     }
 }
