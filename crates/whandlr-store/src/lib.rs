@@ -7974,6 +7974,129 @@ mod tests {
     }
 
     #[test]
+    fn r8_legacy_copy_does_not_join_the_inferred_provenance() {
+        // A legacy (pre-marker, edited = -1) copy is excluded
+        // from the inferred winner rule, so it must also be
+        // excluded from lowering an inferred winner's provenance:
+        // the outcome must not depend on whether the legacy
+        // pairing is learned before or after the other forms.
+        for legacy_first in [true, false] {
+            let Some((store, session, _chat, _sender)) = fixtures() else {
+                return;
+            };
+            let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+            let lid1 = Jid::parse("27170734866654@lid").unwrap();
+            let lid2 = Jid::parse("19998887776655@lid").unwrap();
+            let lid3 = Jid::parse("16667778889900@lid").unwrap();
+            // The legacy lid1 copy of dup1, stored first, written
+            // directly with the unknown marker, as a pre-upgrade
+            // database holds it.
+            {
+                let conn = store.lock();
+                conn.execute(
+                    "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, \
+                     body, media_json, is_from_me, quoted_id, read_flag, edited) \
+                     VALUES ('alpha', ?1, 'dup1', ?1, 100, 'text', 'alpha wording', \
+                             NULL, 0, NULL, 0, -1)",
+                    params![lid1.as_str()],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO messages_fts (session, chat_jid, msg_id, body) \
+                     VALUES ('alpha', ?1, 'dup1', 'alpha wording')",
+                    params![lid1.as_str()],
+                )
+                .unwrap();
+            }
+            store
+                .upsert_message(
+                    &session,
+                    &msg("dup1", &lid2, &lid2, 100, Some("charlie wording"), false),
+                )
+                .unwrap();
+            store
+                .upsert_message(
+                    &session,
+                    &msg("dup1", &pn, &pn, 100, Some("alpha wording"), false),
+                )
+                .unwrap();
+            store
+                .upsert_message(
+                    &session,
+                    &msg("dup1", &lid3, &lid3, 100, Some("bravo wording"), false),
+                )
+                .unwrap();
+            if legacy_first {
+                store.bind_owner(&session, &pn, Some(&lid1)).unwrap();
+                store.set_owner(&session, &pn, Some(&lid2)).unwrap();
+                store.set_owner(&session, &pn, Some(&lid3)).unwrap();
+            } else {
+                store.bind_owner(&session, &pn, Some(&lid3)).unwrap();
+                store.set_owner(&session, &pn, Some(&lid1)).unwrap();
+                store.set_owner(&session, &pn, Some(&lid2)).unwrap();
+            }
+            let fetched = store
+                .get_message(&session, &pn, &MessageId("dup1".to_owned()))
+                .unwrap()
+                .expect("the duplicated message must survive under pn");
+            assert_eq!(
+                fetched.body.as_deref(),
+                Some("charlie wording"),
+                "legacy_first={legacy_first}: the legacy copy is excluded, \
+                 so the first stored post-upgrade copy wins in either order"
+            );
+        }
+    }
+
+    #[test]
+    fn r8_original_after_fallback_corrects_the_chat_activity() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        // An edit arrives before its target: the fallback stores
+        // the target at the edit delivery time (300).
+        store
+            .upsert_edited_message(
+                &session,
+                &msg("m1", &pn, &pn, 300, Some("edited wording"), false),
+                Some(&MessageId("e1".to_owned())),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("n1", &pn, &pn, 200, Some("middle wording"), false),
+            )
+            .unwrap();
+        // The original arrives with its own time (100): the row
+        // is corrected to 100 and keeps the edited body, so the
+        // chat's newest message is now n1 at 200.
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("edited wording"));
+        let chats = store.list_chats(&session, 10, false, None).unwrap();
+        let chat = chats
+            .iter()
+            .find(|chat| chat.jid == pn)
+            .expect("the chat must be listed");
+        assert_eq!(
+            chat.last_message_at,
+            Some(200),
+            "the chat activity must follow the corrected timestamps"
+        );
+        assert_eq!(chat.last_preview.as_deref(), Some("middle wording"));
+    }
+
+    #[test]
     fn merge_preview_follows_an_edited_duplicate_that_is_the_newest_message() {
         let Some((store, session, _chat, _sender)) = fixtures() else {
             return;

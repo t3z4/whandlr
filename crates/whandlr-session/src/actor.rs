@@ -2556,8 +2556,8 @@ mod tests {
             300,
         ));
         // Drain the two published events.
-        let _ = rx.try_recv();
-        let _ = rx.try_recv();
+        assert!(rx.try_recv().is_ok(), "the original must publish");
+        assert!(rx.try_recv().is_ok(), "the applied edit must publish");
         // The older edit is refused by the store, so nothing about
         // it may be published: subscribers must not see a body the
         // store rejected.
@@ -2653,8 +2653,8 @@ mod tests {
             Some("m1"),
             200,
         ));
-        let _ = rx.try_recv();
-        let _ = rx.try_recv();
+        assert!(rx.try_recv().is_ok(), "the original must publish");
+        assert!(rx.try_recv().is_ok(), "the applied edit must publish");
         // A plain redelivery of the pre-edit body: the store keeps
         // the edited body, so the replay must not be published
         // with a body the store does not hold.
@@ -2709,9 +2709,9 @@ mod tests {
             Some("m1"),
             300,
         ));
-        let _ = rx.try_recv();
-        let _ = rx.try_recv();
-        let _ = rx.try_recv();
+        assert!(rx.try_recv().is_ok(), "the original must publish");
+        assert!(rx.try_recv().is_ok(), "the first edit must publish");
+        assert!(rx.try_recv().is_ok(), "the second edit must publish");
         // A redelivery of the first edit envelope: its alias is
         // known and nothing changes in the store, so it must not
         // be published with its superseded body.
@@ -2789,6 +2789,68 @@ mod tests {
             .unwrap()
             .expect("the target must be stored");
         assert_eq!(fetched.body.as_deref(), Some("stanza edit wording"));
+    }
+
+    #[test]
+    fn r8_exact_replay_of_a_same_id_edit_is_not_published() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let mut rx = actor.hub.subscribe();
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "m1",
+            Some("original wording"),
+            None,
+            100,
+        ));
+        // A same id stanza edit: the delivery is the edited form
+        // of the message under its own id, so it carries no
+        // distinct edit id.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "m1",
+            Some("edited wording"),
+            Some("m1"),
+            200,
+        ));
+        let first = rx.try_recv().expect("the original must publish");
+        assert_eq!(first.kind, EventKind::MessageNew);
+        let second = rx.try_recv().expect("the edit must publish");
+        assert_eq!(second.kind, EventKind::MessageNew);
+        // The exact replay (same key, same body) changes nothing:
+        // it must not publish a second time.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "m1",
+            Some("edited wording"),
+            Some("m1"),
+            200,
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "an exact replay of a same id edit must not be published"
+        );
+        // A different body at the same key still applies under
+        // the equal key rule.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "m1",
+            Some("reworded wording"),
+            Some("m1"),
+            200,
+        ));
+        let fetched = store
+            .get_message(&id, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("reworded wording"));
     }
 
     #[test]

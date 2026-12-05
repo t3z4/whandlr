@@ -8040,6 +8040,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn r8_receipt_without_a_finer_key_does_not_block_a_later_inbound_edit() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("edit-legacy-key").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = prepare_writable(&daemon, &id).await?;
+        let original = MessageId("FAKE-M1".to_owned());
+        // The fake adapter reports no millisecond key, so this
+        // receipt is ordered at second precision like a legacy
+        // receipt: it must not block an inbound edit made later
+        // in the same second.
+        let receipt = daemon
+            .edit_message(
+                &Caller::Local,
+                &id,
+                &OperationId::new_random(),
+                &dm,
+                &original,
+                "local edit wording",
+                true,
+            )
+            .await?;
+        assert!(receipt.edit_timestamp_ms.is_none());
+        let later_same_second = receipt.timestamp_unix * 1000 + 500;
+        assert!(daemon.store().apply_edit_at(
+            &id,
+            &dm,
+            &original,
+            "later inbound wording",
+            Some(&MessageId("e-later".to_owned())),
+            Some(later_same_second),
+        )?);
+        let after = daemon.message_get(&Caller::Local, &id, &dm, &original)?;
+        assert_eq!(
+            after.body.as_deref(),
+            Some("later inbound wording"),
+            "an inbound edit made later in the receipt's second must apply"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn session_send_reply_carries_quote_to_adapter_and_store() -> TestResult {
         let (daemon, cfg, id) = daemon_with_session("send-reply-quote").await?;
         daemon.start_session(&Caller::Local, &id).await?;
