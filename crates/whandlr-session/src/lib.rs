@@ -4876,14 +4876,13 @@ impl Daemon {
         // so a delayed inbound edit made before this local edit
         // cannot revert it, while a genuinely newer inbound edit
         // still supersedes it. Without a reported key, the send
-        // time at second precision is used with the same
-        // end of second convention as inbound stanza keys.
-        let order_key = receipt.edit_timestamp_ms.unwrap_or_else(|| {
-            receipt
-                .timestamp_unix
-                .saturating_mul(1000)
-                .saturating_add(999)
-        });
+        // time is ordered at the start of its second: a receipt
+        // with no finer key (including one stored before the key
+        // existed, replayed after an upgrade) must not block an
+        // inbound edit made later in that same second.
+        let order_key = receipt
+            .edit_timestamp_ms
+            .unwrap_or_else(|| receipt.timestamp_unix.saturating_mul(1000));
         if let Err(err) = self.store.apply_edit_at(
             id,
             chat,

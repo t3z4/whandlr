@@ -449,18 +449,23 @@ fn merge_lid_thread(
     // not fire for it. Without this, a later merge would compare
     // the next divergent copy against the phone number copy's
     // younger arrival and could displace a body that was in fact
-    // stored first.
+    // stored first. The copy must be an eligible candidate for
+    // the divergence rule itself (unmarked, no unknown legacy
+    // state), so a legacy copy cannot move the provenance
+    // either.
     tx.execute(
         "UPDATE messages SET winner_rowid = (\
              SELECT MIN(dup.rowid) FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
-               AND dup.id = messages.id AND dup.body IS messages.body) \
+               AND dup.id = messages.id AND dup.body IS messages.body \
+               AND dup.edited = 0) \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND messages.edited = 2 AND messages.winner_rowid > 0 \
            AND EXISTS (SELECT 1 FROM messages AS dup \
                        WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
                          AND dup.id = messages.id \
                          AND dup.body IS messages.body \
+                         AND dup.edited = 0 \
                          AND dup.rowid < messages.winner_rowid)",
         params![session, lid, pn],
     )?;
@@ -1529,6 +1534,19 @@ impl Store {
         let conn = self.lock();
         self.learn_lid_pn_pairs(&conn, session, msg)?;
         let chat_jid = canonical_chat_conn(&conn, session.as_str(), &msg.chat_jid);
+        // The stored timestamp of an existing row, read before
+        // the upsert rewrites it: a delivery that corrects the
+        // timestamp (the original of a message first stored by an
+        // edit fallback at the edit's time) invalidates the chat
+        // row the usual rise only update maintains.
+        let prior_ts: Option<i64> = conn
+            .query_row(
+                "SELECT ts FROM messages \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                params![session.as_str(), chat_jid.as_str(), msg.id.0],
+                |row| row.get(0),
+            )
+            .ok();
         let sender_jid = if chat_kind_of(&msg.chat_jid) == ChatKind::Dm {
             canonical_chat_conn(&conn, session.as_str(), &msg.sender_jid)
         } else {
@@ -1623,6 +1641,32 @@ impl Store {
                      VALUES (?1, ?2, ?3, ?4)",
                     params![session.as_str(), chat_jid.as_str(), msg.id.0, body],
                 )?;
+            }
+        }
+        // A corrected timestamp can move this row out of the
+        // newest position the chat update above maintained by
+        // rising only: recompute the chat row from the newest
+        // stored message, the same source apply_edit uses.
+        if let Some(prior) = prior_ts {
+            if prior != msg.timestamp_unix {
+                let newest: Option<(Option<String>, i64)> = conn
+                    .query_row(
+                        "SELECT body, ts FROM messages \
+                         WHERE session = ?1 AND chat_jid = ?2 \
+                         ORDER BY ts DESC, rowid DESC LIMIT 1",
+                        params![session.as_str(), chat_jid.as_str()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .ok();
+                if let Some((body, ts)) = newest {
+                    let newest_preview: Option<String> =
+                        body.as_ref().map(|text| text.chars().take(120).collect());
+                    conn.execute(
+                        "UPDATE chats SET last_ts = ?3, last_preview = ?4 \
+                         WHERE session = ?1 AND jid = ?2",
+                        params![session.as_str(), chat_jid.as_str(), ts, newest_preview],
+                    )?;
+                }
             }
         }
         Ok(surviving_body == msg.body)
@@ -1931,17 +1975,30 @@ impl Store {
         // is a first time edit id that no alias records yet (two
         // distinct edits of one target can persist in either order
         // through the actor route and the overflow sink).
-        let stored_edit_ts: Option<i64> = tx
+        let stored_row: Option<(i64, Option<String>)> = tx
             .query_row(
-                "SELECT edit_ts FROM messages \
+                "SELECT edit_ts, body FROM messages \
                  WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                 params![session.as_str(), chat.as_str(), target.0],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .ok();
-        let Some(stored_edit_ts) = stored_edit_ts else {
+        let Some((stored_edit_ts, stored_body)) = stored_row else {
             return Ok(EditOutcome::Missing);
         };
+        // A same id delivery (it carries no distinct edit id)
+        // whose key and body both match what is already stored is
+        // an exact replay of the edit that produced the current
+        // state: a no-op, reported as a duplicate so the caller
+        // does not present it as a new change. A different body
+        // at an equal key still applies under the equal key rule.
+        if edit_id.is_none() {
+            if let Some(edit_ts) = edit_ts {
+                if edit_ts == stored_edit_ts && stored_body.as_deref() == Some(new_body) {
+                    return Ok(EditOutcome::Duplicate);
+                }
+            }
+        }
         if let Some(edit_ts) = edit_ts {
             if edit_ts < stored_edit_ts {
                 // The body stands, but the edit was genuinely made
