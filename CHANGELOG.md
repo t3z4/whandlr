@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-+ fix thread merges discarding an edit when the same message existed in both the lid and phone number threads: an edit applied under the lid before the pairing was learned now survives the merge instead of the unedited phone number copy
++ fix thread merges discarding an edit when the same message existed in both the lid and phone number threads: an edit applied under the lid before the pairing was learned now survives the merge instead of the unedited phone number copy, a redelivery that changes a stored body counts as an edit for the merge, and a stale redelivery no longer reverts a message already marked edited
 + fix session owner-set starting the daemon before checking the session exists, which bound owners for other sessions and connected them when the session id was mistyped
 + fix a contact's lid and phone number threads staying split forever when the pairing was first recorded by an owner bind or an owner change instead of by a message: the bind and the change now merge the lid thread into the phone number thread in the same transaction as the pairing insert
 + fix a cancelled `session owner-set` audit row recording only the proposed owner: it now records the bound owner and the proposed owner, each masked, in the same form as a successful owner change
