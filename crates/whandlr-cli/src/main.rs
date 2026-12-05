@@ -2097,6 +2097,21 @@ fn phone_from_jid_str(raw: &str) -> Option<String> {
     }
 }
 
+/// The number presented by `session connect`: an explicit phone
+/// wins, otherwise the number is derived from the identity JID
+/// through the same kind checked helper as the wizard paths, so
+/// only a phone number (user) JID yields a number and every other
+/// identity yields an empty string, which the caller presents as
+/// `(unknown)`.
+fn connect_number(phone: Option<String>, jid: Option<String>) -> String {
+    match phone {
+        Some(phone) => phone,
+        None => jid
+            .and_then(|jid| phone_from_jid_str(&jid))
+            .unwrap_or_default(),
+    }
+}
+
 fn local_owner_phone(info: &OwnInfo) -> CliResult<String> {
     if let Some(phone) = &info.phone {
         return Ok(phone.clone());
@@ -2757,20 +2772,10 @@ async fn cmd_session_connect(cli: &Cli, rest: &Rest, id: &str) -> CliResult<()> 
     {
         Ok(value) => {
             let data = data_of(&value);
-            let number = match field_str(&data, &["phone"]) {
-                Some(phone) => phone,
-                None => match field_str(&data, &["jid", "own_jid"]) {
-                    Some(jid) => jid
-                        .split('@')
-                        .next()
-                        .unwrap_or_default()
-                        .split(':')
-                        .next()
-                        .unwrap_or_default()
-                        .to_owned(),
-                    None => String::new(),
-                },
-            };
+            let number = connect_number(
+                field_str(&data, &["phone"]),
+                field_str(&data, &["jid", "own_jid"]),
+            );
             (
                 number,
                 field_str(&data, &["name", "push_name"]).unwrap_or_default(),
@@ -2782,16 +2787,7 @@ async fn cmd_session_connect(cli: &Cli, rest: &Rest, id: &str) -> CliResult<()> 
                 None => None,
             };
             match own {
-                Some(jid) => (
-                    jid.split('@')
-                        .next()
-                        .unwrap_or_default()
-                        .split(':')
-                        .next()
-                        .unwrap_or_default()
-                        .to_owned(),
-                    String::new(),
-                ),
+                Some(jid) => (connect_number(None, Some(jid)), String::new()),
                 None => (String::new(), String::new()),
             }
         }
@@ -4319,6 +4315,47 @@ mod tests {
         assert_eq!(phone_from_jid_str("27170734866654@lid"), None);
         assert_eq!(phone_from_jid_str("120207012345678901@g.us"), None);
         assert_eq!(phone_from_jid_str("not a jid"), None);
+    }
+
+    #[test]
+    fn connect_number_only_presents_a_phone_number_jid() {
+        // Only a phone number (user) JID may stand in as the
+        // connected session's number; every other JID kind yields
+        // no presentable number, so the caller shows (unknown).
+        assert_eq!(
+            connect_number(None, Some("27170734866654@lid".to_owned())),
+            ""
+        );
+        assert_eq!(
+            connect_number(None, Some("120207012345678901@g.us".to_owned())),
+            ""
+        );
+        assert_eq!(
+            connect_number(None, Some("6281234567890@newsletter".to_owned())),
+            ""
+        );
+        assert_eq!(
+            connect_number(None, Some("6281234567890@broadcast".to_owned())),
+            ""
+        );
+        assert_eq!(
+            connect_number(None, Some("6281234567890:5@s.whatsapp.net".to_owned())),
+            "6281234567890"
+        );
+        assert_eq!(
+            connect_number(None, Some("6281234567890@s.whatsapp.net".to_owned())),
+            "6281234567890"
+        );
+        // An explicit phone field wins over any JID, even a
+        // non phone number one.
+        assert_eq!(
+            connect_number(
+                Some("6285550001111".to_owned()),
+                Some("27170734866654@lid".to_owned())
+            ),
+            "6285550001111"
+        );
+        assert_eq!(connect_number(None, None), "");
     }
 
     #[test]

@@ -7,6 +7,7 @@
 + audit successful token mints, allowlist changes, and writes_enabled changes with the caller principal, target, and result (denials were already audited)
 + fix session logout accepting a session-scoped token for its own session: logout now requires an admin or local caller, like session remove
 + fix a non LID value presented as the owner LID being persisted and matching as owner: the store now records only a genuine LID as owner_lid, owner matching requires both sides of the LID form to be genuine LIDs, and the pairing wizard and identity fallbacks present only a phone number JID as the trusted owner number
++ fix session connect and the menu session list presenting a non phone number identity's digits as the session number: only a phone number JID yields a number there, other identities show as unknown
 
 ## 0.6.0
 
