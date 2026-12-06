@@ -8811,8 +8811,10 @@ mod tests {
         }
         fn record_count(store: &Store) -> i64 {
             let conn = store.lock();
-            conn.query_row("SELECT COUNT(*) FROM superseded_edits", [], |row| row.get(0))
-                .unwrap()
+            conn.query_row("SELECT COUNT(*) FROM superseded_edits", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
         }
         let (store, session, pn) = store_with_superseded_record();
         assert_eq!(record_count(&store), 1, "the merge must record the discard");
@@ -8820,7 +8822,11 @@ mod tests {
         assert_eq!(record_count(&store), 0, "clear_chat must forget the record");
         let (store, session, pn) = store_with_superseded_record();
         store.delete_chat(&session, &pn).unwrap();
-        assert_eq!(record_count(&store), 0, "delete_chat must forget the record");
+        assert_eq!(
+            record_count(&store),
+            0,
+            "delete_chat must forget the record"
+        );
         let (store, session, _pn) = store_with_superseded_record();
         store.remove_session(&session).unwrap();
         assert_eq!(
