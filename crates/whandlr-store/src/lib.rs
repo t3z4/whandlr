@@ -2307,23 +2307,23 @@ impl Store {
                     };
                     if let Some((canonical_id, unproven, confirmed)) = addressed {
                         if canonical_id != candidate_id && unproven != 0 && confirmed == 0 {
-                            // A delivery with no distinct edit
-                            // id is judged on the address alias
-                            // state the merge produces: when a
-                            // pairing this delivery teaches
-                            // holds the same alias confirmed on
-                            // its LID side, the merge resolves
-                            // the collision to confirmed and
-                            // the in-transaction guard accepts
-                            // the delivery, so it is not
-                            // refused here. Deliveries with a
-                            // distinct edit id keep the early
-                            // refusal: the in-transaction edit
-                            // id gate would refuse them after
-                            // the merge committed.
-                            let no_distinct_id = edit_id.is_none_or(|edit| edit.0 == msg.id.0);
+                            // The address alias is judged on
+                            // the state the merge produces: when
+                            // a pairing this delivery teaches
+                            // holds the same alias on its LID
+                            // side, the merge confirms it there
+                            // before moving it, either because
+                            // it is already confirmed or because
+                            // its LID row is proven edited, and
+                            // the collision resolves the phone
+                            // number alias to confirmed, so the
+                            // in-transaction guard accepts the
+                            // delivery and it is not refused
+                            // here. A distinct edit id is
+                            // judged separately, on its own
+                            // flags, in its own pass below.
                             let mut merge_confirms = false;
-                            if no_distinct_id && candidate_id == msg.id.0.as_str() {
+                            if candidate_id == msg.id.0.as_str() {
                                 for (lid, _) in &probe_pairs {
                                     let lid_flags: Option<i64> = conn
                                         .query_row(
@@ -2339,7 +2339,18 @@ impl Store {
                                             |row| row.get(0),
                                         )
                                         .ok();
-                                    if lid_flags == Some(1) {
+                                    let lid_edited: Option<i64> = conn
+                                        .query_row(
+                                            "SELECT edited FROM messages \
+                                             WHERE session = ?1 AND chat_jid = ?2 \
+                                               AND id = ?3",
+                                            params![session.as_str(), lid, canonical_id],
+                                            |row| row.get(0),
+                                        )
+                                        .ok();
+                                    if lid_flags == Some(1)
+                                        || (lid_flags.is_some() && lid_edited == Some(1))
+                                    {
                                         merge_confirms = true;
                                         break;
                                     }
@@ -15413,6 +15424,113 @@ mod tests {
                 flags.1, 1,
                 "the merge must have resolved the alias collision to confirmed"
             );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r3_a_bodyless_alias_confirmed_by_the_merge_through_its_edited_lid_row() {
+        // Round 3, eighth full review: the LID side alias is
+        // not confirmed yet, but its LID row is proven
+        // edited, so the merge confirms it there before
+        // moving it and the collision resolves the phone
+        // number alias to confirmed. The pre-check must
+        // account for confirmation the merge produces, not
+        // only confirmation already stored, and it must do
+        // so for the address alias even when the delivery
+        // names a fresh distinct edit id (which is judged
+        // separately, on its own flags). One delivery per
+        // edit id shape.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r3-bodylessmergeconfirm-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r3fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        for (id, alias, edit_id) in [
+            ("m1", "r3-alias-c1", None),
+            ("m2", "r3-alias-c2", Some("r3-fresh-e")),
+        ] {
+            let store = Store::open(&db).unwrap();
+            store.register_session(&session, false).unwrap();
+            store
+                .upsert_message(
+                    &session,
+                    &msg(id, &pn, &pn, 100, Some("r3 original wording"), false),
+                )
+                .unwrap();
+            store
+                .upsert_message(
+                    &session,
+                    &msg(id, &lid, &lid, 100, Some("r3 lid wording"), false),
+                )
+                .unwrap();
+            {
+                let conn = store.lock();
+                conn.execute(
+                    "UPDATE messages SET edited = -1, edit_ts = 300_000 \
+                     WHERE id = ?1 AND chat_jid = ?2",
+                    params![id, pn.as_str()],
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE messages SET edited = 1 WHERE id = ?1 AND chat_jid = ?2",
+                    params![id, lid.as_str()],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO message_aliases \
+                     (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
+                     VALUES ('r3fix', ?1, ?2, ?3, 1, 0)",
+                    params![pn.as_str(), alias, id],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO message_aliases \
+                     (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
+                     VALUES ('r3fix', ?1, ?2, ?3, 0, 0)",
+                    params![lid.as_str(), alias, id],
+                )
+                .unwrap();
+            }
+            let mut bodyless = msg(alias, &pn, &lid, 400, None, false);
+            bodyless.sender_alt = Some(pn.clone());
+            bodyless.edit_timestamp_ms = Some(400_000);
+            let _ = store
+                .upsert_edited_message(
+                    &session,
+                    &bodyless,
+                    edit_id.map(|edit| &MessageId(edit.to_owned())),
+                )
+                .unwrap();
+            {
+                let conn = store.lock();
+                let pairs: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM lid_pn_map", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(
+                    pairs, 1,
+                    "a delivery the merge would accept must teach its pairing ({id})"
+                );
+                let confirmed: i64 = conn
+                    .query_row(
+                        "SELECT confirmed FROM message_aliases \
+                         WHERE chat_jid = ?1 AND alias_id = ?2",
+                        params![pn.as_str(), alias],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    confirmed, 1,
+                    "the merge must have confirmed the alias through its edited LID row ({id})"
+                );
+                conn.execute("DELETE FROM lid_pn_map", []).unwrap();
+            }
+            drop(store);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
