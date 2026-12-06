@@ -13948,7 +13948,14 @@ mod tests {
         // arriving at that key with that body is refused and
         // its alias confirmed, even though the merge never
         // adjudicated that edit. A discard record is only
-        // sound when backed by the discarded body's own key.
+        // sound evidence against a carried alias when backed
+        // by the discarded body's own key. The fifth review
+        // split the difference: the unkeyed discard is
+        // recorded as unkeyed, carried aliases ignore unkeyed
+        // records, and the id-less exact replay path, which
+        // the merge base always protected with this record,
+        // still refuses an identical replay at the stored
+        // key. Both halves are asserted below.
         let dir = std::path::PathBuf::from(format!(
             "/tmp/whandlr-store-b22r3-unkeyeddiscard-{}",
             std::process::id()
@@ -14000,18 +14007,44 @@ mod tests {
         store.upsert_message(&session, &trigger).unwrap();
         {
             let conn = store.lock();
-            let discarded: i64 = conn
-                .query_row("SELECT COUNT(*) FROM superseded_edits", [], |row| {
-                    row.get(0)
-                })
-                .unwrap();
+            let discarded: Vec<i64> = {
+                let mut stmt = conn
+                    .prepare("SELECT keyed FROM superseded_edits")
+                    .unwrap();
+                let rows = stmt.query_map([], |row| row.get(0)).unwrap();
+                rows.collect::<Result<Vec<i64>, _>>().unwrap()
+            };
             assert_eq!(
-                discarded, 0,
-                "an unkeyed discarded body must not be recorded at the watermark"
+                discarded,
+                vec![0],
+                "the unkeyed discard must be recorded as unkeyed, and only that"
             );
         }
         drop(store);
         let store = Store::open(&db).unwrap();
+        // The id-less exact replay of the discarded body at
+        // the stored key is refused by the unkeyed record,
+        // the protection the merge base gave this path.
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r3 lid wording",
+                None,
+                Some(300_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Duplicate,
+            "the id-less exact replay of the discarded body must be refused"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("r3 kept wording"));
         let outcome = store
             .apply_edit_detailed(
                 &session,
@@ -14025,7 +14058,7 @@ mod tests {
         assert_eq!(
             outcome,
             EditOutcome::Applied,
-            "the equal key carried correction with no sound discard record must land"
+            "the equal key carried correction must ignore the unkeyed record and land"
         );
         let fetched = store
             .get_message(&session, &pn, &MessageId("x1".to_owned()))
@@ -14746,6 +14779,148 @@ mod tests {
                     "control: the cleanup must not adjudicate the alias ({alias})"
                 );
             }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r3_a_group_bodyless_delivery_is_not_refused_by_a_dm_alias() {
+        // Round 3, fifth full review: the bodyless pre-check
+        // probed the sender's own paired chats even for a
+        // delivery in a group chat, where the alias gate never
+        // looks: an unproven alias that happens to share the
+        // delivery's id in the sender's direct chat refused a
+        // valid group delivery. Pairing discovery still
+        // learns the sender's pairing from the delivery; only
+        // the refusal probes are scoped to the chats the
+        // delivery's own alias decision can touch, which for
+        // a group is the group chat alone.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r3-groupbodyless-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r3fix").unwrap();
+        let group = Jid::parse("120363000000000000@g.us").unwrap();
+        let sender_pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let sender_lid = Jid::parse("11223344556677@lid").unwrap();
+        let store = Store::open(&db).unwrap();
+        store.register_session(&session, false).unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO message_aliases \
+                 (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
+                 VALUES ('r3fix', ?1, 'g1', 'some-other-message', 1, 0)",
+                params![sender_pn.as_str()],
+            )
+            .unwrap();
+        }
+        let mut delivery = msg("g1", &group, &sender_lid, 400, None, false);
+        delivery.sender_alt = Some(sender_pn.clone());
+        let stored = store.upsert_edited_message(&session, &delivery, None).unwrap();
+        assert!(
+            stored,
+            "a group delivery must not be refused by an alias in the sender's direct chat"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r3_a_bodyless_alias_the_merge_would_confirm_is_not_refused_up_front() {
+        // Round 3, fifth full review: the moved alias
+        // pre-check refused a bodyless delivery whenever the
+        // alias's phone number target was unknown, without
+        // asking what the merge would do to the alias itself.
+        // When the alias's own LID row is proven edited, the
+        // merge confirms the alias before moving it, so the
+        // in-transaction guard accepts the delivery; refusing
+        // it up front diverged from that decision and blocked
+        // the pairing as a side effect. The pre-check must
+        // mirror the merge: refuse only when the alias would
+        // still be unproven and unconfirmed after it.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r3-bodylessconfirm-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r3fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        let store = Store::open(&db).unwrap();
+        store.register_session(&session, false).unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("r3 original wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &lid, &lid, 100, Some("r3 lid wording"), false),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = -1, edit_ts = 300_000 WHERE id = 'm1' AND chat_jid = ?1",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE messages SET edited = 1 WHERE id = 'm1' AND chat_jid = ?1",
+                params![lid.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases \
+                 (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
+                 VALUES ('r3fix', ?1, 'r3-alias-l', 'm1', 1, 0)",
+                params![lid.as_str()],
+            )
+            .unwrap();
+        }
+        let mut bodyless = msg("r3-alias-l", &lid, &lid, 400, None, false);
+        bodyless.sender_alt = Some(pn.clone());
+        bodyless.edit_timestamp_ms = Some(400_000);
+        let _ = store
+            .upsert_edited_message(
+                &session,
+                &bodyless,
+                Some(&MessageId("r3-alias-l".to_owned())),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            let pairs: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM lid_pn_map WHERE lid = ?1",
+                    params![lid.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                pairs, 1,
+                "a delivery the merge would accept must teach its pairing"
+            );
+            let flags: (i64, i64, String) = conn
+                .query_row(
+                    "SELECT unproven, confirmed, chat_jid FROM message_aliases \
+                     WHERE alias_id = 'r3-alias-l'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                flags,
+                (0, 1, pn.as_str().to_owned()),
+                "the merge must have confirmed the alias on its proven row and moved it"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
