@@ -2029,8 +2029,7 @@ impl Store {
                     let unproven = alias_target == target_id
                         && match row_state {
                             Some((edited, watermark)) => {
-                                edited == -1
-                                    || (watermark > 0 && msg.edit_order_key() > watermark)
+                                edited == -1 || (watermark > 0 && msg.edit_order_key() > watermark)
                             }
                             None => false,
                         };
@@ -2386,8 +2385,7 @@ impl Store {
                         && match row_state {
                             Some((edited, watermark)) => {
                                 edited == -1
-                                    || (watermark > 0
-                                        && edit_ts.is_some_and(|key| key > watermark))
+                                    || (watermark > 0 && edit_ts.is_some_and(|key| key > watermark))
                             }
                             None => false,
                         };
