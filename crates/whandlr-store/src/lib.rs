@@ -13754,7 +13754,11 @@ mod tests {
                 Some(200_000),
             )
             .unwrap();
-        assert_eq!(outcome, EditOutcome::Stale, "control: the older edit is refused");
+        assert_eq!(
+            outcome,
+            EditOutcome::Stale,
+            "control: the older edit is refused"
+        );
         // The landed branch: a newer edit addressed through
         // the alias lands, and must not confirm it either.
         let outcome = store
@@ -13767,7 +13771,11 @@ mod tests {
                 Some(400_000),
             )
             .unwrap();
-        assert_eq!(outcome, EditOutcome::Applied, "control: the newer edit lands");
+        assert_eq!(
+            outcome,
+            EditOutcome::Applied,
+            "control: the newer edit lands"
+        );
         {
             let conn = store.lock();
             for alias in ["r3-addr-1", "r3-addr-2"] {
