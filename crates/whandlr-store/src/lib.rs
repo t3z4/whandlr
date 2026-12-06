@@ -2183,25 +2183,50 @@ impl Store {
         // refusal must come before pairing discovery: learning
         // a pairing from a refused delivery would commit a
         // merge the delivery was never entitled to cause. The
-        // pre-check uses the pairings already known, which is
-        // where a carried alias lives; the in-transaction guard
-        // still covers an alias only resolvable through this
-        // delivery's own pairing.
+        // pre-check looks in the chat the delivery addresses
+        // and in the phone number chat of every pairing the
+        // delivery itself would teach, which is where a
+        // carried alias lives when the delivery is addressed
+        // to the LID form; the in-transaction guard still
+        // covers anything left over.
         if msg.body.is_none() {
-            let pre_chat = canonical_chat_conn(&conn, session.as_str(), &msg.chat_jid);
-            let addressed: Option<(String, i64, i64)> = match conn.query_row(
-                "SELECT canonical_id, unproven, confirmed FROM message_aliases \
-                 WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
-                params![session.as_str(), pre_chat.as_str(), msg.id.0],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            ) {
-                Ok(found) => Some(found),
-                Err(rusqlite::Error::QueryReturnedNoRows) => None,
-                Err(err) => return Err(err.into()),
-            };
-            if let Some((canonical_id, unproven, confirmed)) = addressed {
-                if canonical_id != msg.id.0 && unproven != 0 && confirmed == 0 {
-                    return Ok(false);
+            let mut probe_chats: Vec<String> = vec![
+                canonical_chat_conn(&conn, session.as_str(), &msg.chat_jid)
+                    .as_str()
+                    .to_owned(),
+            ];
+            if let Some(alt) = &msg.sender_alt {
+                if let Some((_, pn)) = lid_pn_pair(&msg.sender_jid, alt) {
+                    probe_chats.push(pn);
+                }
+                if !msg.is_from_me {
+                    if let Some((_, pn)) = lid_pn_pair(&msg.chat_jid, alt) {
+                        probe_chats.push(pn);
+                    }
+                }
+            }
+            if let Some(alt) = &msg.recipient_alt {
+                if msg.is_from_me {
+                    if let Some((_, pn)) = lid_pn_pair(&msg.chat_jid, alt) {
+                        probe_chats.push(pn);
+                    }
+                }
+            }
+            for probe_chat in probe_chats {
+                let addressed: Option<(String, i64, i64)> = match conn.query_row(
+                    "SELECT canonical_id, unproven, confirmed FROM message_aliases \
+                     WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+                    params![session.as_str(), probe_chat, msg.id.0],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                ) {
+                    Ok(found) => Some(found),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                    Err(err) => return Err(err.into()),
+                };
+                if let Some((canonical_id, unproven, confirmed)) = addressed {
+                    if canonical_id != msg.id.0 && unproven != 0 && confirmed == 0 {
+                        return Ok(false);
+                    }
                 }
             }
         }
