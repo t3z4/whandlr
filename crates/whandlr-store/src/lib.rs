@@ -4284,9 +4284,8 @@ impl Store {
     /// mappings were recorded in.
     pub fn lid_for_pn(&self, session: &SessionId, pn: &Jid) -> Result<Option<Jid>, StoreError> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT lid FROM lid_pn_map WHERE session = ?1 AND pn = ?2 ORDER BY lid",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT lid FROM lid_pn_map WHERE session = ?1 AND pn = ?2 ORDER BY lid")?;
         let mut rows = stmt.query_map(params![session.as_str(), pn.as_str()], |row| {
             row.get::<_, String>(0)
         })?;
@@ -15486,7 +15485,14 @@ mod tests {
         store
             .upsert_message(
                 &session,
-                &msg("target", &pn1, &pn1, 100, Some("r4 original wording"), false),
+                &msg(
+                    "target",
+                    &pn1,
+                    &pn1,
+                    100,
+                    Some("r4 original wording"),
+                    false,
+                ),
             )
             .unwrap();
         {
@@ -15547,7 +15553,14 @@ mod tests {
         store
             .upsert_message(
                 &session,
-                &msg("target", &pn1, &pn1, 100, Some("r4 original wording"), false),
+                &msg(
+                    "target",
+                    &pn1,
+                    &pn1,
+                    100,
+                    Some("r4 original wording"),
+                    false,
+                ),
             )
             .unwrap();
         {
@@ -15629,7 +15642,10 @@ mod tests {
                 Some(&MessageId("r4-edit-2".to_owned())),
             )
             .unwrap();
-        assert!(stored, "the confirmed alias survives the merge and the edit lands");
+        assert!(
+            stored,
+            "the confirmed alias survives the merge and the edit lands"
+        );
         let conn = store.lock();
         let edited: i64 = conn
             .query_row(
@@ -15769,7 +15785,10 @@ mod tests {
                 Some(&MessageId("r4-edit-3".to_owned())),
             )
             .unwrap();
-        assert!(stored, "the second merge confirms the shared alias and the edit lands");
+        assert!(
+            stored,
+            "the second merge confirms the shared alias and the edit lands"
+        );
         let conn = store.lock();
         let pairs: i64 = conn
             .query_row("SELECT COUNT(*) FROM lid_pn_map", [], |row| row.get(0))
