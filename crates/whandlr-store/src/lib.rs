@@ -15500,12 +15500,9 @@ mod tests {
             let mut bodyless = msg(alias, &pn, &lid, 400, None, false);
             bodyless.sender_alt = Some(pn.clone());
             bodyless.edit_timestamp_ms = Some(400_000);
+            let edit_id_owned = edit_id.map(|edit| MessageId(edit.to_owned()));
             let _ = store
-                .upsert_edited_message(
-                    &session,
-                    &bodyless,
-                    edit_id.map(|edit| &MessageId(edit.to_owned())),
-                )
+                .upsert_edited_message(&session, &bodyless, edit_id_owned.as_ref())
                 .unwrap();
             {
                 let conn = store.lock();
