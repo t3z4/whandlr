@@ -2189,14 +2189,16 @@ impl Store {
         // delivery's own pairing.
         if msg.body.is_none() {
             let pre_chat = canonical_chat_conn(&conn, session.as_str(), &msg.chat_jid);
-            let addressed: Option<(String, i64, i64)> = conn
-                .query_row(
-                    "SELECT canonical_id, unproven, confirmed FROM message_aliases \
-                     WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
-                    params![session.as_str(), pre_chat.as_str(), msg.id.0],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()?;
+            let addressed: Option<(String, i64, i64)> = match conn.query_row(
+                "SELECT canonical_id, unproven, confirmed FROM message_aliases \
+                 WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+                params![session.as_str(), pre_chat.as_str(), msg.id.0],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ) {
+                Ok(found) => Some(found),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(err) => return Err(err.into()),
+            };
             if let Some((canonical_id, unproven, confirmed)) = addressed {
                 if canonical_id != msg.id.0 && unproven != 0 && confirmed == 0 {
                     return Ok(false);
