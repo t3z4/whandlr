@@ -2258,9 +2258,7 @@ impl Store {
             // there must not refuse this delivery.
             let probe_pairs: Vec<(String, String)> = taught_pairs
                 .iter()
-                .filter(|(lid, pn)| {
-                    lid == msg.chat_jid.as_str() || pn == msg.chat_jid.as_str()
-                })
+                .filter(|(lid, pn)| lid == msg.chat_jid.as_str() || pn == msg.chat_jid.as_str())
                 .cloned()
                 .collect();
             let mut probe_chats: Vec<String> =
@@ -15033,7 +15031,9 @@ mod tests {
         let mut delivery = msg("s1", &contact_pn, &own_pn, 400, None, true);
         delivery.sender_alt = Some(own_lid.clone());
         delivery.recipient_alt = Some(contact_lid.clone());
-        let stored = store.upsert_edited_message(&session, &delivery, None).unwrap();
+        let stored = store
+            .upsert_edited_message(&session, &delivery, None)
+            .unwrap();
         assert!(
             stored,
             "an outgoing delivery must not be refused by an alias in the account's own chat"
