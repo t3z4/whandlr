@@ -444,6 +444,15 @@ impl NormalizedMessage {
     /// stay comparable. Two edits of one message are ordered by
     /// this key, so an edit made in an earlier second cannot
     /// overwrite one made later whichever order they persist in.
+    /// The stanza fallback trusts the delivery timestamp as
+    /// parsed by wacore from the stanza `t` attribute. wacore
+    /// synthesizes that value when `t` is missing or invalid: a
+    /// missing or unparseable `t` becomes the epoch and an
+    /// out-of-range value becomes the current time, and
+    /// `MessageInfo` exposes no flag telling a real value from a
+    /// synthesized one, so a synthesized key could mis-order an
+    /// edit. Real WhatsApp servers always stamp `t`, so this
+    /// does not arise from a genuine delivery.
     pub fn edit_order_key(&self) -> i64 {
         self.edit_timestamp_ms
             .unwrap_or_else(|| self.timestamp_unix.saturating_mul(1000).saturating_add(999))
