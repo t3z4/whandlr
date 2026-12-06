@@ -2177,6 +2177,32 @@ impl Store {
         };
         let read_flag: i64 = i64::from(msg.is_from_me);
         let conn = self.lock();
+        // A bodyless delivery addressed through an unproven,
+        // unconfirmed alias is refused outright (the same guard
+        // runs again inside the transaction below), and the
+        // refusal must come before pairing discovery: learning
+        // a pairing from a refused delivery would commit a
+        // merge the delivery was never entitled to cause. The
+        // pre-check uses the pairings already known, which is
+        // where a carried alias lives; the in-transaction guard
+        // still covers an alias only resolvable through this
+        // delivery's own pairing.
+        if msg.body.is_none() {
+            let pre_chat = canonical_chat_conn(&conn, session.as_str(), &msg.chat_jid);
+            let addressed: Option<(String, i64, i64)> = conn
+                .query_row(
+                    "SELECT canonical_id, unproven, confirmed FROM message_aliases \
+                     WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+                    params![session.as_str(), pre_chat.as_str(), msg.id.0],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            if let Some((canonical_id, unproven, confirmed)) = addressed {
+                if canonical_id != msg.id.0 && unproven != 0 && confirmed == 0 {
+                    return Ok(false);
+                }
+            }
+        }
         self.learn_lid_pn_pairs(&conn, session, msg)?;
         let chat_jid = canonical_chat_conn(&conn, session.as_str(), &msg.chat_jid);
         let sender_jid = if chat_kind_of(&msg.chat_jid) == ChatKind::Dm {
@@ -2362,8 +2388,10 @@ impl Store {
             }
             // A carried alias whose body a merge recorded as
             // superseded at the stored key was already
-            // adjudicated against this row: report not stored
-            // and confirm the alias, like the normal path.
+            // adjudicated against this row: report not stored,
+            // like the normal path. The record names no edit
+            // id, so the refusal does not confirm the alias
+            // that presented it.
             if carried_alias
                 && order_key == stored_edit_ts
                 && stored_body != msg.body
@@ -2381,13 +2409,6 @@ impl Store {
                     |row| row.get::<_, i64>(0),
                 )? != 0
             {
-                if let Some(edit_id) = edit_id {
-                    tx.execute(
-                        "UPDATE message_aliases SET unproven = 0, confirmed = 1 \
-                         WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
-                        params![session.as_str(), chat_jid.as_str(), edit_id.0],
-                    )?;
-                }
                 tx.commit()?;
                 return Ok(false);
             }
@@ -2800,9 +2821,14 @@ impl Store {
         // merge recorded as superseded at the stored key: the
         // merge already adjudicated that edit against this row,
         // so its redelivery through the alias it moved here is a
-        // duplicate, and the alias is confirmed as adjudicated.
-        // A legacy correction with no matching discard record
-        // still falls through and applies.
+        // duplicate. The record names no edit id, only the
+        // message, key and discarded body, so the refusal does
+        // not confirm the alias that presented it: a different
+        // alias can present the same body at the same key for a
+        // separate edit, and confirming it would overclaim the
+        // same way confirming an unrelated alias at merge time
+        // would. A legacy correction with no matching discard
+        // record still falls through and applies.
         if carried_alias {
             if let Some(edit_ts) = edit_ts {
                 if edit_ts == stored_edit_ts && stored_body.as_deref() != Some(new_body) {
@@ -2820,13 +2846,6 @@ impl Store {
                         |row| row.get::<_, i64>(0),
                     )? != 0;
                     if superseded {
-                        if let Some(edit_id) = edit_id {
-                            tx.execute(
-                                "UPDATE message_aliases SET unproven = 0, confirmed = 1 \
-                                 WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
-                                params![session.as_str(), chat.as_str(), edit_id.0],
-                            )?;
-                        }
                         tx.commit()?;
                         return Ok(EditOutcome::Duplicate);
                     }
