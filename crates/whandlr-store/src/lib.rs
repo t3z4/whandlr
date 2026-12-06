@@ -9995,6 +9995,82 @@ mod tests {
     }
 
     #[test]
+    fn upsert_redelivery_of_a_marked_row_keeps_its_metadata() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let other = Jid::parse("6289998887770@s.whatsapp.net").unwrap();
+        let mut original = msg(
+            "m1",
+            &chat,
+            &sender,
+            100,
+            Some("shared original wording"),
+            false,
+        );
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(42),
+            file_name: Some("photo.jpg".to_owned()),
+        });
+        original.quoted_id = Some(MessageId("q1".to_owned()));
+        store.upsert_message(&session, &original).unwrap();
+        assert!(store
+            .apply_edit(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "first edited wording",
+                None,
+            )
+            .unwrap());
+        // A divergent redelivery of the pre-edit original: its body
+        // is refused for a marked row, so its other fields must be
+        // refused too, or the stored record mixes two versions.
+        // The timestamp is the one exception: a redelivery that
+        // corrects it (the original arriving after an edit fallback
+        // stored the row at the edit time) still applies, as
+        // r8_original_after_fallback_corrects_the_chat_activity pins.
+        let mut replay = msg(
+            "m1",
+            &chat,
+            &other,
+            200,
+            Some("second wording via upsert"),
+            true,
+        );
+        replay.kind = MessageKind::Video;
+        replay.media = Some(MediaMeta {
+            kind: MessageKind::Video,
+            mime: Some("video/mp4".to_owned()),
+            size_bytes: Some(99),
+            file_name: Some("clip.mp4".to_owned()),
+        });
+        replay.quoted_id = Some(MessageId("q2".to_owned()));
+        store.upsert_message(&session, &replay).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the message must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("first edited wording"));
+        assert_eq!(fetched.kind, MessageKind::Image, "kind must stay");
+        assert_eq!(fetched.media, original.media, "media must stay");
+        assert_eq!(fetched.sender_jid, sender, "sender must stay");
+        assert!(!fetched.is_from_me, "is_from_me must stay");
+        assert_eq!(
+            fetched.quoted_id,
+            Some(MessageId("q1".to_owned())),
+            "quoted_id must stay"
+        );
+        assert_eq!(
+            fetched.timestamp_unix, 200,
+            "a ts correction on redelivery is intentional and still applies"
+        );
+    }
+
+    #[test]
     fn upsert_still_updates_the_body_of_an_unedited_row() {
         let Some((store, session, _chat, _sender)) = fixtures() else {
             return;
