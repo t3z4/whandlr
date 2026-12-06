@@ -8843,10 +8843,18 @@ mod tests {
         };
         let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
         // A pre-upgrade database can hold the edit envelope
-        // itself as a standalone bodyless row under the edit id.
-        store
-            .upsert_message(&session, &msg("e1", &pn, &pn, 200, None, false))
+        // itself as a standalone bodyless row under the edit id,
+        // carrying the legacy unknown edit marker.
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, \
+                 body, media_json, is_from_me, quoted_id, read_flag, edited) \
+                 VALUES ('alpha', ?1, 'e1', ?1, 200, 'other', NULL, NULL, 0, NULL, 0, -1)",
+                params![pn.as_str()],
+            )
             .unwrap();
+        }
         store
             .upsert_message(
                 &session,
@@ -8900,6 +8908,109 @@ mod tests {
             .expect("the ordinary message must still be stored");
         assert_eq!(ordinary.id.0, "e2");
         assert_eq!(ordinary.body.as_deref(), Some("ordinary wording"));
+    }
+
+    #[test]
+    fn r13_envelope_reconciliation_also_runs_on_the_stale_and_fallback_paths() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let insert_envelope = |store: &Store, id: &str, ts: i64| {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, \
+                 body, media_json, is_from_me, quoted_id, read_flag, edited) \
+                 VALUES ('alpha', ?1, ?2, ?1, ?3, 'other', NULL, NULL, 0, NULL, 0, -1)",
+                params![pn.as_str(), id, ts],
+            )
+            .unwrap();
+        };
+        // Stale path: m1 already carries a newer edit when the
+        // legacy envelope e1 is redelivered. The edit is refused,
+        // its alias is recorded, and the envelope row must still
+        // be reconciled so the alias resolves.
+        insert_envelope(&store, "e1", 200);
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "newer wording",
+                Some(&MessageId("e-new".to_owned())),
+                Some(300_000),
+            )
+            .unwrap());
+        assert_eq!(
+            store
+                .apply_edit_detailed(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "stale wording",
+                    Some(&MessageId("e1".to_owned())),
+                    Some(100_000),
+                )
+                .unwrap(),
+            EditOutcome::Stale
+        );
+        let via_alias = store
+            .get_message(&session, &pn, &MessageId("e1".to_owned()))
+            .unwrap()
+            .expect("the stale edit id must resolve to the edited message");
+        assert_eq!(via_alias.id.0, "m1");
+        assert_eq!(
+            via_alias.body.as_deref(),
+            Some("newer wording"),
+            "the stale path keeps the newer body"
+        );
+        // Fallback path: the target is not stored, the fallback
+        // inserts it and records the alias; the envelope row
+        // under the edit id is reconciled the same way.
+        insert_envelope(&store, "e2", 200);
+        let mut fallback = msg("m2", &pn, &pn, 200, Some("fallback wording"), false);
+        fallback.edit_timestamp_ms = Some(200_000);
+        assert!(store
+            .upsert_edited_message(&session, &fallback, Some(&MessageId("e2".to_owned())))
+            .unwrap());
+        let via_alias = store
+            .get_message(&session, &pn, &MessageId("e2".to_owned()))
+            .unwrap()
+            .expect("the fallback edit id must resolve to the inserted message");
+        assert_eq!(via_alias.id.0, "m2");
+        assert_eq!(via_alias.body.as_deref(), Some("fallback wording"));
+        // A bodyless row stored by the current code (marker 0,
+        // not the legacy unknown marker) is an ordinary message
+        // of the current schema and is never reconciled away.
+        store
+            .upsert_message(&session, &msg("e3", &pn, &pn, 200, None, false))
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m3", &pn, &pn, 100, Some("third original"), false),
+            )
+            .unwrap();
+        assert!(store
+            .apply_edit(
+                &session,
+                &pn,
+                &MessageId("m3".to_owned()),
+                "third edit",
+                Some(&MessageId("e3".to_owned())),
+            )
+            .unwrap());
+        let ordinary = store
+            .get_message(&session, &pn, &MessageId("e3".to_owned()))
+            .unwrap()
+            .expect("the current bodyless row must still be stored");
+        assert_eq!(ordinary.id.0, "e3");
     }
 
     #[test]
