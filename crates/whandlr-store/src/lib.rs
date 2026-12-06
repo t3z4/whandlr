@@ -10275,4 +10275,143 @@ mod tests {
         drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn b22_a_direct_receipt_promotes_an_unknown_alias_row_but_a_lid_receipt_does_not() {
+        // B22 follow-up: two alias rows in a paired phone number
+        // chat, both left unknown by the migration. The first
+        // edit was sent in that very chat (its send receipt names
+        // the phone number chat), so it was applied directly to
+        // the surviving row: the receipt promotes it back to
+        // edited (1) and recovers its ordering key. The second
+        // edit was sent under the lid (its receipt names the
+        // lid), so its alias may be the carried-forward one: the
+        // row stays unknown (-1), but its ordering key is still
+        // recovered, so an older edit is refused while a
+        // corrected plain delivery can still land.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22-receipt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("alpha").unwrap();
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        {
+            let store = Store::open(&db).unwrap();
+            store.register_session(&session, false).unwrap();
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO lid_pn_map (session, lid, pn) VALUES ('alpha', ?1, ?2)",
+                params![lid.as_str(), pn.as_str()],
+            )
+            .unwrap();
+            for (id, body, alias) in [
+                ("a1", "direct edited wording", "e-a"),
+                ("b1", "shared original wording", "e-b"),
+            ] {
+                conn.execute(
+                    "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, \
+                     body, media_json, is_from_me, quoted_id, read_flag) \
+                     VALUES ('alpha', ?1, ?2, ?1, 100, 'text', ?3, NULL, 0, NULL, 0)",
+                    params![pn.as_str(), id, body],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                     VALUES ('alpha', ?1, ?2, ?3)",
+                    params![pn.as_str(), alias, id],
+                )
+                .unwrap();
+            }
+            for (op, alias, chat) in [
+                ("op-a", "e-a", pn.as_str()),
+                ("op-b", "e-b", lid.as_str()),
+            ] {
+                let json = format!(
+                    "{{\"operation_id\":\"{op}\",\"status\":\"sent\",\
+                     \"message_id\":\"{alias}\",\"chat_jid\":\"{chat}\",\
+                     \"timestamp_unix\":300,\"edit_timestamp_ms\":null}}"
+                );
+                conn.execute(
+                    "INSERT INTO operations (op_id, session, status, result_json, content_hash) \
+                     VALUES (?1, 'alpha', 'succeeded', ?2, '')",
+                    params![op, json],
+                )
+                .unwrap();
+            }
+        }
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute("ALTER TABLE messages DROP COLUMN edited", [])
+            .unwrap();
+        raw.execute("ALTER TABLE messages DROP COLUMN edit_ts", [])
+            .unwrap();
+        raw.execute("ALTER TABLE messages DROP COLUMN winner_rowid", [])
+            .unwrap();
+        drop(raw);
+
+        let store = Store::open(&db).unwrap();
+        {
+            let conn = store.lock();
+            let mut stmt = conn
+                .prepare("SELECT id, edited, edit_ts FROM messages ORDER BY id")
+                .unwrap();
+            let marks: Vec<(String, i64, i64)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect();
+            assert_eq!(
+                marks,
+                vec![
+                    ("a1".to_owned(), 1, 300_000),
+                    ("b1".to_owned(), -1, 300_000),
+                ],
+                "the direct receipt must promote its row and both rows \
+                 must recover the ordering key"
+            );
+        }
+        // The promoted row is fully protected again.
+        let landed = store
+            .upsert_message(
+                &session,
+                &msg("a1", &pn, &pn, 100, Some("stale original wording"), false),
+            )
+            .unwrap();
+        assert!(!landed, "the stale redelivery must be refused");
+        // Both rows refuse an edit older than the recovered key.
+        for id in ["a1", "b1"] {
+            assert_eq!(
+                store
+                    .apply_edit_detailed(
+                        &session,
+                        &pn,
+                        &MessageId(id.to_owned()),
+                        "older inbound wording",
+                        Some(&MessageId(format!("e-{id}-old"))),
+                        Some(200_000),
+                    )
+                    .unwrap(),
+                EditOutcome::Stale,
+                "an edit older than the recovered key must be refused for {id}"
+            );
+        }
+        // The unknown row still accepts the corrected delivery.
+        let landed = store
+            .upsert_message(
+                &session,
+                &msg("b1", &pn, &pn, 100, Some("edited wording"), false),
+            )
+            .unwrap();
+        assert!(landed, "the corrected delivery must be stored");
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("b1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("edited wording"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }
