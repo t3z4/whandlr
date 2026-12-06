@@ -4278,10 +4278,15 @@ impl Store {
     }
 
     /// The LID recorded for a phone number (PN) JID in this session,
-    /// from the D4 `lid_pn_map` table.
+    /// from the D4 `lid_pn_map` table. A phone number can carry
+    /// several recorded LIDs (a retired one and its replacement);
+    /// this returns the lowest LID, regardless of the order the
+    /// mappings were recorded in.
     pub fn lid_for_pn(&self, session: &SessionId, pn: &Jid) -> Result<Option<Jid>, StoreError> {
         let conn = self.lock();
-        let mut stmt = conn.prepare("SELECT lid FROM lid_pn_map WHERE session = ?1 AND pn = ?2")?;
+        let mut stmt = conn.prepare(
+            "SELECT lid FROM lid_pn_map WHERE session = ?1 AND pn = ?2 ORDER BY lid",
+        )?;
         let mut rows = stmt.query_map(params![session.as_str(), pn.as_str()], |row| {
             row.get::<_, String>(0)
         })?;
@@ -4295,7 +4300,7 @@ impl Store {
     /// but only when the mapping is unambiguous: exactly one distinct
     /// LID in the D4 `lid_pn_map` table for that PN. After a LID
     /// rotation the map keeps both the retired and the current LID,
-    /// and `lid_for_pn` returns whichever sorts first, so callers
+    /// and `lid_for_pn` returns the lowest of them, so callers
     /// that derive trust from history (owner binding, owner changes)
     /// must use this variant and treat `None` as "no LID can be
     /// derived"; the current LID can only come from a live bind.
