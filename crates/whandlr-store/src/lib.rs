@@ -14508,4 +14508,221 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn b22r3_a_bodyless_edit_id_alias_delivery_is_refused_before_any_merge() {
+        // The edit id twin of the bodyless pre-check, from the
+        // review of bac70d5: the bodyless delivery names its
+        // target directly and carries the unproven alias as
+        // its distinct edit id. The in-transaction alias gate
+        // refuses it, but only after pairing discovery has
+        // committed the pairing the delivery teaches and the
+        // merge that follows it (here the LID copy raises the
+        // watermark). The pre-check must probe the edit id in
+        // the same chats it probes the message id.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r3-bodylesseditid-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r3fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        {
+            let store = Store::open(&db).unwrap();
+            store.register_session(&session, false).unwrap();
+            store
+                .upsert_message(
+                    &session,
+                    &msg("m1", &lid, &lid, 100, Some("r3 lid wording"), false),
+                )
+                .unwrap();
+            {
+                let conn = store.lock();
+                conn.execute(
+                    "INSERT INTO lid_pn_map (session, lid, pn) \
+                     VALUES ('r3fix', '99887766554433@lid', ?1)",
+                    params![pn.as_str()],
+                )
+                .unwrap();
+            }
+            store
+                .upsert_message(
+                    &session,
+                    &msg("m1", &pn, &pn, 100, Some("r3 original wording"), false),
+                )
+                .unwrap();
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = -1, edit_ts = 300_000 WHERE id = 'm1' AND chat_jid = ?1",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE messages SET edit_ts = 500_000 WHERE id = 'm1' AND chat_jid = ?1",
+                params![lid.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('r3fix', ?1, 'r3-alias-e', 'm1')",
+                params![pn.as_str()],
+            )
+            .unwrap();
+        }
+        // This open marks the alias unproven (the chat is a
+        // paired phone number chat through the other LID).
+        let store = Store::open(&db).unwrap();
+        let mut bodyless = msg("m1", &pn, &lid, 400, None, false);
+        bodyless.sender_alt = Some(pn.clone());
+        bodyless.edit_timestamp_ms = Some(400_000);
+        let stored = store
+            .upsert_edited_message(
+                &session,
+                &bodyless,
+                Some(&MessageId("r3-alias-e".to_owned())),
+            )
+            .unwrap();
+        assert!(!stored, "control: the bodyless delivery is refused");
+        {
+            let conn = store.lock();
+            let pairs: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM lid_pn_map WHERE lid = ?1",
+                    params![lid.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(pairs, 0, "a refused delivery must not teach a pairing");
+            let mark: i64 = conn
+                .query_row(
+                    "SELECT edit_ts FROM messages WHERE id = 'm1' AND chat_jid = ?1",
+                    params![pn.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                mark, 300_000,
+                "a refused delivery must not merge or raise the watermark"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r3_an_address_only_edit_still_clears_a_shadowing_envelope_row() {
+        // From the review of bac70d5: an edit addressed
+        // through an alias, with the same id as its edit id,
+        // adjudicates no alias (the round 3 address rule), so
+        // the stale and landed branches skip recording and
+        // confirming it. They also skipped the envelope
+        // cleanup that runs for adjudicated aliases, leaving
+        // a legacy envelope row under the edit id in place to
+        // shadow the alias. The cleanup is not part of the
+        // adjudication: it must run whenever the edit id is
+        // distinct from the target. One message per branch.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r3-envelope-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r3fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let store = Store::open(&db).unwrap();
+        store.register_session(&session, false).unwrap();
+        for (id, alias, body) in [
+            ("m1", "r3-env-1", "r3 kept wording one"),
+            ("m2", "r3-env-2", "r3 kept wording two"),
+        ] {
+            store
+                .upsert_message(&session, &msg(id, &pn, &pn, 100, Some(body), false))
+                .unwrap();
+            store
+                .upsert_message(&session, &msg(alias, &pn, &pn, 100, None, false))
+                .unwrap();
+        }
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = -1 WHERE id IN ('r3-env-1', 'r3-env-2')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE messages SET edited = 1, edit_ts = 300_000, body_ts = 300_000 \
+                 WHERE id IN ('m1', 'm2')",
+                [],
+            )
+            .unwrap();
+            for (alias, id) in [("r3-env-1", "m1"), ("r3-env-2", "m2")] {
+                conn.execute(
+                    "INSERT INTO message_aliases \
+                     (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
+                     VALUES ('r3fix', ?1, ?2, ?3, 1, 0)",
+                    params![pn.as_str(), alias, id],
+                )
+                .unwrap();
+            }
+        }
+        // Landed branch: the address-only edit at a newer key
+        // applies to m1.
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("r3-env-1".to_owned()),
+                "r3 corrected wording one",
+                Some(&MessageId("r3-env-1".to_owned())),
+                Some(400_000),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        // Stale branch: the address-only edit at an older key
+        // is refused for m2.
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("r3-env-2".to_owned()),
+                "r3 older wording two",
+                Some(&MessageId("r3-env-2".to_owned())),
+                Some(200_000),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Stale);
+        {
+            let conn = store.lock();
+            let envelopes: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE id IN ('r3-env-1', 'r3-env-2')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                envelopes, 0,
+                "both branches must clear the shadowing envelope row"
+            );
+            for alias in ["r3-env-1", "r3-env-2"] {
+                let flags: (i64, i64) = conn
+                    .query_row(
+                        "SELECT unproven, confirmed FROM message_aliases \
+                         WHERE alias_id = ?1",
+                        params![alias],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    flags,
+                    (1, 0),
+                    "control: the cleanup must not adjudicate the alias ({alias})"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
