@@ -14026,10 +14026,7 @@ mod tests {
                 .upsert_message(&session, &msg(id, &pn, &pn, 100, Some(kept), false))
                 .unwrap();
             store
-                .upsert_message(
-                    &session,
-                    &msg(id, &lid, &lid, 100, Some(discarded), false),
-                )
+                .upsert_message(&session, &msg(id, &lid, &lid, 100, Some(discarded), false))
                 .unwrap();
         }
         {
