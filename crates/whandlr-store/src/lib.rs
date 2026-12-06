@@ -2128,7 +2128,8 @@ impl Store {
                             |row| Ok((row.get(0)?, row.get(1)?)),
                         )
                         .ok();
-                    let unproven = alias_unproven != 0 && alias_confirmed == 0
+                    let unproven = alias_unproven != 0
+                        && alias_confirmed == 0
                         && alias_target == target_id
                         && match row_state {
                             Some((edited, watermark)) => {
@@ -2544,7 +2545,8 @@ impl Store {
                             |row| Ok((row.get(0)?, row.get(1)?)),
                         )
                         .ok();
-                    let unproven = alias_unproven != 0 && alias_confirmed == 0
+                    let unproven = alias_unproven != 0
+                        && alias_confirmed == 0
                         && alias_target == target.0
                         && match row_state {
                             Some((edited, watermark)) => {
