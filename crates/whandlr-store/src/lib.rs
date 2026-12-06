@@ -12719,4 +12719,360 @@ mod tests {
             .expect("the fallback row must be stored");
         assert_eq!(fetched.body.as_deref(), Some("fresh edited wording"));
     }
+
+    #[test]
+    fn b22r3_a_legacy_lid_alias_keeps_its_replay_protection_after_a_merge() {
+        // Round 3, finding 1: a legacy LID message edited twice
+        // before the upgrade, with no send receipts, whose latest
+        // body the unknown PN copy also holds. The migration
+        // proves the LID row edited (its aliases sit in a chat no
+        // pairing names as a phone number side), so both direct
+        // aliases are proven on that row. When the pairing is
+        // learned after the upgrade, the merge records no discard
+        // (both copies hold the latest body and no key was ever
+        // recovered) and moves the aliases onto the unknown PN
+        // survivor. Replaying the older edit must stay a
+        // duplicate after a reopen, exactly as the merge base
+        // refused it by its recorded id: the reopen marking pass
+        // must not reclassify an alias whose edit genuinely
+        // landed on the LID copy.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r3-legacy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r3fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        {
+            let store = Store::open(&db).unwrap();
+            store.register_session(&session, false).unwrap();
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, \
+                 body, media_json, is_from_me, quoted_id, read_flag) \
+                 VALUES ('r3fix', ?1, 'x1', ?1, 100, 'text', \
+                         'r3 latest wording', NULL, 0, NULL, 0)",
+                params![lid.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, \
+                 body, media_json, is_from_me, quoted_id, read_flag) \
+                 VALUES ('r3fix', ?1, 'x1', ?1, 100, 'text', \
+                         'r3 latest wording', NULL, 0, NULL, 0)",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            for alias in ["r3-edit-a", "r3-edit-b"] {
+                conn.execute(
+                    "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                     VALUES ('r3fix', ?1, ?2, 'x1')",
+                    params![lid.as_str(), alias],
+                )
+                .unwrap();
+            }
+        }
+        // Roll the schema back to the pre-upgrade shape: none of
+        // the edit state or alias provenance columns existed yet,
+        // and no pairing was recorded before the upgrade.
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute("ALTER TABLE messages DROP COLUMN edited", [])
+            .unwrap();
+        raw.execute("ALTER TABLE messages DROP COLUMN edit_ts", [])
+            .unwrap();
+        raw.execute("ALTER TABLE messages DROP COLUMN winner_rowid", [])
+            .unwrap();
+        raw.execute("ALTER TABLE message_aliases DROP COLUMN unproven", [])
+            .unwrap();
+        raw.execute("ALTER TABLE message_aliases DROP COLUMN confirmed", [])
+            .unwrap();
+        drop(raw);
+        let store = Store::open(&db).unwrap();
+        {
+            let conn = store.lock();
+            let lid_edited: i64 = conn
+                .query_row(
+                    "SELECT edited FROM messages WHERE chat_jid = ?1 AND id = 'x1'",
+                    params![lid.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                lid_edited, 1,
+                "control: the migration must prove the directly edited LID row"
+            );
+            let pn_edited: i64 = conn
+                .query_row(
+                    "SELECT edited FROM messages WHERE chat_jid = ?1 AND id = 'x1'",
+                    params![pn.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(pn_edited, -1, "control: the PN copy stays unknown");
+        }
+        // Learn the pairing after the upgrade: the merge moves
+        // the LID aliases onto the unknown PN survivor.
+        let mut trigger = msg("x2", &lid, &lid, 400, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        // Control: while the store stays open, the older edit is
+        // refused by its recorded id.
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r3 older wording",
+                Some(&MessageId("r3-edit-a".to_owned())),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Duplicate,
+            "control: the older edit is refused while the store stays open"
+        );
+        drop(store);
+        let store = Store::open(&db).unwrap();
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r3 older wording",
+                Some(&MessageId("r3-edit-a".to_owned())),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Duplicate,
+            "the older edit must stay refused after a reopen"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("r3 latest wording"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r3_a_moved_alias_is_eligible_for_correction_without_a_reopen() {
+        // Round 3, finding 2: a merge copies an unmarked alias
+        // onto a phone number row that is still unknown (-1).
+        // The reopen marking pass would mark that alias unproven,
+        // so a correction through it applies after a reopen; the
+        // same correction must not return Duplicate while the
+        // store stays open. Merge time and open time must apply
+        // one eligibility rule to a moved alias.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r3-moved-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r3fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        let store = Store::open(&db).unwrap();
+        store.register_session(&session, false).unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("x1", &pn, &pn, 100, Some("r3 original wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("x1", &lid, &lid, 100, Some("r3 original wording"), false),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = -1 WHERE chat_jid = ?1",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            // An unclassified alias on the LID copy: no path has
+            // adjudicated its edit against either row.
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('r3fix', ?1, 'r3-edit-1', 'x1')",
+                params![lid.as_str()],
+            )
+            .unwrap();
+        }
+        let mut trigger = msg("x2", &lid, &lid, 400, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        {
+            let conn = store.lock();
+            let flags: (i64, i64) = conn
+                .query_row(
+                    "SELECT unproven, confirmed FROM message_aliases \
+                     WHERE chat_jid = ?1 AND alias_id = 'r3-edit-1'",
+                    params![pn.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                flags,
+                (1, 0),
+                "the merge itself must mark a moved unclassified alias on an unknown row"
+            );
+        }
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r3 corrected wording",
+                Some(&MessageId("r3-edit-1".to_owned())),
+                Some(400_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Applied,
+            "the correction must land without waiting for a reopen"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("r3 corrected wording"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r3_a_same_id_fallback_must_not_confirm_an_existing_alias() {
+        // Round 3, finding 3: the fallback path skips the alias
+        // insert when the delivery's edit id equals its message
+        // id, but its trailing confirmation still ran for that
+        // id, so a stale same-id fallback confirmed a
+        // pre-existing unproven alias it never recorded or
+        // adjudicated. A later legitimate correction through
+        // that alias was then refused as if the alias were
+        // proven. The stale fallback must leave the alias
+        // unproven, and the correction must still land.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r3-sameid-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r3fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        {
+            let store = Store::open(&db).unwrap();
+            store.register_session(&session, false).unwrap();
+            store
+                .upsert_message(
+                    &session,
+                    &msg("m1", &pn, &pn, 100, Some("r3 original wording"), false),
+                )
+                .unwrap();
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO lid_pn_map (session, lid, pn) VALUES ('r3fix', ?1, ?2)",
+                params![lid.as_str(), pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE messages SET edited = -1, edit_ts = 300_000 WHERE id = 'm1'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('r3fix', ?1, 'r3-alias-a', 'm1')",
+                params![pn.as_str()],
+            )
+            .unwrap();
+        }
+        // This open marks the carried alias unproven.
+        let store = Store::open(&db).unwrap();
+        {
+            let conn = store.lock();
+            let flags: (i64, i64) = conn
+                .query_row(
+                    "SELECT unproven, confirmed FROM message_aliases \
+                     WHERE alias_id = 'r3-alias-a'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(flags, (1, 0), "control: the alias starts unproven");
+        }
+        // A same-id fallback at an older key: its message id is
+        // the alias id itself, so it records no alias; the
+        // ordering guard refuses it as stale.
+        let mut stale = msg(
+            "r3-alias-a",
+            &pn,
+            &pn,
+            200,
+            Some("r3 stale wording"),
+            false,
+        );
+        stale.edit_timestamp_ms = Some(200_000);
+        let stored = store
+            .upsert_edited_message(
+                &session,
+                &stale,
+                Some(&MessageId("r3-alias-a".to_owned())),
+            )
+            .unwrap();
+        assert!(!stored, "control: the stale fallback is not stored");
+        {
+            let conn = store.lock();
+            let flags: (i64, i64) = conn
+                .query_row(
+                    "SELECT unproven, confirmed FROM message_aliases \
+                     WHERE alias_id = 'r3-alias-a'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                flags,
+                (1, 0),
+                "a same-id fallback adjudicates no alias and must not confirm one"
+            );
+        }
+        // The later legitimate correction through the alias, at
+        // a key above the watermark, must still land.
+        let mut correction = msg(
+            "m1",
+            &pn,
+            &pn,
+            400,
+            Some("r3 corrected wording"),
+            false,
+        );
+        correction.edit_timestamp_ms = Some(400_000);
+        let stored = store
+            .upsert_edited_message(
+                &session,
+                &correction,
+                Some(&MessageId("r3-alias-a".to_owned())),
+            )
+            .unwrap();
+        assert!(stored, "the correction through the alias must be stored");
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("r3 corrected wording"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
