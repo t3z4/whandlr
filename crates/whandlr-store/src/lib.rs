@@ -1288,10 +1288,9 @@ impl Store {
                     let Ok(parsed_chat) = Jid::parse(chat_jid) else {
                         continue;
                     };
-                    let canonical_chat =
-                        canonical_chat_conn(&conn, &op_session, &parsed_chat)
-                            .as_str()
-                            .to_owned();
+                    let canonical_chat = canonical_chat_conn(&conn, &op_session, &parsed_chat)
+                        .as_str()
+                        .to_owned();
                     let key = value
                         .get("edit_timestamp_ms")
                         .and_then(|v| v.as_i64())
@@ -1305,11 +1304,9 @@ impl Store {
                 }
                 drop(receipt_stmt);
                 for (session, chat_jid, alias_id, canonical_id) in &alias_rows {
-                    let Some(key) = keys.get(&(
-                        session.clone(),
-                        chat_jid.clone(),
-                        alias_id.clone(),
-                    )) else {
+                    let Some(key) =
+                        keys.get(&(session.clone(), chat_jid.clone(), alias_id.clone()))
+                    else {
                         continue;
                     };
                     conn.execute(
@@ -9490,10 +9487,8 @@ mod tests {
 
     #[test]
     fn r16_receipt_key_recovery_matches_a_receipt_recorded_under_the_lid() {
-        let dir = std::path::PathBuf::from(format!(
-            "/tmp/whandlr-store-r16-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::path::PathBuf::from(format!("/tmp/whandlr-store-r16-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(std::fs::create_dir_all(&dir).is_ok());
         let db = dir.join("whandlr.db");
