@@ -201,8 +201,8 @@ CREATE TABLE IF NOT EXISTS superseded_edits (
     chat_jid TEXT NOT NULL,
     msg_id TEXT NOT NULL,
     edit_ts INTEGER NOT NULL,
-    body TEXT NOT NULL,
-    PRIMARY KEY (session, chat_jid, msg_id, edit_ts, body)
+    body_hash TEXT NOT NULL,
+    PRIMARY KEY (session, chat_jid, msg_id, edit_ts, body_hash)
 );
 CREATE TABLE IF NOT EXISTS tokens (
     hash TEXT PRIMARY KEY,
@@ -442,13 +442,12 @@ fn merge_lid_thread(
     // either copy, whichever body wins below: an edit that was
     // already superseded on one side before the merge must stay
     // refused after it, so the key is raised before any body
-    // rule runs and no rule below may lower it. When the raise
-    // discards the other copy's differing body, that body is
-    // recorded as superseded at that key, so an exact replay of
-    // the discarded edit is recognised as a duplicate instead of
-    // winning under the equal key rule. The same record is made
-    // when both keys are equal and the phone number precedence
-    // below discards the other copy's body at that shared key.
+    // rule runs and no rule below may lower it. A body the
+    // rules below discard at the surviving key is recorded as
+    // superseded once the survivor is selected (after the
+    // divergence rule), so an exact replay of the discarded edit
+    // is recognised as a duplicate instead of winning under the
+    // equal key rule.
     tx.execute(
         "UPDATE messages SET edit_ts = MAX(edit_ts, (\
              SELECT dup.edit_ts FROM messages AS dup \
@@ -459,25 +458,7 @@ fn merge_lid_thread(
                          AND dup.id = messages.id)",
         params![session, lid, pn],
     )?;
-    // Every body the raise (or the equal key precedence below)
-    // discards is recorded at the key it was discarded at, so an
-    // exact replay of any of them is recognised later. A merge
-    // can discard several bodies at one key (one per lid form),
-    // so the records live in their own table, one row per body.
-    tx.execute(
-        "INSERT OR IGNORE INTO superseded_edits \
-         (session, chat_jid, msg_id, edit_ts, body) \
-         SELECT dup.session, ?3, dup.id, dup.edit_ts, dup.body \
-         FROM messages AS dup \
-         JOIN messages AS kept \
-           ON kept.session = dup.session AND kept.chat_jid = ?3 \
-          AND kept.id = dup.id \
-         WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
-           AND dup.edit_ts >= kept.edit_ts \
-           AND dup.body IS NOT NULL \
-           AND dup.body IS NOT kept.body",
-        params![session, lid, pn],
-    )?;
+
     // An edit marks its row (and usually leaves an alias row
     // pointing at the edited message), so a duplicated id whose
     // LID copy carries an edit marker and whose phone number copy
@@ -621,6 +602,50 @@ fn merge_lid_thread(
                              AND a.canonical_id = messages.id)",
         params![session, lid, pn],
     )?;
+    // The survivor is now selected for every duplicated id:
+    // record each lid body this merge discarded at the surviving
+    // key, so an exact replay of a discarded edit is recognised
+    // later. A merge can discard several bodies at one key (one
+    // per lid form), so the records live in their own table, one
+    // row per body, holding the body's hash rather than the body
+    // itself: the check only needs equality, and a discarded
+    // text should not outlive the history it lost to. Bodies the
+    // merge itself selected are survivors, not discards, and are
+    // never recorded.
+    {
+        let mut stmt = tx.prepare(
+            "SELECT kept.id, kept.edit_ts, dup.body \
+             FROM messages AS dup \
+             JOIN messages AS kept \
+               ON kept.session = dup.session AND kept.chat_jid = ?3 \
+              AND kept.id = dup.id \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.edit_ts > 0 \
+               AND dup.edit_ts = kept.edit_ts \
+               AND dup.body IS NOT NULL \
+               AND dup.body IS NOT kept.body",
+        )?;
+        let rows = stmt.query_map(params![session, lid, pn], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut discards: Vec<(String, i64, String)> = Vec::new();
+        for row in rows {
+            discards.push(row?);
+        }
+        drop(stmt);
+        for (id, edit_ts, body) in discards {
+            tx.execute(
+                "INSERT OR IGNORE INTO superseded_edits \
+                 (session, chat_jid, msg_id, edit_ts, body_hash) \
+                 VALUES (?1, ?3, ?4, ?5, ?6)",
+                params![session, lid, pn, id, edit_ts, hash_token(&body)],
+            )?;
+        }
+    }
     // Rebuild the search rows of every duplicated id from the
     // surviving phone number body, whichever copy won: the kept
     // text is then searchable exactly as stored, even if one
@@ -798,21 +823,6 @@ fn merge_lid_thread(
                          AND messages.chat_jid = superseded_edits.chat_jid \
                          AND messages.id = superseded_edits.msg_id \
                          AND messages.edit_ts > superseded_edits.edit_ts)",
-        params![session, lid, pn],
-    )?;
-    // A record naming the body the merge itself selected is not
-    // a discard: the confirmed copy rule can adopt the very body
-    // the raise recorded, and that body must stay restorable by
-    // a later edit instead of being refused as a replay.
-    tx.execute(
-        "DELETE FROM superseded_edits \
-         WHERE session = ?1 AND chat_jid = ?3 \
-           AND EXISTS (SELECT 1 FROM messages \
-                       WHERE messages.session = superseded_edits.session \
-                         AND messages.chat_jid = superseded_edits.chat_jid \
-                         AND messages.id = superseded_edits.msg_id \
-                         AND messages.edit_ts = superseded_edits.edit_ts \
-                         AND messages.body IS superseded_edits.body)",
         params![session, lid, pn],
     )?;
     Ok(())
@@ -1252,10 +1262,16 @@ impl Store {
                 let receipts = receipt_stmt.query_map([], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })?;
-                // (session, edit id) -> (chat, best key): several
-                // receipts can name one edit id (a retried send),
-                // and the latest key is the edit's ordering time.
-                let mut keys: std::collections::HashMap<(String, String), (String, i64)> =
+                // (session, canonical chat, edit id) -> best key:
+                // several receipts can name one edit id (a retried
+                // send), and the latest key is the edit's ordering
+                // time. The receipt chat is canonicalized within
+                // its session first: a send made under a lid thread
+                // names the lid, while the alias lives under the
+                // phone number chat after the merge, and a receipt
+                // from another conversation must never match by
+                // message id alone.
+                let mut keys: std::collections::HashMap<(String, String, String), i64> =
                     std::collections::HashMap::new();
                 for receipt in receipts {
                     let (op_session, raw) = receipt?;
@@ -1269,26 +1285,33 @@ impl Store {
                     ) else {
                         continue;
                     };
+                    let Ok(parsed_chat) = Jid::parse(chat_jid) else {
+                        continue;
+                    };
+                    let canonical_chat =
+                        canonical_chat_conn(&conn, &op_session, &parsed_chat)
+                            .as_str()
+                            .to_owned();
                     let key = value
                         .get("edit_timestamp_ms")
                         .and_then(|v| v.as_i64())
                         .unwrap_or_else(|| timestamp_unix.saturating_mul(1000));
                     let entry = keys
-                        .entry((op_session, message_id.to_owned()))
-                        .or_insert_with(|| (chat_jid.to_owned(), key));
-                    if key > entry.1 {
-                        *entry = (chat_jid.to_owned(), key);
+                        .entry((op_session, canonical_chat, message_id.to_owned()))
+                        .or_insert(key);
+                    if key > *entry {
+                        *entry = key;
                     }
                 }
                 drop(receipt_stmt);
                 for (session, chat_jid, alias_id, canonical_id) in &alias_rows {
-                    let Some((receipt_chat, key)) = keys.get(&(session.clone(), alias_id.clone()))
-                    else {
+                    let Some(key) = keys.get(&(
+                        session.clone(),
+                        chat_jid.clone(),
+                        alias_id.clone(),
+                    )) else {
                         continue;
                     };
-                    if receipt_chat != chat_jid {
-                        continue;
-                    }
                     conn.execute(
                         "UPDATE messages SET edit_ts = MAX(edit_ts, ?4) \
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
@@ -1993,13 +2016,13 @@ impl Store {
                         && tx.query_row(
                             "SELECT EXISTS (SELECT 1 FROM superseded_edits \
                              WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
-                               AND edit_ts = ?4 AND body = ?5)",
+                               AND edit_ts = ?4 AND body_hash = ?5)",
                             params![
                                 session.as_str(),
                                 chat_jid.as_str(),
                                 target_id,
                                 order_key,
-                                msg.body.as_deref().unwrap_or_default()
+                                hash_token(msg.body.as_deref().unwrap_or_default())
                             ],
                             |row| row.get::<_, i64>(0),
                         )? != 0));
@@ -2286,8 +2309,14 @@ impl Store {
                     let superseded: bool = tx.query_row(
                         "SELECT EXISTS (SELECT 1 FROM superseded_edits \
                          WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
-                           AND edit_ts = ?4 AND body = ?5)",
-                        params![session.as_str(), chat.as_str(), target.0, edit_ts, new_body],
+                           AND edit_ts = ?4 AND body_hash = ?5)",
+                        params![
+                            session.as_str(),
+                            chat.as_str(),
+                            target.0,
+                            edit_ts,
+                            hash_token(new_body)
+                        ],
                         |row| row.get::<_, i64>(0),
                     )? != 0;
                     if superseded {
