@@ -11540,8 +11540,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cols, 0, "the aborted marking must not keep the column");
-        raw.execute("DROP TRIGGER fail_alias_marking", [])
-            .unwrap();
+        raw.execute("DROP TRIGGER fail_alias_marking", []).unwrap();
         drop(raw);
         // The retry runs the initial classification: the paired
         // alias is marked even though its row is already marked
