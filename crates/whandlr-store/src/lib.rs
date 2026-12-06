@@ -1215,6 +1215,91 @@ impl Store {
             )?;
         }
         migration.commit()?;
+        // Recover the ordering key of a pre-upgrade edit from its
+        // saved send receipt, when a receipt matches the edit's
+        // alias unambiguously (same edit id, same chat): the
+        // backfill above proves such a row was edited but leaves
+        // its key at 0, so without this an inbound edit made
+        // earlier than the pre-upgrade edit would pass the
+        // ordering guard and revert it. A receipt with a
+        // millisecond key contributes it directly; a
+        // second-precision receipt is ordered at the start of its
+        // second, the same rule the session applies to keyless
+        // receipts. Legacy edits with no matching receipt keep
+        // key 0: their time cannot be recovered, and the
+        // conservative unknown-state merge behavior remains their
+        // policy. The pass is idempotent and runs on every open;
+        // once a key is recovered it is never lowered.
+        {
+            let mut alias_stmt = conn.prepare(
+                "SELECT session, chat_jid, alias_id, canonical_id FROM message_aliases",
+            )?;
+            let aliases = alias_stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            let mut alias_rows: Vec<(String, String, String, String)> = Vec::new();
+            for alias in aliases {
+                alias_rows.push(alias?);
+            }
+            drop(alias_stmt);
+            if !alias_rows.is_empty() {
+                let mut receipt_stmt =
+                    conn.prepare("SELECT session, result_json FROM operations")?;
+                let receipts = receipt_stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                // (session, edit id) -> (chat, best key): several
+                // receipts can name one edit id (a retried send),
+                // and the latest key is the edit's ordering time.
+                let mut keys: std::collections::HashMap<(String, String), (String, i64)> =
+                    std::collections::HashMap::new();
+                for receipt in receipts {
+                    let (op_session, raw) = receipt?;
+                    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                        continue;
+                    };
+                    let (Some(message_id), Some(chat_jid), Some(timestamp_unix)) = (
+                        value.get("message_id").and_then(|v| v.as_str()),
+                        value.get("chat_jid").and_then(|v| v.as_str()),
+                        value.get("timestamp_unix").and_then(|v| v.as_i64()),
+                    ) else {
+                        continue;
+                    };
+                    let key = value
+                        .get("edit_timestamp_ms")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or_else(|| timestamp_unix.saturating_mul(1000));
+                    let entry = keys
+                        .entry((op_session, message_id.to_owned()))
+                        .or_insert_with(|| (chat_jid.to_owned(), key));
+                    if key > entry.1 {
+                        *entry = (chat_jid.to_owned(), key);
+                    }
+                }
+                drop(receipt_stmt);
+                for (session, chat_jid, alias_id, canonical_id) in &alias_rows {
+                    let Some((receipt_chat, key)) =
+                        keys.get(&(session.clone(), alias_id.clone()))
+                    else {
+                        continue;
+                    };
+                    if receipt_chat != chat_jid {
+                        continue;
+                    }
+                    conn.execute(
+                        "UPDATE messages SET edit_ts = MAX(edit_ts, ?4) \
+                         WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
+                           AND edited = 1",
+                        params![session, chat_jid, canonical_id, key],
+                    )?;
+                }
+            }
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             db_anchor: None,
