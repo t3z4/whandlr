@@ -1261,17 +1261,25 @@ impl Store {
         // watermark can sit below edits that genuinely landed
         // on it, and a watermark alone cannot demote a direct
         // alias. The pass only ever sets the mark, and runs on
-        // every open like the recovery below, so databases the
-        // edited migration already ran on (their paired rows
-        // sit at -1 or were already corrected to 1 by a landed
-        // delivery) are marked when this version first opens
-        // them. Aliases recorded by current code start
-        // unmarked: the paths that record them adjudicated
-        // their edit against the row in the same transaction.
+        // every open like the recovery below, so a database the
+        // paired-aware edited migration above already ran on
+        // (its paired rows sit at -1, or were corrected to 1 by
+        // a delivery that landed while marked) is marked when
+        // this version first opens it. Aliases recorded by
+        // current code start unmarked: the paths that record
+        // them adjudicated their edit against the row in the
+        // same transaction. The pairing lookup by phone number
+        // gets its own index first: the table's primary key is
+        // (session, lid), which cannot serve a lookup by pn.
         let _ = conn.execute(
             "ALTER TABLE message_aliases ADD COLUMN unproven INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_lid_pn_map_session_pn \
+             ON lid_pn_map (session, pn)",
+            [],
+        )?;
         conn.execute(
             "UPDATE message_aliases SET unproven = 1 \
              WHERE EXISTS (SELECT 1 FROM lid_pn_map AS m \
