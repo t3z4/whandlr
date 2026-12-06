@@ -438,6 +438,29 @@ fn merge_lid_thread(
     lid: &str,
     pn: &str,
 ) -> Result<(), StoreError> {
+    // An alias whose edit genuinely landed on the LID copy is
+    // proven for that message: the LID row the migration (or a
+    // direct edit) marked edited (1) is the record that its
+    // aliases' edits were adjudicated against this row, exactly
+    // as a current code landing records its alias confirmed.
+    // Confirm those aliases before anything below moves or
+    // deletes the LID rows, so the move carries the confirmation
+    // and neither the merge time marking below nor the reopen
+    // marking pass can reclassify a direct LID alias as a
+    // possibly carried one just because the surviving phone
+    // number copy is unknown. An incomplete watermark is not
+    // evidence against a direct alias: receipt recovery only
+    // ever sees this account's own sends, so the row marker,
+    // not the key, carries this provenance.
+    tx.execute(
+        "UPDATE message_aliases SET confirmed = 1 \
+         WHERE session = ?1 AND chat_jid = ?2 AND confirmed = 0 \
+           AND EXISTS (SELECT 1 FROM messages AS msg \
+                       WHERE msg.session = ?1 AND msg.chat_jid = ?2 \
+                         AND msg.id = message_aliases.canonical_id \
+                         AND msg.edited = 1)",
+        params![session, lid],
+    )?;
     // The surviving row keeps the newest edit ordering key of
     // either copy, whichever body wins below: an edit that was
     // already superseded on one side before the merge must stay
@@ -790,6 +813,26 @@ fn merge_lid_thread(
     tx.execute(
         "DELETE FROM message_aliases WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid],
+    )?;
+    // Apply the reopen marking rule at merge commit as well:
+    // every unconfirmed alias now sitting in the phone number
+    // chat whose row is still unknown (-1) is a possibly carried
+    // alias, and its correction eligibility must be the same
+    // while this store stays open as after a reopen, whose later
+    // open pass marks exactly this shape. Aliases confirmed
+    // above (direct LID aliases proven on their own row) or by
+    // an earlier landing or stale refusal are exempt, as they
+    // are at open: confirmation records an adjudication of that
+    // exact alias, while the mark only records that an alias is
+    // unclassified.
+    tx.execute(
+        "UPDATE message_aliases SET unproven = 1 \
+         WHERE session = ?1 AND chat_jid = ?3 AND confirmed = 0 \
+           AND EXISTS (SELECT 1 FROM messages AS msg \
+                       WHERE msg.session = ?1 AND msg.chat_jid = ?3 \
+                         AND msg.id = message_aliases.canonical_id \
+                         AND msg.edited = -1)",
+        params![session, lid, pn],
     )?;
     tx.execute(
         "INSERT INTO chats (session, jid, kind, name, last_ts, last_preview) \
