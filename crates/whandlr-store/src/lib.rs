@@ -1799,6 +1799,12 @@ impl Store {
         // correct it (the original arriving after an edit fallback
         // stored the row at the edit time, with the chat row
         // recomputed below), and read_flag, which only ever rises.
+        // A stored quoted target is never replaced on a marked
+        // row, but a missing one is filled: a fallback row stored
+        // from a protocol edit envelope carries no quoted target
+        // (the envelope extraction reads none), so the original's
+        // arrival restores it, the same enrichment as filling a
+        // body that was stored empty.
         conn.execute(
             "INSERT INTO messages \
              (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
@@ -1820,7 +1826,7 @@ impl Store {
                                   THEN messages.is_from_me \
                                   ELSE excluded.is_from_me END, \
               quoted_id = CASE WHEN messages.edited IN (1, 2) \
-                                  THEN messages.quoted_id \
+                                  THEN COALESCE(messages.quoted_id, excluded.quoted_id) \
                                   ELSE excluded.quoted_id END, \
               edited = CASE WHEN messages.edited IN (1, 2) THEN messages.edited \
                             WHEN messages.body IS NOT NULL \
