@@ -13887,6 +13887,26 @@ mod tests {
                 .expect("the row must still be stored");
             assert_eq!(fetched.body.as_deref(), Some(kept));
         }
+        // The same replay through the fallback path, whose
+        // gate must compare against the body key, not the
+        // watermark: the delivery key beats the watermark
+        // (990_000 > 950_000), so a gate keyed on the
+        // watermark would demote the alias and store it.
+        let mut fallback = msg("x1", &pn, &pn, 400, Some("r3 older wording"), false);
+        fallback.edit_timestamp_ms = Some(990_000);
+        let stored = store
+            .upsert_edited_message(
+                &session,
+                &fallback,
+                Some(&MessageId("r3-edit-0".to_owned())),
+            )
+            .unwrap();
+        assert!(!stored, "the fallback replay must not be stored");
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("r3 delivered correction"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -15176,6 +15196,173 @@ mod tests {
             EditOutcome::Duplicate,
             "the carried replay of the keyed discarded body must be refused"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r3_a_bodyless_delivery_teaching_a_second_lid_pairing_is_refused_up_front() {
+        // Round 3, seventh full review: the contact has two
+        // LID forms. The delivery arrives in the first LID
+        // chat, which is already paired, and teaches the
+        // second form's pairing through its sender. The
+        // alias it is addressed through sits unmarked in the
+        // second LID chat, targeting an unknown phone number
+        // row: the merge that pairing commits would move and
+        // mark it, and the in-transaction guard would refuse
+        // the bodyless delivery, too late. The probe pairs
+        // must include pairings whose phone number side is
+        // the addressed conversation's canonical chat, not
+        // only pairings involving the raw addressed JID.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r3-secondlid-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r3fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid1 = Jid::parse("11223344556677@lid").unwrap();
+        let lid2 = Jid::parse("22334455667788@lid").unwrap();
+        let store = Store::open(&db).unwrap();
+        store.register_session(&session, false).unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("r3 original wording"), false),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO lid_pn_map (session, lid, pn) VALUES ('r3fix', ?1, ?2)",
+                params![lid1.as_str(), pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE messages SET edited = -1, edit_ts = 300_000 WHERE id = 'm1'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('r3fix', ?1, 'r3-alias-s', 'm1')",
+                params![lid2.as_str()],
+            )
+            .unwrap();
+        }
+        // A bodyless delivery in the first LID chat,
+        // addressed through the alias, sent from the second
+        // LID form with the phone number as its alt.
+        let mut bodyless = msg("r3-alias-s", &lid1, &lid2, 400, None, false);
+        bodyless.sender_alt = Some(pn.clone());
+        bodyless.edit_timestamp_ms = Some(400_000);
+        let stored = store
+            .upsert_edited_message(
+                &session,
+                &bodyless,
+                Some(&MessageId("r3-alias-s".to_owned())),
+            )
+            .unwrap();
+        assert!(!stored, "control: the bodyless delivery is refused");
+        {
+            let conn = store.lock();
+            let pairs: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM lid_pn_map WHERE lid = ?1",
+                    params![lid2.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(pairs, 0, "a refused delivery must not teach a pairing");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r3_a_bodyless_alias_the_merge_would_confirm_from_the_lid_side_is_accepted() {
+        // Round 3, seventh full review: the same alias id is
+        // recorded in both chats of a pairing the delivery
+        // teaches: unproven in the phone number chat,
+        // confirmed in the LID chat. The merge resolves the
+        // collision in favour of the confirmation, so the
+        // in-transaction bodyless guard accepts the delivery;
+        // the pre-check, which looked only at the phone
+        // number flags, refused it first and blocked the
+        // pairing. For a delivery with no distinct edit id,
+        // the pre-check must judge the address alias against
+        // the state the merge produces.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r3-bodylessboth-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r3fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        let store = Store::open(&db).unwrap();
+        store.register_session(&session, false).unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("r3 original wording"), false),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = -1, edit_ts = 300_000 WHERE id = 'm1'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases \
+                 (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
+                 VALUES ('r3fix', ?1, 'r3-alias-b', 'm1', 1, 0)",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases \
+                 (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
+                 VALUES ('r3fix', ?1, 'r3-alias-b', 'm1', 0, 1)",
+                params![lid.as_str()],
+            )
+            .unwrap();
+        }
+        let mut bodyless = msg("r3-alias-b", &pn, &lid, 400, None, false);
+        bodyless.sender_alt = Some(pn.clone());
+        bodyless.edit_timestamp_ms = Some(400_000);
+        let _ = store.upsert_edited_message(&session, &bodyless, None).unwrap();
+        {
+            let conn = store.lock();
+            let pairs: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM lid_pn_map WHERE lid = ?1",
+                    params![lid.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                pairs, 1,
+                "a delivery the merge would accept must teach its pairing"
+            );
+            let flags: (i64, i64) = conn
+                .query_row(
+                    "SELECT unproven, confirmed FROM message_aliases \
+                     WHERE chat_jid = ?1 AND alias_id = 'r3-alias-b'",
+                    params![pn.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                flags,
+                (0, 1),
+                "the merge must have resolved the alias collision to confirmed"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
