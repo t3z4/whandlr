@@ -390,6 +390,42 @@ fn canonical_chat_conn(conn: &Connection, session: &str, chat: &Jid) -> Jid {
 /// behavior for legacy pairs. The caller owns the transaction, so the
 /// mapping insert and the move commit together and a failure
 /// midway cannot leave a half merged pair of threads behind.
+/// Remove a confirmed legacy edit envelope row: a database
+/// written before edits were recognised can hold the edit
+/// envelope itself as a standalone row under the edit id, and
+/// that row shadows the alias recorded for the edit (an id
+/// lookup finds the row before the alias). The row is removed
+/// only when the evidence is strong: it carries no body and no
+/// media (an envelope has neither) and it still carries the
+/// legacy unknown edit marker, so it predates edit recognition
+/// and no edit aware path has touched it since. A row stored by
+/// the current code, or carrying anything of its own, is an
+/// ordinary message whose id merely collides and is kept.
+fn delete_confirmed_envelope_row(
+    tx: &Transaction,
+    session: &str,
+    chat: &str,
+    edit_id: &str,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "DELETE FROM messages \
+         WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
+           AND body IS NULL AND media_json IS NULL AND edited = -1",
+        params![session, chat, edit_id],
+    )?;
+    tx.execute(
+        "DELETE FROM messages_fts \
+         WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
+        params![session, chat, edit_id],
+    )?;
+    tx.execute(
+        "DELETE FROM superseded_edits \
+         WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
+        params![session, chat, edit_id],
+    )?;
+    Ok(())
+}
+
 fn merge_lid_thread(
     tx: &Transaction,
     session: &str,
@@ -1488,41 +1524,46 @@ impl Store {
 
     pub fn remove_session(&self, id: &SessionId) -> Result<(), StoreError> {
         let conn = self.lock();
-        conn.execute(
+        // One transaction for the whole removal: a failure midway
+        // must not leave part of the session's history deleted and
+        // part retained.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
             "DELETE FROM messages_fts WHERE session = ?1",
             params![id.as_str()],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM messages WHERE session = ?1",
             params![id.as_str()],
         )?;
-        conn.execute("DELETE FROM chats WHERE session = ?1", params![id.as_str()])?;
-        conn.execute(
+        tx.execute("DELETE FROM chats WHERE session = ?1", params![id.as_str()])?;
+        tx.execute(
             "DELETE FROM message_aliases WHERE session = ?1",
             params![id.as_str()],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM superseded_edits WHERE session = ?1",
             params![id.as_str()],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM lid_pn_map WHERE session = ?1",
             params![id.as_str()],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM tokens WHERE session = ?1",
             params![id.as_str()],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM operations WHERE session = ?1",
             params![id.as_str()],
         )?;
-        conn.execute("DELETE FROM audit WHERE session = ?1", params![id.as_str()])?;
-        conn.execute(
+        tx.execute("DELETE FROM audit WHERE session = ?1", params![id.as_str()])?;
+        tx.execute(
             "DELETE FROM session_meta WHERE session = ?1",
             params![id.as_str()],
         )?;
-        conn.execute("DELETE FROM sessions WHERE id = ?1", params![id.as_str()])?;
+        tx.execute("DELETE FROM sessions WHERE id = ?1", params![id.as_str()])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1930,6 +1971,10 @@ impl Store {
                      DO UPDATE SET canonical_id = excluded.canonical_id",
                     params![session.as_str(), chat_jid.as_str(), edit_id.0, target_id],
                 )?;
+                // The alias recorded here can be shadowed by a
+                // legacy envelope row under the same id: reconcile
+                // it on this path too.
+                delete_confirmed_envelope_row(&tx, session.as_str(), &chat_jid, &edit_id.0)?;
             }
         }
         let surviving_body: Option<String> = tx.query_row(
@@ -2158,6 +2203,15 @@ impl Store {
                              DO UPDATE SET canonical_id = excluded.canonical_id",
                             params![session.as_str(), chat.as_str(), edit_id.0, target.0],
                         )?;
+                        // The alias recorded here can be shadowed
+                        // by a legacy envelope row under the same
+                        // id: reconcile it on this path too.
+                        delete_confirmed_envelope_row(
+                            &tx,
+                            session.as_str(),
+                            chat.as_str(),
+                            &edit_id.0,
+                        )?;
                     }
                 }
                 tx.commit()?;
@@ -2214,30 +2268,15 @@ impl Store {
                      DO UPDATE SET canonical_id = excluded.canonical_id",
                     params![session.as_str(), chat.as_str(), edit_id.0, target.0],
                 )?;
-                // A database written before edits were recognised
-                // can hold the edit envelope itself as a standalone
-                // bodyless row under the edit id. That row shadows
-                // the alias just recorded (an id lookup finds the
-                // row before the alias), so a confirmed envelope
-                // row is removed: bodyless and medialess, which an
-                // ordinary message never is. A row carrying a body
-                // or media of its own is an ordinary message whose
-                // id merely collides, and it is kept.
-                tx.execute(
-                    "DELETE FROM messages \
-                     WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
-                       AND body IS NULL AND media_json IS NULL",
-                    params![session.as_str(), chat.as_str(), edit_id.0],
-                )?;
-                tx.execute(
-                    "DELETE FROM messages_fts \
-                     WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
-                    params![session.as_str(), chat.as_str(), edit_id.0],
-                )?;
-                tx.execute(
-                    "DELETE FROM superseded_edits \
-                     WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
-                    params![session.as_str(), chat.as_str(), edit_id.0],
+                // The alias just recorded can be shadowed by a
+                // legacy envelope row under the same id: reconcile
+                // it in this transaction (see
+                // delete_confirmed_envelope_row).
+                delete_confirmed_envelope_row(
+                    &tx,
+                    session.as_str(),
+                    chat.as_str(),
+                    &edit_id.0,
                 )?;
             }
         }
