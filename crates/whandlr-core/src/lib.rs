@@ -412,6 +412,42 @@ pub struct NormalizedMessage {
     /// Alternate form of the recipient JID, same pairing as
     /// `sender_alt`, for messages the account sent.
     pub recipient_alt: Option<Jid>,
+    /// The id of the message this delivery edits, when the inbound
+    /// signal marks it as an edit: the stanza edit attribute, a
+    /// protocol message of type MESSAGE_EDIT (whose key names the
+    /// target), or a secret encrypted edit envelope (whose target
+    /// key names it). `Some` of this message's own id means the
+    /// delivery is the edited form of the message it carries, as
+    /// history sync and server redelivery present it. An edit
+    /// envelope carries no readable body here (its body is `None`):
+    /// decrypting it needs the edited message's stored secret,
+    /// which whandlr does not keep, so such edits are recognised
+    /// and reported but not applied. Plain deliveries carry `None`.
+    pub edit_of: Option<MessageId>,
+    /// The protocol timestamp of an edit delivery in milliseconds,
+    /// when the envelope carries one finer than the stanza
+    /// timestamp: a protocol MESSAGE_EDIT reports the moment the
+    /// edit was made as `timestamp_ms`. Only meaningful when
+    /// `edit_of` is set; other forms carry `None` and are ordered
+    /// by the stanza timestamp instead.
+    pub edit_timestamp_ms: Option<i64>,
+}
+
+impl NormalizedMessage {
+    /// The ordering key of an edit delivery, in milliseconds: the
+    /// protocol edit timestamp when the envelope carries one, else
+    /// the stanza timestamp at second precision. A second
+    /// precision key is taken as the end of its second: a stanza
+    /// form edit made anywhere in the same second as a protocol
+    /// edit cannot be shown to be older, so the coarser key is
+    /// given the benefit of its whole second and the two forms
+    /// stay comparable. Two edits of one message are ordered by
+    /// this key, so an edit made in an earlier second cannot
+    /// overwrite one made later whichever order they persist in.
+    pub fn edit_order_key(&self) -> i64 {
+        self.edit_timestamp_ms
+            .unwrap_or_else(|| self.timestamp_unix.saturating_mul(1000).saturating_add(999))
+    }
 }
 
 /// Reference to the message a reply quotes: its id, its author, and
@@ -599,6 +635,12 @@ pub enum WaError {
 pub struct SendOutcome {
     pub message_id: MessageId,
     pub timestamp_unix: i64,
+    /// For an edit send, the ordering key of the edit that was
+    /// built and sent, in milliseconds: the protocol edit
+    /// timestamp the send pipeline stamped on the outgoing edit.
+    /// `None` for other sends and for adapters that cannot report
+    /// it; callers then fall back to `timestamp_unix`.
+    pub edit_timestamp_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1533,6 +1575,8 @@ mod tests {
             quoted_id: None,
             sender_alt: None,
             recipient_alt: None,
+            edit_of: None,
+            edit_timestamp_ms: None,
         };
         let target = MessageTarget::from_message(&message, &group);
         assert_eq!(target.sender, Some(sender.clone()));

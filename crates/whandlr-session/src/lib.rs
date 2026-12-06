@@ -193,6 +193,11 @@ pub struct SendReceipt {
     pub message_id: Option<String>,
     pub chat_jid: String,
     pub timestamp_unix: i64,
+    /// For an edit send, the edit's ordering key in milliseconds
+    /// when the adapter reported one. Receipts stored before this
+    /// field existed deserialize with `None`.
+    #[serde(default)]
+    pub edit_timestamp_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -2622,6 +2627,7 @@ impl Daemon {
             message_id: Some(outcome.message_id.0.clone()),
             chat_jid: chat.as_str().to_owned(),
             timestamp_unix: outcome.timestamp_unix,
+            edit_timestamp_ms: outcome.edit_timestamp_ms,
         };
         let json =
             serde_json::to_string(&receipt).map_err(|e| SessionError::Validation(e.to_string()))?;
@@ -2921,6 +2927,8 @@ impl Daemon {
             quoted_id: quote.map(|quote| quote.message_id.clone()),
             sender_alt: None,
             recipient_alt: None,
+            edit_of: None,
+            edit_timestamp_ms: None,
         };
         if let Err(err) = self.store.upsert_message(id, &message) {
             tracing::warn!("persisting a sent message failed: {err}");
@@ -4862,10 +4870,27 @@ impl Daemon {
             .message_id
             .as_ref()
             .map(|raw| MessageId(raw.clone()));
-        if let Err(err) = self
-            .store
-            .apply_edit(id, chat, message_id, text, edit_id.as_ref())
-        {
+        // The receipt carries the edit's own ordering key when
+        // the adapter reported one (the protocol timestamp the
+        // send pipeline stamped on the outgoing edit); record it
+        // so a delayed inbound edit made before this local edit
+        // cannot revert it, while a genuinely newer inbound edit
+        // still supersedes it. Without a reported key, the send
+        // time is ordered at the start of its second: a receipt
+        // with no finer key (including one stored before the key
+        // existed, replayed after an upgrade) must not block an
+        // inbound edit made later in that same second.
+        let order_key = receipt
+            .edit_timestamp_ms
+            .unwrap_or_else(|| receipt.timestamp_unix.saturating_mul(1000));
+        if let Err(err) = self.store.apply_edit_at(
+            id,
+            chat,
+            message_id,
+            text,
+            edit_id.as_ref(),
+            Some(order_key),
+        ) {
             tracing::warn!("persisting a message edit failed: {err}");
         }
         Ok(receipt)
@@ -5728,6 +5753,8 @@ mod tests {
                 quoted_id: None,
                 sender_alt: None,
                 recipient_alt: None,
+                edit_of: None,
+                edit_timestamp_ms: None,
             },
         )?;
         Ok(())
@@ -7953,6 +7980,102 @@ mod tests {
         assert!(hits.iter().any(|hit| hit.id == original));
         let stale = daemon.search(&Caller::Local, &id, "invoice", None, None, None, None, 10)?;
         assert!(stale.iter().all(|hit| hit.id != original));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn r6_local_edit_records_an_ordering_key_against_inbound_edits() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("edit-order-key").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = prepare_writable(&daemon, &id).await?;
+        let original = MessageId("FAKE-M1".to_owned());
+        let receipt = daemon
+            .edit_message(
+                &Caller::Local,
+                &id,
+                &OperationId::new_random(),
+                &dm,
+                &original,
+                "local edit wording",
+                true,
+            )
+            .await?;
+        // An inbound edit keyed one minute before the local edit's
+        // send time is older than the local edit: it must not
+        // revert it.
+        let older_key = (receipt.timestamp_unix - 60) * 1000;
+        assert!(daemon.store().apply_edit_at(
+            &id,
+            &dm,
+            &original,
+            "stale inbound wording",
+            Some(&MessageId("e-stale".to_owned())),
+            Some(older_key),
+        )?);
+        let after = daemon.message_get(&Caller::Local, &id, &dm, &original)?;
+        assert_eq!(
+            after.body.as_deref(),
+            Some("local edit wording"),
+            "an inbound edit older than the local edit must not revert it"
+        );
+        // A genuinely newer inbound edit still supersedes it.
+        let newer_key = (receipt.timestamp_unix + 60) * 1000;
+        assert!(daemon.store().apply_edit_at(
+            &id,
+            &dm,
+            &original,
+            "newer inbound wording",
+            Some(&MessageId("e-newer".to_owned())),
+            Some(newer_key),
+        )?);
+        let after = daemon.message_get(&Caller::Local, &id, &dm, &original)?;
+        assert_eq!(after.body.as_deref(), Some("newer inbound wording"));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn r8_receipt_without_a_finer_key_does_not_block_a_later_inbound_edit() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("edit-legacy-key").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = prepare_writable(&daemon, &id).await?;
+        let original = MessageId("FAKE-M1".to_owned());
+        // The fake adapter reports no millisecond key, so this
+        // receipt is ordered at second precision like a legacy
+        // receipt: it must not block an inbound edit made later
+        // in the same second.
+        let receipt = daemon
+            .edit_message(
+                &Caller::Local,
+                &id,
+                &OperationId::new_random(),
+                &dm,
+                &original,
+                "local edit wording",
+                true,
+            )
+            .await?;
+        assert!(receipt.edit_timestamp_ms.is_none());
+        let later_same_second = receipt.timestamp_unix * 1000 + 500;
+        assert!(daemon.store().apply_edit_at(
+            &id,
+            &dm,
+            &original,
+            "later inbound wording",
+            Some(&MessageId("e-later".to_owned())),
+            Some(later_same_second),
+        )?);
+        let after = daemon.message_get(&Caller::Local, &id, &dm, &original)?;
+        assert_eq!(
+            after.body.as_deref(),
+            Some("later inbound wording"),
+            "an inbound edit made later in the receipt's second must apply"
+        );
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
