@@ -771,25 +771,25 @@ fn merge_lid_thread(
          FROM message_aliases WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid, pn],
     )?;
+    // When both chats hold the same alias id for the same
+    // target, the move below keeps the phone number row and
+    // drops the LID row: a confirmation recorded on the LID
+    // side (a landed edit, a stale refusal) must survive that
+    // collision, so merge it into the surviving row first.
+    // Any other state of the surviving alias is preserved.
+    tx.execute(
+        "UPDATE message_aliases SET confirmed = 1 \
+         WHERE session = ?1 AND chat_jid = ?3 AND confirmed = 0 \
+           AND EXISTS (SELECT 1 FROM message_aliases AS l \
+                       WHERE l.session = ?1 AND l.chat_jid = ?2 \
+                         AND l.alias_id = message_aliases.alias_id \
+                         AND l.canonical_id = message_aliases.canonical_id \
+                         AND l.confirmed = 1)",
+        params![session, lid, pn],
+    )?;
     tx.execute(
         "DELETE FROM message_aliases WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid],
-    )?;
-    // Aliases of a message whose discarded body this merge (or
-    // an earlier one) recorded as superseded were adjudicated
-    // against the surviving row by that discard: confirm them,
-    // so the reopen marking pass does not reclassify them as
-    // unclassified legacy aliases. Aliases of messages with no
-    // discard record keep their flags, so a genuinely
-    // outstanding legacy edit stays correctable.
-    tx.execute(
-        "UPDATE message_aliases SET unproven = 0, confirmed = 1 \
-         WHERE session = ?1 AND chat_jid = ?3 \
-           AND EXISTS (SELECT 1 FROM superseded_edits AS s \
-                       WHERE s.session = message_aliases.session \
-                         AND s.chat_jid = ?3 \
-                         AND s.msg_id = message_aliases.canonical_id)",
-        params![session, lid, pn],
     )?;
     tx.execute(
         "INSERT INTO chats (session, jid, kind, name, last_ts, last_preview) \
@@ -2343,20 +2343,17 @@ impl Store {
                 )?;
             }
         }
-        // A carried alias is adjudicated from here on either
-        // way: its edit landed, or the ordering guard refused
-        // it as stale. A fresh alias recorded for a stale
-        // refusal is adjudicated the same way. Confirm both,
-        // as in apply_edit, so the reopen marking pass never
+        // Every alias recorded or resolved here was just
+        // adjudicated by this code: its edit landed, or the
+        // ordering guard refused it as stale. Confirm it, as
+        // in apply_edit, so the reopen marking pass never
         // reclassifies a decision this code made.
-        if carried_alias || stale_edit {
-            if let Some(edit_id) = edit_id {
-                tx.execute(
-                    "UPDATE message_aliases SET unproven = 0, confirmed = 1 \
-                     WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
-                    params![session.as_str(), chat_jid.as_str(), edit_id.0],
-                )?;
-            }
+        if let Some(edit_id) = edit_id {
+            tx.execute(
+                "UPDATE message_aliases SET unproven = 0, confirmed = 1 \
+                 WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+                params![session.as_str(), chat_jid.as_str(), edit_id.0],
+            )?;
         }
         let surviving_body: Option<String> = tx.query_row(
             "SELECT body FROM messages \
@@ -2782,11 +2779,18 @@ impl Store {
         }
         if let Some(edit_id) = edit_id {
             if edit_id != target {
+                // The edit just landed, so its alias is
+                // adjudicated in this same transaction: record
+                // it confirmed, so no later classification (the
+                // reopen marking pass, a merge move) can treat
+                // it as an unclassified legacy alias.
                 tx.execute(
-                    "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
-                     VALUES (?1, ?2, ?3, ?4) \
+                    "INSERT INTO message_aliases \
+                     (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
+                     VALUES (?1, ?2, ?3, ?4, 0, 1) \
                      ON CONFLICT (session, chat_jid, alias_id) \
-                     DO UPDATE SET canonical_id = excluded.canonical_id",
+                     DO UPDATE SET canonical_id = excluded.canonical_id, \
+                                   unproven = 0, confirmed = 1",
                     params![session.as_str(), chat.as_str(), edit_id.0, target.0],
                 )?;
                 // The alias just recorded can be shadowed by a
@@ -2794,20 +2798,6 @@ impl Store {
                 // it in this transaction (see
                 // delete_confirmed_envelope_row).
                 delete_confirmed_envelope_row(&tx, session.as_str(), chat.as_str(), &edit_id.0)?;
-            }
-        }
-        // A carried alias whose edit just landed is proven from
-        // here on: clear its mark in this transaction, so a
-        // redelivery of the applied correction is a duplicate
-        // again instead of falling through a second time and
-        // reverting a later edit.
-        if carried_alias {
-            if let Some(edit_id) = edit_id {
-                tx.execute(
-                    "UPDATE message_aliases SET unproven = 0, confirmed = 1 \
-                     WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
-                    params![session.as_str(), chat.as_str(), edit_id.0],
-                )?;
             }
         }
         // Refresh the chat row from the newest stored message, the
@@ -12131,6 +12121,253 @@ mod tests {
             .unwrap()
             .expect("the row must still be stored");
         assert_eq!(fetched.body.as_deref(), Some("r2 original phrasing one"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r2_a_converged_same_key_edit_stays_refused_after_a_merge_and_reopen() {
+        // The LID copy was edited twice at the same key and
+        // the second edit restored the original body, so the
+        // merge records no discard. Both aliases were still
+        // adjudicated when their edits landed, so neither
+        // replay revives its edit after a reopen.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r2-converged-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r2fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        let store = Store::open(&db).unwrap();
+        store.register_session(&session, false).unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("x1", &pn, &pn, 100, Some("r2 original phrasing one"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("x1", &lid, &lid, 100, Some("r2 original phrasing one"), false),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = -1 WHERE chat_jid = ?1",
+                params![pn.as_str()],
+            )
+            .unwrap();
+        }
+        for (edit_id, body) in [
+            ("r2-edit-a", "r2 first correction"),
+            ("r2-edit-b", "r2 original phrasing one"),
+        ] {
+            let outcome = store
+                .apply_edit_detailed(
+                    &session,
+                    &lid,
+                    &MessageId("x1".to_owned()),
+                    body,
+                    Some(&MessageId(edit_id.to_owned())),
+                    Some(300_000),
+                )
+                .unwrap();
+            assert_eq!(outcome, EditOutcome::Applied);
+        }
+        let mut trigger = msg("x2", &lid, &lid, 400, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        drop(store);
+        let store = Store::open(&db).unwrap();
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 first correction",
+                Some(&MessageId("r2-edit-a".to_owned())),
+                Some(300_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Duplicate,
+            "a landed edit stays adjudicated even when the merge records no discard"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r2_a_discard_does_not_confirm_an_unrelated_pn_alias() {
+        // A merge discard adjudicates the discarded edit, not
+        // every alias of the message: a pre-existing PN alias
+        // for a correction that was never adjudicated keeps
+        // its flags, so the correction can still land after
+        // the merge and a reopen.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r2-unrelated-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r2fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        let store = Store::open(&db).unwrap();
+        store.register_session(&session, false).unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("x1", &pn, &pn, 100, Some("r2 original phrasing one"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("x1", &lid, &lid, 100, Some("r2 original phrasing one"), false),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = -1 WHERE chat_jid = ?1",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('r2fix', ?1, 'r2-edit-c', 'x1')",
+                params![pn.as_str()],
+            )
+            .unwrap();
+        }
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &lid,
+                &MessageId("x1".to_owned()),
+                "r2 lid corrected phrasing",
+                Some(&MessageId("r2-edit-1".to_owned())),
+                Some(300_000),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let mut trigger = msg("x2", &lid, &lid, 400, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        drop(store);
+        let store = Store::open(&db).unwrap();
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 outstanding correction",
+                Some(&MessageId("r2-edit-c".to_owned())),
+                Some(400_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Applied,
+            "the unrelated alias was never adjudicated; its correction must land"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r2_a_confirmed_lid_alias_survives_a_merge_collision() {
+        // Both chats hold the same alias id for the same
+        // message: the PN row is an unclassified legacy alias,
+        // the LID row carries a confirmed stale refusal. The
+        // merge keeps the PN row, but the confirmation must
+        // survive the collision.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r2-collision-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r2fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        let store = Store::open(&db).unwrap();
+        store.register_session(&session, false).unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("x1", &pn, &pn, 100, Some("r2 original phrasing one"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("x1", &lid, &lid, 100, Some("r2 original phrasing one"), false),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = -1 WHERE chat_jid = ?1",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('r2fix', ?1, 'r2-edit-1', 'x1')",
+                params![pn.as_str()],
+            )
+            .unwrap();
+        }
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &lid,
+                &MessageId("x1".to_owned()),
+                "r2 lid corrected phrasing",
+                Some(&MessageId("r2-edit-2".to_owned())),
+                Some(300_000),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &lid,
+                &MessageId("x1".to_owned()),
+                "r2 stale phrasing",
+                Some(&MessageId("r2-edit-1".to_owned())),
+                Some(200_000),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Stale);
+        let mut trigger = msg("x2", &lid, &lid, 400, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        drop(store);
+        let store = Store::open(&db).unwrap();
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 stale phrasing",
+                Some(&MessageId("r2-edit-1".to_owned())),
+                Some(300_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Duplicate,
+            "the confirmed refusal must survive the alias collision"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
