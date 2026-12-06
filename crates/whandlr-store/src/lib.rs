@@ -13254,4 +13254,224 @@ mod tests {
         assert_eq!(fetched.body.as_deref(), Some("r3 kept wording two"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn b22r3_a_zero_watermark_does_not_make_a_carried_edit_newer() {
+        // Round 3, final review: a keyless edit can land on an
+        // unknown row and mark it edited while leaving both its
+        // watermark at zero (no key was ever recorded for the
+        // stored edit) and a carried alias unproven. A later
+        // keyed replay through that alias was then demoted by
+        // the key beats watermark branch, because any positive
+        // key beats zero, and replaced the keyless body: a zero
+        // watermark is the absence of ordering evidence, not
+        // evidence that the carried edit is newer than the
+        // stored one. The merge base refused the recorded alias
+        // outright. Both edit paths are checked, one message
+        // per path.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r3-zerowm-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r3fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        {
+            let store = Store::open(&db).unwrap();
+            store.register_session(&session, false).unwrap();
+            for id in ["m1", "m2"] {
+                store
+                    .upsert_message(
+                        &session,
+                        &msg(id, &pn, &pn, 100, Some("r3 original wording"), false),
+                    )
+                    .unwrap();
+            }
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO lid_pn_map (session, lid, pn) VALUES ('r3fix', ?1, ?2)",
+                params![lid.as_str(), pn.as_str()],
+            )
+            .unwrap();
+            conn.execute("UPDATE messages SET edited = -1", []).unwrap();
+            for (alias, id) in [("r3-alias-z1", "m1"), ("r3-alias-z2", "m2")] {
+                conn.execute(
+                    "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                     VALUES ('r3fix', ?1, ?2, ?3)",
+                    params![pn.as_str(), alias, id],
+                )
+                .unwrap();
+            }
+        }
+        // This open marks both carried aliases unproven.
+        let store = Store::open(&db).unwrap();
+        for id in ["m1", "m2"] {
+            let applied = store
+                .apply_edit_at(
+                    &session,
+                    &pn,
+                    &MessageId(id.to_owned()),
+                    "r3 keyless wording",
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert!(applied, "control: the keyless edit must land");
+        }
+        {
+            let conn = store.lock();
+            let mark: (i64, i64) = conn
+                .query_row(
+                    "SELECT edited, edit_ts FROM messages WHERE id = 'm1'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                mark,
+                (1, 0),
+                "control: the keyless edit marks the row but leaves a zero watermark"
+            );
+        }
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "r3 older wording",
+                Some(&MessageId("r3-alias-z1".to_owned())),
+                Some(300_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Duplicate,
+            "a zero watermark must not demote the carried alias on the edit path"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("r3 keyless wording"));
+        let mut delivery = msg("m2", &pn, &pn, 400, Some("r3 older wording"), false);
+        delivery.edit_timestamp_ms = Some(300_000);
+        let stored = store
+            .upsert_edited_message(
+                &session,
+                &delivery,
+                Some(&MessageId("r3-alias-z2".to_owned())),
+            )
+            .unwrap();
+        assert!(
+            !stored,
+            "a zero watermark must not demote the carried alias on the fallback path"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m2".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("r3 keyless wording"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r3_a_bodyless_same_id_fallback_must_not_mark_the_unknown_row() {
+        // Round 3, final review: a bodyless fallback delivery
+        // whose message id is itself an unproven alias resolves
+        // through that alias to an unknown row. The carried
+        // alias bodyless guard never runs for it, because that
+        // check requires a distinct edit id, so the delivery
+        // marked the row edited and advanced its watermark
+        // without writing any body, losing the unknown marker
+        // and refusing later corrections. A bodyless delivery
+        // that only reaches its target through an unproven
+        // alias must be refused before any row or alias write;
+        // a readable delivery through the same alias keeps the
+        // normal path.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r3-bodyless-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r3fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        {
+            let store = Store::open(&db).unwrap();
+            store.register_session(&session, false).unwrap();
+            store
+                .upsert_message(
+                    &session,
+                    &msg("m1", &pn, &pn, 100, Some("r3 original wording"), false),
+                )
+                .unwrap();
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO lid_pn_map (session, lid, pn) VALUES ('r3fix', ?1, ?2)",
+                params![lid.as_str(), pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE messages SET edited = -1, edit_ts = 300_000 WHERE id = 'm1'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('r3fix', ?1, 'r3-alias-b', 'm1')",
+                params![pn.as_str()],
+            )
+            .unwrap();
+        }
+        // This open marks the carried alias unproven.
+        let store = Store::open(&db).unwrap();
+        let mut bodyless = msg("r3-alias-b", &pn, &pn, 400, None, false);
+        bodyless.edit_timestamp_ms = Some(400_000);
+        let stored = store
+            .upsert_edited_message(
+                &session,
+                &bodyless,
+                Some(&MessageId("r3-alias-b".to_owned())),
+            )
+            .unwrap();
+        assert!(!stored, "a bodyless delivery stores no body and must report not stored");
+        {
+            let conn = store.lock();
+            let mark: (i64, i64) = conn
+                .query_row(
+                    "SELECT edited, edit_ts FROM messages WHERE id = 'm1'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                mark,
+                (-1, 300_000),
+                "the bodyless delivery must not mark the row or advance its watermark"
+            );
+        }
+        // Control: a readable delivery through the same alias
+        // still lands on the unknown row.
+        let mut correction = msg("m1", &pn, &pn, 400, Some("r3 corrected wording"), false);
+        correction.edit_timestamp_ms = Some(400_000);
+        let stored = store
+            .upsert_edited_message(
+                &session,
+                &correction,
+                Some(&MessageId("r3-alias-b".to_owned())),
+            )
+            .unwrap();
+        assert!(stored, "the readable correction must still land");
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("r3 corrected wording"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
