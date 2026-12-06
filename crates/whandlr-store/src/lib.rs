@@ -14354,4 +14354,112 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn b22r3_a_moved_unmarked_alias_bodyless_delivery_is_refused_before_any_merge() {
+        // The third shape of the same review thread: the alias
+        // still sits unmarked in the LID chat (the state the
+        // moved alias fixture creates), so no probe of its
+        // current flags can refuse the bodyless delivery: the
+        // flags are clean. But the merge the delivery would
+        // teach moves the alias onto an unknown phone number
+        // row and marks it unproven in the same commit, after
+        // which the in-transaction guard refuses it, too late:
+        // the pairing and the merge (here raising the
+        // watermark from the higher LID copy) already
+        // committed. The pre-check must refuse up front when
+        // an unconfirmed alias in the LID chat of a pairing the
+        // delivery would teach targets a row that is unknown
+        // on the phone number side, because that is exactly
+        // the alias the merge would mark.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r3-bodylessmoved-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r3fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        let store = Store::open(&db).unwrap();
+        store.register_session(&session, false).unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("r3 original wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &lid, &lid, 100, Some("r3 lid wording"), false),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = -1, edit_ts = 300_000 WHERE id = 'm1' AND chat_jid = ?1",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE messages SET edit_ts = 500_000 WHERE id = 'm1' AND chat_jid = ?1",
+                params![lid.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('r3fix', ?1, 'r3-alias-m', 'm1')",
+                params![lid.as_str()],
+            )
+            .unwrap();
+        }
+        let mut bodyless = msg("r3-alias-m", &lid, &lid, 400, None, false);
+        bodyless.sender_alt = Some(pn.clone());
+        bodyless.edit_timestamp_ms = Some(400_000);
+        let stored = store
+            .upsert_edited_message(
+                &session,
+                &bodyless,
+                Some(&MessageId("r3-alias-m".to_owned())),
+            )
+            .unwrap();
+        assert!(!stored, "control: the bodyless delivery is refused");
+        {
+            let conn = store.lock();
+            let pairs: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM lid_pn_map WHERE lid = ?1",
+                    params![lid.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(pairs, 0, "a refused delivery must not teach a pairing");
+            let mark: i64 = conn
+                .query_row(
+                    "SELECT edit_ts FROM messages WHERE id = 'm1' AND chat_jid = ?1",
+                    params![pn.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                mark, 300_000,
+                "a refused delivery must not merge or raise the watermark"
+            );
+            let alias_chat: String = conn
+                .query_row(
+                    "SELECT chat_jid FROM message_aliases WHERE alias_id = 'r3-alias-m'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                alias_chat,
+                lid.as_str(),
+                "a refused delivery must not move the alias"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
