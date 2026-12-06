@@ -2172,8 +2172,10 @@ impl Store {
         // carried it onto a body that never received the edit)
         // where the target row itself shows the edit is not the
         // one stored: the row is still unknown (-1), or the
-        // delivery's ordering key beats the watermark a landed
-        // correction left. That alias is demoted and the
+        // delivery's ordering key beats the positive watermark
+        // a landed correction left (a zero watermark records
+        // no key for the stored edit at all, so no key beats
+        // it). That alias is demoted and the
         // delivery is decided by the target row checks below
         // instead. The check is scoped to this chat, so an
         // alias with the same id in another conversation never
@@ -2203,7 +2205,7 @@ impl Store {
                         && alias_target == target_id
                         && match row_state {
                             Some((edited, watermark)) => {
-                                edited == -1 || msg.edit_order_key() > watermark
+                                edited == -1 || (watermark > 0 && msg.edit_order_key() > watermark)
                             }
                             None => false,
                         };
@@ -2584,9 +2586,12 @@ impl Store {
         // An unproven alias is demoted only where the row
         // itself shows the edit is not the one stored: the row
         // is still unknown (-1), or the delivery's key beats
-        // the watermark a landed correction left (a second
-        // carried alias whose correction arrives after the
-        // first one marked the row). The delivery then falls
+        // the positive watermark a landed correction left (a
+        // second carried alias whose correction arrives after
+        // the first one marked the row; a zero watermark
+        // records no key for the stored edit, so no key beats
+        // it and a keyless stored edit keeps its protection).
+        // The delivery then falls
         // through to the normal decision path below instead of
         // short-circuiting: a body that already matches is a
         // genuine no-op duplicate (its key still advances the
@@ -2625,7 +2630,8 @@ impl Store {
                         && alias_target == target.0
                         && match row_state {
                             Some((edited, watermark)) => {
-                                edited == -1 || edit_ts.is_some_and(|key| key > watermark)
+                                edited == -1
+                                    || (watermark > 0 && edit_ts.is_some_and(|key| key > watermark))
                             }
                             None => false,
                         };
