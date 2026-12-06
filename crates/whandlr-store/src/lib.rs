@@ -364,6 +364,27 @@ fn pairing_candidates(msg: &NormalizedMessage) -> Vec<(String, String)> {
     candidates
 }
 
+/// Insert one pairing into the map and, when it is learned for
+/// the first time, merge the stored LID thread into the phone
+/// number thread. The caller owns the transaction, so the insert
+/// and the merge commit or roll back together with the caller's
+/// other work.
+fn insert_pairing_and_merge(
+    tx: &Transaction,
+    session: &SessionId,
+    lid: &str,
+    pn: &str,
+) -> Result<(), StoreError> {
+    let inserted = tx.execute(
+        "INSERT OR IGNORE INTO lid_pn_map (session, lid, pn) VALUES (?1, ?2, ?3)",
+        params![session.as_str(), lid, pn],
+    )?;
+    if inserted > 0 {
+        merge_lid_thread(tx, session.as_str(), lid, pn)?;
+    }
+    Ok(())
+}
+
 /// The canonical form of a direct chat JID given a connection: the
 /// phone number form when this LID is a known alternate of one,
 /// otherwise the JID unchanged.
@@ -1695,13 +1716,7 @@ impl Store {
             // transaction: a failed merge must not leave a mapping
             // that sends reads to a thread the history never joined.
             let tx = conn.unchecked_transaction()?;
-            let inserted = tx.execute(
-                "INSERT OR IGNORE INTO lid_pn_map (session, lid, pn) VALUES (?1, ?2, ?3)",
-                params![session.as_str(), lid, pn],
-            )?;
-            if inserted > 0 {
-                merge_lid_thread(&tx, session.as_str(), &lid, &pn)?;
-            }
+            insert_pairing_and_merge(&tx, session, &lid, &pn)?;
             tx.commit()?;
         }
         Ok(())
@@ -1721,13 +1736,7 @@ impl Store {
         msg: &NormalizedMessage,
     ) -> Result<(), StoreError> {
         for (lid, pn) in pairing_candidates(msg) {
-            let inserted = tx.execute(
-                "INSERT OR IGNORE INTO lid_pn_map (session, lid, pn) VALUES (?1, ?2, ?3)",
-                params![session.as_str(), lid, pn],
-            )?;
-            if inserted > 0 {
-                merge_lid_thread(tx, session.as_str(), &lid, &pn)?;
-            }
+            insert_pairing_and_merge(tx, session, &lid, &pn)?;
         }
         Ok(())
     }
