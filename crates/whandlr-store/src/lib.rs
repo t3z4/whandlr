@@ -2176,6 +2176,43 @@ impl Store {
                 tx.commit()?;
                 return Ok(false);
             }
+            // A bodyless delivery through a carried alias
+            // stores no body, so it must not mark or confirm
+            // the row either: the unknown row stays unknown.
+            if carried_alias && msg.body.is_none() {
+                return Ok(false);
+            }
+            // A carried alias whose body a merge recorded as
+            // superseded at the stored key was already
+            // adjudicated against this row: report not stored
+            // and confirm the alias, like the normal path.
+            if carried_alias
+                && order_key == stored_edit_ts
+                && stored_body != msg.body
+                && tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM superseded_edits \
+                     WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                       AND edit_ts = ?4 AND body_hash = ?5)",
+                    params![
+                        session.as_str(),
+                        chat_jid.as_str(),
+                        target_id,
+                        order_key,
+                        hash_token(msg.body.as_deref().unwrap_or_default())
+                    ],
+                    |row| row.get::<_, i64>(0),
+                )? != 0
+            {
+                if let Some(edit_id) = edit_id {
+                    tx.execute(
+                        "UPDATE message_aliases SET unproven = 0, confirmed = 1 \
+                         WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+                        params![session.as_str(), chat_jid.as_str(), edit_id.0],
+                    )?;
+                }
+                tx.commit()?;
+                return Ok(false);
+            }
             // The same exact replay rules the normal edit path
             // applies: a delivery with no distinct edit id whose
             // key and body match what is already stored (or a body
@@ -2284,10 +2321,12 @@ impl Store {
                 )?;
             }
         }
-        // A carried alias whose edit just landed (not the stale
-        // refusal above, which records the alias without landing
-        // it) is proven from here on, as in apply_edit.
-        if carried_alias && !stale_edit {
+        // A carried alias is adjudicated from here on either
+        // way: its edit landed, or the ordering guard refused
+        // it as stale. Confirm it in both cases, as in
+        // apply_edit, so the reopen marking pass never
+        // reclassifies a decision this code made.
+        if carried_alias {
             if let Some(edit_id) = edit_id {
                 tx.execute(
                     "UPDATE message_aliases SET unproven = 0, confirmed = 1 \
@@ -2565,6 +2604,43 @@ impl Store {
                 }
             }
         }
+        // The same refusal reaches a carried alias whose body a
+        // merge recorded as superseded at the stored key: the
+        // merge already adjudicated that edit against this row,
+        // so its redelivery through the alias it moved here is a
+        // duplicate, and the alias is confirmed as adjudicated.
+        // A legacy correction with no matching discard record
+        // still falls through and applies.
+        if carried_alias {
+            if let Some(edit_ts) = edit_ts {
+                if edit_ts == stored_edit_ts && stored_body.as_deref() != Some(new_body) {
+                    let superseded: bool = tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM superseded_edits \
+                         WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                           AND edit_ts = ?4 AND body_hash = ?5)",
+                        params![
+                            session.as_str(),
+                            chat.as_str(),
+                            target.0,
+                            edit_ts,
+                            hash_token(new_body)
+                        ],
+                        |row| row.get::<_, i64>(0),
+                    )? != 0;
+                    if superseded {
+                        if let Some(edit_id) = edit_id {
+                            tx.execute(
+                                "UPDATE message_aliases SET unproven = 0, confirmed = 1 \
+                                 WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+                                params![session.as_str(), chat.as_str(), edit_id.0],
+                            )?;
+                        }
+                        tx.commit()?;
+                        return Ok(EditOutcome::Duplicate);
+                    }
+                }
+            }
+        }
         // A delivery with no distinct edit id at exactly the
         // stored key whose body a merge recorded as superseded at
         // that key is an exact replay of an edit that lost a
@@ -2619,6 +2695,16 @@ impl Store {
                             session.as_str(),
                             chat.as_str(),
                             &edit_id.0,
+                        )?;
+                        // The refusal adjudicates the alias:
+                        // mark it confirmed so the reopen
+                        // marking pass never reclassifies a
+                        // refusal this code made as an
+                        // unclassified legacy alias.
+                        tx.execute(
+                            "UPDATE message_aliases SET unproven = 0, confirmed = 1 \
+                             WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+                            params![session.as_str(), chat.as_str(), edit_id.0],
                         )?;
                     }
                 }
@@ -11557,6 +11643,191 @@ mod tests {
             .unwrap();
         assert_eq!(mark, 1, "the retry must mark the paired alias");
         drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r2_a_stale_refusal_stays_refused_across_a_reopen() {
+        // An edit the ordering guard refuses as stale on an
+        // unknown row is adjudicated by this code, not an
+        // unclassified legacy alias: the reopen marking pass
+        // must not reclassify it, so a retry of the same id at
+        // a higher key stays a duplicate.
+        let (store, session, pn, dir) = b22r2_poisoned("stalekeep", true);
+        let db = dir.join("whandlr.db");
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 stale phrasing",
+                Some(&MessageId("r2-edit-stale".to_owned())),
+                Some(200_000),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Stale);
+        drop(store);
+        let store = Store::open(&db).unwrap();
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 stale phrasing retried",
+                Some(&MessageId("r2-edit-stale".to_owned())),
+                Some(990_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Duplicate,
+            "a stale refusal must not be reclassified at reopen"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("r2 original phrasing one"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r2_a_merge_discarded_carried_alias_stays_refused_at_the_stored_key() {
+        // A merge that keeps the PN body records the discarded
+        // LID body as superseded and moves the edit's alias
+        // into the PN chat. The alias starts unmarked, but the
+        // reopen pass marks it because the PN row is unknown;
+        // its redelivery at the stored key must still be
+        // refused through the discard record.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r2-discard-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r2fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        let store = Store::open(&db).unwrap();
+        store.register_session(&session, false).unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("x1", &pn, &pn, 100, Some("r2 original phrasing one"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("x1", &lid, &lid, 100, Some("r2 original phrasing one"), false),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = -1 WHERE chat_jid = ?1",
+                params![pn.as_str()],
+            )
+            .unwrap();
+        }
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &lid,
+                &MessageId("x1".to_owned()),
+                "r2 lid corrected phrasing",
+                Some(&MessageId("r2-edit-1".to_owned())),
+                Some(300),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let mut trigger = msg("x2", &lid, &lid, 400, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(
+            fetched.body.as_deref(),
+            Some("r2 original phrasing one"),
+            "the merge must keep the PN body of the unknown row"
+        );
+        {
+            let conn = store.lock();
+            let discarded: i64 = conn
+                .query_row("SELECT COUNT(*) FROM superseded_edits", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(discarded, 1, "the merge must record the discarded body");
+        }
+        drop(store);
+        let store = Store::open(&db).unwrap();
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 lid corrected phrasing",
+                Some(&MessageId("r2-edit-1".to_owned())),
+                Some(300),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Duplicate,
+            "the merge discarded this edit; its alias must not revive it"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("r2 original phrasing one"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r2_the_fallback_ignores_a_bodyless_carried_delivery() {
+        // A bodyless delivery through a carried alias stores
+        // no body, so it must not mark the unknown row edited
+        // or confirm the alias either.
+        let (store, session, pn, dir) = b22r2_poisoned("bodyless", false);
+        let mut carried = msg("x1", &pn, &pn, 100, None, false);
+        carried.edit_timestamp_ms = Some(900_000);
+        let stored = store
+            .upsert_edited_message(
+                &session,
+                &carried,
+                Some(&MessageId("r2-edit-1".to_owned())),
+            )
+            .unwrap();
+        assert!(!stored, "a bodyless carried delivery stores nothing");
+        assert_eq!(
+            b22r2_mark(&store),
+            (-1, 0),
+            "the row stays unknown after a bodyless carried delivery"
+        );
+        // The alias was not confirmed either: the real
+        // correction still lands through it.
+        let mut correction = msg(
+            "x1",
+            &pn,
+            &pn,
+            100,
+            Some("r2 corrected phrasing two"),
+            false,
+        );
+        correction.edit_timestamp_ms = Some(900_000);
+        let stored = store
+            .upsert_edited_message(
+                &session,
+                &correction,
+                Some(&MessageId("r2-edit-1".to_owned())),
+            )
+            .unwrap();
+        assert!(stored, "the correction must still land afterwards");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
