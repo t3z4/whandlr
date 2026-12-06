@@ -1279,19 +1279,34 @@ impl Store {
         // phone number gets its own index first: the table's
         // primary key is (session, lid), which cannot serve a
         // lookup by pn.
-        let column_is_new = conn
+        // The column creation and the initial marking commit in
+        // one transaction, like the edited migration above: an
+        // interrupted upgrade must roll both back, so the next
+        // open retries the initial classification instead of
+        // taking the narrower later-open pass on a database
+        // whose paired aliases were never marked. The second
+        // column records a confirmation (an edit that landed
+        // through a marked alias, or whose body a delivery
+        // matched): the later-open pass never re-marks a
+        // confirmed alias, even while its row is still unknown.
+        let alias_migration = conn.unchecked_transaction()?;
+        let column_is_new = alias_migration
             .execute(
                 "ALTER TABLE message_aliases ADD COLUMN unproven INTEGER NOT NULL DEFAULT 0",
                 [],
             )
             .is_ok();
-        conn.execute(
+        let _ = alias_migration.execute(
+            "ALTER TABLE message_aliases ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        alias_migration.execute(
             "CREATE INDEX IF NOT EXISTS idx_lid_pn_map_session_pn \
              ON lid_pn_map (session, pn)",
             [],
         )?;
         if column_is_new {
-            conn.execute(
+            alias_migration.execute(
                 "UPDATE message_aliases SET unproven = 1 \
                  WHERE EXISTS (SELECT 1 FROM lid_pn_map AS m \
                                WHERE m.session = message_aliases.session \
@@ -1299,9 +1314,10 @@ impl Store {
                 [],
             )?;
         } else {
-            conn.execute(
+            alias_migration.execute(
                 "UPDATE message_aliases SET unproven = 1 \
-                 WHERE EXISTS (SELECT 1 FROM lid_pn_map AS m \
+                 WHERE message_aliases.confirmed = 0 \
+                   AND EXISTS (SELECT 1 FROM lid_pn_map AS m \
                                WHERE m.session = message_aliases.session \
                                  AND m.pn = message_aliases.chat_jid) \
                    AND EXISTS (SELECT 1 FROM messages AS msg \
@@ -1312,6 +1328,7 @@ impl Store {
                 [],
             )?;
         }
+        alias_migration.commit()?;
         // Recover the ordering key of a pre-upgrade edit from its
         // saved send receipt, when a receipt matches the edit's
         // alias unambiguously (same edit id, same chat): the
@@ -2151,7 +2168,7 @@ impl Store {
                 // alias is proven now, as on the apply path.
                 if let Some(edit_id) = edit_id {
                     tx.execute(
-                        "UPDATE message_aliases SET unproven = 0 \
+                        "UPDATE message_aliases SET unproven = 0, confirmed = 1 \
                          WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
                         params![session.as_str(), chat_jid.as_str(), edit_id.0],
                     )?;
@@ -2273,7 +2290,7 @@ impl Store {
         if carried_alias && !stale_edit {
             if let Some(edit_id) = edit_id {
                 tx.execute(
-                    "UPDATE message_aliases SET unproven = 0 \
+                    "UPDATE message_aliases SET unproven = 0, confirmed = 1 \
                      WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
                     params![session.as_str(), chat_jid.as_str(), edit_id.0],
                 )?;
@@ -2527,7 +2544,7 @@ impl Store {
             // is proven now, as on the apply path below.
             if let Some(edit_id) = edit_id {
                 tx.execute(
-                    "UPDATE message_aliases SET unproven = 0 \
+                    "UPDATE message_aliases SET unproven = 0, confirmed = 1 \
                      WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
                     params![session.as_str(), chat.as_str(), edit_id.0],
                 )?;
@@ -2674,7 +2691,7 @@ impl Store {
         if carried_alias {
             if let Some(edit_id) = edit_id {
                 tx.execute(
-                    "UPDATE message_aliases SET unproven = 0 \
+                    "UPDATE message_aliases SET unproven = 0, confirmed = 1 \
                      WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
                     params![session.as_str(), chat.as_str(), edit_id.0],
                 )?;
@@ -11392,6 +11409,155 @@ mod tests {
             .unwrap()
             .expect("the row must still be stored");
         assert_eq!(fetched.body.as_deref(), Some("r2 third phrasing"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r2_a_same_body_confirmation_survives_a_reopen() {
+        // A same body delivery through a marked alias confirms
+        // the alias (its body is the stored body) while the row
+        // stays unknown, so a plain correction can still land.
+        // The confirmation is recorded on the alias itself, so
+        // the reopen marking pass, which re-marks unknown rows'
+        // aliases, must not mark it again: after a reopen and a
+        // later untimestamped edit, a timestamped redelivery of
+        // the confirmed edit stays a duplicate.
+        let (store, session, pn, dir) = b22r2_poisoned("reconfirm", false);
+        let db = dir.join("whandlr.db");
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 original phrasing one",
+                Some(&MessageId("r2-edit-1".to_owned())),
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        assert_eq!(
+            b22r2_mark(&store).0,
+            -1,
+            "the row stays unknown after a same body confirmation"
+        );
+        drop(store);
+        let store = Store::open(&db).unwrap();
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 later phrasing",
+                Some(&MessageId("r2-edit-2".to_owned())),
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 original phrasing one",
+                Some(&MessageId("r2-edit-1".to_owned())),
+                Some(500_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Duplicate,
+            "the confirmed alias must not be marked unproven again at reopen"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("r2 later phrasing"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r2_the_alias_marking_rolls_back_atomically() {
+        // The unproven column and its initial marking commit in
+        // one transaction: a trigger that aborts the marking
+        // must leave the column absent, so the next open retries
+        // the initial classification (every paired alias)
+        // instead of taking the narrower later-open pass.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r2-rollback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("alpha").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        {
+            let store = Store::open(&db).unwrap();
+            store.register_session(&session, false).unwrap();
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO lid_pn_map (session, lid, pn) VALUES ('alpha', ?1, ?2)",
+                params![lid.as_str(), pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, \
+                 body, media_json, is_from_me, quoted_id, read_flag, edited) \
+                 VALUES ('alpha', ?1, 'x1', ?1, 100, 'text', \
+                         'r2 original phrasing one', NULL, 0, NULL, 0, 1)",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('alpha', ?1, 'r2-edit-1', 'x1')",
+                params![pn.as_str()],
+            )
+            .unwrap();
+        }
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute("ALTER TABLE message_aliases DROP COLUMN unproven", [])
+            .unwrap();
+        raw.execute("ALTER TABLE message_aliases DROP COLUMN confirmed", [])
+            .unwrap();
+        raw.execute(
+            "CREATE TRIGGER fail_alias_marking BEFORE UPDATE ON message_aliases \
+             BEGIN SELECT RAISE(ABORT, 'poisoned'); END",
+            [],
+        )
+        .unwrap();
+        drop(raw);
+        assert!(Store::open(&db).is_err());
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        let cols: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('message_aliases') \
+                 WHERE name = 'unproven'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cols, 0, "the aborted marking must not keep the column");
+        raw.execute("DROP TRIGGER fail_alias_marking", [])
+            .unwrap();
+        drop(raw);
+        // The retry runs the initial classification: the paired
+        // alias is marked even though its row is already marked
+        // edited, the state a correction under the older code
+        // leaves behind.
+        let store = Store::open(&db).unwrap();
+        let conn = store.lock();
+        let mark: i64 = conn
+            .query_row(
+                "SELECT unproven FROM message_aliases WHERE alias_id = 'r2-edit-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(mark, 1, "the retry must mark the paired alias");
+        drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
