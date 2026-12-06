@@ -1260,33 +1260,58 @@ impl Store {
         // sees the edits this account sent, so a legacy row's
         // watermark can sit below edits that genuinely landed
         // on it, and a watermark alone cannot demote a direct
-        // alias. The pass only ever sets the mark, and runs on
-        // every open like the recovery below, so a database the
-        // paired-aware edited migration above already ran on
-        // (its paired rows sit at -1, or were corrected to 1 by
-        // a delivery that landed while marked) is marked when
-        // this version first opens it. Aliases recorded by
-        // current code start unmarked: the paths that record
-        // them adjudicated their edit against the row in the
-        // same transaction. The pairing lookup by phone number
-        // gets its own index first: the table's primary key is
-        // (session, lid), which cannot serve a lookup by pn.
-        let _ = conn.execute(
-            "ALTER TABLE message_aliases ADD COLUMN unproven INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
+        // alias. When the column is genuinely new, every paired
+        // alias in the database predates the mark, so all of
+        // them are marked: that is what lets a database the
+        // paired-aware migration already ran on (its paired
+        // rows at -1, or corrected to 1 by a delivery that
+        // landed under the older code) be marked when this
+        // version first opens it. On later opens the pass only
+        // marks aliases whose row is still unknown (-1): once
+        // an edit lands through a marked alias, the applying
+        // path clears that alias's mark in the same transaction
+        // (the edit is proven from then on), and re-marking it
+        // here would let a redelivery of the applied correction
+        // fall through again and revert a later edit. Aliases
+        // recorded by current code start unmarked: the paths
+        // that record them adjudicated their edit against the
+        // row in the same transaction. The pairing lookup by
+        // phone number gets its own index first: the table's
+        // primary key is (session, lid), which cannot serve a
+        // lookup by pn.
+        let column_is_new = conn
+            .execute(
+                "ALTER TABLE message_aliases ADD COLUMN unproven INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .is_ok();
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_lid_pn_map_session_pn \
              ON lid_pn_map (session, pn)",
             [],
         )?;
-        conn.execute(
-            "UPDATE message_aliases SET unproven = 1 \
-             WHERE EXISTS (SELECT 1 FROM lid_pn_map AS m \
-                           WHERE m.session = message_aliases.session \
-                             AND m.pn = message_aliases.chat_jid)",
-            [],
-        )?;
+        if column_is_new {
+            conn.execute(
+                "UPDATE message_aliases SET unproven = 1 \
+                 WHERE EXISTS (SELECT 1 FROM lid_pn_map AS m \
+                               WHERE m.session = message_aliases.session \
+                                 AND m.pn = message_aliases.chat_jid)",
+                [],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE message_aliases SET unproven = 1 \
+                 WHERE EXISTS (SELECT 1 FROM lid_pn_map AS m \
+                               WHERE m.session = message_aliases.session \
+                                 AND m.pn = message_aliases.chat_jid) \
+                   AND EXISTS (SELECT 1 FROM messages AS msg \
+                               WHERE msg.session = message_aliases.session \
+                                 AND msg.chat_jid = message_aliases.chat_jid \
+                                 AND msg.id = message_aliases.canonical_id \
+                                 AND msg.edited = -1)",
+                [],
+            )?;
+        }
         // Recover the ordering key of a pre-upgrade edit from its
         // saved send receipt, when a receipt matches the edit's
         // alias unambiguously (same edit id, same chat): the
@@ -2122,6 +2147,15 @@ impl Store {
                         params![session.as_str(), chat_jid.as_str(), target_id, order_key],
                     )?;
                 }
+                // The stored body is this edit's body, so the
+                // alias is proven now, as on the apply path.
+                if let Some(edit_id) = edit_id {
+                    tx.execute(
+                        "UPDATE message_aliases SET unproven = 0 \
+                         WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+                        params![session.as_str(), chat_jid.as_str(), edit_id.0],
+                    )?;
+                }
                 tx.commit()?;
                 return Ok(false);
             }
@@ -2230,6 +2264,18 @@ impl Store {
                     session.as_str(),
                     chat_jid.as_str(),
                     &edit_id.0,
+                )?;
+            }
+        }
+        // A carried alias whose edit just landed (not the stale
+        // refusal above, which records the alias without landing
+        // it) is proven from here on, as in apply_edit.
+        if carried_alias && !stale_edit {
+            if let Some(edit_id) = edit_id {
+                tx.execute(
+                    "UPDATE message_aliases SET unproven = 0 \
+                     WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+                    params![session.as_str(), chat_jid.as_str(), edit_id.0],
                 )?;
             }
         }
@@ -2477,6 +2523,15 @@ impl Store {
                     )?;
                 }
             }
+            // The stored body is this edit's body, so the alias
+            // is proven now, as on the apply path below.
+            if let Some(edit_id) = edit_id {
+                tx.execute(
+                    "UPDATE message_aliases SET unproven = 0 \
+                     WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+                    params![session.as_str(), chat.as_str(), edit_id.0],
+                )?;
+            }
             tx.commit()?;
             return Ok(EditOutcome::Duplicate);
         }
@@ -2609,6 +2664,20 @@ impl Store {
                 // it in this transaction (see
                 // delete_confirmed_envelope_row).
                 delete_confirmed_envelope_row(&tx, session.as_str(), chat.as_str(), &edit_id.0)?;
+            }
+        }
+        // A carried alias whose edit just landed is proven from
+        // here on: clear its mark in this transaction, so a
+        // redelivery of the applied correction is a duplicate
+        // again instead of falling through a second time and
+        // reverting a later edit.
+        if carried_alias {
+            if let Some(edit_id) = edit_id {
+                tx.execute(
+                    "UPDATE message_aliases SET unproven = 0 \
+                     WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+                    params![session.as_str(), chat.as_str(), edit_id.0],
+                )?;
             }
         }
         // Refresh the chat row from the newest stored message, the
@@ -10660,6 +10729,10 @@ mod tests {
             .unwrap();
         raw.execute("ALTER TABLE messages DROP COLUMN winner_rowid", [])
             .unwrap();
+        // The alias provenance column goes too, so the reopen
+        // exercises the first-open marking pass as well.
+        raw.execute("ALTER TABLE message_aliases DROP COLUMN unproven", [])
+            .unwrap();
         drop(raw);
         let store = Store::open(&db).unwrap();
         (store, session, pn, dir)
@@ -11240,6 +11313,85 @@ mod tests {
             .unwrap()
             .expect("the row must still be stored");
         assert_eq!(fetched.body.as_deref(), Some("latest direct wording"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r2_a_landed_carried_edit_confirms_its_alias() {
+        // Landing through a marked alias proves it: the mark is
+        // cleared in the same transaction, so a timestamped
+        // redelivery of the applied correction is a duplicate
+        // again, not a second fall-through that could revert a
+        // later edit whose application left the watermark
+        // unchanged (both edits here are untimestamped). The
+        // confirmation survives a reopen: the marking pass only
+        // re-marks aliases whose row is still unknown.
+        let (store, session, pn, dir) = b22r2_poisoned("confirm", false);
+        let db = dir.join("whandlr.db");
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 corrected phrasing two",
+                Some(&MessageId("r2-edit-1".to_owned())),
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 third phrasing",
+                Some(&MessageId("r2-edit-2".to_owned())),
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 corrected phrasing two",
+                Some(&MessageId("r2-edit-1".to_owned())),
+                Some(500_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Duplicate,
+            "the landed correction's alias must be proven again"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("r2 third phrasing"));
+        drop(store);
+        let store = Store::open(&db).unwrap();
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 corrected phrasing two",
+                Some(&MessageId("r2-edit-1".to_owned())),
+                Some(500_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Duplicate,
+            "the confirmation must survive a reopen"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("r2 third phrasing"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
