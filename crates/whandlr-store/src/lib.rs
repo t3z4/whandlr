@@ -1264,14 +1264,12 @@ impl Store {
         // is recovered for rows the migration left unknown (-1)
         // as well as for proven rows (1): an unknown row whose
         // edit time is known must still refuse an older edit.
-        // One receipt shape does prove the body: a receipt that
-        // names the very chat the alias now lives in, uncanon-
-        // icalized, records a send made in that chat, so the edit
-        // was applied to that chat's row directly and was not
-        // carried there by a merge (a carried edit was sent in
-        // the lid thread and its receipt names the lid, and an
-        // inbound edit leaves no receipt at all). An unknown row
-        // with such a receipt is promoted back to edited (1).
+        // The receipt never promotes an unknown row back to
+        // edited (1), though: a receipt plus an alias proves a
+        // send happened, not that its body landed on this row,
+        // because the stale branch of apply_edit records an alias
+        // for an edit it refused to apply, and a merge can carry
+        // an alias onto a body that never received the edit.
         {
             let mut alias_stmt = conn
                 .prepare("SELECT session, chat_jid, alias_id, canonical_id FROM message_aliases")?;
@@ -1305,12 +1303,6 @@ impl Store {
                 // message id alone.
                 let mut keys: std::collections::HashMap<(String, String, String), i64> =
                     std::collections::HashMap::new();
-                // (session, chat exactly as the receipt names it,
-                // edit id): a receipt naming the alias's own chat
-                // proves the edit was sent in that chat, as the
-                // comment above explains.
-                let mut direct: std::collections::HashSet<(String, String, String)> =
-                    std::collections::HashSet::new();
                 for receipt in receipts {
                     let (op_session, raw) = receipt?;
                     let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
@@ -1326,11 +1318,6 @@ impl Store {
                     let Ok(parsed_chat) = Jid::parse(chat_jid) else {
                         continue;
                     };
-                    direct.insert((
-                        op_session.clone(),
-                        chat_jid.to_owned(),
-                        message_id.to_owned(),
-                    ));
                     let canonical_chat = canonical_chat_conn(&conn, &op_session, &parsed_chat)
                         .as_str()
                         .to_owned();
@@ -1347,14 +1334,6 @@ impl Store {
                 }
                 drop(receipt_stmt);
                 for (session, chat_jid, alias_id, canonical_id) in &alias_rows {
-                    if direct.contains(&(session.clone(), chat_jid.clone(), alias_id.clone())) {
-                        conn.execute(
-                            "UPDATE messages SET edited = 1 \
-                             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
-                               AND edited = -1",
-                            params![session, chat_jid, canonical_id],
-                        )?;
-                    }
                     let Some(key) =
                         keys.get(&(session.clone(), chat_jid.clone(), alias_id.clone()))
                     else {
