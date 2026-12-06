@@ -331,6 +331,39 @@ fn lid_pn_pair(a: &Jid, b: &Jid) -> Option<(String, String)> {
     }
 }
 
+/// The LID and phone number pairings a message carries, as
+/// (lid, pn) string pairs. A pairing may only join two forms of
+/// the SAME party. The sender pair always qualifies. The chat
+/// JID names the other party of a direct chat: paired with the
+/// sender's alternate it describes the sender, but only on an
+/// incoming message; paired with the recipient's alternate it
+/// describes the recipient, but only on an outgoing one. Mixing
+/// them (an outgoing message pairing the recipient's LID with
+/// the account's own phone number, or an incoming one pairing
+/// the sender's LID with it) would merge two different people's
+/// threads, so each chat pairing is gated on the direction.
+fn pairing_candidates(msg: &NormalizedMessage) -> Vec<(String, String)> {
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    if let Some(alt) = &msg.sender_alt {
+        if let Some(pair) = lid_pn_pair(&msg.sender_jid, alt) {
+            candidates.push(pair);
+        }
+        if !msg.is_from_me {
+            if let Some(pair) = lid_pn_pair(&msg.chat_jid, alt) {
+                candidates.push(pair);
+            }
+        }
+    }
+    if let Some(alt) = &msg.recipient_alt {
+        if msg.is_from_me {
+            if let Some(pair) = lid_pn_pair(&msg.chat_jid, alt) {
+                candidates.push(pair);
+            }
+        }
+    }
+    candidates
+}
+
 /// The canonical form of a direct chat JID given a connection: the
 /// phone number form when this LID is a known alternate of one,
 /// otherwise the JID unchanged.
@@ -1657,35 +1690,7 @@ impl Store {
         session: &SessionId,
         msg: &NormalizedMessage,
     ) -> Result<(), StoreError> {
-        // A pairing may only join two forms of the SAME party. The
-        // sender pair always qualifies. The chat JID names the other
-        // party of a direct chat: paired with the sender's alternate
-        // it describes the sender, but only on an incoming message;
-        // paired with the recipient's alternate it describes the
-        // recipient, but only on an outgoing one. Mixing them (an
-        // outgoing message pairing the recipient's LID with the
-        // account's own phone number, or an incoming one pairing the
-        // sender's LID with it) would merge two different people's
-        // threads, so each chat pairing is gated on the direction.
-        let mut candidates: Vec<(String, String)> = Vec::new();
-        if let Some(alt) = &msg.sender_alt {
-            if let Some(pair) = lid_pn_pair(&msg.sender_jid, alt) {
-                candidates.push(pair);
-            }
-            if !msg.is_from_me {
-                if let Some(pair) = lid_pn_pair(&msg.chat_jid, alt) {
-                    candidates.push(pair);
-                }
-            }
-        }
-        if let Some(alt) = &msg.recipient_alt {
-            if msg.is_from_me {
-                if let Some(pair) = lid_pn_pair(&msg.chat_jid, alt) {
-                    candidates.push(pair);
-                }
-            }
-        }
-        for (lid, pn) in candidates {
+        for (lid, pn) in pairing_candidates(msg) {
             // The mapping insert and the thread merge commit in one
             // transaction: a failed merge must not leave a mapping
             // that sends reads to a thread the history never joined.
@@ -1698,6 +1703,31 @@ impl Store {
                 merge_lid_thread(&tx, session.as_str(), &lid, &pn)?;
             }
             tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// The staged form of `learn_lid_pn_pairs`: the same inserts
+    /// and merges, performed inside the caller's transaction
+    /// instead of one transaction per pairing, so the caller can
+    /// judge the delivery on the alias state the merges actually
+    /// produce and roll the whole thing back when it refuses the
+    /// delivery. The outcome is identical by construction: it is
+    /// the same code path that would persist the pairings.
+    fn learn_lid_pn_pairs_staged(
+        &self,
+        tx: &Transaction,
+        session: &SessionId,
+        msg: &NormalizedMessage,
+    ) -> Result<(), StoreError> {
+        for (lid, pn) in pairing_candidates(msg) {
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO lid_pn_map (session, lid, pn) VALUES (?1, ?2, ?3)",
+                params![session.as_str(), lid, pn],
+            )?;
+            if inserted > 0 {
+                merge_lid_thread(tx, session.as_str(), &lid, &pn)?;
+            }
         }
         Ok(())
     }
