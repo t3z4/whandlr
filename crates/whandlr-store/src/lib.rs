@@ -15628,4 +15628,416 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn b22r4_an_ignored_pairing_is_not_probed_for_a_bodyless_refusal() {
+        // Round 4, permutation 1: the LID is already mapped to
+        // PN1, so a pairing the delivery carries for a different
+        // number PN2 is ignored by the (session, lid) primary
+        // key and no merge into PN2 can happen. An unproven
+        // alias in PN2's chat therefore says nothing about this
+        // delivery: judged on the state the merges actually
+        // produce, it lands in the mapped PN1 chat.
+        let store = Store::open_in_memory().unwrap();
+        let session = SessionId::new("r4fix").unwrap();
+        store.register_session(&session, false).unwrap();
+        let pn1 = Jid::parse("6285551111111@s.whatsapp.net").unwrap();
+        let pn2 = Jid::parse("6285552222222@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("target", &pn1, &pn1, 100, Some("r4 original wording"), false),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO lid_pn_map (session, lid, pn) VALUES ('r4fix', ?1, ?2)",
+                params![lid.as_str(), pn1.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases \
+                 (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
+                 VALUES ('r4fix', ?1, 'r4-edit-1', 'target', 1, 0)",
+                params![pn2.as_str()],
+            )
+            .unwrap();
+        }
+        let mut bodyless = msg("target", &lid, &lid, 400, None, false);
+        bodyless.sender_alt = Some(pn2.clone());
+        bodyless.edit_timestamp_ms = Some(400_000);
+        let stored = store
+            .upsert_edited_message(
+                &session,
+                &bodyless,
+                Some(&MessageId("r4-edit-1".to_owned())),
+            )
+            .unwrap();
+        assert!(stored, "the delivery lands in the mapped PN1 chat");
+        let conn = store.lock();
+        let edited: i64 = conn
+            .query_row(
+                "SELECT edited FROM messages WHERE chat_jid = ?1 AND id = 'target'",
+                params![pn1.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(edited, 1, "the mapped chat row is marked edited");
+        let pairs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM lid_pn_map WHERE pn = ?1",
+                params![pn2.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pairs, 0, "the ignored pairing is never created");
+    }
+
+    #[test]
+    fn b22r4_an_ignored_pairing_control_without_the_pn2_alias() {
+        // Control for the previous test: the same delivery
+        // without the PN2 alias lands on the starting code too.
+        let store = Store::open_in_memory().unwrap();
+        let session = SessionId::new("r4fix").unwrap();
+        store.register_session(&session, false).unwrap();
+        let pn1 = Jid::parse("6285551111111@s.whatsapp.net").unwrap();
+        let pn2 = Jid::parse("6285552222222@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("target", &pn1, &pn1, 100, Some("r4 original wording"), false),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO lid_pn_map (session, lid, pn) VALUES ('r4fix', ?1, ?2)",
+                params![lid.as_str(), pn1.as_str()],
+            )
+            .unwrap();
+        }
+        let mut bodyless = msg("target", &lid, &lid, 400, None, false);
+        bodyless.sender_alt = Some(pn2.clone());
+        bodyless.edit_timestamp_ms = Some(400_000);
+        let stored = store
+            .upsert_edited_message(
+                &session,
+                &bodyless,
+                Some(&MessageId("r4-edit-1".to_owned())),
+            )
+            .unwrap();
+        assert!(stored, "control: the delivery lands in the mapped PN1 chat");
+    }
+
+    #[test]
+    fn b22r4_a_surviving_confirmed_alias_is_not_refused_by_the_moved_check() {
+        // Round 4, permutation 2: a confirmed phone number
+        // alias for the edit id survives the merge (the LID
+        // copy is unmarked and is dropped on the collision, and
+        // a confirmed alias is exempt from unproven marking),
+        // so a bodyless delivery addressed through the alias
+        // must not be refused over the LID copy the merge drops.
+        let store = Store::open_in_memory().unwrap();
+        let session = SessionId::new("r4fix").unwrap();
+        store.register_session(&session, false).unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("target", &pn, &pn, 100, Some("r4 original wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("target", &lid, &lid, 100, Some("r4 lid wording"), false),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = -1, edit_ts = 300_000 \
+                 WHERE id = 'target' AND chat_jid = ?1",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases \
+                 (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
+                 VALUES ('r4fix', ?1, 'r4-edit-2', 'target', 1, 1)",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases \
+                 (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
+                 VALUES ('r4fix', ?1, 'r4-edit-2', 'target', 0, 0)",
+                params![lid.as_str()],
+            )
+            .unwrap();
+        }
+        let mut bodyless = msg("r4-edit-2", &lid, &lid, 400, None, false);
+        bodyless.sender_alt = Some(pn.clone());
+        bodyless.edit_timestamp_ms = Some(400_000);
+        let stored = store
+            .upsert_edited_message(
+                &session,
+                &bodyless,
+                Some(&MessageId("r4-edit-2".to_owned())),
+            )
+            .unwrap();
+        assert!(stored, "the confirmed alias survives the merge and the edit lands");
+        let conn = store.lock();
+        let edited: i64 = conn
+            .query_row(
+                "SELECT edited FROM messages WHERE chat_jid = ?1 AND id = 'target'",
+                params![pn.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(edited, 1, "the phone number row is marked edited");
+    }
+
+    #[test]
+    fn b22r4_a_surviving_confirmed_alias_control_after_the_merge() {
+        // Control for the previous test: the identical delivery
+        // sent after the pairing was already learned (so the
+        // merge already happened) is accepted on the starting
+        // code too.
+        let store = Store::open_in_memory().unwrap();
+        let session = SessionId::new("r4fix").unwrap();
+        store.register_session(&session, false).unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("target", &pn, &pn, 100, Some("r4 original wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("target", &lid, &lid, 100, Some("r4 lid wording"), false),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = -1, edit_ts = 300_000 \
+                 WHERE id = 'target' AND chat_jid = ?1",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases \
+                 (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
+                 VALUES ('r4fix', ?1, 'r4-edit-2', 'target', 1, 1)",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases \
+                 (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
+                 VALUES ('r4fix', ?1, 'r4-edit-2', 'target', 0, 0)",
+                params![lid.as_str()],
+            )
+            .unwrap();
+        }
+        let mut seed = msg("seed", &lid, &lid, 50, Some("r4 seed wording"), false);
+        seed.sender_alt = Some(pn.clone());
+        store.learn_message_pairings(&session, &seed).unwrap();
+        let mut bodyless = msg("r4-edit-2", &lid, &lid, 400, None, false);
+        bodyless.sender_alt = Some(pn.clone());
+        bodyless.edit_timestamp_ms = Some(400_000);
+        let stored = store
+            .upsert_edited_message(
+                &session,
+                &bodyless,
+                Some(&MessageId("r4-edit-2".to_owned())),
+            )
+            .unwrap();
+        assert!(stored, "control: the post merge delivery is accepted");
+    }
+
+    #[test]
+    fn b22r4_a_second_pairing_that_confirms_the_shared_alias_is_not_refused() {
+        // Round 4, permutation 3: one bodyless delivery teaches
+        // two pairings. The shared alias sits unmarked in both
+        // LID chats; judged on the first pairing alone it looks
+        // refusable, but the second merge confirms it on its
+        // proven (edited) row before moving it, and the
+        // collision resolves the phone number alias to
+        // confirmed, so the delivery lands.
+        let store = Store::open_in_memory().unwrap();
+        let session = SessionId::new("r4fix").unwrap();
+        store.register_session(&session, false).unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid1 = Jid::parse("11223344556677@lid").unwrap();
+        let lid2 = Jid::parse("22334455667788@lid").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("target", &pn, &pn, 100, Some("r4 original wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("target", &lid1, &lid1, 100, Some("r4 lid1 wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("target", &lid2, &lid2, 100, Some("r4 lid2 wording"), false),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = -1, edit_ts = 300_000 \
+                 WHERE id = 'target' AND chat_jid = ?1",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE messages SET edited = 1 WHERE id = 'target' AND chat_jid = ?1",
+                params![lid1.as_str()],
+            )
+            .unwrap();
+            for lid in [&lid1, &lid2] {
+                conn.execute(
+                    "INSERT INTO message_aliases \
+                     (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
+                     VALUES ('r4fix', ?1, 'r4-edit-3', 'target', 0, 0)",
+                    params![lid.as_str()],
+                )
+                .unwrap();
+            }
+        }
+        let mut bodyless = msg("r4-edit-3", &lid1, &lid2, 400, None, false);
+        bodyless.sender_alt = Some(pn.clone());
+        bodyless.edit_timestamp_ms = Some(400_000);
+        let stored = store
+            .upsert_edited_message(
+                &session,
+                &bodyless,
+                Some(&MessageId("r4-edit-3".to_owned())),
+            )
+            .unwrap();
+        assert!(stored, "the second merge confirms the shared alias and the edit lands");
+        let conn = store.lock();
+        let pairs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM lid_pn_map", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(pairs, 2, "both pairings are taught");
+        let confirmed: i64 = conn
+            .query_row(
+                "SELECT confirmed FROM message_aliases \
+                 WHERE chat_jid = ?1 AND alias_id = 'r4-edit-3'",
+                params![pn.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(confirmed, 1, "the shared alias resolves to confirmed");
+    }
+
+    #[test]
+    fn b22r4_a_second_pairing_control_without_the_unproven_side_alias() {
+        // Control for the previous test: with the second LID
+        // chat's alias removed, the same delivery lands and
+        // teaches both pairings on the starting code too.
+        let store = Store::open_in_memory().unwrap();
+        let session = SessionId::new("r4fix").unwrap();
+        store.register_session(&session, false).unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid1 = Jid::parse("11223344556677@lid").unwrap();
+        let lid2 = Jid::parse("22334455667788@lid").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("target", &pn, &pn, 100, Some("r4 original wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("target", &lid1, &lid1, 100, Some("r4 lid1 wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("target", &lid2, &lid2, 100, Some("r4 lid2 wording"), false),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = -1, edit_ts = 300_000 \
+                 WHERE id = 'target' AND chat_jid = ?1",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE messages SET edited = 1 WHERE id = 'target' AND chat_jid = ?1",
+                params![lid1.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases \
+                 (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
+                 VALUES ('r4fix', ?1, 'r4-edit-3', 'target', 0, 0)",
+                params![lid1.as_str()],
+            )
+            .unwrap();
+        }
+        let mut bodyless = msg("r4-edit-3", &lid1, &lid2, 400, None, false);
+        bodyless.sender_alt = Some(pn.clone());
+        bodyless.edit_timestamp_ms = Some(400_000);
+        let stored = store
+            .upsert_edited_message(
+                &session,
+                &bodyless,
+                Some(&MessageId("r4-edit-3".to_owned())),
+            )
+            .unwrap();
+        assert!(stored, "control: the delivery lands");
+        let conn = store.lock();
+        let pairs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM lid_pn_map", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(pairs, 2, "control: both pairings are taught");
+    }
+
+    #[test]
+    fn b22r4_lid_for_pn_returns_the_lowest_lid_regardless_of_insertion_order() {
+        // The documented contract of lid_for_pn is the lowest
+        // LID recorded for a phone number, so the result must
+        // not depend on the order the mappings were inserted.
+        let store = Store::open_in_memory().unwrap();
+        let session = SessionId::new("r4fix").unwrap();
+        store.register_session(&session, false).unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let high = Jid::parse("22334455667788@lid").unwrap();
+        let low = Jid::parse("11223344556677@lid").unwrap();
+        store.record_lid_pn_pair(&session, &high, &pn).unwrap();
+        store.record_lid_pn_pair(&session, &low, &pn).unwrap();
+        assert_eq!(
+            store.lid_for_pn(&session, &pn).unwrap(),
+            Some(low.clone()),
+            "the lowest LID wins regardless of insertion order"
+        );
+        assert_eq!(store.pn_for_lid(&session, &low).unwrap(), Some(pn.clone()));
+        assert_eq!(
+            store.lid_for_pn_unambiguous(&session, &pn).unwrap(),
+            None,
+            "two distinct LIDs stay ambiguous for the unambiguous variant"
+        );
+    }
 }
