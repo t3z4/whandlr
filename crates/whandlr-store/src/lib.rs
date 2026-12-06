@@ -14073,9 +14073,7 @@ mod tests {
         {
             let conn = store.lock();
             let discarded: Vec<i64> = {
-                let mut stmt = conn
-                    .prepare("SELECT keyed FROM superseded_edits")
-                    .unwrap();
+                let mut stmt = conn.prepare("SELECT keyed FROM superseded_edits").unwrap();
                 let rows = stmt.query_map([], |row| row.get(0)).unwrap();
                 rows.collect::<Result<Vec<i64>, _>>().unwrap()
             };
@@ -14885,7 +14883,9 @@ mod tests {
         }
         let mut delivery = msg("g1", &group, &sender_lid, 400, None, false);
         delivery.sender_alt = Some(sender_pn.clone());
-        let stored = store.upsert_edited_message(&session, &delivery, None).unwrap();
+        let stored = store
+            .upsert_edited_message(&session, &delivery, None)
+            .unwrap();
         assert!(
             stored,
             "a group delivery must not be refused by an alias in the sender's direct chat"
