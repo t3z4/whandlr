@@ -177,6 +177,7 @@ CREATE TABLE IF NOT EXISTS messages (
     edited INTEGER NOT NULL DEFAULT 0,
     edit_ts INTEGER NOT NULL DEFAULT 0,
     winner_rowid INTEGER NOT NULL DEFAULT 0,
+    body_ts INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session, chat_jid, id)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_chat_ts
@@ -503,6 +504,9 @@ fn merge_lid_thread(
         "UPDATE messages SET body = (\
              SELECT dup.body FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
+             body_ts = (\
+             SELECT dup.body_ts FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
              edit_ts = MAX(edit_ts, (\
              SELECT dup.edit_ts FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id)), \
@@ -579,6 +583,21 @@ fn merge_lid_thread(
     tx.execute(
         "UPDATE messages SET body = (\
              SELECT cand.body FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1), \
+             body_ts = (\
+             SELECT cand.body_ts FROM messages AS cand \
              WHERE cand.session = ?1 AND cand.id = messages.id \
                AND (cand.edited = 0 \
                     OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
@@ -760,9 +779,9 @@ fn merge_lid_thread(
     tx.execute(
         "INSERT OR IGNORE INTO messages \
          (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
-          is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid) \
+          is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid, body_ts) \
          SELECT session, ?3, id, sender_jid, ts, kind, body, media_json, \
-          is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid \
+          is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid, body_ts \
          FROM messages WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid, pn],
     )?;
@@ -1249,6 +1268,19 @@ impl Store {
         // the default 0 means the row is not an inferred winner.
         let _ = conn.execute(
             "ALTER TABLE messages ADD COLUMN winner_rowid INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        // Same for the stored body's own ordering key: the
+        // watermark (edit_ts) is the newest edit key known for
+        // the message, but a body written without a key (a
+        // keyless edit, a plain changed body delivery) is not
+        // ordered by it. body_ts records the key of the edit
+        // that produced the current body, or 0 when that body
+        // has no known key; legacy rows default to 0, which is
+        // the conservative reading for a body whose key was
+        // never recorded.
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN body_ts INTEGER NOT NULL DEFAULT 0",
             [],
         );
 
@@ -1997,6 +2029,9 @@ impl Store {
                           ELSE excluded.kind END, \
               body = CASE WHEN messages.edited IN (1, 2) THEN messages.body \
                           ELSE excluded.body END, \
+              body_ts = CASE WHEN messages.edited IN (1, 2) THEN messages.body_ts \
+                             WHEN excluded.body IS NOT messages.body THEN 0 \
+                             ELSE messages.body_ts END, \
               media_json = CASE WHEN messages.edited IN (1, 2) \
                                   THEN messages.media_json \
                                   ELSE excluded.media_json END, \
@@ -2201,10 +2236,12 @@ impl Store {
         // carried it onto a body that never received the edit)
         // where the target row itself shows the edit is not the
         // one stored: the row is still unknown (-1), or the
-        // delivery's ordering key beats the positive watermark
-        // a landed correction left (a zero watermark records
-        // no key for the stored edit at all, so no key beats
-        // it). That alias is demoted and the
+        // delivery's ordering key beats the stored body's own
+        // key (the key of the edit that produced the body now
+        // stored; a body written without a key has none, so no
+        // key beats it, and the watermark, which can describe
+        // an earlier edit the body never came from, is not
+        // compared here). That alias is demoted and the
         // delivery is decided by the target row checks below
         // instead. The check is scoped to this chat, so an
         // alias with the same id in another conversation never
@@ -2223,7 +2260,7 @@ impl Store {
                 if let Some((alias_target, alias_unproven, alias_confirmed)) = already {
                     let row_state: Option<(i64, i64)> = tx
                         .query_row(
-                            "SELECT edited, edit_ts FROM messages \
+                            "SELECT edited, body_ts FROM messages \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                             params![session.as_str(), chat_jid.as_str(), target_id],
                             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -2233,8 +2270,8 @@ impl Store {
                         && alias_confirmed == 0
                         && alias_target == target_id
                         && match row_state {
-                            Some((edited, watermark)) => {
-                                edited == -1 || (watermark > 0 && msg.edit_order_key() > watermark)
+                            Some((edited, body_key)) => {
+                                edited == -1 || (body_key > 0 && msg.edit_order_key() > body_key)
                             }
                             None => false,
                         };
@@ -2375,7 +2412,7 @@ impl Store {
             } else if let Some(body) = &msg.body {
                 tx.execute(
                     "UPDATE messages SET body = ?4, edited = 1, \
-                     edit_ts = MAX(edit_ts, ?5) \
+                     edit_ts = MAX(edit_ts, ?5), body_ts = ?5 \
                      WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                     params![
                         session.as_str(),
@@ -2397,8 +2434,8 @@ impl Store {
             tx.execute(
                 "INSERT INTO messages \
                  (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
-                  is_from_me, quoted_id, read_flag, edited, edit_ts) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12)",
+                  is_from_me, quoted_id, read_flag, edited, edit_ts, body_ts) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12)",
                 params![
                     session.as_str(),
                     chat_jid.as_str(),
@@ -2615,11 +2652,13 @@ impl Store {
         // An unproven alias is demoted only where the row
         // itself shows the edit is not the one stored: the row
         // is still unknown (-1), or the delivery's key beats
-        // the positive watermark a landed correction left (a
-        // second carried alias whose correction arrives after
-        // the first one marked the row; a zero watermark
-        // records no key for the stored edit, so no key beats
-        // it and a keyless stored edit keeps its protection).
+        // the stored body's own key (a second carried alias
+        // whose correction arrives after the first one marked
+        // the row and keyed its body; a body written without
+        // a key, by a keyless edit or a plain delivery, has
+        // no key to beat, and the watermark is not compared
+        // here because it can describe an earlier edit the
+        // stored body never came from).
         // The delivery then falls
         // through to the normal decision path below instead of
         // short-circuiting: a body that already matches is a
@@ -2648,7 +2687,7 @@ impl Store {
                 if let Some((alias_target, alias_unproven, alias_confirmed)) = already {
                     let row_state: Option<(i64, i64)> = tx
                         .query_row(
-                            "SELECT edited, edit_ts FROM messages \
+                            "SELECT edited, body_ts FROM messages \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                             params![session.as_str(), chat.as_str(), target.0],
                             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -2658,9 +2697,9 @@ impl Store {
                         && alias_confirmed == 0
                         && alias_target == target.0
                         && match row_state {
-                            Some((edited, watermark)) => {
+                            Some((edited, body_key)) => {
                                 edited == -1
-                                    || (watermark > 0 && edit_ts.is_some_and(|key| key > watermark))
+                                    || (body_key > 0 && edit_ts.is_some_and(|key| key > body_key))
                             }
                             None => false,
                         };
@@ -2853,14 +2892,15 @@ impl Store {
             None => stored_edit_ts,
         };
         let changed = tx.execute(
-            "UPDATE messages SET body = ?4, edited = 1, edit_ts = ?5 \
+            "UPDATE messages SET body = ?4, edited = 1, edit_ts = ?5, body_ts = ?6 \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
             params![
                 session.as_str(),
                 chat.as_str(),
                 target.0,
                 new_body,
-                applied_edit_ts
+                applied_edit_ts,
+                edit_ts.unwrap_or(0)
             ],
         )?;
         if changed == 0 {
@@ -13569,11 +13609,8 @@ mod tests {
                 params![lid.as_str(), pn.as_str()],
             )
             .unwrap();
-            conn.execute(
-                "UPDATE messages SET edited = -1, edit_ts = 950_000",
-                [],
-            )
-            .unwrap();
+            conn.execute("UPDATE messages SET edited = -1, edit_ts = 950_000", [])
+                .unwrap();
             for (alias, id) in [("r3-edit-0", "x1"), ("r3-edit-9", "x2")] {
                 conn.execute(
                     "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
