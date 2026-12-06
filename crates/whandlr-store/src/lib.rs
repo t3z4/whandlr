@@ -14215,4 +14215,119 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn b22r3_a_lid_addressed_bodyless_alias_delivery_is_refused_before_any_merge() {
+        // The LID addressed twin of the previous test, from the
+        // same review's follow-up: the alias lives in the phone
+        // number chat, but the bodyless delivery is addressed
+        // to the LID chat, which has no pairing yet, so a
+        // pre-check that only looks in the addressed chat
+        // cannot see the alias. Pairing discovery then merges
+        // (here the LID copy carries the higher watermark, so
+        // the merge raises the target's watermark) before the
+        // in-transaction guard refuses the delivery. The
+        // pre-check must also look in the chat the delivery's
+        // own pairing would canonicalize to.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r3-bodylesslid-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r3fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        {
+            let store = Store::open(&db).unwrap();
+            store.register_session(&session, false).unwrap();
+            store
+                .upsert_message(
+                    &session,
+                    &msg("m1", &lid, &lid, 100, Some("r3 lid wording"), false),
+                )
+                .unwrap();
+            {
+                let conn = store.lock();
+                conn.execute(
+                    "INSERT INTO lid_pn_map (session, lid, pn) \
+                     VALUES ('r3fix', '99887766554433@lid', ?1)",
+                    params![pn.as_str()],
+                )
+                .unwrap();
+            }
+            store
+                .upsert_message(
+                    &session,
+                    &msg("m1", &pn, &pn, 100, Some("r3 original wording"), false),
+                )
+                .unwrap();
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = -1, edit_ts = 300_000 WHERE id = 'm1' AND chat_jid = ?1",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE messages SET edit_ts = 500_000 WHERE id = 'm1' AND chat_jid = ?1",
+                params![lid.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('r3fix', ?1, 'r3-alias-m', 'm1')",
+                params![pn.as_str()],
+            )
+            .unwrap();
+        }
+        // This open marks the carried alias unproven (the chat
+        // is a paired phone number chat through the other LID).
+        let store = Store::open(&db).unwrap();
+        // A bodyless delivery addressed to the LID chat
+        // through the alias, carrying the pairing in its
+        // sender alt.
+        let mut bodyless = msg("r3-alias-m", &lid, &lid, 400, None, false);
+        bodyless.sender_alt = Some(pn.clone());
+        bodyless.edit_timestamp_ms = Some(400_000);
+        let stored = store
+            .upsert_edited_message(
+                &session,
+                &bodyless,
+                Some(&MessageId("r3-alias-m".to_owned())),
+            )
+            .unwrap();
+        assert!(!stored, "control: the bodyless delivery is refused");
+        {
+            let conn = store.lock();
+            let pairs: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM lid_pn_map WHERE lid = ?1",
+                    params![lid.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(pairs, 0, "a refused delivery must not teach a pairing");
+            let mark: i64 = conn
+                .query_row(
+                    "SELECT edit_ts FROM messages WHERE id = 'm1' AND chat_jid = ?1",
+                    params![pn.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                mark, 300_000,
+                "a refused delivery must not merge or raise the watermark"
+            );
+            let lid_rows: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE chat_jid = ?1",
+                    params![lid.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(lid_rows, 1, "the LID copy must stay in its own thread");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
