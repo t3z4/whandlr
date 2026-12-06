@@ -9187,6 +9187,88 @@ mod tests {
     }
 
     #[test]
+    fn r15_a_pre_upgrade_edit_recovers_its_ordering_key_from_its_receipt() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-r15-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("alpha").unwrap();
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        // The legacy state: a message edited before the upgrade
+        // (marker restored by the alias, no ordering key), the
+        // edit's alias, and the edit's saved send receipt.
+        {
+            let store = Store::open(&db).unwrap();
+            store.register_session(&session, false).unwrap();
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, \
+                 body, media_json, is_from_me, quoted_id, read_flag, edited, edit_ts) \
+                 VALUES ('alpha', ?1, 'm1', ?1, 100, 'text', \
+                         'pre-upgrade edit wording', NULL, 0, NULL, 0, 1, 0)",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('alpha', ?1, 'e1', 'm1')",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO operations (op_id, session, status, result_json, content_hash) \
+                 VALUES ('op1', 'alpha', 'succeeded', \
+                         '{\"operation_id\":\"op1\",\"status\":\"sent\",\
+                           \"message_id\":\"e1\",\"chat_jid\":\"6281234567890@s.whatsapp.net\",\
+                           \"timestamp_unix\":300,\"edit_timestamp_ms\":null}', '')",
+                [],
+            )
+            .unwrap();
+        }
+        // Reopening recovers the key from the receipt (second
+        // 300, start of second at millisecond precision): an
+        // inbound edit made earlier must now be refused, and a
+        // demonstrably newer one still applies.
+        let store = Store::open(&db).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_detailed(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "older inbound wording",
+                    Some(&MessageId("e-old".to_owned())),
+                    Some(200_000),
+                )
+                .unwrap(),
+            EditOutcome::Stale,
+            "an edit older than the recovered key must be refused"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the message must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("pre-upgrade edit wording"));
+        assert_eq!(
+            store
+                .apply_edit_detailed(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "newer inbound wording",
+                    Some(&MessageId("e-new".to_owned())),
+                    Some(400_000),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn merge_preview_follows_an_edited_duplicate_that_is_the_newest_message() {
         let Some((store, session, _chat, _sender)) = fixtures() else {
             return;
