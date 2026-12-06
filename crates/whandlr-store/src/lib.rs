@@ -203,7 +203,7 @@ CREATE TABLE IF NOT EXISTS superseded_edits (
     msg_id TEXT NOT NULL,
     edit_ts INTEGER NOT NULL,
     body_hash TEXT NOT NULL,
-    keyed INTEGER NOT NULL DEFAULT 1,
+    keyed INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session, chat_jid, msg_id, edit_ts, body_hash)
 );
 CREATE TABLE IF NOT EXISTS tokens (
@@ -706,10 +706,16 @@ fn merge_lid_thread(
         }
         drop(stmt);
         for (id, edit_ts, body, keyed) in discards {
+            // Two merges can discard the same body at the same
+            // key with different classifications (one copy
+            // keyed, one not): the record keeps the greater
+            // classification, regardless of merge order.
             tx.execute(
-                "INSERT OR IGNORE INTO superseded_edits \
+                "INSERT INTO superseded_edits \
                  (session, chat_jid, msg_id, edit_ts, body_hash, keyed) \
-                 VALUES (?1, ?3, ?4, ?5, ?6, ?7)",
+                 VALUES (?1, ?3, ?4, ?5, ?6, ?7) \
+                 ON CONFLICT (session, chat_jid, msg_id, edit_ts, body_hash) \
+                 DO UPDATE SET keyed = MAX(keyed, excluded.keyed)",
                 params![session, lid, pn, id, edit_ts, hash_token(&body), keyed],
             )?;
         }
@@ -1311,12 +1317,14 @@ impl Store {
         );
         // The keyed flag on superseded_edits, which databases
         // created before it existed do not have yet: records
-        // written before the flag existed were all written
-        // under rules that keyed them by the discarded body's
-        // own key or the merge base equivalent, so they
-        // default to keyed.
+        // written before the flag existed carry only the
+        // surviving watermark, not the discarded body's own
+        // key, so they default to unkeyed. The id-less replay
+        // path consults every record either way; the default
+        // only decides that the carried paths, which require
+        // a keyed record, ignore legacy discards.
         let _ = conn.execute(
-            "ALTER TABLE superseded_edits ADD COLUMN keyed INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE superseded_edits ADD COLUMN keyed INTEGER NOT NULL DEFAULT 0",
             [],
         );
 
