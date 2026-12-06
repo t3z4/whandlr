@@ -1974,7 +1974,7 @@ impl Store {
                 // The alias recorded here can be shadowed by a
                 // legacy envelope row under the same id: reconcile
                 // it on this path too.
-                delete_confirmed_envelope_row(&tx, session.as_str(), &chat_jid, &edit_id.0)?;
+                delete_confirmed_envelope_row(&tx, session.as_str(), chat_jid.as_str(), &edit_id.0)?;
             }
         }
         let surviving_body: Option<String> = tx.query_row(
