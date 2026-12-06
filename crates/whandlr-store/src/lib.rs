@@ -11768,6 +11768,22 @@ mod tests {
         );
         drop(store);
         let store = Store::open(&db).unwrap();
+        {
+            let conn = store.lock();
+            let flags: (i64, i64) = conn
+                .query_row(
+                    "SELECT unproven, confirmed FROM message_aliases \
+                     WHERE alias_id = 'r2-edit-1'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                flags,
+                (0, 1),
+                "the same body confirmation must survive the reopen unmarked"
+            );
+        }
         let outcome = store
             .apply_edit_detailed(
                 &session,
@@ -13510,6 +13526,111 @@ mod tests {
             .unwrap()
             .expect("the row must still be stored");
         assert_eq!(fetched.body.as_deref(), Some("r3 corrected wording"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r3_a_carried_replay_must_not_replace_an_unkeyed_body() {
+        // Round 3, second full review: the watermark orders
+        // only bodies that carry a key. A row can hold a
+        // positive watermark (recovered from a send receipt)
+        // while its stored body arrives through a write that
+        // carries no ordering key: a plain delivery with a
+        // changed body on an unknown row, or a keyless edit.
+        // Both writes mark the row edited and leave the
+        // watermark untouched, so a second carried alias whose
+        // key merely beats that watermark was demoted and
+        // replaced a body the watermark never described. One
+        // message per write path.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r3-unkeyed-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r3fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        {
+            let store = Store::open(&db).unwrap();
+            store.register_session(&session, false).unwrap();
+            for id in ["x1", "x2"] {
+                store
+                    .upsert_message(
+                        &session,
+                        &msg(id, &pn, &pn, 100, Some("r3 original wording"), false),
+                    )
+                    .unwrap();
+            }
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO lid_pn_map (session, lid, pn) VALUES ('r3fix', ?1, ?2)",
+                params![lid.as_str(), pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE messages SET edited = -1, edit_ts = 950_000",
+                [],
+            )
+            .unwrap();
+            for (alias, id) in [("r3-edit-0", "x1"), ("r3-edit-9", "x2")] {
+                conn.execute(
+                    "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                     VALUES ('r3fix', ?1, ?2, ?3)",
+                    params![pn.as_str(), alias, id],
+                )
+                .unwrap();
+            }
+        }
+        // This open marks both carried aliases unproven.
+        let store = Store::open(&db).unwrap();
+        // Path 1: a plain delivery with a changed body lands
+        // on the unknown row and marks it, keylessly.
+        let landed = store
+            .upsert_message(
+                &session,
+                &msg("x1", &pn, &pn, 100, Some("r3 delivered correction"), false),
+            )
+            .unwrap();
+        assert!(landed, "control: the plain correction must land");
+        // Path 2: a keyless edit lands on the unknown row.
+        let applied = store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("x2".to_owned()),
+                "r3 keyless correction",
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(applied, "control: the keyless edit must land");
+        for (id, alias, kept) in [
+            ("x1", "r3-edit-0", "r3 delivered correction"),
+            ("x2", "r3-edit-9", "r3 keyless correction"),
+        ] {
+            let outcome = store
+                .apply_edit_detailed(
+                    &session,
+                    &pn,
+                    &MessageId(id.to_owned()),
+                    "r3 older wording",
+                    Some(&MessageId(alias.to_owned())),
+                    Some(990_000),
+                )
+                .unwrap();
+            assert_eq!(
+                outcome,
+                EditOutcome::Duplicate,
+                "a carried replay must not replace a body that has no ordering key ({id})"
+            );
+            let fetched = store
+                .get_message(&session, &pn, &MessageId(id.to_owned()))
+                .unwrap()
+                .expect("the row must still be stored");
+            assert_eq!(fetched.body.as_deref(), Some(kept));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
