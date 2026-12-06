@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ fix a stale redelivery of an edited message replacing its kind, media, sender, direction and quoted target while its body was refused: a marked row now keeps all of those, and a redelivery can still correct its timestamp and fill a quoted target that was never stored
 + fix thread merges discarding an edit when the same message existed in both the lid and phone number threads: an edit applied under the lid before the pairing was learned now survives the merge instead of the unedited phone number copy, a redelivery that changes a stored body counts as an edit for the merge, a stale redelivery no longer reverts a message already marked edited, an edit whose timestamp shows it was made earlier no longer overwrites a later edit when the two persist out of order, and an incoming edit carrying the protocol edit signal now lands on a message already marked edited instead of being dropped as a stale redelivery, except that a pre-upgrade phone number copy whose edit state is unknown keeps its body even when the lid copy was edited after the upgrade
 + fix the owner-set cancellation audit row being lost when the current owner could not be read
 + fix session owner-set starting the daemon before checking the session exists, which bound owners for other sessions and connected them when the session id was mistyped

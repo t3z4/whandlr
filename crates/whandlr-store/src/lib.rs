@@ -1789,18 +1789,45 @@ impl Store {
         // stored without one) is enrichment, not an edit, and does
         // not mark the row, so it cannot outrank a confirmed edit
         // in a later merge.
+        // The protection covers the whole row, not only the body:
+        // kind, media, sender, direction and quoted target are
+        // fixed when a message is sent, so a redelivery whose body
+        // is refused for a marked row must not replace them either,
+        // or the stored record mixes the marked version's body
+        // with the stale version's metadata. Two fields still
+        // update on a marked row: ts, because a redelivery can
+        // correct it (the original arriving after an edit fallback
+        // stored the row at the edit time, with the chat row
+        // recomputed below), and read_flag, which only ever rises.
+        // A stored quoted target is never replaced on a marked
+        // row, but a missing one is filled: a fallback row stored
+        // from a protocol edit envelope carries no quoted target
+        // (the envelope extraction reads none), so the original's
+        // arrival restores it, the same enrichment as filling a
+        // body that was stored empty.
         conn.execute(
             "INSERT INTO messages \
              (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
               is_from_me, quoted_id, read_flag) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
              ON CONFLICT (session, chat_jid, id) DO UPDATE SET \
-              sender_jid = excluded.sender_jid, ts = excluded.ts, \
-              kind = excluded.kind, \
+              sender_jid = CASE WHEN messages.edited IN (1, 2) \
+                                  THEN messages.sender_jid \
+                                  ELSE excluded.sender_jid END, \
+              ts = excluded.ts, \
+              kind = CASE WHEN messages.edited IN (1, 2) THEN messages.kind \
+                          ELSE excluded.kind END, \
               body = CASE WHEN messages.edited IN (1, 2) THEN messages.body \
                           ELSE excluded.body END, \
-              media_json = excluded.media_json, is_from_me = excluded.is_from_me, \
-              quoted_id = excluded.quoted_id, \
+              media_json = CASE WHEN messages.edited IN (1, 2) \
+                                  THEN messages.media_json \
+                                  ELSE excluded.media_json END, \
+              is_from_me = CASE WHEN messages.edited IN (1, 2) \
+                                  THEN messages.is_from_me \
+                                  ELSE excluded.is_from_me END, \
+              quoted_id = CASE WHEN messages.edited IN (1, 2) \
+                                  THEN COALESCE(messages.quoted_id, excluded.quoted_id) \
+                                  ELSE excluded.quoted_id END, \
               edited = CASE WHEN messages.edited IN (1, 2) THEN messages.edited \
                             WHEN messages.body IS NOT NULL \
                              AND excluded.body IS NOT messages.body THEN 1 \
@@ -9992,6 +10019,117 @@ mod tests {
             .search(&session, "second edited", Some(&pn), None, None, None, 50)
             .unwrap();
         assert_eq!(hits.len(), 1, "search must match the second edit");
+    }
+
+    #[test]
+    fn upsert_redelivery_of_a_marked_row_keeps_its_metadata() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let other = Jid::parse("6289998887770@s.whatsapp.net").unwrap();
+        let mut original = msg(
+            "m1",
+            &chat,
+            &sender,
+            100,
+            Some("shared original wording"),
+            false,
+        );
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(42),
+            file_name: Some("photo.jpg".to_owned()),
+        });
+        original.quoted_id = Some(MessageId("q1".to_owned()));
+        store.upsert_message(&session, &original).unwrap();
+        assert!(store
+            .apply_edit(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "first edited wording",
+                None,
+            )
+            .unwrap());
+        // A divergent redelivery of the pre-edit original: its body
+        // is refused for a marked row, so its other fields must be
+        // refused too, or the stored record mixes two versions.
+        // The timestamp is the one exception: a redelivery that
+        // corrects it (the original arriving after an edit fallback
+        // stored the row at the edit time) still applies, as
+        // r8_original_after_fallback_corrects_the_chat_activity pins.
+        let mut replay = msg(
+            "m1",
+            &chat,
+            &other,
+            200,
+            Some("second wording via upsert"),
+            true,
+        );
+        replay.kind = MessageKind::Video;
+        replay.media = Some(MediaMeta {
+            kind: MessageKind::Video,
+            mime: Some("video/mp4".to_owned()),
+            size_bytes: Some(99),
+            file_name: Some("clip.mp4".to_owned()),
+        });
+        replay.quoted_id = Some(MessageId("q2".to_owned()));
+        store.upsert_message(&session, &replay).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the message must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("first edited wording"));
+        assert_eq!(fetched.kind, MessageKind::Image, "kind must stay");
+        assert_eq!(fetched.media, original.media, "media must stay");
+        assert_eq!(fetched.sender_jid, sender, "sender must stay");
+        assert!(!fetched.is_from_me, "is_from_me must stay");
+        assert_eq!(
+            fetched.quoted_id,
+            Some(MessageId("q1".to_owned())),
+            "quoted_id must stay"
+        );
+        assert_eq!(
+            fetched.timestamp_unix, 200,
+            "a ts correction on redelivery is intentional and still applies"
+        );
+    }
+
+    #[test]
+    fn upsert_after_an_edit_fallback_fills_the_missing_quoted_target() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        // An edit arrives before its original: the fallback row is
+        // stored from the edit envelope, which carries no quoted
+        // target, at the edit time.
+        store
+            .upsert_edited_message(
+                &session,
+                &msg("m1", &pn, &pn, 300, Some("edited wording"), false),
+                Some(&MessageId("e1".to_owned())),
+            )
+            .unwrap();
+        // The original arrives with its quoted target and its own
+        // time: the edited body stands, the timestamp is corrected,
+        // and the quoted target the fallback never stored is filled.
+        let mut original = msg("m1", &pn, &pn, 100, Some("original wording"), false);
+        original.quoted_id = Some(MessageId("q1".to_owned()));
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the message must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("edited wording"));
+        assert_eq!(fetched.timestamp_unix, 100);
+        assert_eq!(
+            fetched.quoted_id,
+            Some(MessageId("q1".to_owned())),
+            "the original must restore the quoted target the fallback lacked"
+        );
     }
 
     #[test]
