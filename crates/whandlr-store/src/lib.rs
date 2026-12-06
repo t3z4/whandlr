@@ -11871,11 +11871,8 @@ mod tests {
         let (store, session, pn, dir) = b22r2_poisoned("bodylessrow", false);
         {
             let conn = store.lock();
-            conn.execute(
-                "UPDATE messages SET body = NULL WHERE id = 'x1'",
-                [],
-            )
-            .unwrap();
+            conn.execute("UPDATE messages SET body = NULL WHERE id = 'x1'", [])
+                .unwrap();
         }
         let mut carried = msg("x1", &pn, &pn, 100, None, false);
         carried.edit_timestamp_ms = Some(900_000);
@@ -11916,14 +11913,7 @@ mod tests {
         // reclassify the alias either.
         let (store, session, pn, dir) = b22r2_poisoned("fallbackstale", true);
         let db = dir.join("whandlr.db");
-        let mut stale = msg(
-            "x1",
-            &pn,
-            &pn,
-            100,
-            Some("r2 fresh stale phrasing"),
-            false,
-        );
+        let mut stale = msg("x1", &pn, &pn, 100, Some("r2 fresh stale phrasing"), false);
         stale.edit_timestamp_ms = Some(200_000);
         let stored = store
             .upsert_edited_message(
@@ -11976,14 +11966,7 @@ mod tests {
         store
             .upsert_message(
                 &session,
-                &msg(
-                    "x1",
-                    &pn,
-                    &pn,
-                    100,
-                    Some("r2 original phrasing one"),
-                    false,
-                ),
+                &msg("x1", &pn, &pn, 100, Some("r2 original phrasing one"), false),
             )
             .unwrap();
         store
@@ -12077,14 +12060,7 @@ mod tests {
         store
             .upsert_message(
                 &session,
-                &msg(
-                    "x1",
-                    &pn,
-                    &pn,
-                    100,
-                    Some("r2 original phrasing one"),
-                    false,
-                ),
+                &msg("x1", &pn, &pn, 100, Some("r2 original phrasing one"), false),
             )
             .unwrap();
         store
