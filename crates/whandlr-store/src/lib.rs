@@ -11900,10 +11900,15 @@ mod tests {
     fn b22r2_a_merge_discarded_carried_alias_stays_refused_at_the_stored_key() {
         // A merge that keeps the PN body records the discarded
         // LID body as superseded and moves the edit's alias
-        // into the PN chat. The alias starts unmarked, but the
-        // reopen pass marks it because the PN row is unknown;
-        // its redelivery at the stored key must still be
-        // refused through the discard record.
+        // into the PN chat. This fixture is the confirmed alias
+        // control: the alias was recorded as confirmed when its
+        // edit applied on the LID copy, the merge copies that
+        // confirmation, and a reopen does not clear it, so its
+        // redelivery at the stored key is refused at the alias
+        // gate. The companion round 3 test below builds the
+        // unconfirmed fixture whose replay falls through the
+        // gate and is refused by the discard record itself, on
+        // both edit paths.
         let dir = std::path::PathBuf::from(format!(
             "/tmp/whandlr-store-b22r2-discard-{}",
             std::process::id()
@@ -13121,6 +13126,160 @@ mod tests {
             .unwrap()
             .expect("the row must still be stored");
         assert_eq!(fetched.body.as_deref(), Some("r3 corrected wording"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r3_an_unconfirmed_carried_alias_reaches_the_discard_check() {
+        // Round 3, finding 5: the round 2 discard test's alias
+        // is confirmed before the reopen, so its replay stops
+        // at the alias gate and would pass even without the
+        // discard check. This fixture keeps both aliases
+        // unconfirmed: each LID copy carries a body and an
+        // ordering key but no adjudicated alias (its row was
+        // never marked edited), so the merge records each LID
+        // body as superseded at the stored key, moves each
+        // alias onto the unknown PN survivor, and marks it
+        // unproven (the reopen pass keeps that mark). A replay
+        // at the stored key whose body matches the discard
+        // record then falls through the alias gate and can only
+        // be refused by the discard lookup itself: the stored
+        // body differs, so the body match no-op cannot produce
+        // the refusal. Both edit paths are checked, one message
+        // per path, because each path confirms the alias it
+        // adjudicates.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r3-discard-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r3fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        let store = Store::open(&db).unwrap();
+        store.register_session(&session, false).unwrap();
+        for (id, kept, discarded) in [
+            ("x1", "r3 kept wording one", "r3 discarded wording one"),
+            ("x2", "r3 kept wording two", "r3 discarded wording two"),
+        ] {
+            store
+                .upsert_message(&session, &msg(id, &pn, &pn, 100, Some(kept), false))
+                .unwrap();
+            store
+                .upsert_message(
+                    &session,
+                    &msg(id, &lid, &lid, 100, Some(discarded), false),
+                )
+                .unwrap();
+        }
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = -1 WHERE chat_jid = ?1",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE messages SET edit_ts = 300_000 WHERE chat_jid = ?1",
+                params![lid.as_str()],
+            )
+            .unwrap();
+            for (alias, id) in [("r3-discard-1", "x1"), ("r3-discard-2", "x2")] {
+                conn.execute(
+                    "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                     VALUES ('r3fix', ?1, ?2, ?3)",
+                    params![lid.as_str(), alias, id],
+                )
+                .unwrap();
+            }
+        }
+        let mut trigger = msg("x9", &lid, &lid, 400, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        {
+            let conn = store.lock();
+            let discarded: i64 = conn
+                .query_row("SELECT COUNT(*) FROM superseded_edits", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(
+                discarded, 2,
+                "the merge must record both discarded LID bodies"
+            );
+        }
+        drop(store);
+        let store = Store::open(&db).unwrap();
+        {
+            let conn = store.lock();
+            for alias in ["r3-discard-1", "r3-discard-2"] {
+                let flags: (i64, i64) = conn
+                    .query_row(
+                        "SELECT unproven, confirmed FROM message_aliases \
+                         WHERE alias_id = ?1",
+                        params![alias],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    flags,
+                    (1, 0),
+                    "the alias must reach the replay unproven and unconfirmed, \
+                     so the alias gate demotes it instead of refusing it"
+                );
+            }
+        }
+        // The normal edit path: the replay is refused by the
+        // discard record, not by the alias gate.
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r3 discarded wording one",
+                Some(&MessageId("r3-discard-1".to_owned())),
+                Some(300_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Duplicate,
+            "a replay matching the discard record must be refused by it"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("r3 kept wording one"));
+        // The fallback path: the same refusal, reported as not
+        // stored, with the body unchanged.
+        let mut delivery = msg(
+            "x2",
+            &pn,
+            &pn,
+            400,
+            Some("r3 discarded wording two"),
+            false,
+        );
+        delivery.edit_timestamp_ms = Some(300_000);
+        let stored = store
+            .upsert_edited_message(
+                &session,
+                &delivery,
+                Some(&MessageId("r3-discard-2".to_owned())),
+            )
+            .unwrap();
+        assert!(
+            !stored,
+            "the fallback replay matching the discard record must not be stored"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x2".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("r3 kept wording two"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
