@@ -2860,9 +2860,13 @@ impl Store {
                 // and its id was handed out by the send that made
                 // it: record the alias before returning, so the id
                 // still resolves to its target instead of reporting
-                // not found for a successful edit.
+                // not found for a successful edit. An edit id that
+                // equals the incoming address was only used to
+                // resolve the target (the address itself resolved
+                // through that alias), so it adjudicates no alias
+                // and nothing is recorded or confirmed for it.
                 if let Some(edit_id) = edit_id {
-                    if edit_id != target {
+                    if edit_id != target && edit_id != original_id {
                         tx.execute(
                             "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
                              VALUES (?1, ?2, ?3, ?4) \
@@ -2938,12 +2942,14 @@ impl Store {
             )?;
         }
         if let Some(edit_id) = edit_id {
-            if edit_id != target {
+            if edit_id != target && edit_id != original_id {
                 // The edit just landed, so its alias is
                 // adjudicated in this same transaction: record
                 // it confirmed, so no later classification (the
                 // reopen marking pass, a merge move) can treat
-                // it as an unclassified legacy alias.
+                // it as an unclassified legacy alias. An edit id
+                // equal to the incoming address adjudicates no
+                // alias: the address only resolved the target.
                 tx.execute(
                     "INSERT INTO message_aliases \
                      (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
