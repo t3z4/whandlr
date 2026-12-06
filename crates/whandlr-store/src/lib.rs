@@ -1502,6 +1502,10 @@ impl Store {
             params![id.as_str()],
         )?;
         conn.execute(
+            "DELETE FROM superseded_edits WHERE session = ?1",
+            params![id.as_str()],
+        )?;
+        conn.execute(
             "DELETE FROM lid_pn_map WHERE session = ?1",
             params![id.as_str()],
         )?;
@@ -2209,6 +2213,31 @@ impl Store {
                      ON CONFLICT (session, chat_jid, alias_id) \
                      DO UPDATE SET canonical_id = excluded.canonical_id",
                     params![session.as_str(), chat.as_str(), edit_id.0, target.0],
+                )?;
+                // A database written before edits were recognised
+                // can hold the edit envelope itself as a standalone
+                // bodyless row under the edit id. That row shadows
+                // the alias just recorded (an id lookup finds the
+                // row before the alias), so a confirmed envelope
+                // row is removed: bodyless and medialess, which an
+                // ordinary message never is. A row carrying a body
+                // or media of its own is an ordinary message whose
+                // id merely collides, and it is kept.
+                tx.execute(
+                    "DELETE FROM messages \
+                     WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
+                       AND body IS NULL AND media_json IS NULL",
+                    params![session.as_str(), chat.as_str(), edit_id.0],
+                )?;
+                tx.execute(
+                    "DELETE FROM messages_fts \
+                     WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
+                    params![session.as_str(), chat.as_str(), edit_id.0],
+                )?;
+                tx.execute(
+                    "DELETE FROM superseded_edits \
+                     WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
+                    params![session.as_str(), chat.as_str(), edit_id.0],
                 )?;
             }
         }
@@ -3091,6 +3120,10 @@ impl Store {
             params![session.as_str(), chat.as_str()],
         )?;
         conn.execute(
+            "DELETE FROM superseded_edits WHERE session = ?1 AND chat_jid = ?2",
+            params![session.as_str(), chat.as_str()],
+        )?;
+        conn.execute(
             "DELETE FROM messages WHERE session = ?1 AND chat_jid = ?2",
             params![session.as_str(), chat.as_str()],
         )?;
@@ -3125,6 +3158,10 @@ impl Store {
         )?;
         conn.execute(
             "DELETE FROM message_aliases WHERE session = ?1 AND chat_jid = ?2",
+            params![session.as_str(), chat.as_str()],
+        )?;
+        conn.execute(
+            "DELETE FROM superseded_edits WHERE session = ?1 AND chat_jid = ?2",
             params![session.as_str(), chat.as_str()],
         )?;
         let changed = conn.execute(
