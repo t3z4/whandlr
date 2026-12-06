@@ -2223,53 +2223,66 @@ impl Store {
                 probe_chats.push(lid.clone());
                 probe_chats.push(pn.clone());
             }
-            for probe_chat in probe_chats {
-                let addressed: Option<(String, i64, i64)> = match conn.query_row(
-                    "SELECT canonical_id, unproven, confirmed FROM message_aliases \
-                     WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
-                    params![session.as_str(), probe_chat, msg.id.0],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                ) {
-                    Ok(found) => Some(found),
-                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
-                    Err(err) => return Err(err.into()),
-                };
-                if let Some((canonical_id, unproven, confirmed)) = addressed {
-                    if canonical_id != msg.id.0 && unproven != 0 && confirmed == 0 {
-                        return Ok(false);
-                    }
+            // Both ids the delivery can be refused for: the
+            // address it arrives under and the distinct edit id
+            // it names, which the in-transaction alias gate
+            // adjudicates the same way.
+            let mut candidate_ids: Vec<&str> = vec![msg.id.0.as_str()];
+            if let Some(edit_id) = edit_id {
+                if edit_id.0 != msg.id.0 {
+                    candidate_ids.push(edit_id.0.as_str());
                 }
             }
-            // An alias that still sits unmarked in the LID chat
-            // of a pairing this delivery would teach is refused
-            // too when its target row is unknown on the phone
-            // number side: the merge would move it onto that
-            // row and mark it unproven in the same commit, so
-            // the in-transaction guard would refuse it, but
-            // only after the pairing and merge had committed.
-            for (lid, pn) in &taught_pairs {
-                let in_lid_chat: Option<(String, i64)> = match conn.query_row(
-                    "SELECT canonical_id, confirmed FROM message_aliases \
-                     WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
-                    params![session.as_str(), lid, msg.id.0],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                ) {
-                    Ok(found) => Some(found),
-                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
-                    Err(err) => return Err(err.into()),
-                };
-                if let Some((canonical_id, confirmed)) = in_lid_chat {
-                    if canonical_id != msg.id.0 && confirmed == 0 {
-                        let target_edited: Option<i64> = conn
-                            .query_row(
-                                "SELECT edited FROM messages \
-                                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
-                                params![session.as_str(), pn, canonical_id],
-                                |row| row.get(0),
-                            )
-                            .ok();
-                        if target_edited == Some(-1) {
+            for candidate_id in candidate_ids {
+                for probe_chat in &probe_chats {
+                    let addressed: Option<(String, i64, i64)> = match conn.query_row(
+                        "SELECT canonical_id, unproven, confirmed FROM message_aliases \
+                         WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+                        params![session.as_str(), probe_chat, candidate_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    ) {
+                        Ok(found) => Some(found),
+                        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                        Err(err) => return Err(err.into()),
+                    };
+                    if let Some((canonical_id, unproven, confirmed)) = addressed {
+                        if canonical_id != candidate_id && unproven != 0 && confirmed == 0 {
                             return Ok(false);
+                        }
+                    }
+                }
+                // An alias that still sits unmarked in the LID
+                // chat of a pairing this delivery would teach
+                // is refused too when its target row is unknown
+                // on the phone number side: the merge would
+                // move it onto that row and mark it unproven in
+                // the same commit, so the in-transaction guard
+                // would refuse it, but only after the pairing
+                // and merge had committed.
+                for (lid, pn) in &taught_pairs {
+                    let in_lid_chat: Option<(String, i64)> = match conn.query_row(
+                        "SELECT canonical_id, confirmed FROM message_aliases \
+                         WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+                        params![session.as_str(), lid, candidate_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    ) {
+                        Ok(found) => Some(found),
+                        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                        Err(err) => return Err(err.into()),
+                    };
+                    if let Some((canonical_id, confirmed)) = in_lid_chat {
+                        if canonical_id != candidate_id && confirmed == 0 {
+                            let target_edited: Option<i64> = conn
+                                .query_row(
+                                    "SELECT edited FROM messages \
+                                     WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                                    params![session.as_str(), pn, canonical_id],
+                                    |row| row.get(0),
+                                )
+                                .ok();
+                            if target_edited == Some(-1) {
+                                return Ok(false);
+                            }
                         }
                     }
                 }
@@ -2974,15 +2987,6 @@ impl Store {
                              DO UPDATE SET canonical_id = excluded.canonical_id",
                             params![session.as_str(), chat.as_str(), edit_id.0, target.0],
                         )?;
-                        // The alias recorded here can be shadowed
-                        // by a legacy envelope row under the same
-                        // id: reconcile it on this path too.
-                        delete_confirmed_envelope_row(
-                            &tx,
-                            session.as_str(),
-                            chat.as_str(),
-                            &edit_id.0,
-                        )?;
                         // The refusal adjudicates the alias:
                         // mark it confirmed so the reopen
                         // marking pass never reclassifies a
@@ -2992,6 +2996,21 @@ impl Store {
                             "UPDATE message_aliases SET unproven = 0, confirmed = 1 \
                              WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
                             params![session.as_str(), chat.as_str(), edit_id.0],
+                        )?;
+                    }
+                    if edit_id != target {
+                        // The alias for this edit, recorded or
+                        // pre-existing, can be shadowed by a
+                        // legacy envelope row under the same id:
+                        // reconcile it on this path too. The
+                        // cleanup is not part of the
+                        // adjudication above, so it also runs
+                        // for an address-only edit id.
+                        delete_confirmed_envelope_row(
+                            &tx,
+                            session.as_str(),
+                            chat.as_str(),
+                            &edit_id.0,
                         )?;
                     }
                 }
@@ -3059,10 +3078,15 @@ impl Store {
                                    unproven = 0, confirmed = 1",
                     params![session.as_str(), chat.as_str(), edit_id.0, target.0],
                 )?;
-                // The alias just recorded can be shadowed by a
-                // legacy envelope row under the same id: reconcile
-                // it in this transaction (see
-                // delete_confirmed_envelope_row).
+            }
+            if edit_id != target {
+                // The alias for this edit, recorded or
+                // pre-existing, can be shadowed by a legacy
+                // envelope row under the same id: reconcile it
+                // in this transaction (see
+                // delete_confirmed_envelope_row). The cleanup
+                // is not part of the adjudication above, so it
+                // also runs for an address-only edit id.
                 delete_confirmed_envelope_row(&tx, session.as_str(), chat.as_str(), &edit_id.0)?;
             }
         }
