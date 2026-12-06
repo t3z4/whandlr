@@ -2269,12 +2269,30 @@ impl Store {
             // is still learned below, but an alias recorded
             // there must not refuse this delivery.
             let canonical_addressed = canonical_chat_conn(&conn, session.as_str(), &msg.chat_jid);
+            // The phone number sides of the addressed
+            // conversation itself: pairings involving the
+            // addressed chat, and the canonical chat when it
+            // is a phone number. A delivery can teach a
+            // second LID form of the same contact through its
+            // sender; that pairing shares this phone number
+            // side even though it does not involve the
+            // addressed JID.
+            let mut addressed_pns: Vec<&str> = taught_pairs
+                .iter()
+                .filter(|(lid, pn)| {
+                    lid == msg.chat_jid.as_str() || pn == msg.chat_jid.as_str()
+                })
+                .map(|(_, pn)| pn.as_str())
+                .collect();
+            if canonical_addressed.kind() == JidKind::User {
+                addressed_pns.push(canonical_addressed.as_str());
+            }
             let probe_pairs: Vec<(String, String)> = taught_pairs
                 .iter()
                 .filter(|(lid, pn)| {
                     lid == msg.chat_jid.as_str()
                         || pn == msg.chat_jid.as_str()
-                        || pn == canonical_addressed.as_str()
+                        || addressed_pns.contains(&pn.as_str())
                 })
                 .cloned()
                 .collect();
@@ -15528,6 +15546,87 @@ mod tests {
                 conn.execute("DELETE FROM lid_pn_map", []).unwrap();
             }
             drop(store);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r3_a_bodyless_delivery_teaching_both_lid_pairings_is_refused_up_front() {
+        // Round 3, eighth full review: neither LID form is
+        // mapped yet. A delivery in the first form's chat
+        // from the second form, with the phone number as its
+        // sender alt, teaches both pairings at once. The
+        // alias it is addressed through sits unmarked in the
+        // second form's chat, targeting an unknown phone
+        // number row: the first merge would move and mark
+        // it, and the guard would refuse the delivery with
+        // both pairings already committed. The probe pairs
+        // must include every pairing that shares the
+        // addressed conversation's phone number side, not
+        // only pairings involving the addressed JID or the
+        // already canonical chat.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r3-bothlids-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r3fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid1 = Jid::parse("11223344556677@lid").unwrap();
+        let lid2 = Jid::parse("22334455667788@lid").unwrap();
+        let store = Store::open(&db).unwrap();
+        store.register_session(&session, false).unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("r3 original wording"), false),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = -1, edit_ts = 300_000 WHERE id = 'm1'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('r3fix', ?1, 'r3-alias-t', 'm1')",
+                params![lid2.as_str()],
+            )
+            .unwrap();
+        }
+        let mut bodyless = msg("r3-alias-t", &lid1, &lid2, 400, None, false);
+        bodyless.sender_alt = Some(pn.clone());
+        bodyless.edit_timestamp_ms = Some(400_000);
+        let stored = store
+            .upsert_edited_message(
+                &session,
+                &bodyless,
+                Some(&MessageId("r3-alias-t".to_owned())),
+            )
+            .unwrap();
+        assert!(!stored, "control: the bodyless delivery is refused");
+        {
+            let conn = store.lock();
+            let pairs: i64 = conn
+                .query_row("SELECT COUNT(*) FROM lid_pn_map", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(pairs, 0, "a refused delivery must not teach any pairing");
+            let alias_chat: String = conn
+                .query_row(
+                    "SELECT chat_jid FROM message_aliases WHERE alias_id = 'r3-alias-t'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                alias_chat,
+                lid2.as_str(),
+                "a refused delivery must not move the alias"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
