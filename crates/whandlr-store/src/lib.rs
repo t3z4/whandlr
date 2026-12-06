@@ -1349,6 +1349,15 @@ impl Store {
             )?;
         }
         migration.commit()?;
+        // The ALTERs above ignore their results (a failure
+        // usually means the column is already present), but an
+        // open must not succeed with a column the rest of the
+        // store writes to actually missing, for example when a
+        // busy error, not a duplicate column, made the ALTER
+        // fail: probe both columns the migrations just owned,
+        // so a missing one fails this open instead of every
+        // later write.
+        let _ = conn.prepare("SELECT edited, body_ts FROM messages LIMIT 0")?;
         // Mark the aliases a merge may have carried: an alias in
         // a chat that is the phone number side of a recorded
         // pairing is the only shape whose provenance is in
