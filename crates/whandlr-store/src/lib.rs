@@ -1999,8 +1999,9 @@ impl Store {
         // it: a row whose edit state is unknown (-1), where a
         // pre-upgrade merge may have carried the alias onto a
         // body that never received the edit, or a delivery
-        // whose ordering key beats the row's watermark, which
-        // no edit recorded against the row can do. That alias
+        // whose ordering key beats a known (nonzero) watermark
+        // on the row, which no edit recorded against the row
+        // can do. That alias
         // is unproven and the delivery is decided by the target
         // row checks below instead. The check is scoped to this
         // chat, so an alias with the same id in another
@@ -2028,7 +2029,8 @@ impl Store {
                     let unproven = alias_target == target_id
                         && match row_state {
                             Some((edited, watermark)) => {
-                                edited == -1 || msg.edit_order_key() > watermark
+                                edited == -1
+                                    || (watermark > 0 && msg.edit_order_key() > watermark)
                             }
                             None => false,
                         };
@@ -2331,16 +2333,21 @@ impl Store {
         // (edited = -1) is unproven: a pre-upgrade merge may
         // have carried the alias onto a survivor whose body
         // never received the edit (see the migration in `init`).
-        // Second, whatever the marker, an alias only proves an
-        // edit whose key the row's watermark already covers: an
-        // edit recorded against a row lands at or below its
-        // watermark (applying raises the watermark to at least
-        // the edit's key, and the stale branch only records an
-        // edit a watermark already above its key refused), so a
-        // delivery whose key beats the watermark names an edit
-        // no adjudication of this row has seen, for example a
-        // second carried alias whose correction arrives after
-        // the first one marked the row. An unproven delivery
+        // Second, where the watermark is known (above zero), an
+        // alias only proves an edit whose key the watermark
+        // already covers: an edit recorded against a row lands
+        // at or below its watermark (applying raises the
+        // watermark to at least the edit's key, and the stale
+        // branch only records an edit a watermark already above
+        // its key refused), so a delivery whose key beats a
+        // known watermark names an edit no adjudication of this
+        // row has seen, for example a second carried alias whose
+        // correction arrives after the first one marked the row.
+        // A zero watermark on a marked row proves nothing the
+        // other way: it means the row's key was never recovered
+        // (a legacy row whose edit left no receipt), not that no
+        // edit is covered, so the alias stays proven there. An
+        // unproven delivery
         // falls through to the normal decision path below
         // instead of short-circuiting: a body that already
         // matches is a genuine no-op duplicate (its key still
@@ -2378,7 +2385,9 @@ impl Store {
                     let unproven = alias_target == target.0
                         && match row_state {
                             Some((edited, watermark)) => {
-                                edited == -1 || edit_ts.is_some_and(|key| key > watermark)
+                                edited == -1
+                                    || (watermark > 0
+                                        && edit_ts.is_some_and(|key| key > watermark))
                             }
                             None => false,
                         };
@@ -11012,6 +11021,93 @@ mod tests {
             .expect("the row must still be stored");
         assert_eq!(fetched.body.as_deref(), Some("r2 corrected phrasing two"));
         assert_eq!(b22r2_mark(&store), (1, 300_000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r2_a_direct_alias_with_no_recovered_key_stays_a_duplicate() {
+        // The key bound on the alias proof needs a known
+        // watermark. A legacy row in an unpaired chat whose
+        // alias was recorded directly migrates to edited (1),
+        // but when no receipt recovers its key the watermark
+        // stays 0, which means unknown, not uncovered: a
+        // redelivery of an older recorded edit with a positive
+        // key must stay a duplicate, or it would revert the
+        // body the newer edit left.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r2-direct-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("alpha").unwrap();
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        {
+            let store = Store::open(&db).unwrap();
+            store.register_session(&session, false).unwrap();
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, \
+                 body, media_json, is_from_me, quoted_id, read_flag) \
+                 VALUES ('alpha', ?1, 'd1', ?1, 100, 'text', \
+                         'newer direct wording', NULL, 0, NULL, 0)",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            for alias in ["e-d-old", "e-d-new"] {
+                conn.execute(
+                    "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                     VALUES ('alpha', ?1, ?2, 'd1')",
+                    params![pn.as_str(), alias],
+                )
+                .unwrap();
+            }
+        }
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute("ALTER TABLE messages DROP COLUMN edited", [])
+            .unwrap();
+        raw.execute("ALTER TABLE messages DROP COLUMN edit_ts", [])
+            .unwrap();
+        raw.execute("ALTER TABLE messages DROP COLUMN winner_rowid", [])
+            .unwrap();
+        drop(raw);
+        let store = Store::open(&db).unwrap();
+        {
+            let conn = store.lock();
+            let state: (i64, i64) = conn
+                .query_row(
+                    "SELECT edited, edit_ts FROM messages WHERE id = 'd1'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                state,
+                (1, 0),
+                "the direct alias must migrate to edited with no recovered key"
+            );
+        }
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("d1".to_owned()),
+                "older direct wording",
+                Some(&MessageId("e-d-old".to_owned())),
+                Some(500_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Duplicate,
+            "a zero watermark is unknown, so the direct alias must stay proven"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("d1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("newer direct wording"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
