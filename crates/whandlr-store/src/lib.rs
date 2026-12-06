@@ -13069,21 +13069,10 @@ mod tests {
         // A same-id fallback at an older key: its message id is
         // the alias id itself, so it records no alias; the
         // ordering guard refuses it as stale.
-        let mut stale = msg(
-            "r3-alias-a",
-            &pn,
-            &pn,
-            200,
-            Some("r3 stale wording"),
-            false,
-        );
+        let mut stale = msg("r3-alias-a", &pn, &pn, 200, Some("r3 stale wording"), false);
         stale.edit_timestamp_ms = Some(200_000);
         let stored = store
-            .upsert_edited_message(
-                &session,
-                &stale,
-                Some(&MessageId("r3-alias-a".to_owned())),
-            )
+            .upsert_edited_message(&session, &stale, Some(&MessageId("r3-alias-a".to_owned())))
             .unwrap();
         assert!(!stored, "control: the stale fallback is not stored");
         {
@@ -13104,14 +13093,7 @@ mod tests {
         }
         // The later legitimate correction through the alias, at
         // a key above the watermark, must still land.
-        let mut correction = msg(
-            "m1",
-            &pn,
-            &pn,
-            400,
-            Some("r3 corrected wording"),
-            false,
-        );
+        let mut correction = msg("m1", &pn, &pn, 400, Some("r3 corrected wording"), false);
         correction.edit_timestamp_ms = Some(400_000);
         let stored = store
             .upsert_edited_message(
@@ -13168,10 +13150,7 @@ mod tests {
                 .upsert_message(&session, &msg(id, &pn, &pn, 100, Some(kept), false))
                 .unwrap();
             store
-                .upsert_message(
-                    &session,
-                    &msg(id, &lid, &lid, 100, Some(discarded), false),
-                )
+                .upsert_message(&session, &msg(id, &lid, &lid, 100, Some(discarded), false))
                 .unwrap();
         }
         {
@@ -13255,14 +13234,7 @@ mod tests {
         assert_eq!(fetched.body.as_deref(), Some("r3 kept wording one"));
         // The fallback path: the same refusal, reported as not
         // stored, with the body unchanged.
-        let mut delivery = msg(
-            "x2",
-            &pn,
-            &pn,
-            400,
-            Some("r3 discarded wording two"),
-            false,
-        );
+        let mut delivery = msg("x2", &pn, &pn, 400, Some("r3 discarded wording two"), false);
         delivery.edit_timestamp_ms = Some(300_000);
         let stored = store
             .upsert_edited_message(
