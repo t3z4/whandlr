@@ -1231,9 +1231,8 @@ impl Store {
         // policy. The pass is idempotent and runs on every open;
         // once a key is recovered it is never lowered.
         {
-            let mut alias_stmt = conn.prepare(
-                "SELECT session, chat_jid, alias_id, canonical_id FROM message_aliases",
-            )?;
+            let mut alias_stmt = conn
+                .prepare("SELECT session, chat_jid, alias_id, canonical_id FROM message_aliases")?;
             let aliases = alias_stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -1283,8 +1282,7 @@ impl Store {
                 }
                 drop(receipt_stmt);
                 for (session, chat_jid, alias_id, canonical_id) in &alias_rows {
-                    let Some((receipt_chat, key)) =
-                        keys.get(&(session.clone(), alias_id.clone()))
+                    let Some((receipt_chat, key)) = keys.get(&(session.clone(), alias_id.clone()))
                     else {
                         continue;
                     };
@@ -9273,10 +9271,8 @@ mod tests {
 
     #[test]
     fn r15_a_pre_upgrade_edit_recovers_its_ordering_key_from_its_receipt() {
-        let dir = std::path::PathBuf::from(format!(
-            "/tmp/whandlr-store-r15-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::path::PathBuf::from(format!("/tmp/whandlr-store-r15-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(std::fs::create_dir_all(&dir).is_ok());
         let db = dir.join("whandlr.db");
