@@ -12152,7 +12152,14 @@ mod tests {
         store
             .upsert_message(
                 &session,
-                &msg("x1", &lid, &lid, 100, Some("r2 original phrasing one"), false),
+                &msg(
+                    "x1",
+                    &lid,
+                    &lid,
+                    100,
+                    Some("r2 original phrasing one"),
+                    false,
+                ),
             )
             .unwrap();
         {
@@ -12230,7 +12237,14 @@ mod tests {
         store
             .upsert_message(
                 &session,
-                &msg("x1", &lid, &lid, 100, Some("r2 original phrasing one"), false),
+                &msg(
+                    "x1",
+                    &lid,
+                    &lid,
+                    100,
+                    Some("r2 original phrasing one"),
+                    false,
+                ),
             )
             .unwrap();
         {
@@ -12309,7 +12323,14 @@ mod tests {
         store
             .upsert_message(
                 &session,
-                &msg("x1", &lid, &lid, 100, Some("r2 original phrasing one"), false),
+                &msg(
+                    "x1",
+                    &lid,
+                    &lid,
+                    100,
+                    Some("r2 original phrasing one"),
+                    false,
+                ),
             )
             .unwrap();
         {
