@@ -11720,7 +11720,14 @@ mod tests {
         store
             .upsert_message(
                 &session,
-                &msg("x1", &lid, &lid, 100, Some("r2 original phrasing one"), false),
+                &msg(
+                    "x1",
+                    &lid,
+                    &lid,
+                    100,
+                    Some("r2 original phrasing one"),
+                    false,
+                ),
             )
             .unwrap();
         {
@@ -11797,11 +11804,7 @@ mod tests {
         let mut carried = msg("x1", &pn, &pn, 100, None, false);
         carried.edit_timestamp_ms = Some(900_000);
         let stored = store
-            .upsert_edited_message(
-                &session,
-                &carried,
-                Some(&MessageId("r2-edit-1".to_owned())),
-            )
+            .upsert_edited_message(&session, &carried, Some(&MessageId("r2-edit-1".to_owned())))
             .unwrap();
         assert!(!stored, "a bodyless carried delivery stores nothing");
         assert_eq!(
