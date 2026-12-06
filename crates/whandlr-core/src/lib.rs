@@ -451,8 +451,7 @@ impl NormalizedMessage {
     /// out-of-range value becomes the current time, and
     /// `MessageInfo` exposes no flag telling a real value from a
     /// synthesized one, so a synthesized key could mis-order an
-    /// edit. Real WhatsApp servers always stamp `t`, so this
-    /// does not arise from a genuine delivery.
+    /// edit. Real WhatsApp servers always stamp `t`.
     pub fn edit_order_key(&self) -> i64 {
         self.edit_timestamp_ms
             .unwrap_or_else(|| self.timestamp_unix.saturating_mul(1000).saturating_add(999))
