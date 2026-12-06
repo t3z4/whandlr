@@ -9350,6 +9350,183 @@ mod tests {
     }
 
     #[test]
+    fn r16_a_later_merge_does_not_forget_an_earlier_discard() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid1 = Jid::parse("27170734866654@lid").unwrap();
+        let lid2 = Jid::parse("19998887776655@lid").unwrap();
+        // The first merge discards the lid edit body at key
+        // 300999, keeping the phone number edit.
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "pn edit wording",
+                Some(&MessageId("e-pn".to_owned())),
+                Some(100_000),
+            )
+            .unwrap());
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &lid1, &lid1, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &lid1,
+                &MessageId("m1".to_owned()),
+                "lid edit wording",
+                None,
+                Some(300_999),
+            )
+            .unwrap());
+        store.bind_owner(&session, &pn, Some(&lid1)).unwrap();
+        // The discard is recorded as a hash, not the body text.
+        {
+            let conn = store.lock();
+            let stored: String = conn
+                .query_row("SELECT body_hash FROM superseded_edits", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(stored.len(), 64, "the record holds a hash, got {stored}");
+            assert_ne!(stored, "lid edit wording");
+        }
+        // A distinct edit legitimately restores the discarded
+        // body at the same key.
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "lid edit wording",
+                Some(&MessageId("e-restore".to_owned())),
+                Some(300_999),
+            )
+            .unwrap());
+        // A second lid merges into the same chat, carrying an
+        // unrelated message: it does not touch m1, and it must
+        // not forget the earlier discard record.
+        store
+            .upsert_message(
+                &session,
+                &msg("m2", &lid2, &lid2, 100, Some("unrelated wording"), false),
+            )
+            .unwrap();
+        store.set_owner(&session, &pn, Some(&lid2)).unwrap();
+        // A distinct edit writes a third body at the same key.
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "third wording",
+                Some(&MessageId("e-third".to_owned())),
+                Some(300_999),
+            )
+            .unwrap());
+        // The exact replay of the discarded edit is still
+        // refused: it must not overwrite the third body.
+        assert_eq!(
+            store
+                .apply_edit_detailed(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "lid edit wording",
+                    None,
+                    Some(300_999),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the replay of the edit discarded by the first merge must stay refused"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the message must survive under pn");
+        assert_eq!(fetched.body.as_deref(), Some("third wording"));
+    }
+
+    #[test]
+    fn r16_receipt_key_recovery_matches_a_receipt_recorded_under_the_lid() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-r16-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("alpha").unwrap();
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // Legacy state as in the r15 recovery construction, but
+        // the send happened under the lid thread, so the receipt
+        // names the lid while the alias now lives under the
+        // phone number chat after the merge.
+        {
+            let store = Store::open(&db).unwrap();
+            store.register_session(&session, false).unwrap();
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO lid_pn_map (session, lid, pn) VALUES ('alpha', ?1, ?2)",
+                params![lid.as_str(), pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, \
+                 body, media_json, is_from_me, quoted_id, read_flag, edited, edit_ts) \
+                 VALUES ('alpha', ?1, 'm1', ?1, 100, 'text', \
+                         'pre-upgrade edit wording', NULL, 0, NULL, 0, 1, 0)",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('alpha', ?1, 'e1', 'm1')",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO operations (op_id, session, status, result_json, content_hash) \
+                 VALUES ('op1', 'alpha', 'succeeded', \
+                         '{\"operation_id\":\"op1\",\"status\":\"sent\",\
+                           \"message_id\":\"e1\",\"chat_jid\":\"27170734866654@lid\",\
+                           \"timestamp_unix\":300,\"edit_timestamp_ms\":null}', '')",
+                [],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_detailed(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "older inbound wording",
+                    Some(&MessageId("e-old".to_owned())),
+                    Some(200_000),
+                )
+                .unwrap(),
+            EditOutcome::Stale,
+            "the lid receipt must still recover the key after canonicalization"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn merge_preview_follows_an_edited_duplicate_that_is_the_newest_message() {
         let Some((store, session, _chat, _sender)) = fixtures() else {
             return;
