@@ -2279,9 +2279,7 @@ impl Store {
             // addressed JID.
             let mut addressed_pns: Vec<&str> = taught_pairs
                 .iter()
-                .filter(|(lid, pn)| {
-                    lid == msg.chat_jid.as_str() || pn == msg.chat_jid.as_str()
-                })
+                .filter(|(lid, pn)| lid == msg.chat_jid.as_str() || pn == msg.chat_jid.as_str())
                 .map(|(_, pn)| pn.as_str())
                 .collect();
             if canonical_addressed.kind() == JidKind::User {
