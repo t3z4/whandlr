@@ -2254,25 +2254,32 @@ impl Store {
             }
             // The refusal probes are scoped to the chats this
             // delivery's own alias decision can touch: the
-            // pairings involving the addressed chat. Every
-            // pairing that can carry this delivery's alias
-            // involves the addressed chat (the chat pair, and
-            // in a direct chat the sender pair, where the
+            // pairings involving the addressed chat, plus any
+            // pairing whose phone number side is the addressed
+            // conversation's canonical chat (a second LID form
+            // of the same contact, taught through the sender
+            // of a delivery in the first form's chat). Every
+            // other pairing that can carry this delivery's
+            // alias involves the addressed chat (the chat pair,
+            // and in a direct chat the sender pair, where the
             // sender is the chat's other party). A pairing the
             // delivery teaches for a different conversation,
             // such as a group sender's own direct chat or the
             // account's own pairing on an outgoing delivery,
             // is still learned below, but an alias recorded
             // there must not refuse this delivery.
+            let canonical_addressed =
+                canonical_chat_conn(&conn, session.as_str(), &msg.chat_jid);
             let probe_pairs: Vec<(String, String)> = taught_pairs
                 .iter()
-                .filter(|(lid, pn)| lid == msg.chat_jid.as_str() || pn == msg.chat_jid.as_str())
+                .filter(|(lid, pn)| {
+                    lid == msg.chat_jid.as_str()
+                        || pn == msg.chat_jid.as_str()
+                        || pn == canonical_addressed.as_str()
+                })
                 .cloned()
                 .collect();
-            let mut probe_chats: Vec<String> =
-                vec![canonical_chat_conn(&conn, session.as_str(), &msg.chat_jid)
-                    .as_str()
-                    .to_owned()];
+            let mut probe_chats: Vec<String> = vec![canonical_addressed.as_str().to_owned()];
             for (lid, pn) in &probe_pairs {
                 probe_chats.push(lid.clone());
                 probe_chats.push(pn.clone());
@@ -2301,7 +2308,48 @@ impl Store {
                     };
                     if let Some((canonical_id, unproven, confirmed)) = addressed {
                         if canonical_id != candidate_id && unproven != 0 && confirmed == 0 {
-                            return Ok(false);
+                            // A delivery with no distinct edit
+                            // id is judged on the address alias
+                            // state the merge produces: when a
+                            // pairing this delivery teaches
+                            // holds the same alias confirmed on
+                            // its LID side, the merge resolves
+                            // the collision to confirmed and
+                            // the in-transaction guard accepts
+                            // the delivery, so it is not
+                            // refused here. Deliveries with a
+                            // distinct edit id keep the early
+                            // refusal: the in-transaction edit
+                            // id gate would refuse them after
+                            // the merge committed.
+                            let no_distinct_id =
+                                edit_id.is_none_or(|edit| edit.0 == msg.id.0);
+                            let mut merge_confirms = false;
+                            if no_distinct_id && candidate_id == msg.id.0.as_str() {
+                                for (lid, _) in &probe_pairs {
+                                    let lid_flags: Option<i64> = conn
+                                        .query_row(
+                                            "SELECT confirmed FROM message_aliases \
+                                             WHERE session = ?1 AND chat_jid = ?2 \
+                                               AND alias_id = ?3 AND canonical_id = ?4",
+                                            params![
+                                                session.as_str(),
+                                                lid,
+                                                candidate_id,
+                                                canonical_id
+                                            ],
+                                            |row| row.get(0),
+                                        )
+                                        .ok();
+                                    if lid_flags == Some(1) {
+                                        merge_confirms = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !merge_confirms {
+                                return Ok(false);
+                            }
                         }
                     }
                 }
