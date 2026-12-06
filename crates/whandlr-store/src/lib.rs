@@ -1789,18 +1789,39 @@ impl Store {
         // stored without one) is enrichment, not an edit, and does
         // not mark the row, so it cannot outrank a confirmed edit
         // in a later merge.
+        // The protection covers the whole row, not only the body:
+        // kind, media, sender, direction and quoted target are
+        // fixed when a message is sent, so a redelivery whose body
+        // is refused for a marked row must not replace them either,
+        // or the stored record mixes the marked version's body
+        // with the stale version's metadata. Two fields still
+        // update on a marked row: ts, because a redelivery can
+        // correct it (the original arriving after an edit fallback
+        // stored the row at the edit time, with the chat row
+        // recomputed below), and read_flag, which only ever rises.
         conn.execute(
             "INSERT INTO messages \
              (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
               is_from_me, quoted_id, read_flag) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
              ON CONFLICT (session, chat_jid, id) DO UPDATE SET \
-              sender_jid = excluded.sender_jid, ts = excluded.ts, \
-              kind = excluded.kind, \
+              sender_jid = CASE WHEN messages.edited IN (1, 2) \
+                                  THEN messages.sender_jid \
+                                  ELSE excluded.sender_jid END, \
+              ts = excluded.ts, \
+              kind = CASE WHEN messages.edited IN (1, 2) THEN messages.kind \
+                          ELSE excluded.kind END, \
               body = CASE WHEN messages.edited IN (1, 2) THEN messages.body \
                           ELSE excluded.body END, \
-              media_json = excluded.media_json, is_from_me = excluded.is_from_me, \
-              quoted_id = excluded.quoted_id, \
+              media_json = CASE WHEN messages.edited IN (1, 2) \
+                                  THEN messages.media_json \
+                                  ELSE excluded.media_json END, \
+              is_from_me = CASE WHEN messages.edited IN (1, 2) \
+                                  THEN messages.is_from_me \
+                                  ELSE excluded.is_from_me END, \
+              quoted_id = CASE WHEN messages.edited IN (1, 2) \
+                                  THEN messages.quoted_id \
+                                  ELSE excluded.quoted_id END, \
               edited = CASE WHEN messages.edited IN (1, 2) THEN messages.edited \
                             WHEN messages.body IS NOT NULL \
                              AND excluded.body IS NOT messages.body THEN 1 \
