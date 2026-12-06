@@ -15054,4 +15054,120 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn b22r3_a_keyed_discard_survives_an_unkeyed_record_for_the_same_body() {
+        // Round 3, sixth full review: two merges can discard
+        // the same body at the same key, once without a body
+        // key (unkeyed) and once with one (keyed). The record
+        // table keys on the body and key, so the second insert
+        // collided with the first and was ignored, keeping
+        // whichever classification arrived first: a keyed
+        // discard could be masked by an earlier unkeyed
+        // record, and a carried replay of that body would
+        // then fall through instead of being refused. The
+        // insert must keep the greater classification.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r3-keyedcollision-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r3fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid1 = Jid::parse("11223344556677@lid").unwrap();
+        let lid2 = Jid::parse("22334455667788@lid").unwrap();
+        let store = Store::open(&db).unwrap();
+        store.register_session(&session, false).unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("x1", &pn, &pn, 100, Some("r3 kept wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("x1", &lid1, &lid1, 100, Some("r3 discarded wording"), false),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = -1, edit_ts = 300_000 WHERE chat_jid = ?1",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            // The first LID copy's body was never keyed; its
+            // watermark came from receipt recovery.
+            conn.execute(
+                "UPDATE messages SET edited = 1, edit_ts = 300_000, body_ts = 0 \
+                 WHERE chat_jid = ?1",
+                params![lid1.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('r3fix', ?1, 'r3-edit-e', 'x1')",
+                params![pn.as_str()],
+            )
+            .unwrap();
+        }
+        let mut trigger = msg("x9", &lid1, &lid1, 400, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        // The second LID form of the same contact holds the
+        // same discarded body, this time keyed.
+        store
+            .upsert_message(
+                &session,
+                &msg("x1", &lid2, &lid2, 100, Some("r3 discarded wording"), false),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = 1, edit_ts = 300_000, body_ts = 300_000 \
+                 WHERE chat_jid = ?1",
+                params![lid2.as_str()],
+            )
+            .unwrap();
+        }
+        let mut trigger = msg("x8", &lid2, &lid2, 400, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        {
+            let conn = store.lock();
+            let keyed: i64 = conn
+                .query_row(
+                    "SELECT keyed FROM superseded_edits WHERE msg_id = 'x1'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                keyed, 1,
+                "the keyed discard must win the collision with the unkeyed record"
+            );
+        }
+        drop(store);
+        let store = Store::open(&db).unwrap();
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r3 discarded wording",
+                Some(&MessageId("r3-edit-e".to_owned())),
+                Some(300_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Duplicate,
+            "the carried replay of the keyed discarded body must be refused"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
