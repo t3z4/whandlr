@@ -2244,229 +2244,33 @@ impl Store {
         };
         let read_flag: i64 = i64::from(msg.is_from_me);
         let conn = self.lock();
-        // A bodyless delivery addressed through an unproven,
-        // unconfirmed alias is refused outright (the same guard
-        // runs again inside the transaction below), and the
-        // refusal must come before pairing discovery: learning
-        // a pairing from a refused delivery would commit a
-        // merge the delivery was never entitled to cause. The
-        // pre-check looks in the chat the delivery addresses
-        // and in both chats of every pairing the delivery
-        // itself would teach, which is where a carried alias
-        // lives when the delivery is addressed to the LID
-        // form, and it also refuses the alias the merge would
-        // mark only once the pairing commits; the
-        // in-transaction guard still covers anything left
-        // over.
-        if msg.body.is_none() {
-            // The pairings this delivery would teach, derived
-            // with the same direction gating pairing discovery
-            // uses: the sender pair always, the chat pair with
-            // the sender alt on incoming deliveries, the chat
-            // pair with the recipient alt on outgoing ones.
-            let mut taught_pairs: Vec<(String, String)> = Vec::new();
-            if let Some(alt) = &msg.sender_alt {
-                if let Some(pair) = lid_pn_pair(&msg.sender_jid, alt) {
-                    taught_pairs.push(pair);
-                }
-                if !msg.is_from_me {
-                    if let Some(pair) = lid_pn_pair(&msg.chat_jid, alt) {
-                        taught_pairs.push(pair);
-                    }
-                }
-            }
-            if let Some(alt) = &msg.recipient_alt {
-                if msg.is_from_me {
-                    if let Some(pair) = lid_pn_pair(&msg.chat_jid, alt) {
-                        taught_pairs.push(pair);
-                    }
-                }
-            }
-            // The refusal probes are scoped to the chats this
-            // delivery's own alias decision can touch: the
-            // pairings involving the addressed chat, plus any
-            // pairing whose phone number side is the addressed
-            // conversation's canonical chat (a second LID form
-            // of the same contact, taught through the sender
-            // of a delivery in the first form's chat). Every
-            // other pairing that can carry this delivery's
-            // alias involves the addressed chat (the chat pair,
-            // and in a direct chat the sender pair, where the
-            // sender is the chat's other party). A pairing the
-            // delivery teaches for a different conversation,
-            // such as a group sender's own direct chat or the
-            // account's own pairing on an outgoing delivery,
-            // is still learned below, but an alias recorded
-            // there must not refuse this delivery.
-            let canonical_addressed = canonical_chat_conn(&conn, session.as_str(), &msg.chat_jid);
-            // The phone number sides of the addressed
-            // conversation itself: pairings involving the
-            // addressed chat, and the canonical chat when it
-            // is a phone number. A delivery can teach a
-            // second LID form of the same contact through its
-            // sender; that pairing shares this phone number
-            // side even though it does not involve the
-            // addressed JID.
-            let mut addressed_pns: Vec<&str> = taught_pairs
-                .iter()
-                .filter(|(lid, pn)| lid == msg.chat_jid.as_str() || pn == msg.chat_jid.as_str())
-                .map(|(_, pn)| pn.as_str())
-                .collect();
-            if canonical_addressed.kind() == JidKind::User {
-                addressed_pns.push(canonical_addressed.as_str());
-            }
-            let probe_pairs: Vec<(String, String)> = taught_pairs
-                .iter()
-                .filter(|(lid, pn)| {
-                    lid == msg.chat_jid.as_str()
-                        || pn == msg.chat_jid.as_str()
-                        || addressed_pns.contains(&pn.as_str())
-                })
-                .cloned()
-                .collect();
-            let mut probe_chats: Vec<String> = vec![canonical_addressed.as_str().to_owned()];
-            for (lid, pn) in &probe_pairs {
-                probe_chats.push(lid.clone());
-                probe_chats.push(pn.clone());
-            }
-            // Both ids the delivery can be refused for: the
-            // address it arrives under and the distinct edit id
-            // it names, which the in-transaction alias gate
-            // adjudicates the same way.
-            let mut candidate_ids: Vec<&str> = vec![msg.id.0.as_str()];
-            if let Some(edit_id) = edit_id {
-                if edit_id.0 != msg.id.0 {
-                    candidate_ids.push(edit_id.0.as_str());
-                }
-            }
-            for candidate_id in candidate_ids {
-                for probe_chat in &probe_chats {
-                    let addressed: Option<(String, i64, i64)> = match conn.query_row(
-                        "SELECT canonical_id, unproven, confirmed FROM message_aliases \
-                         WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
-                        params![session.as_str(), probe_chat, candidate_id],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    ) {
-                        Ok(found) => Some(found),
-                        Err(rusqlite::Error::QueryReturnedNoRows) => None,
-                        Err(err) => return Err(err.into()),
-                    };
-                    if let Some((canonical_id, unproven, confirmed)) = addressed {
-                        if canonical_id != candidate_id && unproven != 0 && confirmed == 0 {
-                            // The address alias is judged on
-                            // the state the merge produces: when
-                            // a pairing this delivery teaches
-                            // holds the same alias on its LID
-                            // side, the merge confirms it there
-                            // before moving it, either because
-                            // it is already confirmed or because
-                            // its LID row is proven edited, and
-                            // the collision resolves the phone
-                            // number alias to confirmed, so the
-                            // in-transaction guard accepts the
-                            // delivery and it is not refused
-                            // here. A distinct edit id is
-                            // judged separately, on its own
-                            // flags, in its own pass below.
-                            let mut merge_confirms = false;
-                            if candidate_id == msg.id.0.as_str() {
-                                for (lid, _) in &probe_pairs {
-                                    let lid_flags: Option<i64> = conn
-                                        .query_row(
-                                            "SELECT confirmed FROM message_aliases \
-                                             WHERE session = ?1 AND chat_jid = ?2 \
-                                               AND alias_id = ?3 AND canonical_id = ?4",
-                                            params![
-                                                session.as_str(),
-                                                lid,
-                                                candidate_id,
-                                                canonical_id
-                                            ],
-                                            |row| row.get(0),
-                                        )
-                                        .ok();
-                                    let lid_edited: Option<i64> = conn
-                                        .query_row(
-                                            "SELECT edited FROM messages \
-                                             WHERE session = ?1 AND chat_jid = ?2 \
-                                               AND id = ?3",
-                                            params![session.as_str(), lid, canonical_id],
-                                            |row| row.get(0),
-                                        )
-                                        .ok();
-                                    if lid_flags == Some(1)
-                                        || (lid_flags.is_some() && lid_edited == Some(1))
-                                    {
-                                        merge_confirms = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if !merge_confirms {
-                                return Ok(false);
-                            }
-                        }
-                    }
-                }
-                // An alias that still sits unmarked in the LID
-                // chat of a pairing this delivery would teach
-                // is refused too when its target row is unknown
-                // on the phone number side: the merge would
-                // move it onto that row and mark it unproven in
-                // the same commit, so the in-transaction guard
-                // would refuse it, but only after the pairing
-                // and merge had committed.
-                for (lid, pn) in &probe_pairs {
-                    let in_lid_chat: Option<(String, i64)> = match conn.query_row(
-                        "SELECT canonical_id, confirmed FROM message_aliases \
-                         WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
-                        params![session.as_str(), lid, candidate_id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    ) {
-                        Ok(found) => Some(found),
-                        Err(rusqlite::Error::QueryReturnedNoRows) => None,
-                        Err(err) => return Err(err.into()),
-                    };
-                    if let Some((canonical_id, confirmed)) = in_lid_chat {
-                        if canonical_id != candidate_id && confirmed == 0 {
-                            let target_edited: Option<i64> = conn
-                                .query_row(
-                                    "SELECT edited FROM messages \
-                                     WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
-                                    params![session.as_str(), pn, canonical_id],
-                                    |row| row.get(0),
-                                )
-                                .ok();
-                            // The merge confirms the aliases
-                            // of a LID row it proved edited
-                            // before moving them, so an alias
-                            // whose own LID row is edited does
-                            // not stay unproven through the
-                            // merge and is not refused.
-                            let lid_edited: Option<i64> = conn
-                                .query_row(
-                                    "SELECT edited FROM messages \
-                                     WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
-                                    params![session.as_str(), lid, canonical_id],
-                                    |row| row.get(0),
-                                )
-                                .ok();
-                            if target_edited == Some(-1) && lid_edited != Some(1) {
-                                return Ok(false);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        self.learn_lid_pn_pairs(&conn, session, msg)?;
-        let chat_jid = canonical_chat_conn(&conn, session.as_str(), &msg.chat_jid);
+        // Pairing discovery is staged inside this transaction:
+        // the pairings the delivery teaches and the thread
+        // merges they cause run here first, and every guard
+        // below judges the delivery on the alias state those
+        // merges actually produce, never on a pre-merge mirror
+        // of it. A pairing the recorded mapping already covers
+        // is ignored by the insert itself, a confirmation the
+        // merge produces is visible to the guards, and a pairing
+        // taught later in the same delivery counts for the
+        // guards judged after it, exactly as it would had the
+        // merges persisted. Every return before the final
+        // commit drops the transaction, so a refused delivery
+        // teaches no pairing and merges nothing: the staged
+        // discovery is rolled back with the refusal. The two
+        // paths below that commit before returning (a carried
+        // alias whose body already matches, and a keyed
+        // superseded discard) adjudicated the delivery against
+        // its row, so their pairings stand, as they did when
+        // pairing discovery committed on its own.
+        let tx = conn.unchecked_transaction()?;
+        self.learn_lid_pn_pairs_staged(&tx, session, msg)?;
+        let chat_jid = canonical_chat_conn(&tx, session.as_str(), &msg.chat_jid);
         let sender_jid = if chat_kind_of(&msg.chat_jid) == ChatKind::Dm {
-            canonical_chat_conn(&conn, session.as_str(), &msg.sender_jid)
+            canonical_chat_conn(&tx, session.as_str(), &msg.sender_jid)
         } else {
             msg.sender_jid.clone()
         };
-        let tx = conn.unchecked_transaction()?;
         // Recheck the edit ordering guard inside this transaction:
         // the caller's target miss and this write are separate
         // store operations, so another writer may have landed this
