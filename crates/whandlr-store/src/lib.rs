@@ -1195,15 +1195,29 @@ impl Store {
         // column is genuinely new, every stored row predates the
         // marker, so its edit state is unknown rather than
         // unedited: mark those rows -1, then restore 1 for the
-        // rows an edit id alias proves were edited. A merge treats
-        // an unknown phone number copy as not safely replaceable,
-        // so pre-upgrade duplicates keep the phone number body
-        // exactly as they did before the marker existed, while
-        // edits recorded after the upgrade carry the marker and
-        // are preserved. The column and both markings commit in
-        // one transaction, so an interrupted upgrade leaves the
-        // column absent and the next open retries the whole
-        // migration instead of keeping unmarked legacy rows.
+        // rows an edit id alias proves were edited. One alias
+        // shape does not prove its row: an alias sitting in a
+        // chat that is the phone number side of a recorded
+        // pairing may have been carried there by a pre-upgrade
+        // merge, and that merge kept the phone number body while
+        // discarding the edited lid body it moved the alias away
+        // from, so the alias can name an edit the surviving body
+        // never received. Such a row stays -1: unknown is the
+        // honest state for it, and a later delivery carrying the
+        // edited body can still land on it. An alias in any other
+        // chat could only have been recorded by an edit applied
+        // directly to that row (a carried alias requires a
+        // pairing, and the pairing record is what excludes the
+        // row), so those rows are restored to 1 as before. A
+        // merge treats an unknown phone number copy as not safely
+        // replaceable, so pre-upgrade duplicates keep the phone
+        // number body exactly as they did before the marker
+        // existed, while edits recorded after the upgrade carry
+        // the marker and are preserved. The column and both
+        // markings commit in one transaction, so an interrupted
+        // upgrade leaves the column absent and the next open
+        // retries the whole migration instead of keeping unmarked
+        // legacy rows.
         let migration = conn.unchecked_transaction()?;
         // When the ALTER fails the column already exists, and this
         // migration committed with it, so there is nothing to redo.
@@ -1220,7 +1234,11 @@ impl Store {
                      SELECT 1 FROM message_aliases AS a \
                      WHERE a.session = messages.session \
                        AND a.chat_jid = messages.chat_jid \
-                       AND a.canonical_id = messages.id)",
+                       AND a.canonical_id = messages.id) \
+                   AND NOT EXISTS (\
+                     SELECT 1 FROM lid_pn_map AS m \
+                     WHERE m.session = messages.session \
+                       AND m.pn = messages.chat_jid)",
                 [],
             )?;
         }
