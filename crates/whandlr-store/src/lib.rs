@@ -11730,10 +11730,13 @@ mod tests {
         // cleared in the same transaction, so a timestamped
         // redelivery of the applied correction is a duplicate
         // again, not a second fall-through that could revert a
-        // later edit whose application left the watermark
-        // unchanged (both edits here are untimestamped). The
-        // confirmation survives a reopen: the marking pass only
-        // re-marks aliases whose row is still unknown.
+        // later edit. The later edit carries a positive key
+        // below the replay key, so its body is keyed: without
+        // the confirmation the replay would demote the alias
+        // and revert it, which is what makes this test reach
+        // the confirmation at all. The confirmation survives a
+        // reopen: the marking pass only re-marks aliases whose
+        // row is still unknown.
         let (store, session, pn, dir) = b22r2_poisoned("confirm", false);
         let db = dir.join("whandlr.db");
         let outcome = store
@@ -11754,7 +11757,7 @@ mod tests {
                 &MessageId("x1".to_owned()),
                 "r2 third phrasing",
                 Some(&MessageId("r2-edit-2".to_owned())),
-                None,
+                Some(400_000),
             )
             .unwrap();
         assert_eq!(outcome, EditOutcome::Applied);
@@ -11849,6 +11852,10 @@ mod tests {
                 "the same body confirmation must survive the reopen unmarked"
             );
         }
+        // The later edit carries a positive key below the
+        // replay key, so its body is keyed: without the
+        // confirmation asserted above, the replay below would
+        // demote the alias and revert it.
         let outcome = store
             .apply_edit_detailed(
                 &session,
@@ -11856,7 +11863,7 @@ mod tests {
                 &MessageId("x1".to_owned()),
                 "r2 later phrasing",
                 Some(&MessageId("r2-edit-2".to_owned())),
-                None,
+                Some(400_000),
             )
             .unwrap();
         assert_eq!(outcome, EditOutcome::Applied);
@@ -13961,6 +13968,233 @@ mod tests {
             .unwrap();
         assert_eq!(body_ts, 900_000, "the landed edit must key its body");
         drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r3_a_discard_match_refuses_without_confirming_another_alias() {
+        // Round 3, fourth full review: a superseded record
+        // identifies a discarded body by message, key and body
+        // hash; it contains no edit id. A different unproven
+        // alias whose delivery happens to present the discarded
+        // body at the discarded key was refused by the record
+        // (correct) but also confirmed by it (wrong: the record
+        // adjudicated the discarded edit, not this alias, the
+        // same ruling the merge side already follows for
+        // unrelated aliases). The refusal must stand without
+        // the confirmation, on both edit paths; one message
+        // per path, each with its own alias for the same
+        // discarded body and key.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r3-discardconfirm-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r3fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        let store = Store::open(&db).unwrap();
+        store.register_session(&session, false).unwrap();
+        for (id, kept, discarded) in [
+            ("x1", "r3 kept wording one", "r3 discarded wording"),
+            ("x2", "r3 kept wording two", "r3 discarded wording"),
+        ] {
+            store
+                .upsert_message(&session, &msg(id, &pn, &pn, 100, Some(kept), false))
+                .unwrap();
+            store
+                .upsert_message(
+                    &session,
+                    &msg(id, &lid, &lid, 100, Some(discarded), false),
+                )
+                .unwrap();
+        }
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = -1 WHERE chat_jid = ?1",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE messages SET edit_ts = 300_000, body_ts = 300_000 WHERE chat_jid = ?1",
+                params![lid.as_str()],
+            )
+            .unwrap();
+            for (alias, id) in [("r3-other-1", "x1"), ("r3-other-2", "x2")] {
+                conn.execute(
+                    "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                     VALUES ('r3fix', ?1, ?2, ?3)",
+                    params![pn.as_str(), alias, id],
+                )
+                .unwrap();
+            }
+        }
+        let mut trigger = msg("x9", &lid, &lid, 400, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        drop(store);
+        let store = Store::open(&db).unwrap();
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r3 discarded wording",
+                Some(&MessageId("r3-other-1".to_owned())),
+                Some(300_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Duplicate,
+            "control: the discard record must still refuse the replay"
+        );
+        let mut delivery = msg("x2", &pn, &pn, 400, Some("r3 discarded wording"), false);
+        delivery.edit_timestamp_ms = Some(300_000);
+        let stored = store
+            .upsert_edited_message(
+                &session,
+                &delivery,
+                Some(&MessageId("r3-other-2".to_owned())),
+            )
+            .unwrap();
+        assert!(!stored, "control: the fallback replay must not be stored");
+        {
+            let conn = store.lock();
+            for alias in ["r3-other-1", "r3-other-2"] {
+                let flags: (i64, i64) = conn
+                    .query_row(
+                        "SELECT unproven, confirmed FROM message_aliases \
+                         WHERE alias_id = ?1",
+                        params![alias],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    flags,
+                    (1, 0),
+                    "a discard match adjudicates the discarded edit, not this alias ({alias})"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r3_a_bodyless_alias_delivery_is_refused_before_any_merge() {
+        // Round 3, fourth full review: the bodyless fallback
+        // guard runs inside the write transaction, but pairing
+        // discovery runs before it and commits on its own: a
+        // bodyless delivery addressed through an unproven alias
+        // that also teaches a new pairing merged the LID thread
+        // (raising the unknown target's watermark) before the
+        // guard refused it. The refusal must come first: a
+        // refused delivery teaches no pairing and merges
+        // nothing.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r3-bodylessmerge-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r3fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        {
+            let store = Store::open(&db).unwrap();
+            store.register_session(&session, false).unwrap();
+            store
+                .upsert_message(
+                    &session,
+                    &msg("y1", &lid, &lid, 100, Some("r3 lid only wording"), false),
+                )
+                .unwrap();
+            {
+                let conn = store.lock();
+                conn.execute(
+                    "INSERT INTO lid_pn_map (session, lid, pn) \
+                     VALUES ('r3fix', '99887766554433@lid', ?1)",
+                    params![pn.as_str()],
+                )
+                .unwrap();
+            }
+            store
+                .upsert_message(
+                    &session,
+                    &msg("m1", &pn, &pn, 100, Some("r3 original wording"), false),
+                )
+                .unwrap();
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = -1, edit_ts = 300_000 WHERE id = 'm1'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('r3fix', ?1, 'r3-alias-m', 'm1')",
+                params![pn.as_str()],
+            )
+            .unwrap();
+        }
+        // This open marks the carried alias unproven (the chat
+        // is a paired phone number chat through the other LID).
+        let store = Store::open(&db).unwrap();
+        // A bodyless delivery addressed through the alias,
+        // carrying this contact's LID as its sender with the
+        // phone number as its alt: accepting it would learn
+        // the pairing and merge the LID thread.
+        let mut bodyless = msg("r3-alias-m", &pn, &lid, 400, None, false);
+        bodyless.sender_alt = Some(pn.clone());
+        bodyless.edit_timestamp_ms = Some(400_000);
+        let stored = store
+            .upsert_edited_message(
+                &session,
+                &bodyless,
+                Some(&MessageId("r3-alias-m".to_owned())),
+            )
+            .unwrap();
+        assert!(!stored, "control: the bodyless delivery is refused");
+        {
+            let conn = store.lock();
+            let pairs: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM lid_pn_map WHERE lid = ?1",
+                    params![lid.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(pairs, 0, "a refused delivery must not teach a pairing");
+            let mark: (i64, i64) = conn
+                .query_row(
+                    "SELECT edited, edit_ts FROM messages WHERE id = 'm1'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                mark,
+                (-1, 300_000),
+                "a refused delivery must not merge or raise the watermark"
+            );
+        }
+        {
+            let conn = store.lock();
+            let chat_of_y1: String = conn
+                .query_row("SELECT chat_jid FROM messages WHERE id = 'y1'", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(
+                chat_of_y1,
+                lid.as_str(),
+                "the LID thread must still hold its own message"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
