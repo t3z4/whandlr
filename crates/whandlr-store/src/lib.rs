@@ -2246,19 +2246,20 @@ impl Store {
             }
             // The refusal probes are scoped to the chats this
             // delivery's own alias decision can touch: the
-            // pairings involving the addressed chat, and, for
-            // a direct chat, the sender pair (the sender is
-            // the chat's other party there). A pairing the
+            // pairings involving the addressed chat. Every
+            // pairing that can carry this delivery's alias
+            // involves the addressed chat (the chat pair, and
+            // in a direct chat the sender pair, where the
+            // sender is the chat's other party). A pairing the
             // delivery teaches for a different conversation,
-            // such as a group sender's own direct chat, is
-            // still learned below, but an alias recorded there
-            // must not refuse this delivery.
+            // such as a group sender's own direct chat or the
+            // account's own pairing on an outgoing delivery,
+            // is still learned below, but an alias recorded
+            // there must not refuse this delivery.
             let probe_pairs: Vec<(String, String)> = taught_pairs
                 .iter()
                 .filter(|(lid, pn)| {
-                    lid == msg.chat_jid.as_str()
-                        || pn == msg.chat_jid.as_str()
-                        || chat_kind_of(&msg.chat_jid) == ChatKind::Dm
+                    lid == msg.chat_jid.as_str() || pn == msg.chat_jid.as_str()
                 })
                 .cloned()
                 .collect();
@@ -14989,6 +14990,66 @@ mod tests {
                 flags,
                 (0, 1, pn.as_str().to_owned()),
                 "the merge must have confirmed the alias on its proven row and moved it"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r3_an_outgoing_bodyless_delivery_is_not_refused_by_the_own_alias() {
+        // Round 3, fifth review follow-up: on an outgoing
+        // direct delivery the sender pair is the account's
+        // own LID and phone number, not the contact's. The
+        // probe scoping must not treat the account's own
+        // pairing as one of the delivery's chats: an unproven
+        // alias sharing the delivery's id in the account's
+        // own chat refused the contact's bodyless delivery.
+        // The delivery is stored, and pairing discovery still
+        // learns the account's own pairing from it.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r3-outgoingbodyless-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r3fix").unwrap();
+        let own_pn = Jid::parse("628111222333@s.whatsapp.net").unwrap();
+        let own_lid = Jid::parse("99887766554433@lid").unwrap();
+        let contact_pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let contact_lid = Jid::parse("11223344556677@lid").unwrap();
+        let store = Store::open(&db).unwrap();
+        store.register_session(&session, false).unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO message_aliases \
+                 (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
+                 VALUES ('r3fix', ?1, 's1', 'some-other-message', 1, 0)",
+                params![own_pn.as_str()],
+            )
+            .unwrap();
+        }
+        let mut delivery = msg("s1", &contact_pn, &own_pn, 400, None, true);
+        delivery.sender_alt = Some(own_lid.clone());
+        delivery.recipient_alt = Some(contact_lid.clone());
+        let stored = store.upsert_edited_message(&session, &delivery, None).unwrap();
+        assert!(
+            stored,
+            "an outgoing delivery must not be refused by an alias in the account's own chat"
+        );
+        {
+            let conn = store.lock();
+            let pairs: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM lid_pn_map WHERE lid = ?1 AND pn = ?2",
+                    params![own_lid.as_str(), own_pn.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                pairs, 1,
+                "pairing discovery must still learn the account's own pairing"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
