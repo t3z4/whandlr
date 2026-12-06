@@ -653,17 +653,25 @@ fn merge_lid_thread(
     // itself: the check only needs equality, and a discarded
     // text should not outlive the history it lost to. Bodies the
     // merge itself selected are survivors, not discards, and are
-    // never recorded.
+    // never recorded. The record is keyed by the discarded
+    // body's own key (its body_ts), not by the surviving row's
+    // watermark: receipt recovery can raise a row's watermark
+    // above a body that was never keyed, and a record claiming
+    // that watermark for such a body could refuse a carried
+    // correction the merge never adjudicated. An unkeyed
+    // discarded body is therefore not recorded at all; a replay
+    // of it is decided by the ordering guard, which refuses it
+    // below the watermark and admits it at or above it.
     {
         let mut stmt = tx.prepare(
-            "SELECT kept.id, kept.edit_ts, dup.body \
+            "SELECT kept.id, dup.body_ts, dup.body \
              FROM messages AS dup \
              JOIN messages AS kept \
                ON kept.session = dup.session AND kept.chat_jid = ?3 \
               AND kept.id = dup.id \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
-               AND dup.edit_ts > 0 \
-               AND dup.edit_ts = kept.edit_ts \
+               AND dup.body_ts > 0 \
+               AND dup.body_ts = kept.edit_ts \
                AND dup.body IS NOT NULL \
                AND dup.body IS NOT kept.body",
         )?;
@@ -13252,7 +13260,7 @@ mod tests {
             )
             .unwrap();
             conn.execute(
-                "UPDATE messages SET edit_ts = 300_000 WHERE chat_jid = ?1",
+                "UPDATE messages SET edit_ts = 300_000, body_ts = 300_000 WHERE chat_jid = ?1",
                 params![lid.as_str()],
             )
             .unwrap();
