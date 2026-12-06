@@ -10414,4 +10414,407 @@ mod tests {
         assert_eq!(fetched.body.as_deref(), Some("edited wording"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // Build the genuine B22 poison in the current schema and
+    // run it through the upgrade migration: a survivor under the
+    // phone number chat carrying the original body and an edit
+    // alias a pre-upgrade merge carried onto it, with the
+    // pairing recorded. With `receipt`, a send receipt naming
+    // the carried alias at second 950 is stored first, so the
+    // migration recovers an ordering key of 950_000 for the row
+    // while still leaving it unknown. Returns the reopened
+    // store, the session, the phone number chat and the dir.
+    fn b22r2_poisoned(
+        suffix: &str,
+        receipt: bool,
+    ) -> (Store, SessionId, Jid, std::path::PathBuf) {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r2-{suffix}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("alpha").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        {
+            let store = Store::open(&db).unwrap();
+            store.register_session(&session, false).unwrap();
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO lid_pn_map (session, lid, pn) VALUES ('alpha', ?1, ?2)",
+                params![lid.as_str(), pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, \
+                 body, media_json, is_from_me, quoted_id, read_flag) \
+                 VALUES ('alpha', ?1, 'x1', ?1, 100, 'text', \
+                         'r2 original phrasing one', NULL, 0, NULL, 0)",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('alpha', ?1, 'r2-edit-1', 'x1')",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            if receipt {
+                let json = format!(
+                    "{{\"operation_id\":\"op-r2\",\"status\":\"sent\",\
+                     \"message_id\":\"r2-edit-1\",\"chat_jid\":\"{}\",\
+                     \"timestamp_unix\":950,\"edit_timestamp_ms\":null}}",
+                    pn.as_str()
+                );
+                conn.execute(
+                    "INSERT INTO operations (op_id, session, status, result_json, content_hash) \
+                     VALUES ('op-r2', 'alpha', 'succeeded', ?1, '')",
+                    params![json],
+                )
+                .unwrap();
+            }
+        }
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute("ALTER TABLE messages DROP COLUMN edited", [])
+            .unwrap();
+        raw.execute("ALTER TABLE messages DROP COLUMN edit_ts", [])
+            .unwrap();
+        raw.execute("ALTER TABLE messages DROP COLUMN winner_rowid", [])
+            .unwrap();
+        drop(raw);
+        let store = Store::open(&db).unwrap();
+        (store, session, pn, dir)
+    }
+
+    fn b22r2_mark(store: &Store) -> (i64, i64) {
+        let conn = store.lock();
+        conn.query_row(
+            "SELECT edited, edit_ts FROM messages WHERE id = 'x1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn b22r2_the_edit_envelope_lands_on_the_unknown_row() {
+        // B22 round 2: the migration leaves the poisoned row
+        // unknown (-1) because its alias may have been carried
+        // onto it, so the alias cannot also prove in apply_edit
+        // that the edit already landed on this row. A redelivery
+        // of that edit through the edit envelope route, naming
+        // the carried alias as its edit id, must land on the row
+        // instead of short-circuiting as a duplicate.
+        let (store, session, pn, dir) = b22r2_poisoned("envelope", false);
+        assert_eq!(b22r2_mark(&store), (-1, 0));
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 corrected phrasing two",
+                Some(&MessageId("r2-edit-1".to_owned())),
+                Some(900_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Applied,
+            "the edit envelope carrying the carried alias must land on the unknown row"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("r2 corrected phrasing two"));
+        assert_eq!(
+            b22r2_mark(&store),
+            (1, 900_000),
+            "the landed edit must mark the row edited and record its key"
+        );
+        // Once the edit has genuinely landed and the row is
+        // marked, a replay of the same edit id is a duplicate
+        // again, and it stays one after a newer edit lands.
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 corrected phrasing two",
+                Some(&MessageId("r2-edit-1".to_owned())),
+                Some(900_000),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 third phrasing",
+                Some(&MessageId("r2-edit-2".to_owned())),
+                Some(950_000),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 corrected phrasing two",
+                Some(&MessageId("r2-edit-1".to_owned())),
+                Some(900_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Duplicate,
+            "a replay of the older edit must not revert the newer body"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("r2 third phrasing"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r2_a_same_body_delivery_on_the_unknown_row_is_a_no_op() {
+        // The fall-through on an unknown row is not a free pass:
+        // a delivery whose body already equals the stored body
+        // changed nothing, so it is a duplicate and the row
+        // keeps its unknown marker and key.
+        let (store, session, pn, dir) = b22r2_poisoned("samebody", false);
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 original phrasing one",
+                Some(&MessageId("r2-edit-1".to_owned())),
+                Some(900_000),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("r2 original phrasing one"));
+        assert_eq!(b22r2_mark(&store), (-1, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r2_a_stale_edit_on_the_unknown_row_is_refused_by_the_recovered_key() {
+        // The fall-through still passes the ordering guard: the
+        // poisoned row recovered a key of 950_000 from its send
+        // receipt, so the carried edit redelivered with an older
+        // key is stale, not applied, and the row stays unknown.
+        let (store, session, pn, dir) = b22r2_poisoned("stale", true);
+        assert_eq!(b22r2_mark(&store), (-1, 950_000));
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 corrected phrasing two",
+                Some(&MessageId("r2-edit-1".to_owned())),
+                Some(900_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Stale,
+            "an edit older than the recovered key must be refused on the fall-through path"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("r2 original phrasing one"));
+        assert_eq!(b22r2_mark(&store), (-1, 950_000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r2_a_replay_of_a_landed_edit_on_a_marked_row_stays_a_duplicate() {
+        // The B-A guarantee from PR #44: an edit that genuinely
+        // landed on a marked row replays as a duplicate no-op,
+        // never as a fresh application.
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "edited wording",
+                Some(&MessageId("e1".to_owned())),
+                Some(100_000),
+            )
+            .unwrap());
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "edited wording",
+                Some(&MessageId("e1".to_owned())),
+                Some(100_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Duplicate,
+            "a replay of a landed edit on a marked row must stay a duplicate"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("edited wording"));
+    }
+
+    #[test]
+    fn b22r2_an_alias_on_an_inferred_winner_row_still_short_circuits() {
+        // Marker ruling: only the unknown marker (-1) falls
+        // through. An inferred winner (2) is a positive merge
+        // determination that this row's body won, not an absence
+        // of evidence: the divergence rule never selects an
+        // alias-carrying copy as its candidate, and a confirmed
+        // edit landing on such a row upgrades it to 1, so an
+        // alias recorded against a 2 row was already adjudicated
+        // for that row (the stale branch records exactly such
+        // aliases) and a replay of its edit stays a duplicate.
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("w1", &pn, &pn, 100, Some("winner wording"), false),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = 2, winner_rowid = 1 WHERE id = 'w1'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('alpha', ?1, 'e-w', 'w1')",
+                params![pn.as_str()],
+            )
+            .unwrap();
+        }
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("w1".to_owned()),
+                "discarded wording",
+                Some(&MessageId("e-w".to_owned())),
+                Some(900_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Duplicate,
+            "an alias on an inferred winner must keep the duplicate short-circuit"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("w1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("winner wording"));
+    }
+
+    #[test]
+    fn b22r2_the_fallback_lands_on_the_unknown_row_despite_the_carried_alias() {
+        // The fallback insert path has the same alias check, so
+        // it gets the same ruling: called directly on the
+        // poisoned row (its target exists, but with the unknown
+        // marker), the carried alias must not make it report the
+        // edit as already landed.
+        let (store, session, pn, dir) = b22r2_poisoned("fallback", false);
+        let mut delivery = msg(
+            "x1",
+            &pn,
+            &pn,
+            100,
+            Some("r2 corrected phrasing two"),
+            false,
+        );
+        delivery.edit_timestamp_ms = Some(900_000);
+        let stored = store
+            .upsert_edited_message(
+                &session,
+                &delivery,
+                Some(&MessageId("r2-edit-1".to_owned())),
+            )
+            .unwrap();
+        assert!(stored, "the fallback must store the corrected body");
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("r2 corrected phrasing two"));
+        assert_eq!(b22r2_mark(&store), (1, 900_000));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r2_the_fallback_ignores_an_alias_recorded_in_another_chat() {
+        // The fallback alias check is scoped to the delivery's
+        // own (canonicalized) chat: an alias with the same id in
+        // a different conversation is a different edit and must
+        // not block a first insert in this one.
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let other = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("o1", &other, &other, 100, Some("other wording"), false),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('alpha', ?1, 'e-x', 'o1')",
+                params![other.as_str()],
+            )
+            .unwrap();
+        }
+        let mut delivery = msg("n1", &pn, &pn, 200, Some("fresh edited wording"), false);
+        delivery.edit_timestamp_ms = Some(200_000);
+        let stored = store
+            .upsert_edited_message(&session, &delivery, Some(&MessageId("e-x".to_owned())))
+            .unwrap();
+        assert!(stored, "a cross-chat alias must not block the fallback insert");
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("n1".to_owned()))
+            .unwrap()
+            .expect("the fallback row must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("fresh edited wording"));
+    }
 }
