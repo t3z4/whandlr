@@ -10538,6 +10538,15 @@ mod tests {
                 params![pn.as_str()],
             )
             .unwrap();
+            // A second carried alias for the same survivor: a
+            // message edited twice under the lid before the merge
+            // carries both edit ids onto the phone number row.
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('alpha', ?1, 'r2-edit-0', 'x1')",
+                params![pn.as_str()],
+            )
+            .unwrap();
             if receipt {
                 let json = format!(
                     "{{\"operation_id\":\"op-r2\",\"status\":\"sent\",\
@@ -10788,8 +10797,13 @@ mod tests {
             .unwrap();
         {
             let conn = store.lock();
+            // The merge that made this row a winner also raised
+            // its watermark to the newest key of either copy, so
+            // every edit the merge adjudicated sits at or below
+            // 950_000.
             conn.execute(
-                "UPDATE messages SET edited = 2, winner_rowid = 1 WHERE id = 'w1'",
+                "UPDATE messages SET edited = 2, winner_rowid = 1, edit_ts = 950_000 \
+                 WHERE id = 'w1'",
                 [],
             )
             .unwrap();
@@ -10813,13 +10827,136 @@ mod tests {
         assert_eq!(
             outcome,
             EditOutcome::Duplicate,
-            "an alias on an inferred winner must keep the duplicate short-circuit"
+            "an alias on an inferred winner must keep the duplicate short-circuit \
+             at or below the watermark the merge raised"
         );
         let fetched = store
             .get_message(&session, &pn, &MessageId("w1".to_owned()))
             .unwrap()
             .expect("the row must still be stored");
         assert_eq!(fetched.body.as_deref(), Some("winner wording"));
+        // The short-circuit is bounded by that watermark, the
+        // same bound as every other row: a delivery whose key
+        // beats it names an edit no adjudication has seen (an
+        // edit recorded against this row always lands at or
+        // below the watermark, because applying it raises the
+        // watermark to at least its key and a stale recording
+        // was refused by a watermark already above its key), so
+        // it is decided by the normal path and applies.
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("w1".to_owned()),
+                "newer wording",
+                Some(&MessageId("e-w".to_owned())),
+                Some(960_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Applied,
+            "a key beating the watermark must be decided by the normal path"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("w1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("newer wording"));
+    }
+
+    #[test]
+    fn b22r2_a_same_body_carried_delivery_still_advances_the_watermark() {
+        // A same body delivery through a carried alias is a
+        // duplicate, but its key is real ordering evidence: the
+        // stored body is that edit's body, so the watermark must
+        // advance to its key. Otherwise a second carried alias
+        // for an older edit of the same row, delivered after it,
+        // would pass the ordering guard against the unmoved
+        // watermark and overwrite the newer body.
+        let (store, session, pn, dir) = b22r2_poisoned("watermark", false);
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 original phrasing one",
+                Some(&MessageId("r2-edit-1".to_owned())),
+                Some(300_000),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        assert_eq!(
+            b22r2_mark(&store),
+            (-1, 300_000),
+            "the same body duplicate must advance the watermark without marking the row"
+        );
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 older phrasing zero",
+                Some(&MessageId("r2-edit-0".to_owned())),
+                Some(200_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Stale,
+            "the older carried edit must be refused by the advanced watermark"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("r2 original phrasing one"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r2_a_newer_carried_alias_still_lands_after_the_first_correction() {
+        // Two carried aliases, two corrections arriving oldest
+        // first: the first lands and marks the row, but the
+        // second alias was never proven either, and its key
+        // beats the watermark the first correction left, so it
+        // must land too instead of being read as a duplicate of
+        // an edit that never landed on this row.
+        let (store, session, pn, dir) = b22r2_poisoned("twoalias", false);
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 older phrasing zero",
+                Some(&MessageId("r2-edit-0".to_owned())),
+                Some(200_000),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        assert_eq!(b22r2_mark(&store), (1, 200_000));
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 corrected phrasing two",
+                Some(&MessageId("r2-edit-1".to_owned())),
+                Some(300_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Applied,
+            "the newer carried edit must land even after the first correction marked the row"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("r2 corrected phrasing two"));
+        assert_eq!(b22r2_mark(&store), (1, 300_000));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
