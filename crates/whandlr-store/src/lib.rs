@@ -2414,12 +2414,17 @@ impl Store {
                 )?;
             }
         }
-        // Every alias recorded or resolved here was just
-        // adjudicated by this code: its edit landed, or the
-        // ordering guard refused it as stale. Confirm it, as
-        // in apply_edit, so the reopen marking pass never
-        // reclassifies a decision this code made.
-        if let Some(edit_id) = edit_id {
+        // Every distinct alias recorded or resolved here was
+        // just adjudicated by this code: its edit landed, or
+        // the ordering guard refused it as stale. Confirm it,
+        // as in apply_edit, so the reopen marking pass never
+        // reclassifies a decision this code made. A same id
+        // delivery adjudicates no alias: the insert above is
+        // skipped for it, so its refusal must not confirm a
+        // pre-existing alias it never recorded, which would
+        // block a later legitimate correction through that
+        // alias.
+        if let Some(edit_id) = edit_id.filter(|edit| edit.0 != msg.id.0) {
             tx.execute(
                 "UPDATE message_aliases SET unproven = 0, confirmed = 1 \
                  WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
