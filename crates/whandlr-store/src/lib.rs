@@ -10042,4 +10042,219 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1, "search must match the updated body");
     }
+
+    #[test]
+    fn b22_a_carried_forward_alias_does_not_protect_the_original_body() {
+        // B22: a database produced by the pre-upgrade binary in
+        // which a lid thread merge discarded the edited lid body,
+        // kept the original phone number body, and carried the
+        // edit id alias onto that survivor (the state the phase 1
+        // reproduction on the pre-PR #44 tree produces, verified
+        // against that binary). The upgrade migration must not
+        // treat the carried-forward alias as proof that the
+        // surviving original body was edited: the row stays
+        // unknown (-1), so a later delivery carrying the edited
+        // body can still land. A row whose alias was recorded
+        // directly in its own chat (no pairing was ever learned
+        // for that chat, so no merge could have carried the alias)
+        // is genuinely edited and stays protected (1), and a
+        // legacy row with no alias stays unknown (-1).
+        let dir =
+            std::path::PathBuf::from(format!("/tmp/whandlr-store-b22-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("alpha").unwrap();
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let pn2 = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        {
+            let store = Store::open(&db).unwrap();
+            store.register_session(&session, false).unwrap();
+            let conn = store.lock();
+            // The pairing the pre-upgrade merge learned.
+            conn.execute(
+                "INSERT INTO lid_pn_map (session, lid, pn) VALUES ('alpha', ?1, ?2)",
+                params![lid.as_str(), pn.as_str()],
+            )
+            .unwrap();
+            // The poisoned survivor: original body under the
+            // phone number chat, edit alias carried onto it.
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, \
+                 body, media_json, is_from_me, quoted_id, read_flag) \
+                 VALUES ('alpha', ?1, 'dup1', ?1, 100, 'text', \
+                         'shared original wording', NULL, 0, NULL, 0)",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('alpha', ?1, 'edit-dup1', 'dup1')",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            // A genuinely edited row: the edit was applied
+            // directly in this chat and no pairing exists for it,
+            // so its alias could only have been recorded by the
+            // edit itself.
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, \
+                 body, media_json, is_from_me, quoted_id, read_flag) \
+                 VALUES ('alpha', ?1, 'g1', ?1, 100, 'text', \
+                         'genuine edited wording', NULL, 0, NULL, 0)",
+                params![pn2.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('alpha', ?1, 'edit-g1', 'g1')",
+                params![pn2.as_str()],
+            )
+            .unwrap();
+            // A plain legacy row with no alias at all.
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, \
+                 body, media_json, is_from_me, quoted_id, read_flag) \
+                 VALUES ('alpha', ?1, 'p1', ?1, 100, 'text', \
+                         'plain legacy wording', NULL, 0, NULL, 0)",
+                params![pn2.as_str()],
+            )
+            .unwrap();
+        }
+        // Roll the schema back to the pre-upgrade shape: none of
+        // the edit state columns existed yet.
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute("ALTER TABLE messages DROP COLUMN edited", [])
+            .unwrap();
+        raw.execute("ALTER TABLE messages DROP COLUMN edit_ts", [])
+            .unwrap();
+        raw.execute("ALTER TABLE messages DROP COLUMN winner_rowid", [])
+            .unwrap();
+        drop(raw);
+
+        let store = Store::open(&db).unwrap();
+        {
+            let conn = store.lock();
+            let mut stmt = conn
+                .prepare("SELECT id, edited FROM messages ORDER BY id")
+                .unwrap();
+            let marks: Vec<(String, i64)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect();
+            assert_eq!(
+                marks,
+                vec![
+                    ("dup1".to_owned(), -1),
+                    ("g1".to_owned(), 1),
+                    ("p1".to_owned(), -1),
+                ],
+                "the carried-forward alias must leave its row unknown, \
+                 the direct alias must still prove its row, and a row \
+                 without an alias stays unknown"
+            );
+        }
+        // The corrected delivery (the edited body, delivered as a
+        // plain message) must land on the poisoned survivor
+        // instead of being refused as a stale replay.
+        let landed = store
+            .upsert_message(
+                &session,
+                &msg("dup1", &pn, &pn, 100, Some("edited wording"), false),
+            )
+            .unwrap();
+        assert!(landed, "the corrected delivery must be stored");
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("dup1".to_owned()))
+            .unwrap()
+            .expect("the survivor must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("edited wording"));
+        // The genuinely edited row stays protected: a stale
+        // redelivery of its pre-edit body is refused.
+        let landed = store
+            .upsert_message(
+                &session,
+                &msg(
+                    "g1",
+                    &pn2,
+                    &pn2,
+                    100,
+                    Some("genuine original wording"),
+                    false,
+                ),
+            )
+            .unwrap();
+        assert!(!landed, "the stale redelivery must be refused");
+        let fetched = store
+            .get_message(&session, &pn2, &MessageId("g1".to_owned()))
+            .unwrap()
+            .expect("the genuine row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("genuine edited wording"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22_the_migration_rolls_back_atomically_under_a_poisoned_trigger() {
+        // The edited column migration commits in one transaction:
+        // a trigger that aborts the alias backfill must leave the
+        // column absent, so the next open retries the whole
+        // migration instead of keeping unmarked legacy rows.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22-rollback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("alpha").unwrap();
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        {
+            let store = Store::open(&db).unwrap();
+            store.register_session(&session, false).unwrap();
+            store
+                .upsert_message(
+                    &session,
+                    &msg("m1", &pn, &pn, 100, Some("legacy wording"), false),
+                )
+                .unwrap();
+        }
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute("ALTER TABLE messages DROP COLUMN edited", [])
+            .unwrap();
+        raw.execute(
+            "CREATE TRIGGER fail_edited_backfill BEFORE UPDATE ON messages \
+             BEGIN SELECT RAISE(ABORT, 'poisoned'); END",
+            [],
+        )
+        .unwrap();
+        drop(raw);
+        // The open must fail and roll the column back with it.
+        assert!(Store::open(&db).is_err());
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        let cols: i64 = raw
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = 'edited'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cols, 0, "the aborted migration must not keep the column");
+        raw.execute("DROP TRIGGER fail_edited_backfill", [])
+            .unwrap();
+        drop(raw);
+        // With the trigger gone the retry succeeds and the legacy
+        // row is unknown, not unedited.
+        let store = Store::open(&db).unwrap();
+        let conn = store.lock();
+        let mark: i64 = conn
+            .query_row("SELECT edited FROM messages WHERE id = 'm1'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(mark, -1);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
