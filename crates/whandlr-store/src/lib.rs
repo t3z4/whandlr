@@ -1204,7 +1204,11 @@ impl Store {
         // from, so the alias can name an edit the surviving body
         // never received. Such a row stays -1: unknown is the
         // honest state for it, and a later delivery carrying the
-        // edited body can still land on it. An alias in any other
+        // edited body can still land on it, as a plain delivery
+        // or as an edit envelope naming the carried alias:
+        // apply_edit treats an alias on an unknown row as
+        // unproven for the same reason this migration does. An
+        // alias in any other
         // chat could only have been recorded by an edit applied
         // directly to that row (a carried alias requires a
         // pairing, and the pairing record is what excludes the
@@ -1970,21 +1974,6 @@ impl Store {
         // apply_edit would have applied it, instead of keeping
         // the other edit's body while recording this edit's alias
         // as if it had landed.
-        if let Some(edit_id) = edit_id {
-            if edit_id.0 != msg.id.0 {
-                let already: Option<String> = tx
-                    .query_row(
-                        "SELECT canonical_id FROM message_aliases \
-                         WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
-                        params![session.as_str(), chat_jid.as_str(), edit_id.0],
-                        |row| row.get(0),
-                    )
-                    .ok();
-                if already.is_some() {
-                    return Ok(false);
-                }
-            }
-        }
         // The target is resolved again inside this transaction:
         // the caller's miss and this write are separate store
         // operations, so the edit this delivery's target names
@@ -2004,6 +1993,44 @@ impl Store {
             Some(canonical) if canonical != &msg.id.0 => canonical.as_str(),
             _ => msg.id.0.as_str(),
         };
+        // The alias check follows the same ruling as apply_edit:
+        // an alias recorded against this target proves the edit
+        // landed, except on a row whose edit state is unknown
+        // (-1), where a pre-upgrade merge may have carried the
+        // alias onto a body that never received the edit. That
+        // alias is unproven and the delivery is decided by the
+        // target row checks below instead. The check is scoped
+        // to this chat, so an alias with the same id in another
+        // conversation never matches here.
+        let mut carried_alias = false;
+        if let Some(edit_id) = edit_id {
+            if edit_id.0 != msg.id.0 {
+                let already: Option<String> = tx
+                    .query_row(
+                        "SELECT canonical_id FROM message_aliases \
+                         WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+                        params![session.as_str(), chat_jid.as_str(), edit_id.0],
+                        |row| row.get(0),
+                    )
+                    .ok();
+                if let Some(alias_target) = already {
+                    let unproven = alias_target == target_id
+                        && tx
+                            .query_row(
+                                "SELECT edited FROM messages \
+                                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                                params![session.as_str(), chat_jid.as_str(), target_id],
+                                |row| row.get::<_, i64>(0),
+                            )
+                            .ok()
+                            == Some(-1);
+                    if !unproven {
+                        return Ok(false);
+                    }
+                    carried_alias = true;
+                }
+            }
+        }
         let target_exists: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM messages \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3)",
@@ -2028,6 +2055,13 @@ impl Store {
             )?;
             let (stored_ts, stored_body) = stored_row;
             stored_edit_ts = stored_ts;
+            // The unproven carried alias falls through to here:
+            // a delivery whose body already equals the stored
+            // body changed nothing, so it reports not stored
+            // like the normal path's duplicate outcome.
+            if carried_alias && stored_body == msg.body {
+                return Ok(false);
+            }
             // The same exact replay rules the normal edit path
             // applies: a delivery with no distinct edit id whose
             // key and body match what is already stored (or a body
@@ -2261,6 +2295,8 @@ impl Store {
         let resolved = self.canonical_chat(session, chat);
         let chat = &resolved;
         let conn = self.lock();
+        let canonical = resolve_alias(&conn, session, chat, original_id)?;
+        let target = canonical.as_ref().unwrap_or(original_id);
         // Edit ordering guard: an edit id is recorded as an alias
         // when its edit is applied, so an edit delivery whose id
         // already resolves as an alias is a redelivery of an edit
@@ -2268,6 +2304,31 @@ impl Store {
         // body to that older edit when a newer edit has since
         // landed, so it is an idempotent no-op: the current body
         // stands whether or not a newer edit followed it.
+        //
+        // One alias shape does not prove the edit landed on this
+        // row: an alias the upgrade migration left on a row whose
+        // edit state is unknown (edited = -1), because a
+        // pre-upgrade merge may have carried the alias onto a
+        // survivor whose body never received the edit (see the
+        // migration in `init`). That alias is unproven, so the
+        // delivery falls through to the normal decision path
+        // below instead of short-circuiting: a body that already
+        // matches is a genuine no-op duplicate, a different body
+        // applies subject to the ordering guard, and applying
+        // marks the row edited, which makes any later replay a
+        // duplicate again. Only the unknown marker falls through.
+        // A confirmed row (1) was edited on this row, and an
+        // inferred winner (2) is a positive merge determination
+        // that this row's body won: the divergence rule never
+        // selects an alias-carrying copy as its candidate and a
+        // confirmed edit landing on a winner upgrades it to 1,
+        // so an alias on a 2 row was already adjudicated for that
+        // row (the stale branch below records exactly such
+        // aliases) and keeps the short-circuit. An alias pointing
+        // at a different row than the target is likewise left
+        // alone: it says nothing about this row either way, and
+        // the conservative reading stands.
+        let mut carried_alias = false;
         if let Some(edit_id) = edit_id {
             if edit_id != original_id {
                 let already: Option<String> = conn
@@ -2278,13 +2339,24 @@ impl Store {
                         |row| row.get(0),
                     )
                     .ok();
-                if already.is_some() {
-                    return Ok(EditOutcome::Duplicate);
+                if let Some(alias_target) = already {
+                    let unproven = alias_target == target.0
+                        && conn
+                            .query_row(
+                                "SELECT edited FROM messages \
+                                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                                params![session.as_str(), chat.as_str(), target.0],
+                                |row| row.get::<_, i64>(0),
+                            )
+                            .ok()
+                            == Some(-1);
+                    if !unproven {
+                        return Ok(EditOutcome::Duplicate);
+                    }
+                    carried_alias = true;
                 }
             }
         }
-        let canonical = resolve_alias(&conn, session, chat, original_id)?;
-        let target = canonical.as_ref().unwrap_or(original_id);
         // The body, search row, alias and chat preview changes
         // commit in one transaction: a failure midway must not
         // leave an alias recorded for an edit whose other effects
@@ -2309,6 +2381,14 @@ impl Store {
         let Some((stored_edit_ts, stored_body)) = stored_row else {
             return Ok(EditOutcome::Missing);
         };
+        // The unproven carried alias falls through to here: a
+        // delivery whose body already equals the stored body is
+        // a genuine no-op, reported as a duplicate with nothing
+        // changed, while a different body continues to the
+        // ordering guard and the apply path below.
+        if carried_alias && stored_body.as_deref() == Some(new_body) {
+            return Ok(EditOutcome::Duplicate);
+        }
         // A same id delivery (it carries no distinct edit id)
         // whose key and body both match what is already stored is
         // an exact replay of the edit that produced the current
