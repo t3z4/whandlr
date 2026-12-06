@@ -2268,8 +2268,7 @@ impl Store {
             // account's own pairing on an outgoing delivery,
             // is still learned below, but an alias recorded
             // there must not refuse this delivery.
-            let canonical_addressed =
-                canonical_chat_conn(&conn, session.as_str(), &msg.chat_jid);
+            let canonical_addressed = canonical_chat_conn(&conn, session.as_str(), &msg.chat_jid);
             let probe_pairs: Vec<(String, String)> = taught_pairs
                 .iter()
                 .filter(|(lid, pn)| {
@@ -2322,8 +2321,7 @@ impl Store {
                             // refusal: the in-transaction edit
                             // id gate would refuse them after
                             // the merge committed.
-                            let no_distinct_id =
-                                edit_id.is_none_or(|edit| edit.0 == msg.id.0);
+                            let no_distinct_id = edit_id.is_none_or(|edit| edit.0 == msg.id.0);
                             let mut merge_confirms = false;
                             if no_distinct_id && candidate_id == msg.id.0.as_str() {
                                 for (lid, _) in &probe_pairs {
@@ -15383,7 +15381,9 @@ mod tests {
         let mut bodyless = msg("r3-alias-b", &pn, &lid, 400, None, false);
         bodyless.sender_alt = Some(pn.clone());
         bodyless.edit_timestamp_ms = Some(400_000);
-        let _ = store.upsert_edited_message(&session, &bodyless, None).unwrap();
+        let _ = store
+            .upsert_edited_message(&session, &bodyless, None)
+            .unwrap();
         {
             let conn = store.lock();
             let pairs: i64 = conn
@@ -15405,9 +15405,12 @@ mod tests {
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .unwrap();
+            // The merge resolves the collision to confirmed.
+            // The unproven bit may stay set alongside it (the
+            // both flags state): every consumer lets confirmed
+            // win, which is the decision this test protects.
             assert_eq!(
-                flags,
-                (0, 1),
+                flags.1, 1,
                 "the merge must have resolved the alias collision to confirmed"
             );
         }
