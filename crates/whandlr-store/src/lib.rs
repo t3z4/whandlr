@@ -11135,6 +11135,8 @@ mod tests {
             .unwrap();
         raw.execute("ALTER TABLE messages DROP COLUMN winner_rowid", [])
             .unwrap();
+        raw.execute("ALTER TABLE messages DROP COLUMN body_ts", [])
+            .unwrap();
         // The alias provenance column goes too, so the reopen
         // exercises the first-open marking pass as well.
         raw.execute("ALTER TABLE message_aliases DROP COLUMN unproven", [])
@@ -13900,6 +13902,57 @@ mod tests {
             .unwrap()
             .expect("the row must still be stored");
         assert_eq!(fetched.body.as_deref(), Some("r3 lid wording"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r3_the_body_ts_migration_restores_a_missing_column() {
+        // Round 3, third full review: the shared poisoned
+        // fixture drops body_ts along with the older migration
+        // columns, so every test using it exercises the upgrade
+        // from a schema without the column. The migrated row
+        // must start unkeyed (body_ts = 0, the conservative
+        // reading for a body whose key was never recorded),
+        // and a keyed edit landing after the upgrade must
+        // record its key on the body it stores.
+        let (store, session, pn, dir) = b22r2_poisoned("bodyts", false);
+        {
+            let conn = store.lock();
+            let columns: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('messages') \
+                     WHERE name = 'body_ts'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(columns, 1, "the migration must restore the dropped column");
+            let body_ts: i64 = conn
+                .query_row("SELECT body_ts FROM messages WHERE id = 'x1'", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(body_ts, 0, "a migrated legacy body starts unkeyed");
+        }
+        let applied = store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r3 keyed wording",
+                Some(&MessageId("r3-edit-keyed".to_owned())),
+                Some(900_000),
+            )
+            .unwrap();
+        assert!(applied, "the keyed edit must land on the unknown row");
+        let conn = store.lock();
+        let body_ts: i64 = conn
+            .query_row("SELECT body_ts FROM messages WHERE id = 'x1'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(body_ts, 900_000, "the landed edit must key its body");
+        drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
