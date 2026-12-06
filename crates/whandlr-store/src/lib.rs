@@ -14942,10 +14942,14 @@ mod tests {
                 params![lid.as_str()],
             )
             .unwrap();
+            // The alias sits unmarked in the LID chat: the
+            // marking passes only ever mark aliases in phone
+            // number chats, so this is the state the merge's
+            // own classification decides.
             conn.execute(
                 "INSERT INTO message_aliases \
                  (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
-                 VALUES ('r3fix', ?1, 'r3-alias-l', 'm1', 1, 0)",
+                 VALUES ('r3fix', ?1, 'r3-alias-l', 'm1', 0, 0)",
                 params![lid.as_str()],
             )
             .unwrap();
