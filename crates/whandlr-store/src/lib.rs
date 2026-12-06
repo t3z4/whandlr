@@ -407,12 +407,18 @@ fn delete_confirmed_envelope_row(
     chat: &str,
     edit_id: &str,
 ) -> Result<(), StoreError> {
-    tx.execute(
+    let removed = tx.execute(
         "DELETE FROM messages \
          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
            AND body IS NULL AND media_json IS NULL AND edited = -1",
         params![session, chat, edit_id],
     )?;
+    if removed == 0 {
+        // No envelope row was removed: the id belongs to an
+        // ordinary message that was kept, and its search entry
+        // and replay records are kept with it.
+        return Ok(());
+    }
     tx.execute(
         "DELETE FROM messages_fts \
          WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
@@ -792,6 +798,21 @@ fn merge_lid_thread(
                          AND messages.chat_jid = superseded_edits.chat_jid \
                          AND messages.id = superseded_edits.msg_id \
                          AND messages.edit_ts > superseded_edits.edit_ts)",
+        params![session, lid, pn],
+    )?;
+    // A record naming the body the merge itself selected is not
+    // a discard: the confirmed copy rule can adopt the very body
+    // the raise recorded, and that body must stay restorable by
+    // a later edit instead of being refused as a replay.
+    tx.execute(
+        "DELETE FROM superseded_edits \
+         WHERE session = ?1 AND chat_jid = ?3 \
+           AND EXISTS (SELECT 1 FROM messages \
+                       WHERE messages.session = superseded_edits.session \
+                         AND messages.chat_jid = superseded_edits.chat_jid \
+                         AND messages.id = superseded_edits.msg_id \
+                         AND messages.edit_ts = superseded_edits.edit_ts \
+                         AND messages.body IS superseded_edits.body)",
         params![session, lid, pn],
     )?;
     Ok(())
