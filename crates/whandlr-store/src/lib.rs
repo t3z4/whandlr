@@ -10092,6 +10092,41 @@ mod tests {
     }
 
     #[test]
+    fn upsert_after_an_edit_fallback_fills_the_missing_quoted_target() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        // An edit arrives before its original: the fallback row is
+        // stored from the edit envelope, which carries no quoted
+        // target, at the edit time.
+        store
+            .upsert_edited_message(
+                &session,
+                &msg("m1", &pn, &pn, 300, Some("edited wording"), false),
+                Some(&MessageId("e1".to_owned())),
+            )
+            .unwrap();
+        // The original arrives with its quoted target and its own
+        // time: the edited body stands, the timestamp is corrected,
+        // and the quoted target the fallback never stored is filled.
+        let mut original = msg("m1", &pn, &pn, 100, Some("original wording"), false);
+        original.quoted_id = Some(MessageId("q1".to_owned()));
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the message must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("edited wording"));
+        assert_eq!(fetched.timestamp_unix, 100);
+        assert_eq!(
+            fetched.quoted_id,
+            Some(MessageId("q1".to_owned())),
+            "the original must restore the quoted target the fallback lacked"
+        );
+    }
+
+    #[test]
     fn upsert_still_updates_the_body_of_an_unedited_row() {
         let Some((store, session, _chat, _sender)) = fixtures() else {
             return;
