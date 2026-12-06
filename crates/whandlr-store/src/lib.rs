@@ -2164,6 +2164,35 @@ impl Store {
             Some(canonical) if canonical != &msg.id.0 => canonical.as_str(),
             _ => msg.id.0.as_str(),
         };
+        // A bodyless delivery that only reaches its target
+        // through an unproven alias stores no body, so it must
+        // not mark the target row or advance its watermark
+        // either: the carried alias bodyless guard below only
+        // runs for a distinct edit id, so a delivery addressed
+        // under the alias id itself (or with no edit id) would
+        // otherwise mark an unknown row edited without writing
+        // anything. Refuse it before any row or alias write. A
+        // readable delivery through the same alias, including
+        // an empty body, keeps the normal ordering checks.
+        if msg.body.is_none() {
+            if let Some(canonical) = &canonical_target {
+                if canonical != &msg.id.0 {
+                    let alias_flags: Option<(i64, i64)> = tx
+                        .query_row(
+                            "SELECT unproven, confirmed FROM message_aliases \
+                             WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+                            params![session.as_str(), chat_jid.as_str(), msg.id.0],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .ok();
+                    if let Some((alias_unproven, alias_confirmed)) = alias_flags {
+                        if alias_unproven != 0 && alias_confirmed == 0 {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+        }
         // The alias check follows the same ruling as apply_edit:
         // an alias recorded against this target proves the edit
         // landed, except an alias marked unproven at open (one
@@ -13445,7 +13474,10 @@ mod tests {
                 Some(&MessageId("r3-alias-b".to_owned())),
             )
             .unwrap();
-        assert!(!stored, "a bodyless delivery stores no body and must report not stored");
+        assert!(
+            !stored,
+            "a bodyless delivery stores no body and must report not stored"
+        );
         {
             let conn = store.lock();
             let mark: (i64, i64) = conn
