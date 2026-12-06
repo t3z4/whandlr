@@ -2190,11 +2190,10 @@ impl Store {
         // to the LID form; the in-transaction guard still
         // covers anything left over.
         if msg.body.is_none() {
-            let mut probe_chats: Vec<String> = vec![
-                canonical_chat_conn(&conn, session.as_str(), &msg.chat_jid)
+            let mut probe_chats: Vec<String> =
+                vec![canonical_chat_conn(&conn, session.as_str(), &msg.chat_jid)
                     .as_str()
-                    .to_owned(),
-            ];
+                    .to_owned()];
             if let Some(alt) = &msg.sender_alt {
                 if let Some((_, pn)) = lid_pn_pair(&msg.sender_jid, alt) {
                     probe_chats.push(pn);
