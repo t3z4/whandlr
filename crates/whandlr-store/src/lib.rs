@@ -203,6 +203,7 @@ CREATE TABLE IF NOT EXISTS superseded_edits (
     msg_id TEXT NOT NULL,
     edit_ts INTEGER NOT NULL,
     body_hash TEXT NOT NULL,
+    keyed INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (session, chat_jid, msg_id, edit_ts, body_hash)
 );
 CREATE TABLE IF NOT EXISTS tokens (
@@ -653,18 +654,22 @@ fn merge_lid_thread(
     // itself: the check only needs equality, and a discarded
     // text should not outlive the history it lost to. Bodies the
     // merge itself selected are survivors, not discards, and are
-    // never recorded. The record is keyed by the discarded
-    // body's own key (its body_ts), not by the surviving row's
-    // watermark: receipt recovery can raise a row's watermark
-    // above a body that was never keyed, and a record claiming
-    // that watermark for such a body could refuse a carried
-    // correction the merge never adjudicated. An unkeyed
-    // discarded body is therefore not recorded at all; a replay
-    // of it is decided by the ordering guard, which refuses it
-    // below the watermark and admits it at or above it.
+    // never recorded. A record backed by the discarded body's
+    // own key (its body_ts) is keyed: sound evidence against
+    // any replay of that body at that key. A discarded body
+    // with no key of its own is recorded as unkeyed at the
+    // surviving watermark: receipt recovery can raise a
+    // watermark above a body that was never keyed, so an
+    // unkeyed record cannot be trusted against a carried
+    // alias, whose correction the merge never adjudicated,
+    // and the carried paths ignore unkeyed records. The
+    // id-less exact replay path consults every record, as
+    // the merge base did: an id-less delivery of the
+    // discarded body at the stored key is an exact replay of
+    // the edit that lost this merge, not a fresh correction.
     {
         let mut stmt = tx.prepare(
-            "SELECT kept.id, dup.body_ts, dup.body \
+            "SELECT kept.id, dup.body_ts, dup.body, 1 \
              FROM messages AS dup \
              JOIN messages AS kept \
                ON kept.session = dup.session AND kept.chat_jid = ?3 \
@@ -673,6 +678,18 @@ fn merge_lid_thread(
                AND dup.body_ts > 0 \
                AND dup.body_ts = kept.edit_ts \
                AND dup.body IS NOT NULL \
+               AND dup.body IS NOT kept.body \
+             UNION ALL \
+             SELECT kept.id, dup.edit_ts, dup.body, 0 \
+             FROM messages AS dup \
+             JOIN messages AS kept \
+               ON kept.session = dup.session AND kept.chat_jid = ?3 \
+              AND kept.id = dup.id \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.body_ts = 0 \
+               AND dup.edit_ts > 0 \
+               AND dup.edit_ts = kept.edit_ts \
+               AND dup.body IS NOT NULL \
                AND dup.body IS NOT kept.body",
         )?;
         let rows = stmt.query_map(params![session, lid, pn], |row| {
@@ -680,19 +697,20 @@ fn merge_lid_thread(
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
             ))
         })?;
-        let mut discards: Vec<(String, i64, String)> = Vec::new();
+        let mut discards: Vec<(String, i64, String, i64)> = Vec::new();
         for row in rows {
             discards.push(row?);
         }
         drop(stmt);
-        for (id, edit_ts, body) in discards {
+        for (id, edit_ts, body, keyed) in discards {
             tx.execute(
                 "INSERT OR IGNORE INTO superseded_edits \
-                 (session, chat_jid, msg_id, edit_ts, body_hash) \
-                 VALUES (?1, ?3, ?4, ?5, ?6)",
-                params![session, lid, pn, id, edit_ts, hash_token(&body)],
+                 (session, chat_jid, msg_id, edit_ts, body_hash, keyed) \
+                 VALUES (?1, ?3, ?4, ?5, ?6, ?7)",
+                params![session, lid, pn, id, edit_ts, hash_token(&body), keyed],
             )?;
         }
     }
@@ -1291,6 +1309,16 @@ impl Store {
             "ALTER TABLE messages ADD COLUMN body_ts INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        // The keyed flag on superseded_edits, which databases
+        // created before it existed do not have yet: records
+        // written before the flag existed were all written
+        // under rules that keyed them by the discarded body's
+        // own key or the merge base equivalent, so they
+        // default to keyed.
+        let _ = conn.execute(
+            "ALTER TABLE superseded_edits ADD COLUMN keyed INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
 
         // Same for the edited marker on messages, which databases
         // created before it existed do not have yet. When the
@@ -1358,6 +1386,7 @@ impl Store {
         // so a missing one fails this open instead of every
         // later write.
         let _ = conn.prepare("SELECT edited, body_ts FROM messages LIMIT 0")?;
+        let _ = conn.prepare("SELECT keyed FROM superseded_edits LIMIT 0")?;
         // Mark the aliases a merge may have carried: an alias in
         // a chat that is the phone number side of a recorded
         // pairing is the only shape whose provenance is in
@@ -2215,11 +2244,29 @@ impl Store {
                     }
                 }
             }
+            // The refusal probes are scoped to the chats this
+            // delivery's own alias decision can touch: the
+            // pairings involving the addressed chat, and, for
+            // a direct chat, the sender pair (the sender is
+            // the chat's other party there). A pairing the
+            // delivery teaches for a different conversation,
+            // such as a group sender's own direct chat, is
+            // still learned below, but an alias recorded there
+            // must not refuse this delivery.
+            let probe_pairs: Vec<(String, String)> = taught_pairs
+                .iter()
+                .filter(|(lid, pn)| {
+                    lid == msg.chat_jid.as_str()
+                        || pn == msg.chat_jid.as_str()
+                        || chat_kind_of(&msg.chat_jid) == ChatKind::Dm
+                })
+                .cloned()
+                .collect();
             let mut probe_chats: Vec<String> =
                 vec![canonical_chat_conn(&conn, session.as_str(), &msg.chat_jid)
                     .as_str()
                     .to_owned()];
-            for (lid, pn) in &taught_pairs {
+            for (lid, pn) in &probe_pairs {
                 probe_chats.push(lid.clone());
                 probe_chats.push(pn.clone());
             }
@@ -2259,7 +2306,7 @@ impl Store {
                 // the same commit, so the in-transaction guard
                 // would refuse it, but only after the pairing
                 // and merge had committed.
-                for (lid, pn) in &taught_pairs {
+                for (lid, pn) in &probe_pairs {
                     let in_lid_chat: Option<(String, i64)> = match conn.query_row(
                         "SELECT canonical_id, confirmed FROM message_aliases \
                          WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
@@ -2280,7 +2327,21 @@ impl Store {
                                     |row| row.get(0),
                                 )
                                 .ok();
-                            if target_edited == Some(-1) {
+                            // The merge confirms the aliases
+                            // of a LID row it proved edited
+                            // before moving them, so an alias
+                            // whose own LID row is edited does
+                            // not stay unproven through the
+                            // merge and is not refused.
+                            let lid_edited: Option<i64> = conn
+                                .query_row(
+                                    "SELECT edited FROM messages \
+                                     WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                                    params![session.as_str(), lid, canonical_id],
+                                    |row| row.get(0),
+                                )
+                                .ok();
+                            if target_edited == Some(-1) && lid_edited != Some(1) {
                                 return Ok(false);
                             }
                         }
@@ -2476,14 +2537,16 @@ impl Store {
             // adjudicated against this row: report not stored,
             // like the normal path. The record names no edit
             // id, so the refusal does not confirm the alias
-            // that presented it.
+            // that presented it. Only a keyed record counts
+            // here: an unkeyed record may claim a key the
+            // discarded body never had.
             if carried_alias
                 && order_key == stored_edit_ts
                 && stored_body != msg.body
                 && tx.query_row(
                     "SELECT EXISTS (SELECT 1 FROM superseded_edits \
                      WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
-                       AND edit_ts = ?4 AND body_hash = ?5)",
+                       AND edit_ts = ?4 AND body_hash = ?5 AND keyed = 1)",
                     params![
                         session.as_str(),
                         chat_jid.as_str(),
@@ -2913,14 +2976,16 @@ impl Store {
         // separate edit, and confirming it would overclaim the
         // same way confirming an unrelated alias at merge time
         // would. A legacy correction with no matching discard
-        // record still falls through and applies.
+        // record still falls through and applies. Only a
+        // keyed record counts here: an unkeyed record may
+        // claim a key the discarded body never had.
         if carried_alias {
             if let Some(edit_ts) = edit_ts {
                 if edit_ts == stored_edit_ts && stored_body.as_deref() != Some(new_body) {
                     let superseded: bool = tx.query_row(
                         "SELECT EXISTS (SELECT 1 FROM superseded_edits \
                          WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
-                           AND edit_ts = ?4 AND body_hash = ?5)",
+                           AND edit_ts = ?4 AND body_hash = ?5 AND keyed = 1)",
                         params![
                             session.as_str(),
                             chat.as_str(),
