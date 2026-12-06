@@ -13670,4 +13670,213 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn b22r3_an_alias_used_only_as_an_address_is_not_confirmed() {
+        // Round 3, third full review: an edit addressed
+        // through an unproven alias (original_id is the alias,
+        // edit_id the same id) uses the alias only to resolve
+        // its target. The stale and landed branches compared
+        // the edit id against the resolved target instead of
+        // the incoming address, so both confirmed the alias
+        // even though the call adjudicated no distinct edit
+        // id for it. A later correction addressed to the
+        // canonical id with that alias as its distinct edit
+        // id was then refused as if the alias were proven.
+        // One message per branch.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r3-address-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r3fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let store = Store::open(&db).unwrap();
+        store.register_session(&session, false).unwrap();
+        for (id, alias) in [("m1", "r3-addr-1"), ("m2", "r3-addr-2")] {
+            store
+                .upsert_message(
+                    &session,
+                    &msg(id, &pn, &pn, 100, Some("r3 current wording"), false),
+                )
+                .unwrap();
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = 1, edit_ts = 300_000, body_ts = 300_000 \
+                 WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases \
+                 (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
+                 VALUES ('r3fix', ?1, ?2, ?3, 1, 0)",
+                params![pn.as_str(), alias, id],
+            )
+            .unwrap();
+        }
+        // The stale branch: an older edit addressed through
+        // the alias is refused, and must not confirm it.
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("r3-addr-1".to_owned()),
+                "r3 stale wording",
+                Some(&MessageId("r3-addr-1".to_owned())),
+                Some(200_000),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Stale, "control: the older edit is refused");
+        // The landed branch: a newer edit addressed through
+        // the alias lands, and must not confirm it either.
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("r3-addr-2".to_owned()),
+                "r3 landed wording",
+                Some(&MessageId("r3-addr-2".to_owned())),
+                Some(400_000),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied, "control: the newer edit lands");
+        {
+            let conn = store.lock();
+            for alias in ["r3-addr-1", "r3-addr-2"] {
+                let flags: (i64, i64) = conn
+                    .query_row(
+                        "SELECT unproven, confirmed FROM message_aliases \
+                         WHERE alias_id = ?1",
+                        params![alias],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    flags,
+                    (1, 0),
+                    "an alias used only as an address must stay unproven ({alias})"
+                );
+            }
+        }
+        // The later correction addressed to the canonical id,
+        // with the first alias as its distinct edit id and a
+        // key above the stored body key, must still land.
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "r3 corrected wording",
+                Some(&MessageId("r3-addr-1".to_owned())),
+                Some(400_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Applied,
+            "the correction through the still unproven alias must land"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r3_an_unkeyed_discard_records_nothing_and_refuses_nothing() {
+        // Round 3, third full review: the merge records a
+        // discarded LID body at the surviving row's watermark,
+        // but that watermark can have been raised by receipt
+        // recovery while the discarded body itself has no key
+        // (body_ts = 0). The record then claims a key the
+        // discarded edit never had, and a carried correction
+        // arriving at that key with that body is refused and
+        // its alias confirmed, even though the merge never
+        // adjudicated that edit. A discard record is only
+        // sound when backed by the discarded body's own key.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r3-unkeyeddiscard-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r3fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        let store = Store::open(&db).unwrap();
+        store.register_session(&session, false).unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("x1", &pn, &pn, 100, Some("r3 kept wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("x1", &lid, &lid, 100, Some("r3 lid wording"), false),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = -1, edit_ts = 300_000 WHERE chat_jid = ?1",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            // The LID copy's watermark was raised by receipt
+            // recovery; its body was never keyed.
+            conn.execute(
+                "UPDATE messages SET edited = 1, edit_ts = 300_000, body_ts = 0 \
+                 WHERE chat_jid = ?1",
+                params![lid.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('r3fix', ?1, 'r3-edit-e', 'x1')",
+                params![pn.as_str()],
+            )
+            .unwrap();
+        }
+        let mut trigger = msg("x9", &lid, &lid, 400, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        {
+            let conn = store.lock();
+            let discarded: i64 = conn
+                .query_row("SELECT COUNT(*) FROM superseded_edits", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(
+                discarded, 0,
+                "an unkeyed discarded body must not be recorded at the watermark"
+            );
+        }
+        drop(store);
+        let store = Store::open(&db).unwrap();
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r3 lid wording",
+                Some(&MessageId("r3-edit-e".to_owned())),
+                Some(300_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Applied,
+            "the equal key carried correction with no sound discard record must land"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("r3 lid wording"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
