@@ -10504,10 +10504,7 @@ mod tests {
     // migration recovers an ordering key of 950_000 for the row
     // while still leaving it unknown. Returns the reopened
     // store, the session, the phone number chat and the dir.
-    fn b22r2_poisoned(
-        suffix: &str,
-        receipt: bool,
-    ) -> (Store, SessionId, Jid, std::path::PathBuf) {
+    fn b22r2_poisoned(suffix: &str, receipt: bool) -> (Store, SessionId, Jid, std::path::PathBuf) {
         let dir = std::path::PathBuf::from(format!(
             "/tmp/whandlr-store-b22r2-{suffix}-{}",
             std::process::id()
@@ -10890,7 +10887,10 @@ mod tests {
         let stored = store
             .upsert_edited_message(&session, &delivery, Some(&MessageId("e-x".to_owned())))
             .unwrap();
-        assert!(stored, "a cross-chat alias must not block the fallback insert");
+        assert!(
+            stored,
+            "a cross-chat alias must not block the fallback insert"
+        );
         let fetched = store
             .get_message(&session, &pn, &MessageId("n1".to_owned()))
             .unwrap()
