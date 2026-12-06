@@ -10310,18 +10310,18 @@ mod tests {
     }
 
     #[test]
-    fn b22_a_direct_receipt_promotes_an_unknown_alias_row_but_a_lid_receipt_does_not() {
+    fn b22_alias_rows_in_a_paired_chat_recover_their_key_but_stay_unknown() {
         // B22 follow-up: two alias rows in a paired phone number
-        // chat, both left unknown by the migration. The first
-        // edit was sent in that very chat (its send receipt names
-        // the phone number chat), so it was applied directly to
-        // the surviving row: the receipt promotes it back to
-        // edited (1) and recovers its ordering key. The second
-        // edit was sent under the lid (its receipt names the
-        // lid), so its alias may be the carried-forward one: the
-        // row stays unknown (-1), but its ordering key is still
-        // recovered, so an older edit is refused while a
-        // corrected plain delivery can still land.
+        // chat, both left unknown by the migration, one with a
+        // send receipt naming the phone number chat and one with
+        // a receipt naming the lid. Neither receipt promotes its
+        // row back to edited: an alias plus a receipt proves a
+        // send happened, not that its body landed on this row
+        // (the stale branch of apply_edit records an alias for an
+        // edit it refused to apply), so both rows stay unknown
+        // (-1). Both ordering keys are still recovered, so an
+        // older edit is refused for both rows while a corrected
+        // plain delivery can still land on either.
         let dir = std::path::PathBuf::from(format!(
             "/tmp/whandlr-store-b22-receipt-{}",
             std::process::id()
@@ -10396,21 +10396,13 @@ mod tests {
             assert_eq!(
                 marks,
                 vec![
-                    ("a1".to_owned(), 1, 300_000),
+                    ("a1".to_owned(), -1, 300_000),
                     ("b1".to_owned(), -1, 300_000),
                 ],
-                "the direct receipt must promote its row and both rows \
-                 must recover the ordering key"
+                "both rows must stay unknown and both must recover \
+                 the ordering key"
             );
         }
-        // The promoted row is fully protected again.
-        let landed = store
-            .upsert_message(
-                &session,
-                &msg("a1", &pn, &pn, 100, Some("stale original wording"), false),
-            )
-            .unwrap();
-        assert!(!landed, "the stale redelivery must be refused");
         // Both rows refuse an edit older than the recovered key.
         for id in ["a1", "b1"] {
             assert_eq!(
