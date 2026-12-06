@@ -2111,15 +2111,15 @@ impl Store {
         let mut carried_alias = false;
         if let Some(edit_id) = edit_id {
             if edit_id.0 != msg.id.0 {
-                let already: Option<(String, i64)> = tx
+                let already: Option<(String, i64, i64)> = tx
                     .query_row(
-                        "SELECT canonical_id, unproven FROM message_aliases \
+                        "SELECT canonical_id, unproven, confirmed FROM message_aliases \
                          WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
                         params![session.as_str(), chat_jid.as_str(), edit_id.0],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
                     .ok();
-                if let Some((alias_target, alias_unproven)) = already {
+                if let Some((alias_target, alias_unproven, alias_confirmed)) = already {
                     let row_state: Option<(i64, i64)> = tx
                         .query_row(
                             "SELECT edited, edit_ts FROM messages \
@@ -2128,7 +2128,7 @@ impl Store {
                             |row| Ok((row.get(0)?, row.get(1)?)),
                         )
                         .ok();
-                    let unproven = alias_unproven != 0
+                    let unproven = alias_unproven != 0 && alias_confirmed == 0
                         && alias_target == target_id
                         && match row_state {
                             Some((edited, watermark)) => {
@@ -2527,15 +2527,15 @@ impl Store {
         let mut carried_alias = false;
         if let Some(edit_id) = edit_id {
             if edit_id != original_id {
-                let already: Option<(String, i64)> = tx
+                let already: Option<(String, i64, i64)> = tx
                     .query_row(
-                        "SELECT canonical_id, unproven FROM message_aliases \
+                        "SELECT canonical_id, unproven, confirmed FROM message_aliases \
                          WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
                         params![session.as_str(), chat.as_str(), edit_id.0],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                     )
                     .ok();
-                if let Some((alias_target, alias_unproven)) = already {
+                if let Some((alias_target, alias_unproven, alias_confirmed)) = already {
                     let row_state: Option<(i64, i64)> = tx
                         .query_row(
                             "SELECT edited, edit_ts FROM messages \
@@ -2544,7 +2544,7 @@ impl Store {
                             |row| Ok((row.get(0)?, row.get(1)?)),
                         )
                         .ok();
-                    let unproven = alias_unproven != 0
+                    let unproven = alias_unproven != 0 && alias_confirmed == 0
                         && alias_target == target.0
                         && match row_state {
                             Some((edited, watermark)) => {
@@ -12388,6 +12388,118 @@ mod tests {
             outcome,
             EditOutcome::Duplicate,
             "the confirmed refusal must survive the alias collision"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b22r2_a_confirmed_collision_wins_over_the_unproven_mark() {
+        // The PN alias was already marked unproven by an
+        // earlier open when a merge collision merges a
+        // confirmed LID alias into it: the surviving row then
+        // carries both flags. Confirmation wins, because it
+        // records an adjudication of that exact alias, while
+        // the mark only records that the alias was once
+        // unclassified.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-b22r2-bothflags-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("r2fix").unwrap();
+        let pn = Jid::parse("6285559876543@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("11223344556677@lid").unwrap();
+        {
+            let store = Store::open(&db).unwrap();
+            store.register_session(&session, false).unwrap();
+            store
+                .upsert_message(
+                    &session,
+                    &msg("x1", &pn, &pn, 100, Some("r2 original phrasing one"), false),
+                )
+                .unwrap();
+            let conn = store.lock();
+            // An earlier pairing for a different LID of the
+            // same account: pairings accumulate, and any one of
+            // them makes the chat a paired phone number chat
+            // for the marking pass.
+            let lid1 = Jid::parse("99887766554433@lid").unwrap();
+            conn.execute(
+                "INSERT INTO lid_pn_map (session, lid, pn) VALUES ('r2fix', ?1, ?2)",
+                params![lid1.as_str(), pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE messages SET edited = -1 WHERE chat_jid = ?1",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('r2fix', ?1, 'r2-edit-1', 'x1')",
+                params![pn.as_str()],
+            )
+            .unwrap();
+        }
+        // This open marks the PN alias unproven, before the
+        // second LID's thread ever merges.
+        let store = Store::open(&db).unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg(
+                    "x1",
+                    &lid,
+                    &lid,
+                    100,
+                    Some("r2 original phrasing one"),
+                    false,
+                ),
+            )
+            .unwrap();
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &lid,
+                &MessageId("x1".to_owned()),
+                "r2 lid corrected phrasing",
+                Some(&MessageId("r2-edit-2".to_owned())),
+                Some(300_000),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &lid,
+                &MessageId("x1".to_owned()),
+                "r2 stale phrasing",
+                Some(&MessageId("r2-edit-1".to_owned())),
+                Some(200_000),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Stale);
+        let mut trigger = msg("x2", &lid, &lid, 400, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        drop(store);
+        let store = Store::open(&db).unwrap();
+        let outcome = store
+            .apply_edit_detailed(
+                &session,
+                &pn,
+                &MessageId("x1".to_owned()),
+                "r2 stale phrasing",
+                Some(&MessageId("r2-edit-1".to_owned())),
+                Some(300_000),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Duplicate,
+            "a confirmed alias must not fall through, even if it is also marked"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
