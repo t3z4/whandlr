@@ -1347,11 +1347,7 @@ impl Store {
                 }
                 drop(receipt_stmt);
                 for (session, chat_jid, alias_id, canonical_id) in &alias_rows {
-                    if direct.contains(&(
-                        session.clone(),
-                        chat_jid.clone(),
-                        alias_id.clone(),
-                    )) {
+                    if direct.contains(&(session.clone(), chat_jid.clone(), alias_id.clone())) {
                         conn.execute(
                             "UPDATE messages SET edited = 1 \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
@@ -10363,10 +10359,7 @@ mod tests {
                 )
                 .unwrap();
             }
-            for (op, alias, chat) in [
-                ("op-a", "e-a", pn.as_str()),
-                ("op-b", "e-b", lid.as_str()),
-            ] {
+            for (op, alias, chat) in [("op-a", "e-a", pn.as_str()), ("op-b", "e-b", lid.as_str())] {
                 let json = format!(
                     "{{\"operation_id\":\"{op}\",\"status\":\"sent\",\
                      \"message_id\":\"{alias}\",\"chat_jid\":\"{chat}\",\
@@ -10450,5 +10443,4 @@ mod tests {
         assert_eq!(fetched.body.as_deref(), Some("edited wording"));
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 }
