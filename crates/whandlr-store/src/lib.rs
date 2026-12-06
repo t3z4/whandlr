@@ -8729,6 +8729,137 @@ mod tests {
     }
 
     #[test]
+    fn r12_history_deletion_forgets_superseded_edit_bodies() {
+        // Build one superseded record through a merge, then check
+        // each history deletion scope forgets it: a discarded
+        // body must not outlive the history it belonged to.
+        fn store_with_superseded_record() -> (Store, SessionId, Jid) {
+            let (store, session, _chat, _sender) = fixtures().expect("fixtures");
+            let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+            let lid = Jid::parse("27170734866654@lid").unwrap();
+            store
+                .upsert_message(
+                    &session,
+                    &msg("m1", &pn, &pn, 100, Some("original wording"), false),
+                )
+                .unwrap();
+            assert!(store
+                .apply_edit_at(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "pn edit wording",
+                    Some(&MessageId("e-pn".to_owned())),
+                    Some(100_000),
+                )
+                .unwrap());
+            store
+                .upsert_message(
+                    &session,
+                    &msg("m1", &lid, &lid, 100, Some("original wording"), false),
+                )
+                .unwrap();
+            assert!(store
+                .apply_edit_at(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "lid edit wording",
+                    None,
+                    Some(300_999),
+                )
+                .unwrap());
+            store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+            (store, session, pn)
+        }
+        fn record_count(store: &Store) -> i64 {
+            let conn = store.lock();
+            conn.query_row("SELECT COUNT(*) FROM superseded_edits", [], |row| row.get(0))
+                .unwrap()
+        }
+        let (store, session, pn) = store_with_superseded_record();
+        assert_eq!(record_count(&store), 1, "the merge must record the discard");
+        store.clear_chat(&session, &pn).unwrap();
+        assert_eq!(record_count(&store), 0, "clear_chat must forget the record");
+        let (store, session, pn) = store_with_superseded_record();
+        store.delete_chat(&session, &pn).unwrap();
+        assert_eq!(record_count(&store), 0, "delete_chat must forget the record");
+        let (store, session, _pn) = store_with_superseded_record();
+        store.remove_session(&session).unwrap();
+        assert_eq!(
+            record_count(&store),
+            0,
+            "remove_session must forget the record"
+        );
+    }
+
+    #[test]
+    fn r12_a_legacy_envelope_row_does_not_shadow_its_edit_alias() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        // A pre-upgrade database can hold the edit envelope
+        // itself as a standalone bodyless row under the edit id.
+        store
+            .upsert_message(&session, &msg("e1", &pn, &pn, 200, None, false))
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        // The redelivered edit applies to m1 and records e1 as
+        // its alias: the alias must now resolve to m1 instead of
+        // the bodyless envelope row shadowing it.
+        assert!(store
+            .apply_edit(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "edited wording",
+                Some(&MessageId("e1".to_owned())),
+            )
+            .unwrap());
+        let via_alias = store
+            .get_message(&session, &pn, &MessageId("e1".to_owned()))
+            .unwrap()
+            .expect("the edit id must resolve to the edited message");
+        assert_eq!(via_alias.id.0, "m1");
+        assert_eq!(via_alias.body.as_deref(), Some("edited wording"));
+        // An ordinary message whose id collides with an edit id
+        // is not deleted: it carries a body of its own.
+        store
+            .upsert_message(
+                &session,
+                &msg("e2", &pn, &pn, 100, Some("ordinary wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m2", &pn, &pn, 100, Some("second original"), false),
+            )
+            .unwrap();
+        assert!(store
+            .apply_edit(
+                &session,
+                &pn,
+                &MessageId("m2".to_owned()),
+                "second edit",
+                Some(&MessageId("e2".to_owned())),
+            )
+            .unwrap());
+        let ordinary = store
+            .get_message(&session, &pn, &MessageId("e2".to_owned()))
+            .unwrap()
+            .expect("the ordinary message must still be stored");
+        assert_eq!(ordinary.id.0, "e2");
+        assert_eq!(ordinary.body.as_deref(), Some("ordinary wording"));
+    }
+
+    #[test]
     fn merge_preview_follows_an_edited_duplicate_that_is_the_newest_message() {
         let Some((store, session, _chat, _sender)) = fixtures() else {
             return;
