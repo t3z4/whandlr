@@ -3571,17 +3571,19 @@ async fn cmd_pairing_wizard(cli: &Cli, id: &str, autostart: bool, is_add: bool) 
     // switch the wizard onto the REST path.
     // An offline owner read holds daemon.lock briefly while it
     // decides whether to mask the owner; that transient hold must
-    // not make the wizard choose the REST backend and then fail
-    // because no daemon answers. When the lock says running but
-    // no daemon answers, wait briefly and re-check: a real daemon
-    // still holds the lock then, a transient probe has released it.
+    // not make the wizard choose the REST backend for whatever
+    // answers at the configured API URL. Require the lock to still
+    // be held a short delay later, the way the stop plan tells a
+    // display probe from a daemon: a real daemon holds it
+    // persistently, a probe releases it at once. A live pid alone
+    // still counts, so no delay is needed when the pid file names
+    // a live process. The health check runs once, in
+    // require_daemon below: a daemon that answered it must not
+    // have to answer again before pairing starts.
     let mut daemon_running = local_daemon_running(&data_dir(cli));
-    if daemon_running {
-        let rest = Rest::new(cli)?;
-        if !rest.health_ok().await {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            daemon_running = local_daemon_running(&data_dir(cli));
-        }
+    if daemon_running && !daemon_pid_alive(&data_dir(cli)) {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        daemon_running = local_daemon_running(&data_dir(cli));
     }
     let backend = if daemon_running {
         let rest = Rest::new(cli)?;
