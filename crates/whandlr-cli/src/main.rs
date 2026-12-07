@@ -3664,7 +3664,9 @@ impl OwnerPromptSigintGuard {
     }
 
     /// Whether the blocking reader helper is currently blocked
-    /// in its read.
+    /// in its read. Only the tests need to observe this, to
+    /// wait until the reader is in the read they cancel.
+    #[cfg(test)]
     fn reader_is_blocked(&self) -> bool {
         self.reader_blocked
             .load(std::sync::atomic::Ordering::Acquire)
@@ -7709,14 +7711,30 @@ mod tests {
             "creating the test pty failed"
         );
         use std::sync::mpsc::channel;
+        use std::sync::Arc;
+        // The guard is installed here, in the test thread, and
+        // shared with the reader, so SIGINT is already handled
+        // when the test raises it: raising it before the reader
+        // installs the guard would run it with SIG_DFL and
+        // terminate the test binary. The reader reports when
+        // its helper is blocked in the read, and the test waits
+        // for that before raising, so the cancellation is of a
+        // blocked read, not of a reader that never started.
+        let guard = Arc::new(OwnerPromptSigintGuard::install());
+        let guard_in = Arc::clone(&guard);
         let (outcome_tx, outcome_rx) = channel();
         let reader = std::thread::spawn(move || {
-            let guard = OwnerPromptSigintGuard::install();
-            let outcome = guard.read_line(slave, false);
+            let outcome = guard_in.read_line(slave, false);
             let _ = outcome_tx.send(outcome);
         });
-        // Let the helper block in its read before cancelling.
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        let blocked_since = std::time::Instant::now();
+        while !guard.reader_is_blocked() {
+            assert!(
+                blocked_since.elapsed() <= std::time::Duration::from_secs(5),
+                "the blocking reader did not block in its read within 5 seconds"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         assert_eq!(
             unsafe { libc::raise(libc::SIGINT) },
             0,
