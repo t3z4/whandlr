@@ -7607,6 +7607,31 @@ mod tests {
     }
 
     #[test]
+    fn session_exists_read_only_treats_an_uninitialized_store_as_absent() {
+        // A valid database with no sessions table cannot hold a
+        // session: the read-only check must say absent, not
+        // unjudgeable, or a rejected start would initialize the
+        // store before refusing.
+        let dir =
+            std::env::temp_dir().join(format!("whandlr-store-no-sessions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("whandlr.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute("CREATE TABLE other (id TEXT PRIMARY KEY)", [])
+                .unwrap();
+        }
+        let missing = SessionId::new("no-such-session").unwrap();
+        assert_eq!(
+            Store::session_exists_read_only(&path, &missing),
+            Some(false),
+            "a store without a sessions table holds no session"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn session_exists_read_only_reads_without_writing() {
         let dir =
             std::env::temp_dir().join(format!("whandlr-store-read-only-{}", std::process::id()));
