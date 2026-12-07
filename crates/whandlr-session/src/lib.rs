@@ -844,17 +844,31 @@ impl Daemon {
                 _ => (None, None),
             };
             if let Some(pn) = pn {
-                if let Ok(OwnerBindOutcome::NewlyBound) =
-                    daemon.store.backfill_owner(&record.id, &pn, lid.as_ref())
-                {
-                    daemon.audit_target(
-                        &Caller::Local,
-                        &record.id,
-                        "owner_bind",
-                        &pn.masked(),
-                        &content_hash(&daemon.audit_key, "owner_bind"),
-                        "bound",
-                        None,
+                // The backfill and its audit row commit in one
+                // transaction, so a failed audit write rolls the
+                // backfill back and the next daemon start retries
+                // it instead of leaving a bound owner with no row.
+                let entry = AuditEntry {
+                    id: 0,
+                    ts_unix: now_unix(),
+                    caller: Caller::Local.label(),
+                    session: record.id.as_str().to_owned(),
+                    action: "owner_bind".to_owned(),
+                    target: pn.masked(),
+                    content_hash: content_hash(&daemon.audit_key, "owner_bind"),
+                    decision: "allow".to_owned(),
+                    result: "bound".to_owned(),
+                    operation_id: None,
+                };
+                if let Err(err) = daemon.store.backfill_owner_audited(
+                    &record.id,
+                    &pn,
+                    lid.as_ref(),
+                    &entry,
+                ) {
+                    tracing::warn!(
+                        session = %record.id,
+                        "backfilling the owner principal failed: {err}"
                     );
                 }
             }
