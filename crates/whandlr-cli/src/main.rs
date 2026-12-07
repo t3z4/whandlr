@@ -5208,6 +5208,92 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn token_create_audits_the_admin_mint() -> TestResult {
+        // `whandlr token create` mints through the local store, so
+        // the mint must still land a token_create audit row, in the
+        // same shape as the daemon's create_token success row.
+        let dir = guard_temp_dir("token-create-audit-admin");
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: None,
+            token: None,
+            command: None,
+        };
+        cmd_token(
+            &cli,
+            &TokenCommand::Create {
+                scope: TokenScope::Admin,
+                session: None,
+                save_cli: false,
+            },
+        )
+        .map_err(bx)?;
+        let store = Store::open(&dir.join("whandlr.db")).map_err(bx)?;
+        let row = store
+            .list_audit(None, 100)
+            .map_err(bx)?
+            .into_iter()
+            .find(|row| row.action == "token_create")
+            .ok_or("a CLI token mint must write a token_create audit row")?;
+        assert_eq!(row.caller, "local");
+        assert_eq!(row.session, "");
+        assert_eq!(row.target, "admin");
+        assert_eq!(row.decision, "allow");
+        assert_eq!(row.result, "done");
+        assert!(
+            !row.content_hash.is_empty(),
+            "the mint row must carry the keyed content hash, like the daemon's row"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn token_create_audits_the_session_mint() -> TestResult {
+        let dir = guard_temp_dir("token-create-audit-session");
+        let sid = SessionId::new("token-audit").map_err(bx)?;
+        {
+            let store = Store::open(&dir.join("whandlr.db")).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+        }
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: None,
+            token: None,
+            command: None,
+        };
+        cmd_token(
+            &cli,
+            &TokenCommand::Create {
+                scope: TokenScope::Session,
+                session: Some(sid.as_str().to_owned()),
+                save_cli: false,
+            },
+        )
+        .map_err(bx)?;
+        let store = Store::open(&dir.join("whandlr.db")).map_err(bx)?;
+        let row = store
+            .list_audit(Some(&sid), 100)
+            .map_err(bx)?
+            .into_iter()
+            .find(|row| row.action == "token_create")
+            .ok_or("a CLI session token mint must write a token_create audit row")?;
+        assert_eq!(row.caller, "local");
+        assert_eq!(row.session, sid.as_str());
+        assert_eq!(row.target, "session");
+        assert_eq!(row.decision, "allow");
+        assert_eq!(row.result, "done");
+        assert!(
+            !row.content_hash.is_empty(),
+            "the mint row must carry the keyed content hash, like the daemon's row"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn cli_token_file_write_race_with_a_hardlink_swapper_never_touches_the_victim() {
