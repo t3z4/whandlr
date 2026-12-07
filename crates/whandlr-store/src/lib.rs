@@ -3200,7 +3200,9 @@ impl Store {
     // snapshot and the send, and a clear for stale content
     // would erase a newer merge's mark. The media is compared
     // as the stored JSON, serialized the same way every write
-    // serializes it.
+    // serializes it. The id may name the row through an alias
+    // (a chained edit's target is the previous edit's id), so
+    // it is resolved to the canonical row before the clear.
     pub fn clear_pending_publish(
         &self,
         session: &SessionId,
@@ -3215,6 +3217,16 @@ impl Store {
             None => None,
         };
         let conn = self.lock();
+        // The acknowledgement names the delivery's edit target,
+        // which can be an alias for the canonical row (a chained
+        // edit targets the previous edit's id). Resolve it, or
+        // the clear matches no row and the mark stays set, so
+        // every redelivery republishes an announcement the hub
+        // already received. An id with no alias resolves to
+        // itself. The body, kind, and media comparison below
+        // still guards the clear: a row that changed after the
+        // publish keeps its mark.
+        let row_id = resolve_alias(&conn, session, chat, id)?.unwrap_or_else(|| id.clone());
         conn.execute(
             "UPDATE messages SET pending_publish = 0 \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
@@ -3222,7 +3234,7 @@ impl Store {
             params![
                 session.as_str(),
                 chat.as_str(),
-                id.0,
+                row_id.0,
                 body,
                 kind_str(kind),
                 media_json.as_deref(),
