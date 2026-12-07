@@ -142,3 +142,34 @@ fn offline_owner_is_full_when_no_daemon_is_running() {
     assert_eq!(value["data"]["owner_jid"].as_str(), Some(OWNER_JID));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn offline_owner_is_masked_when_the_lock_cannot_be_judged() {
+    // A lock file that exists yet cannot be judged, here a symlink
+    // the guarded open refuses, does not prove the daemon is
+    // stopped: the owner must stay masked exactly as when the lock
+    // is held. No pid file is present, so the pid side reads as
+    // not running and the lock state alone decides this.
+    let dir = temp_dir("owner-lock-indeterminate");
+    bind_owner(&dir);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/nonexistent-whandlr-lock", dir.join("daemon.lock"))
+        .expect("link daemon.lock");
+
+    let text = run(&dir, false, &["session", "owner", SESSION]);
+    assert!(
+        text.status.success(),
+        "text run failed: {}",
+        stdout_text(&text)
+    );
+    let text_out = stdout_text(&text);
+    assert!(
+        !text_out.contains("15550100009"),
+        "full owner must not leak when the lock cannot be judged: {text_out}"
+    );
+    assert!(
+        text_out.contains(OWNER_MASKED),
+        "masked owner must still be shown: {text_out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
