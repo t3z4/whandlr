@@ -6554,6 +6554,10 @@ mod tests {
             "serve",
         ];
         let mut buffer = (args.len() as i32).to_ne_bytes().to_vec();
+        // The native layout has the saved executable path and NUL
+        // padding before argv, as Apple's ps skips them.
+        buffer.extend_from_slice(b"/usr/local/bin/whandlr\0");
+        buffer.extend_from_slice(b"\0\0\0");
         for arg in args {
             buffer.extend_from_slice(arg.as_bytes());
             buffer.push(0);
@@ -6579,6 +6583,10 @@ mod tests {
         assert!(daemon_parse_procargs2(&buffer).is_none());
         assert!(daemon_parse_procargs2(&[]).is_none());
         assert!(daemon_parse_procargs2(&0i32.to_ne_bytes()).is_none());
+        // An unterminated executable path is not a buffer.
+        let mut no_path_end = 1i32.to_ne_bytes().to_vec();
+        no_path_end.extend_from_slice(b"/usr/local/bin/whandlr");
+        assert!(daemon_parse_procargs2(&no_path_end).is_none());
     }
 
     #[test]
