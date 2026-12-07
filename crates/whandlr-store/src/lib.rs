@@ -15056,6 +15056,137 @@ mod tests {
         );
     }
 
+    // CodeRabbit review 6222304563: a chat clear must not let
+    // a stale acknowledgement remove a new publication mark.
+    // A chained edit publishes under the lid, the chat is
+    // cleared, a later delivery rebuilds the message under the
+    // lid at sequence 0, the merge moves it to the phone number
+    // thread at sequence 1, and the old ack (alias e1, sequence
+    // 1, body v3) must not clear the fresh mark. The clear
+    // deletes the alias with the row, and a plain rebuild does
+    // not recreate it, so the old ack resolves to nothing.
+    #[test]
+    fn stale_ack_after_clear_chat_must_not_clear_the_rebuilt_mark() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // The original under the lid, then the chained edit e1
+        // -> v2 and e2 -> v3. Only the snapshot edit marks the
+        // row, so the chained edit's ack carries sequence 1.
+        let original = msg("m1", &lid, &lid, 100, Some("v1"), false);
+        store.upsert_message(&session, &original).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "v2",
+                    Some(&MessageId("e1".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let (outcome, _snapshot, seq) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &lid,
+                &MessageId("e1".to_owned()),
+                "v3",
+                Some(&MessageId("e2".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        assert_eq!(
+            seq, 1,
+            "control: the chained edit's snapshot marks the row at sequence 1"
+        );
+        // The chat is cleared: the lid row, its alias e1, and
+        // the superseded edit records are gone.
+        let cleared = store.clear_chat(&session, &lid).unwrap();
+        assert_eq!(cleared, 1, "control: the clear removes the lid row");
+        // A later delivery rebuilds the message under the lid
+        // at sequence 0 with the edited body. The plain write
+        // carries no snapshot, so it leaves the row unmarked:
+        // a snapshot write would mark it at 1 here instead.
+        let rebuild = msg("m1", &lid, &lid, 400, Some("v3"), false);
+        assert!(
+            store.upsert_message(&session, &rebuild).unwrap(),
+            "control: the rebuild stores"
+        );
+        let (pending_rebuilt, seq_rebuilt): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![lid.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            (pending_rebuilt, seq_rebuilt),
+            (0, 0),
+            "control: the rebuilt row carries sequence 0"
+        );
+        // The pairing is learned: the merge moves the rebuilt
+        // row to the phone number thread with a fresh mark.
+        let mut trigger = msg("in1", &lid, &lid, 500, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let (pending, seq_merged): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            (pending, seq_merged),
+            (1, 1),
+            "control: the merge sets a fresh mark at sequence 1 on the rebuilt row"
+        );
+        // The old ack arrives: alias e1, sequence 1, body v3.
+        store
+            .clear_pending_publish(
+                &session,
+                &pn,
+                &MessageId("e1".to_owned()),
+                Some("v3"),
+                MessageKind::Text,
+                None,
+                seq,
+            )
+            .unwrap();
+        let (pending_after, seq_after): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending_after, 1,
+            "a stale ack from before the chat clear must not clear the rebuilt row's fresh mark"
+        );
+        assert_eq!(seq_after, 1, "the fresh mark's sequence must stand");
+    }
+
+
     // CodeRabbit review 6215756294 on this branch: the alias
     // resolve above must not steal a clear meant for an ordinary
     // row whose id also names an edit alias of another row. A
