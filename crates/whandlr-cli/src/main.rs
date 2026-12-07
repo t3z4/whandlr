@@ -7028,6 +7028,57 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn open_prompt_input_keeps_a_write_only_terminal_unreadable() -> TestResult {
+        // A terminal stdin opened write-only cannot supply
+        // confirmation at the merge base, so the prompt must
+        // not reopen its path for reading: it must fall back
+        // to stdin itself instead of turning a write-only
+        // descriptor into a source of approval.
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut name = [0 as libc::c_char; 1024];
+        assert_eq!(
+            unsafe { libc::ttyname_r(slave, name.as_mut_ptr(), name.len()) },
+            0,
+            "reading the pty slave name failed"
+        );
+        let write_only = unsafe { libc::open(name.as_ptr(), libc::O_WRONLY) };
+        assert!(
+            write_only >= 0,
+            "opening the pty slave write-only failed"
+        );
+        let input = open_prompt_input_for(write_only);
+        assert!(
+            input.file.is_none(),
+            "a write-only terminal stdin must not select a readable tty handle"
+        );
+        assert!(
+            !input.nonblocking,
+            "a write-only terminal stdin must fall back to a blocking read"
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+            libc::close(write_only);
+        }
+        Ok(())
+    }
+
     fn guard_temp_dir(tag: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("whandlr-cli-guard-{}-{tag}", std::process::id()));
