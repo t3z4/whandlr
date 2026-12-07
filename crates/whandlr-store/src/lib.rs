@@ -14548,6 +14548,72 @@ mod tests {
         assert_eq!(snapshot.body.as_deref(), Some("edited second"));
     }
 
+    #[test]
+    fn edit_snapshot_carries_the_canonical_row_id() {
+        // CodeRabbit review 6216877804 on PR #55: the
+        // acknowledgement must use the row the snapshot came
+        // from, resolved inside the apply transaction, not a
+        // second alias lookup after persistence. The snapshot
+        // carries that row's id, so the publisher acknowledges
+        // exactly the row it announced, even when the edit was
+        // addressed through an alias.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let original = msg("m1", &chat, &sender, 100, Some("original wording"), false);
+        store.upsert_message(&session, &original).unwrap();
+        let (_, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "edited wording",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        let snapshot = snapshot.expect("an applied edit returns its snapshot");
+        assert_eq!(snapshot.id.0, "m1", "the snapshot names its stored row");
+        // The chained edit is addressed through the alias
+        // edit-1, and its snapshot still names the canonical
+        // row m1.
+        let (_, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("edit-1".to_owned()),
+                "twice edited",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        let snapshot = snapshot.expect("an applied edit returns its snapshot");
+        assert_eq!(snapshot.id.0, "m1", "the chained snapshot names the canonical row");
+        // A redelivery recovers the same row's snapshot.
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "edited wording",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the duplicate recovers the stored row");
+        assert_eq!(
+            snapshot.id.0, "m1",
+            "the recovered snapshot names its row"
+        );
+    }
+
     // CodeRabbit round 43, review 6214627875, lib.rs:5199-5205:
     // the settled-key guard refuses a fresh media edit at a key
     // whose discard names another caption. The stored media here
