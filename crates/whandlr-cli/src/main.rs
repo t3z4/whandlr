@@ -3109,22 +3109,39 @@ fn owner_set_interrupted(dir: &Path, sid: &SessionId, new_owner: &Jid) -> CliRes
 /// Other confirmation prompts keep using `prompt_line`: they do
 /// not audit a cancellation, so a handler there would have nothing
 /// to record.
-/// Flush stdout on a helper thread and wait for it, or for a
-/// recorded SIGINT: a stalled stdout must not stop the prompt
-/// answering a cancellation. Returns `None` when interrupted
-/// (the flush thread is abandoned; the command exits right
-/// after the prompt), otherwise the flush result. When no
-/// thread can be started, flush directly instead.
+/// Write the prompt and flush stdout on a helper thread and
+/// wait for it, or for a recorded SIGINT: a stalled stdout must
+/// not stop the prompt answering a cancellation. The write and
+/// the flush run in the worker holding stdout's lock across
+/// both, so no prompt bytes can stay buffered on the main
+/// thread: at process exit, stdio cleanup skips the flush when
+/// the worker holds the lock, and has nothing to flush when it
+/// never started. Returns `None` when interrupted (the worker
+/// is abandoned; the command exits right after the prompt),
+/// otherwise the write-and-flush result. When no thread can be
+/// started, write and flush directly instead.
 #[cfg(unix)]
-fn flush_prompt_output(guard: &OwnerPromptSigintGuard) -> Option<std::io::Result<()>> {
+fn flush_prompt_output(
+    guard: &OwnerPromptSigintGuard,
+    prompt: &str,
+) -> Option<std::io::Result<()>> {
+    let prompt = prompt.to_string();
+    let worker_prompt = prompt.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .spawn(move || {
-            let _ = tx.send(std::io::stdout().flush());
+            use std::io::Write as _;
+            let mut locked = std::io::stdout().lock();
+            let result = locked
+                .write_all(worker_prompt.as_bytes())
+                .and_then(|_| locked.flush());
+            let _ = tx.send(result);
         })
         .is_ok();
     if !spawned {
-        return Some(std::io::stdout().flush());
+        use std::io::Write as _;
+        let mut out = std::io::stdout();
+        return Some(out.write_all(prompt.as_bytes()).and_then(|_| out.flush()));
     }
     loop {
         if OwnerPromptSigintGuard::interrupted() {
@@ -3159,8 +3176,7 @@ fn flush_prompt_output(guard: &OwnerPromptSigintGuard) -> Option<std::io::Result
 #[cfg(unix)]
 fn prompt_owner_confirmation(prompt: &str) -> CliResult<Option<String>> {
     let guard = OwnerPromptSigintGuard::install();
-    print!("{prompt}");
-    match flush_prompt_output(&guard) {
+    match flush_prompt_output(&guard, prompt) {
         // The flush thread is abandoned: it stays blocked in
         // the write while holding stdout's lock, but the
         // command exits right after the prompt, so nothing
@@ -3250,6 +3266,18 @@ fn open_prompt_input() -> PromptInput {
 #[cfg(unix)]
 fn open_prompt_input_for(fd: libc::c_int) -> PromptInput {
     use std::os::unix::io::FromRawFd;
+    // Preserve the inherited descriptor's access mode: a
+    // write-only terminal stdin cannot supply confirmation at
+    // the merge base, so reopening its path for reading would
+    // turn it into a source of approval the launcher never
+    // granted. Fall back to stdin itself in that case.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || flags & libc::O_ACCMODE == libc::O_WRONLY {
+        return PromptInput {
+            file: None,
+            nonblocking: false,
+        };
+    }
     let mut name = [0 as libc::c_char; 1024];
     if unsafe { libc::ttyname_r(fd, name.as_mut_ptr(), name.len()) } != 0 {
         return PromptInput {
@@ -7058,10 +7086,7 @@ mod tests {
             "reading the pty slave name failed"
         );
         let write_only = unsafe { libc::open(name.as_ptr(), libc::O_WRONLY) };
-        assert!(
-            write_only >= 0,
-            "opening the pty slave write-only failed"
-        );
+        assert!(write_only >= 0, "opening the pty slave write-only failed");
         let input = open_prompt_input_for(write_only);
         assert!(
             input.file.is_none(),
