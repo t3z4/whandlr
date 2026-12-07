@@ -298,7 +298,10 @@ fn delivery_media_matches(
 /// keeping the winner's body key, so the watermark can sit above
 /// the key the body was accepted at. A body with no recorded key
 /// matches any key, the conservative reading for a body whose key
-/// was never recorded.
+/// was never recorded, except when the row is known to be
+/// unedited: a plain row never received an edit, so its body
+/// cannot be the delivery's replay, and matching it would
+/// suppress a first edit that should apply through the alias.
 fn literal_row_matches_delivery(
     tx: &rusqlite::Connection,
     session: &SessionId,
@@ -309,18 +312,28 @@ fn literal_row_matches_delivery(
     media_update: &Option<(MessageKind, Option<&MediaMeta>)>,
 ) -> Result<bool, StoreError> {
     use rusqlite::OptionalExtension;
-    let literal: Option<(Option<String>, String, Option<String>, i64)> = tx
+    let literal: Option<(Option<String>, String, Option<String>, i64, i64)> = tx
         .query_row(
-            "SELECT body, kind, media_json, body_ts FROM messages \
+            "SELECT body, kind, media_json, body_ts, edited FROM messages \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
             params![session.as_str(), chat.as_str(), original_id.0],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((body, kind_raw, media_json, literal_body_ts)) = literal else {
+    let Some((body, kind_raw, media_json, literal_body_ts, literal_edited)) = literal else {
         return Ok(false);
     };
-    if body.as_deref() != Some(new_body) || (literal_body_ts != edit_ts && literal_body_ts != 0) {
+    let key_matches =
+        literal_body_ts == edit_ts || (literal_body_ts == 0 && literal_edited != 0);
+    if body.as_deref() != Some(new_body) || !key_matches {
         return Ok(false);
     }
     Ok(delivery_media_matches(
@@ -414,6 +427,7 @@ CREATE TABLE IF NOT EXISTS messages (
     winner_rowid INTEGER NOT NULL DEFAULT 0,
     body_ts INTEGER NOT NULL DEFAULT 0,
     body_address TEXT,
+    body_edit_id TEXT,
     edit_payload_hash TEXT,
     edit_payload_ts INTEGER,
     edit_keyed INTEGER,
@@ -840,6 +854,9 @@ fn merge_lid_thread(
              body_address = (\
              SELECT dup.body_address FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
+             body_edit_id = (\
+             SELECT dup.body_edit_id FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
              kind = CASE WHEN (\
              SELECT dup.media_from_edit FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 THEN (\
@@ -1114,6 +1131,21 @@ fn merge_lid_thread(
              LIMIT 1), \
              body_address = (\
              SELECT cand.body_address FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1), \
+             body_edit_id = (\
+             SELECT cand.body_edit_id FROM messages AS cand \
              WHERE cand.session = ?1 AND cand.id = messages.id \
                AND (cand.edited = 0 \
                     OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
@@ -1784,10 +1816,10 @@ fn merge_lid_thread(
         "INSERT OR IGNORE INTO messages \
          (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
           is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid, body_ts, \
-          edit_payload_hash, edit_payload_ts, media_from_edit, pending_publish, body_address) \
+          edit_payload_hash, edit_payload_ts, media_from_edit, pending_publish, body_address, body_edit_id) \
          SELECT session, ?3, id, sender_jid, ts, kind, body, media_json, \
           is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid, body_ts, \
-          edit_payload_hash, edit_payload_ts, media_from_edit, 1, body_address \
+          edit_payload_hash, edit_payload_ts, media_from_edit, 1, body_address, body_edit_id \
          FROM messages WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid, pn],
     )?;
@@ -2352,6 +2384,13 @@ impl Store {
         // holds the delivery recovers the literal row instead,
         // even when the address has since become an alias.
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN body_address TEXT", []);
+        // Same for the distinct edit id that wrote the body:
+        // NULL when a same-id delivery wrote it, the edit id
+        // otherwise. The address alone cannot tell a same-id
+        // write through an alias from a distinct edit merely
+        // addressed through it, and the retry must collect only
+        // the announcement its own delivery earned.
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN body_edit_id TEXT", []);
         // The keyed flag on superseded_edits, which databases
         // created before it existed do not have yet: records
         // written before the flag existed carry only the
@@ -2633,7 +2672,7 @@ impl Store {
         // here instead of leaving a store whose edit writes all
         // fail: preparing a select of the columns errors when
         // any of them is missing.
-        conn.prepare("SELECT edit_payload_hash, edit_payload_ts, edit_keyed, media_from_edit, media_legacy, legacy_key, pending_publish FROM messages")?;
+        conn.prepare("SELECT edit_payload_hash, edit_payload_ts, edit_keyed, media_from_edit, media_legacy, legacy_key, pending_publish, body_address, body_edit_id FROM messages")?;
         // The ALTERs above ignore their results (a failure
         // usually means the column is already present), but an
         // open must not succeed with a column the rest of the
@@ -4603,7 +4642,9 @@ impl Store {
                         "UPDATE messages SET body = ?4, edited = 1, \
                          edit_ts = MAX(edit_ts, ?5), body_ts = CASE WHEN ?10 = 1 THEN body_ts ELSE ?5 END, kind = ?6, media_json = ?7, \
                          edit_payload_hash = ?8, edit_payload_ts = ?5, edit_keyed = CASE WHEN ?10 = 1 THEN edit_keyed ELSE ?9 END, \
-                         media_from_edit = 1, media_legacy = 0, body_address = ?11 \
+                         media_from_edit = 1, media_legacy = 0, \
+                         body_address = CASE WHEN ?10 = 1 THEN body_address ELSE ?11 END, \
+                         body_edit_id = CASE WHEN ?10 = 1 THEN body_edit_id ELSE ?12 END \
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                         params![
                             session.as_str(),
@@ -4617,6 +4658,7 @@ impl Store {
                             keyed,
                             i64::from(msg.body.is_none()),
                             msg.id.0.as_str(),
+                            edit_id.map(|id| id.0.as_str()),
                         ],
                     )?;
                 } else {
@@ -4718,7 +4760,7 @@ impl Store {
                             "UPDATE messages SET body = ?4, edited = 1, \
                              edit_ts = MAX(edit_ts, ?5), body_ts = ?5, \
                              edit_keyed = CASE WHEN ?6 = 1 THEN 1 ELSE edit_keyed END, \
-                             body_address = ?7 \
+                             body_address = ?7, body_edit_id = ?8 \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                             params![
                                 session.as_str(),
@@ -4727,7 +4769,8 @@ impl Store {
                                 body,
                                 order_key,
                                 keyed,
-                                msg.id.0.as_str()
+                                msg.id.0.as_str(),
+                                edit_id.map(|id| id.0.as_str())
                             ],
                         )?;
                     } else {
@@ -4735,7 +4778,7 @@ impl Store {
                             "UPDATE messages SET body = ?4, edited = 1, \
                              edit_ts = MAX(edit_ts, ?5), body_ts = ?5, edit_keyed = ?6, \
                              edit_payload_hash = NULL, edit_payload_ts = NULL, media_legacy = 0, \
-                             body_address = ?7 \
+                             body_address = ?7, body_edit_id = ?8 \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                             params![
                                 session.as_str(),
@@ -4744,7 +4787,8 @@ impl Store {
                                 body,
                                 order_key,
                                 keyed,
-                                msg.id.0.as_str()
+                                msg.id.0.as_str(),
+                                edit_id.map(|id| id.0.as_str())
                             ],
                         )?;
                     }
@@ -4762,8 +4806,8 @@ impl Store {
                 "INSERT INTO messages \
                  (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
                   is_from_me, quoted_id, read_flag, edited, edit_ts, body_ts, \
-                  edit_payload_hash, edit_payload_ts, media_from_edit, edit_keyed, body_address) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12, ?13, ?12, ?14, ?15, ?16)",
+                  edit_payload_hash, edit_payload_ts, media_from_edit, edit_keyed, body_address, body_edit_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12, ?13, ?12, ?14, ?15, ?16, ?17)",
                 params![
                     session.as_str(),
                     chat_jid.as_str(),
@@ -4781,6 +4825,7 @@ impl Store {
                     i64::from(msg.media.is_some()),
                     keyed,
                     msg.id.0.as_str(),
+                    edit_id.map(|id| id.0.as_str()),
                 ],
             )?;
         }
@@ -5019,6 +5064,31 @@ impl Store {
         // change the alias or the row between the decision and
         // the write it governs.
         let tx = conn.unchecked_transaction()?;
+        // An edit id equal to the target itself is not a
+        // distinct edit id: the same id form carries the target
+        // id, and treating it as distinct would let it bypass
+        // the replay and discard checks below, which only a
+        // genuinely distinct edit id may do (its alias then
+        // proves the delivery is new, or already landed). The
+        // id the caller addressed the edit through counts the
+        // same way: addressed through an alias, it is still the
+        // target under another name. The normalization belongs
+        // to the delivery entry point: the body only entry
+        // points predate it, and a body only edit addressed with
+        // the target's id keeps the result it always had there.
+        // It runs before the literal check and the alias block
+        // below, so both see the normalized id: a retry passed
+        // as its own id takes the literal path, and an id equal
+        // to the target never reaches the alias block as a
+        // distinct id.
+        let edit_id = if delivery_aware {
+            match edit_id {
+                Some(id) if id == target || id == original_id => None,
+                other => other,
+            }
+        } else {
+            edit_id
+        };
         // A keyed same-id retry whose address has since become
         // an alias for another row is recognised here, before
         // the ordering guard below can refuse it as stale
@@ -5033,11 +5103,14 @@ impl Store {
         // matches either, because a body with no recorded key
         // is not evidence the delivery wrote it. The recovery
         // belongs to the literal row unless the delivery
-        // itself wrote the target through the alias: the
-        // target's body address records which delivery last
-        // wrote it, so when it names this delivery's address
-        // the retry collects the target's announcement
-        // instead, and the sites below recover it as before.
+        // itself wrote the target through the alias: the target
+        // records the address, the body's key, and the edit id
+        // that wrote it, and all three must name this delivery
+        // before the retry collects the target's announcement
+        // instead, so a distinct edit addressed through the
+        // same address, or a later edit at a newer key, leaves
+        // the literal recovery standing, and the sites below
+        // recover the target as before when it does match.
         if edit_id.is_none() && target != original_id {
             if let Some(key) = edit_ts {
                 if literal_row_matches_delivery(
@@ -5049,16 +5122,35 @@ impl Store {
                     key,
                     &media_update,
                 )? {
+                    // The target was written by this delivery only
+                    // when the address, the body's key, and the
+                    // delivery's identity all agree: the address
+                    // alone cannot tell a same-id write through
+                    // the alias from a distinct edit merely
+                    // addressed through it, and a later edit
+                    // through the same address leaves a different
+                    // key behind. A same-id retry carries no
+                    // distinct edit id, so the writer's edit id
+                    // must be absent too.
                     let target_written_by_this_delivery: bool = tx
                         .query_row(
-                            "SELECT body_address FROM messages \
+                            "SELECT body_address, body_ts, body_edit_id FROM messages \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                             params![session.as_str(), chat.as_str(), target.0],
-                            |row| row.get::<_, Option<String>>(0),
+                            |row| {
+                                Ok((
+                                    row.get::<_, Option<String>>(0)?,
+                                    row.get::<_, i64>(1)?,
+                                    row.get::<_, Option<String>>(2)?,
+                                ))
+                            },
                         )
                         .ok()
-                        .flatten()
-                        .is_some_and(|address| address == original_id.0);
+                        .is_some_and(|(address, written_key, written_edit_id)| {
+                            address.as_deref() == Some(original_id.0.as_str())
+                                && written_key == key
+                                && written_edit_id.is_none()
+                        });
                     if !target_written_by_this_delivery {
                         delete_confirmed_envelope_row(
                             &tx,
@@ -5185,26 +5277,6 @@ impl Store {
                 }
             }
         }
-        // An edit id equal to the target itself is not a
-        // distinct edit id: the same id form carries the target
-        // id, and treating it as distinct would let it bypass
-        // the replay and discard checks below, which only a
-        // genuinely distinct edit id may do (its alias then
-        // proves the delivery is new, or already landed). The
-        // id the caller addressed the edit through counts the
-        // same way: addressed through an alias, it is still the
-        // target under another name. The normalization belongs
-        // to the delivery entry point: the body only entry
-        // points predate it, and a body only edit addressed with
-        // the target's id keeps the result it always had there.
-        let edit_id = if delivery_aware {
-            match edit_id {
-                Some(id) if id == target || id == original_id => None,
-                other => other,
-            }
-        } else {
-            edit_id
-        };
         // The id the delivery was addressed through, kept for
         // envelope cleanup when the alias redirects it: the
         // normalization above can consume the only id that names
@@ -5899,7 +5971,7 @@ impl Store {
                 "UPDATE messages SET body = ?4, edited = 1, edit_ts = ?5, body_ts = ?6, \
                  kind = ?7, media_json = ?8, edit_payload_hash = ?9, \
                  edit_payload_ts = ?10, edit_keyed = ?11, media_from_edit = 1, media_legacy = 0, \
-                 body_address = ?12 \
+                 body_address = ?12, body_edit_id = ?13 \
                  WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                 params![
                     session.as_str(),
@@ -5914,6 +5986,7 @@ impl Store {
                     identity_ts,
                     i64::from(edit_ts.is_some()),
                     original_id.0,
+                    edit_id.map(|id| id.0.as_str()),
                 ],
             )?,
             _ => {
@@ -5928,7 +6001,7 @@ impl Store {
                     tx.execute(
                         "UPDATE messages SET body = ?4, edited = 1, edit_ts = ?5, body_ts = ?6, \
                          edit_keyed = CASE WHEN ?7 = 1 THEN 1 ELSE edit_keyed END, \
-                         body_address = ?8 \
+                         body_address = ?8, body_edit_id = ?9 \
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                         params![
                             session.as_str(),
@@ -5938,14 +6011,15 @@ impl Store {
                             applied_edit_ts,
                             edit_ts.unwrap_or(0),
                             i64::from(edit_ts.is_some()),
-                            original_id.0
+                            original_id.0,
+                            edit_id.map(|id| id.0.as_str())
                         ],
                     )?
                 } else {
                     tx.execute(
                         "UPDATE messages SET body = ?4, edited = 1, edit_ts = ?5, body_ts = ?6, \
                          edit_keyed = ?7, edit_payload_hash = NULL, edit_payload_ts = NULL, \
-                         media_legacy = 0, body_address = ?8 \
+                         media_legacy = 0, body_address = ?8, body_edit_id = ?9 \
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                         params![
                             session.as_str(),
@@ -5955,7 +6029,8 @@ impl Store {
                             applied_edit_ts,
                             edit_ts.unwrap_or(0),
                             i64::from(edit_ts.is_some()),
-                            original_id.0
+                            original_id.0,
+                            edit_id.map(|id| id.0.as_str())
                         ],
                     )?
                 }
