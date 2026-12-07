@@ -6409,7 +6409,9 @@ mod tests {
         let none: [&str; 0] = [];
         assert!(!daemon_args_are_daemon_serve(&none.map(str::to_owned)));
         let only_binary = ["whandlr"];
-        assert!(!daemon_args_are_daemon_serve(&only_binary.map(str::to_owned)));
+        assert!(!daemon_args_are_daemon_serve(
+            &only_binary.map(str::to_owned)
+        ));
     }
 
     #[cfg(target_os = "linux")]
