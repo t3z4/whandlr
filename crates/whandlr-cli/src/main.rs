@@ -8313,7 +8313,11 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
+    // Linux and Android only: the selector checks EXTPROC
+    // only there, and on macOS tcsetattr preserves the
+    // existing EXTPROC bit, so the fixture would not enable
+    // it and the test would not exercise EXTPROC.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn open_prompt_input_keeps_an_extproc_terminal_on_the_blocking_read() -> TestResult {
         // A canonical terminal with EXTPROC set is processed
@@ -8369,7 +8373,8 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
+    // Linux and Android only, as the selector test above.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn owner_prompt_blocking_read_returns_a_line_on_an_extproc_terminal() -> TestResult {
         // With EXTPROC set, a blocking read returns a short
