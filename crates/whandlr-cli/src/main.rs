@@ -3214,71 +3214,21 @@ fn flush_prompt_output(
             let result = if OwnerPromptSigintGuard::interrupted() {
                 Ok(())
             } else {
-                // Wait for stdout to accept the prompt before
-                // starting the write, rechecking the flag while
-                // it is stalled: a write that starts while
-                // stdout is full can block, then resume after
-                // the cancellation while the command audits the
-                // denial, and publish a prompt nobody reads.
-                // Only start the write once stdout is writable,
-                // and abandon it if an interruption is recorded
-                // while waiting. A stdout the launcher already
-                // opened with O_NONBLOCK is not waited on: the
-                // merge-base flush returned the WouldBlock as a
-                // write error, and waiting would hang when the
-                // pipe never drains and SIGINT is ignored.
-                // A permanent failure (the pipe's last reader
-                // closed, or an invalid descriptor) is an output
-                // error, not a wait: polling again would spin
-                // without ever sending a result.
-                let stdout_nonblocking = {
-                    let flags = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFL) };
-                    flags >= 0 && flags & libc::O_NONBLOCK != 0
-                };
-                let mut failed: Option<std::io::Error> = None;
-                if !stdout_nonblocking {
-                    loop {
-                        let mut out = libc::pollfd {
-                            fd: libc::STDOUT_FILENO,
-                            events: libc::POLLOUT,
-                            revents: 0,
-                        };
-                        let ready = unsafe { libc::poll(&mut out, 1, 100) };
-                        if ready > 0 {
-                            if out.revents & libc::POLLOUT != 0 {
-                                break;
-                            }
-                            if out.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                                let code = if out.revents & libc::POLLNVAL != 0 {
-                                    libc::EBADF
-                                } else {
-                                    libc::EPIPE
-                                };
-                                failed = Some(std::io::Error::from_raw_os_error(code));
-                                break;
-                            }
-                        }
-                        if ready < 0 {
-                            let err = std::io::Error::last_os_error();
-                            if err.kind() != std::io::ErrorKind::Interrupted {
-                                break;
-                            }
-                        }
-                        if OwnerPromptSigintGuard::interrupted() {
-                            break;
-                        }
-                    }
-                }
-                if OwnerPromptSigintGuard::interrupted() {
-                    Ok(())
-                } else if let Some(err) = failed {
-                    Err(err)
-                } else {
-                    let mut locked = std::io::stdout().lock();
-                    locked
-                        .write_all(worker_prompt.as_bytes())
-                        .and_then(|_| locked.flush())
-                }
+                // Attempt the write directly, without waiting
+                // for stdout to report writability first: a
+                // pipe can accept a short write into the free
+                // space of its only buffer slot while poll
+                // reports no POLLOUT, and waiting for it would
+                // hang when the launcher waits for the prompt
+                // before draining the pipe. A genuinely blocked
+                // write stays in the worker, and the caller can
+                // abandon it on Ctrl-C; a broken pipe returns
+                // EPIPE from the write itself, as the merge base
+                // did.
+                let mut locked = std::io::stdout().lock();
+                locked
+                    .write_all(worker_prompt.as_bytes())
+                    .and_then(|_| locked.flush())
             };
             let _ = tx.send(result);
         })
@@ -3428,14 +3378,21 @@ fn open_prompt_input() -> PromptInput {
 /// whose termios cannot be read, does not need the blocking
 /// read. Canonical terminals need no special handling: the line
 /// discipline delivers complete lines, and VMIN/VTIME do not
-/// apply to them.
+/// apply to them. On Linux, a canonical terminal with EXTPROC
+/// set is processed externally, so the line discipline does
+/// not buffer lines and VMIN applies: it needs the blocking
+/// read too.
 #[cfg(unix)]
 fn terminal_needs_blocking_read(fd: libc::c_int) -> bool {
     let mut termios: libc::termios = unsafe { std::mem::zeroed() };
     if unsafe { libc::tcgetattr(fd, &mut termios) } != 0 {
         return false;
     }
-    termios.c_lflag & libc::ICANON == 0
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let extproc = termios.c_lflag & libc::EXTPROC != 0;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let extproc = false;
+    termios.c_lflag & libc::ICANON == 0 || extproc
 }
 
 #[cfg(unix)]
@@ -3484,9 +3441,30 @@ fn open_prompt_input_for(fd: libc::c_int) -> PromptInput {
     // read line, although the inherited read keeps waiting).
     // Fall back to the inherited descriptor, read blocking in
     // the cancellable worker, without setting O_NONBLOCK on
-    // it. Canonical terminals need no special handling: the
-    // line discipline delivers complete lines.
+    // it. Ordinary canonical terminals need no special
+    // handling: the line discipline delivers complete lines.
+    // A canonical terminal with EXTPROC set is the exception:
+    // it is processed externally, so it falls back above.
     if terminal_needs_blocking_read(fd) {
+        return PromptInput {
+            file: None,
+            nonblocking: false,
+        };
+    }
+    // A background job must not poll for input: a read from
+    // the controlling terminal by a background process group
+    // triggers SIGTTIN and stops the job, which is how the
+    // shell reports that the job needs the terminal. Polling
+    // only checks for bytes and never triggers the stop, so
+    // the job would run until input arrives. When the
+    // terminal's foreground process group is not the
+    // command's own group, fall back to the inherited
+    // descriptor, read blocking in the cancellable worker,
+    // and let the driver enforce job control. When the
+    // foreground group cannot be read (no controlling
+    // terminal), the check is skipped.
+    let foreground = unsafe { libc::tcgetpgrp(fd) };
+    if foreground >= 0 && foreground != unsafe { libc::getpgrp() } {
         return PromptInput {
             file: None,
             nonblocking: false,
@@ -8554,7 +8532,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         };
         assert!(
-            unsafe { libc::WIFEXITED(status) } && unsafe { libc::WEXITSTATUS(status) } == 0,
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
             "a background job must fall back to the inherited descriptor, read blocking"
         );
         unsafe {
