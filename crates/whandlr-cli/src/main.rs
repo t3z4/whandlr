@@ -7318,6 +7318,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rest_health_reports_a_failed_build_distinctly_from_a_down_daemon() -> TestResult {
+        // The probe behind the local fallback must tell a client
+        // build failure apart from a down daemon: only the first
+        // leaves the daemon state unknown.
+        let dir = guard_temp_dir("b41-health");
+        let cli_for = |api_url: &str| Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some(api_url.to_owned()),
+            token: None,
+            command: None,
+        };
+        let rest = Rest::new(&cli_for("https://127.0.0.1:9741")).map_err(bx)?;
+        assert!(
+            matches!(rest.health().await, RestHealth::BuildFailed(_)),
+            "an HTTPS client without a certificate must report a failed build, not a down daemon"
+        );
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        let base = spawn_fake_rest(&fake).await?;
+        let http = Rest::new(&cli_for(&base)).map_err(bx)?;
+        assert!(
+            matches!(http.health().await, RestHealth::Up),
+            "a fake daemon answering health must report up"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_owner_display_masks_only_when_the_daemon_state_is_unknown() -> TestResult {
+        let owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        assert_eq!(
+            fallback_owner_display(&owner, true),
+            "15550100009@s.whatsapp.net",
+            "a daemon known to be stopped keeps the full local owner view"
+        );
+        let masked = fallback_owner_display(&owner, false);
+        assert_eq!(masked, owner.masked());
+        assert!(
+            !masked.contains("15550100009"),
+            "an unknown daemon state must mask the owner number: {masked}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_status_reports_the_build_error_when_the_local_registry_misses() -> TestResult {
+        // With an HTTPS API URL and no daemon certificate, a status
+        // lookup for a session the local registry does not hold must
+        // report the client build error, not a "not found": the
+        // daemon may hold the session.
+        let dir = guard_temp_dir("b41-status-miss");
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: Some(Command::Session {
+                action: SessionCommand::Status {
+                    id: "main".to_owned(),
+                },
+            }),
+        };
+        let result = run(&cli).await;
+        let err = match result {
+            Ok(()) => {
+                return Err("session status must fail without a daemon certificate".into());
+            }
+            Err(err) => err,
+        };
+        assert!(
+            err.message.contains("no daemon certificate was found"),
+            "session status must keep the certificate refusal instead of a local not-found: {}",
+            err.message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn local_only_token_create_skips_the_rest_client_build() -> TestResult {
         // B41: with an HTTPS API URL and no daemon certificate in the
         // data dir, building the REST client refuses. A local-only
