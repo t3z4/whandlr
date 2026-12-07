@@ -134,9 +134,15 @@ pub enum EditOutcome {
 /// points so the session can announce the edit without reading
 /// the row back after the commit. Only the fields an
 /// announcement carries are read, decoded the same lenient way
-/// as a full row read.
+/// as a full row read. The id is the stored row's own id,
+/// resolved inside the transaction that read it, so the
+/// publisher acknowledges exactly the row the snapshot came
+/// from instead of resolving the edit target again after
+/// persistence, where another writer could have inserted an
+/// alias that redirects the acknowledgement to another row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EditSnapshot {
+    pub id: MessageId,
     pub body: Option<String>,
     pub kind: MessageKind,
     pub media: Option<MediaMeta>,
@@ -179,6 +185,7 @@ fn edit_snapshot(
             let kind_raw: String = row.get(1)?;
             let media_raw: Option<String> = row.get(2)?;
             Ok(EditSnapshot {
+                id: MessageId(target.to_owned()),
                 body: row.get(0)?,
                 kind: kind_parse(&kind_raw),
                 media: media_raw.and_then(|text| serde_json::from_str::<MediaMeta>(&text).ok()),
@@ -205,6 +212,7 @@ fn edit_snapshot_opt(
                 let kind_raw: String = row.get(1)?;
                 let media_raw: Option<String> = row.get(2)?;
                 Ok(EditSnapshot {
+                    id: MessageId(target.to_owned()),
                     body: row.get(0)?,
                     kind: kind_parse(&kind_raw),
                     media: media_raw.and_then(|text| serde_json::from_str::<MediaMeta>(&text).ok()),
@@ -2754,24 +2762,6 @@ impl Store {
         canonical_chat_conn(&conn, session.as_str(), chat)
     }
 
-    /// The canonical message id an edit target names, when the
-    /// target is an edit alias for a stored row: a chained edit
-    /// targets the previous edit's id, and the row lives under
-    /// its own id. Returns `None` when the id names no alias, so
-    /// the caller keeps the id itself. An ordinary message id
-    /// must never be passed here: an ordinary row can share its
-    /// id with an edit alias, and resolving it would redirect
-    /// the row's own acknowledgement to the alias target.
-    pub fn resolve_message_alias(
-        &self,
-        session: &SessionId,
-        chat: &Jid,
-        id: &MessageId,
-    ) -> Result<Option<MessageId>, StoreError> {
-        let conn = self.lock();
-        resolve_alias(&conn, session, chat, id)
-    }
-
     /// Every stored sender form that can denote the same contact as
     /// `sender`: the JID itself, its canonical form, and every LID
     /// that maps to that canonical form. Direct messages store the
@@ -3611,6 +3601,7 @@ impl Store {
             && kind_parse(&surviving_kind) == msg.kind
             && surviving_media == msg.media;
         let after = EditSnapshot {
+            id: msg.id.clone(),
             body: surviving_body,
             kind: kind_parse(&surviving_kind),
             media: surviving_media,

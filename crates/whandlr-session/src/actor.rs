@@ -561,12 +561,19 @@ pub fn merge_seq(persisted: u64, memory: u64) -> u64 {
 /// image, and the event must announce that image, not the text
 /// form as received. Shared by the actor's event route and the
 /// adapter channel overflow fallback, so both paths persist
-/// edits the same way.
+/// edits the same way. The returned row id, when present, is
+/// the stored row the message came from, resolved inside the
+/// transaction that wrote or read it: the publisher
+/// acknowledges exactly that row, and never resolves the edit
+/// target again after persistence, where another writer could
+/// have inserted an alias that redirects the acknowledgement
+/// to another row. It is absent only on the persist only route,
+/// which publishes nothing.
 fn persist_incoming_message(
     store: &Store,
     session: &SessionId,
     message: &NormalizedMessage,
-) -> Result<Option<NormalizedMessage>, whandlr_store::StoreError> {
+) -> Result<Option<(NormalizedMessage, Option<MessageId>)>, whandlr_store::StoreError> {
     persist_incoming_message_impl(store, session, message, true)
 }
 
@@ -589,7 +596,7 @@ fn persist_incoming_message_impl(
     session: &SessionId,
     message: &NormalizedMessage,
     want_snapshot: bool,
-) -> Result<Option<NormalizedMessage>, whandlr_store::StoreError> {
+) -> Result<Option<(NormalizedMessage, Option<MessageId>)>, whandlr_store::StoreError> {
     if let Some(edit_of) = &message.edit_of {
         let body = match message.body.as_deref() {
             Some(body) => body,
@@ -649,10 +656,14 @@ fn persist_incoming_message_impl(
             whandlr_store::EditOutcome::Applied => {
                 // Without a snapshot (the persist only route)
                 // the delivery itself stands in; that route
-                // publishes nothing, so the value is discarded.
+                // publishes nothing, so the value is discarded,
+                // and no row id is known to return with it.
                 return Ok(match snapshot {
-                    Some(stored) => Some(event_message(message, &stored)),
-                    None => Some(message.clone()),
+                    Some(stored) => Some((
+                        event_message(message, &stored),
+                        Some(stored.id.clone()),
+                    )),
+                    None => Some((message.clone(), None)),
                 });
             }
             // A stale edit changed nothing in the store, so the
@@ -666,7 +677,8 @@ fn persist_incoming_message_impl(
             // content, never the redelivered body.
             whandlr_store::EditOutcome::Stale => return Ok(None),
             whandlr_store::EditOutcome::Duplicate => {
-                return Ok(snapshot.map(|stored| event_message(message, &stored)));
+                return Ok(snapshot
+                    .map(|stored| (event_message(message, &stored), Some(stored.id.clone()))));
             }
             whandlr_store::EditOutcome::Missing => {}
         }
@@ -690,8 +702,8 @@ fn persist_incoming_message_impl(
         };
         if stored {
             return Ok(match snapshot {
-                Some(row) => Some(event_message(message, &row)),
-                None => Some(message.clone()),
+                Some(row) => Some((event_message(message, &row), Some(row.id.clone()))),
+                None => Some((message.clone(), None)),
             });
         }
         return Ok(None);
@@ -710,10 +722,13 @@ fn persist_incoming_message_impl(
         (store.upsert_message(session, message)?, None)
     };
     if stored {
-        return Ok(Some(message.clone()));
+        return Ok(Some((message.clone(), Some(message.id.clone()))));
     }
     if let Some(snapshot) = enriched {
-        return Ok(Some(event_message(message, &snapshot)));
+        return Ok(Some((
+            event_message(message, &snapshot),
+            Some(snapshot.id.clone()),
+        )));
     }
     Ok(None)
 }
@@ -967,23 +982,23 @@ impl SessionActor {
                 let mut event = event;
                 // The stored row the published event describes,
                 // captured while the delivery is in scope: the
-                // edit's target when the delivery is an edit, and
-                // the delivery itself otherwise. The chat is the
-                // canonical form of the delivery chat, the form
-                // the store files the row under once a pairing is
-                // known: a LID delivery that teaches a pairing
-                // moves the row to the phone number thread, so
-                // clearing under the delivery chat would match
-                // no row. An edit target can name the row through
-                // an alias (a chained edit targets the previous
-                // edit's id), so it is resolved to the canonical
-                // row here, where the path is known to be an edit:
-                // an ordinary message id must never be resolved,
-                // because it can share its id with an edit alias
-                // for another row. A resolution failure falls back
-                // to the literal target, so the acknowledgement
-                // may miss and republish instead of clearing the
-                // wrong row.
+                // row id the persist step returns with the
+                // message, resolved inside the transaction that
+                // wrote or read the row, so the acknowledgement
+                // names exactly the row the event announced. The
+                // chat is the canonical form of the delivery
+                // chat, the form the store files the row under
+                // once a pairing is known: a LID delivery that
+                // teaches a pairing moves the row to the phone
+                // number thread, so clearing under the delivery
+                // chat would match no row. The row id is never
+                // resolved again after persistence: another
+                // writer could insert an alias between the two
+                // store calls and redirect the acknowledgement
+                // to another row. When the persist step returns
+                // no row id (only the persist only route does),
+                // the literal target stands in; the publishing
+                // route always returns one.
                 let mut published_row: Option<(Jid, MessageId)> = None;
                 if let Some(message) = event.message.clone() {
                     // Store first: an event whose message cannot
@@ -996,8 +1011,12 @@ impl SessionActor {
                     // What is published is the message as the
                     // store holds it, which the persist step
                     // returns.
+                    let mut published_row_id: Option<MessageId> = None;
                     match persist_incoming_message(&self.store, &self.id, &message) {
-                        Ok(Some(stored)) => event.message = Some(stored),
+                        Ok(Some((stored, row_id))) => {
+                            event.message = Some(stored);
+                            published_row_id = row_id;
+                        }
                         Ok(None) => return,
                         Err(err) => {
                             let kind = match &err {
@@ -1016,15 +1035,12 @@ impl SessionActor {
                         }
                     }
                     let chat_jid = self.store.canonical_chat(&self.id, &message.chat_jid);
-                    let row_id = match &message.edit_of {
-                        Some(target) => self
-                            .store
-                            .resolve_message_alias(&self.id, &chat_jid, target)
-                            .ok()
-                            .flatten()
-                            .unwrap_or_else(|| target.clone()),
-                        None => message.id.clone(),
-                    };
+                    let row_id = published_row_id.unwrap_or_else(|| {
+                        message
+                            .edit_of
+                            .clone()
+                            .unwrap_or_else(|| message.id.clone())
+                    });
                     published_row = Some((chat_jid, row_id));
                 }
                 // The published content, captured before the send
