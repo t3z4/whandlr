@@ -14667,6 +14667,159 @@ mod tests {
         );
     }
 
+    // CodeRabbit review 6215893747 on the final head, pinned by
+    // the round 2 critic's test T6: a LID-to-phone merge sets a
+    // fresh pending mark on every row it moves. If that merge
+    // commits after a chained edit's snapshot but before the
+    // actor's ack, the actor sends the pre-merge (LID-thread)
+    // event and then clears by the edit alias under the phone
+    // thread: the alias followed the row and the content is
+    // unchanged, so a clear bound only to the content erases
+    // the merge's mark although the merged (PN-thread) state
+    // was never announced. The clear is bound to the mark
+    // instance its own snapshot observed, by its sequence: a
+    // stale sequence (observed before the merge) must leave
+    // the merge's mark, while the sequence the redelivery
+    // observes clears it, so the recovery the mark exists for
+    // still runs.
+    #[test]
+    fn alias_clear_leaves_a_merge_set_mark() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let original = msg("m1", &lid, &lid, 100, Some("v1"), false);
+        store.upsert_message(&session, &original).unwrap();
+        // Chained-edit shape: the edit id e1 is an alias of m1.
+        // The snapshot variant marks nothing, so any pending
+        // mark below is purely the merge's.
+        let (outcome, _snapshot, observed_seq) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "v3",
+                Some(&MessageId("e1".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let pending_before_merge: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![lid.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(pending_before_merge, 0, "the edit itself marks nothing here");
+        // The pairing is learned (overflow path): the real merge
+        // moves the row and the alias to the PN thread and marks
+        // the moved row pending.
+        let mut pair = msg("m2", &lid, &pn, 300, Some("pair"), false);
+        pair.sender_alt = Some(lid.clone());
+        store.learn_message_pairings(&session, &pair).unwrap();
+        let moved = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merge must move the row under pn");
+        assert_eq!(moved.body.as_deref(), Some("v3"));
+        let (pending_after_merge, merged_seq): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending_after_merge, 1,
+            "the merge must set a fresh pending mark on the moved row"
+        );
+        assert_ne!(
+            merged_seq, observed_seq,
+            "the merge must advance the mark sequence past the snapshot's"
+        );
+        // The actor's ack, exactly as actor.rs does it after the
+        // merge: canonical chat PN, row id edit_of (e1), the
+        // published (pre-merge) content v3, and the sequence the
+        // snapshot observed before the merge. No PN-thread event
+        // was ever sent: the send announced the LID-thread
+        // content.
+        store
+            .clear_pending_publish(
+                &session,
+                &pn,
+                &MessageId("e1".to_owned()),
+                Some("v3"),
+                MessageKind::Text,
+                None,
+                observed_seq,
+            )
+            .unwrap();
+        let pending_after_clear: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending_after_clear, 1,
+            "a clear bound to a pre-merge sequence must leave the merge's mark: the merged state was never announced"
+        );
+        // Recovery still runs: a stale redelivery of the
+        // pre-merge body surfaces the merged survivor while the
+        // mark stands, instead of publishing nothing.
+        let stale = msg("m1", &pn, &pn, 300, Some("v1"), false);
+        let (stored, snapshot, redelivery_seq) =
+            store.upsert_message_snapshot(&session, &stale).unwrap();
+        assert!(!stored, "the stale redelivery stores nothing new");
+        assert_eq!(
+            snapshot.as_ref().and_then(|snap| snap.body.as_deref()),
+            Some("v3"),
+            "the stale redelivery must surface the merged survivor while the mark stands"
+        );
+        // And the ack bound to the sequence the redelivery
+        // observed does clear the mark: the fix binds the ack,
+        // it does not disable clearing.
+        store
+            .clear_pending_publish(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                Some("v3"),
+                MessageKind::Text,
+                None,
+                redelivery_seq,
+            )
+            .unwrap();
+        let pending_after_recovery: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending_after_recovery, 0,
+            "a clear bound to the current sequence must clear the mark"
+        );
+    }
+
     // CodeRabbit round 43, review 6214627875, lib.rs:5199-5205:
     // the settled-key guard refuses a fresh media edit at a key
     // whose discard names another caption. The stored media here
