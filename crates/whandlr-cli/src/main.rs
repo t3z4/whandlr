@@ -6855,16 +6855,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn daemon_stop_plan_refuses_when_the_lock_probe_fails() -> TestResult {
-        use std::os::unix::fs::PermissionsExt;
-        // A lock file that cannot be opened for writing, a daemon
-        // whose lock file turned read-only, does not prove the lock
-        // is free: the plan must refuse and keep the pid file, not
-        // retire it as stale.
+        // A lock path the probe cannot open for writing, here a
+        // directory, does not prove the lock is free: a daemon
+        // whose lock file turned read-only, or whose lock path is
+        // no longer a file at all, still holds its lock while a
+        // stop process fails to open it. The plan must refuse and
+        // keep the pid file, not retire it as stale. A directory
+        // is used instead of a read-only file so the outcome does
+        // not depend on the test user's privileges: root can open
+        // a 0444 file for writing, but no user can open a
+        // directory for writing.
         let dir = guard_temp_dir("stop-lock-unreadable");
-        let lock_path = dir.join("daemon.lock");
-        std::fs::write(&lock_path, "")?;
+        std::fs::create_dir(dir.join("daemon.lock"))?;
         std::fs::write(dir.join("daemon.pid"), "4242")?;
-        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o444))?;
         let decision = daemon_stop_plan(&dir);
         assert_eq!(
             decision,
@@ -6875,7 +6878,6 @@ mod tests {
             dir.join("daemon.pid").exists(),
             "the pid file must be kept when the lock cannot be probed"
         );
-        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600))?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
