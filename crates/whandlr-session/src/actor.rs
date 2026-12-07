@@ -1257,8 +1257,10 @@ impl SessionActor {
     /// number form, with its LID recorded alongside in the D4 map.
     /// The store bind is first-bind-wins, so reconnects and re-pairs
     /// never move an already bound owner on their own. A fresh bind
-    /// writes an audit row carrying the local principal, the masked
-    /// owner target, and the result.
+    /// and its audit row commit in one transaction, so a failed
+    /// audit write leaves the owner unbound and the next link
+    /// retries the bind instead of leaving a bound owner with no
+    /// audit row.
     fn bind_owner_at_link(&self, info: &OwnInfo) {
         let (pn, lid) = match info.jid.kind() {
             JidKind::User => (crate::pn_form(&info.jid), info.lid.clone()),
@@ -1274,27 +1276,23 @@ impl SessionActor {
             // pairing through the lid map retries the bind.
             return;
         };
-        match self.store.bind_owner(&self.id, &pn, lid.as_ref()) {
-            Ok(OwnerBindOutcome::NewlyBound) => {
-                let entry = AuditEntry {
-                    id: 0,
-                    ts_unix: now_unix(),
-                    caller: "local".to_owned(),
-                    session: self.id.as_str().to_owned(),
-                    action: "owner_bind".to_owned(),
-                    target: pn.masked(),
-                    content_hash: crate::content_hash(&self.audit_key, "owner_bind"),
-                    decision: "allow".to_owned(),
-                    result: "bound".to_owned(),
-                    operation_id: None,
-                };
-                if let Err(err) = self.store.append_audit(&entry) {
-                    tracing::warn!(
-                        session = %self.id,
-                        "writing the owner bind audit entry failed: {err}"
-                    );
-                }
-            }
+        let entry = AuditEntry {
+            id: 0,
+            ts_unix: now_unix(),
+            caller: "local".to_owned(),
+            session: self.id.as_str().to_owned(),
+            action: "owner_bind".to_owned(),
+            target: pn.masked(),
+            content_hash: crate::content_hash(&self.audit_key, "owner_bind"),
+            decision: "allow".to_owned(),
+            result: "bound".to_owned(),
+            operation_id: None,
+        };
+        match self
+            .store
+            .bind_owner_audited(&self.id, &pn, lid.as_ref(), &entry)
+        {
+            Ok(OwnerBindOutcome::NewlyBound) => {}
             Ok(OwnerBindOutcome::AlreadyBound) => {}
             Err(err) => {
                 tracing::warn!(
