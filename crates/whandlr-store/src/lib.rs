@@ -125,6 +125,91 @@ pub enum EditOutcome {
     Missing,
 }
 
+/// The content fields of the stored row as one edit's own
+/// transaction left it, returned by the snapshot edit entry
+/// points so the session can announce the edit without reading
+/// the row back after the commit. Only the fields an
+/// announcement carries are read, decoded the same lenient way
+/// as a full row read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditSnapshot {
+    pub body: Option<String>,
+    pub kind: MessageKind,
+    pub media: Option<MediaMeta>,
+}
+
+/// One row of the merge's legacy discard scan: the losing
+/// copy's id, acceptance key, body, kind, and media, then the
+/// survivor's body, kind, media, recorded identity, identity
+/// key, acceptance key, and legacy delivery marker.
+type LegacyMergeRow = (
+    String,
+    i64,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    i64,
+);
+
+/// Read the snapshot fields for one stored row inside the
+/// caller's transaction. A read error propagates: the edit
+/// fails and rolls back rather than committing content its
+/// caller cannot announce.
+fn edit_snapshot(
+    tx: &rusqlite::Connection,
+    session: &str,
+    chat_jid: &str,
+    target: &str,
+) -> Result<EditSnapshot, StoreError> {
+    Ok(tx.query_row(
+        "SELECT body, kind, media_json FROM messages \
+         WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+        params![session, chat_jid, target],
+        |row| {
+            let kind_raw: String = row.get(1)?;
+            let media_raw: Option<String> = row.get(2)?;
+            Ok(EditSnapshot {
+                body: row.get(0)?,
+                kind: kind_parse(&kind_raw),
+                media: media_raw.and_then(|text| serde_json::from_str::<MediaMeta>(&text).ok()),
+            })
+        },
+    )?)
+}
+
+/// The same read as `edit_snapshot` for a row that may not
+/// exist.
+fn edit_snapshot_opt(
+    conn: &rusqlite::Connection,
+    session: &str,
+    chat_jid: &str,
+    target: &str,
+) -> Result<Option<EditSnapshot>, StoreError> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .query_row(
+            "SELECT body, kind, media_json FROM messages \
+             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+            params![session, chat_jid, target],
+            |row| {
+                let kind_raw: String = row.get(1)?;
+                let media_raw: Option<String> = row.get(2)?;
+                Ok(EditSnapshot {
+                    body: row.get(0)?,
+                    kind: kind_parse(&kind_raw),
+                    media: media_raw.and_then(|text| serde_json::from_str::<MediaMeta>(&text).ok()),
+                })
+            },
+        )
+        .optional()?)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error(transparent)]
@@ -142,6 +227,36 @@ pub enum StoreError {
 pub fn hash_token(raw: &str) -> String {
     let digest = Sha256::digest(raw.as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The identity of one edit payload: its body, kind, and media
+/// together. A discarded edit is recorded under this hash (see
+/// `superseded_edit_payloads`), so a redelivery of the exact
+/// payload a later edit or a merge discarded stays refused even
+/// when its body alone matches the surviving body, which the
+/// body hash in `superseded_edits` cannot tell apart from the
+/// survivor. The kind is the stored kind string and the media
+/// the stored media JSON, so a hash computed from a stored row
+/// and one computed from a delivery of the same content agree.
+/// A row also carries the identity of the media bearing edit
+/// delivery that produced its current state (the
+/// `edit_payload_hash` column on messages): that identity, not
+/// whatever caption and media combination the row currently
+/// holds, is what a displacing edit records as discarded,
+/// because a media-less edit in between can leave the row
+/// holding a combination no single delivery ever carried.
+fn edit_payload_hash(body: Option<&str>, kind: &str, media_json: Option<&str>) -> String {
+    // The body keeps its option: an absent caption and an empty
+    // caption are different deliveries, and the store keeps them
+    // as different values, so the identity must too.
+    let body = match body {
+        Some(body) => format!("1{body}"),
+        None => "0".to_owned(),
+    };
+    hash_token(&format!(
+        "{body}\u{0}{kind}\u{0}{}",
+        media_json.unwrap_or_default()
+    ))
 }
 
 const MIGRATION: &str = "
@@ -178,6 +293,11 @@ CREATE TABLE IF NOT EXISTS messages (
     edit_ts INTEGER NOT NULL DEFAULT 0,
     winner_rowid INTEGER NOT NULL DEFAULT 0,
     body_ts INTEGER NOT NULL DEFAULT 0,
+    edit_payload_hash TEXT,
+    edit_payload_ts INTEGER,
+    edit_keyed INTEGER,
+    media_from_edit INTEGER NOT NULL DEFAULT 0,
+    pending_publish INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session, chat_jid, id)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_chat_ts
@@ -204,7 +324,16 @@ CREATE TABLE IF NOT EXISTS superseded_edits (
     edit_ts INTEGER NOT NULL,
     body_hash TEXT NOT NULL,
     keyed INTEGER NOT NULL DEFAULT 0,
+    media_form INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session, chat_jid, msg_id, edit_ts, body_hash)
+);
+CREATE TABLE IF NOT EXISTS superseded_edit_payloads (
+    session TEXT NOT NULL,
+    chat_jid TEXT NOT NULL,
+    msg_id TEXT NOT NULL,
+    edit_ts INTEGER NOT NULL,
+    payload_hash TEXT NOT NULL,
+    PRIMARY KEY (session, chat_jid, msg_id, edit_ts, payload_hash)
 );
 CREATE TABLE IF NOT EXISTS tokens (
     hash TEXT PRIMARY KEY,
@@ -485,6 +614,11 @@ fn delete_confirmed_envelope_row(
          WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
         params![session, chat, edit_id],
     )?;
+    tx.execute(
+        "DELETE FROM superseded_edit_payloads \
+         WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
+        params![session, chat, edit_id],
+    )?;
     Ok(())
 }
 
@@ -542,9 +676,29 @@ fn merge_lid_thread(
     // pointing at the edited message), so a duplicated id whose
     // LID copy carries an edit marker and whose phone number copy
     // carries none is a message edited under the LID only: copy
-    // its body, and the marker, over the phone number row before
-    // the insert-or-ignore below would keep the original. The
-    // marker is checked directly because an edit does not always
+    // its body, its kind and media, and the marker, over the
+    // phone number row before the insert-or-ignore below would
+    // keep the original. The kind and media follow only when the
+    // edited copy's media is media an accepted edit supplied,
+    // which the copy's media provenance flag records: a caption
+    // only edit leaves the copy holding the original message's
+    // media, and that inherited media must not replace the phone
+    // number copy's media, while media an earlier edit supplied
+    // keeps its provenance through any later caption only edit.
+    // When the phone number copy holds no media at all, the
+    // winning copy's kind and media fill the gap instead,
+    // whatever their provenance: there is no phone number
+    // media for the inherited media to displace, and the fill
+    // does not acquire the winning copy's provenance.
+    // The provenance follows the media that stands, with one
+    // exception: an edited copy whose provenance is unknown
+    // leaves the survivor unknown too, because its edit cannot
+    // be ruled out as the source of the media that stands.
+    // When the edited copy's media does not replace the phone
+    // number media and its provenance is known, the phone
+    // number row keeps its own provenance, unknown included,
+    // so its repair path survives the merge.
+    // The marker is checked directly because an edit does not always
     // report an edit id, so the alias alone cannot prove a copy
     // was never edited. The marker follows the body so a later
     // merge of another form of this contact still sees the
@@ -562,10 +716,86 @@ fn merge_lid_thread(
              body_ts = (\
              SELECT dup.body_ts FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
+             kind = CASE WHEN (\
+             SELECT dup.media_from_edit FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 THEN (\
+             SELECT dup.kind FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) \
+             WHEN messages.media_json IS NULL AND (\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT NULL THEN (\
+             SELECT dup.kind FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) \
+             ELSE messages.kind END, \
+             media_json = CASE WHEN (\
+             SELECT dup.media_from_edit FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 THEN (\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) \
+             WHEN messages.media_json IS NULL THEN (\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) \
+             ELSE messages.media_json END, \
+             media_from_edit = CASE WHEN (\
+             SELECT dup.media_from_edit FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IN (-1, 1) THEN (\
+             SELECT dup.media_from_edit FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) \
+             WHEN messages.media_from_edit = 0 AND (\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL THEN -1 \
+             ELSE messages.media_from_edit END, \
+             edit_payload_hash = (\
+             SELECT dup.edit_payload_hash FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
+             edit_payload_ts = (\
+             SELECT dup.edit_payload_ts FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
+             edit_keyed = (\
+             SELECT dup.edit_keyed FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
+             media_legacy = CASE WHEN (\
+             SELECT dup.media_from_edit FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 THEN (\
+             SELECT dup.media_legacy FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) \
+             WHEN messages.media_json IS NULL AND (\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT NULL THEN (\
+             SELECT dup.media_legacy FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) \
+             WHEN messages.kind IS (\
+             SELECT dup.kind FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) \
+             AND messages.media_json IS (\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) THEN (\
+             SELECT dup.media_legacy FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) \
+             ELSE 0 END, \
+             legacy_key = CASE WHEN (\
+             SELECT dup.media_from_edit FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 THEN (\
+             SELECT dup.legacy_key FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) \
+             WHEN messages.media_json IS NULL AND (\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT NULL THEN (\
+             SELECT dup.legacy_key FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) \
+             WHEN messages.kind IS (\
+             SELECT dup.kind FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) \
+             AND messages.media_json IS (\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) THEN (\
+             SELECT dup.legacy_key FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) \
+             ELSE NULL END, \
              edit_ts = MAX(edit_ts, (\
              SELECT dup.edit_ts FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id)), \
-             edited = 1, winner_rowid = 0 \
+             edited = 1, winner_rowid = 0, pending_publish = 1 \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND EXISTS (SELECT 1 FROM messages AS dup \
                        WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
@@ -590,13 +820,94 @@ fn merge_lid_thread(
     // stored first. The copy must be an eligible candidate for
     // the divergence rule itself (unmarked, no unknown legacy
     // state), so a legacy copy cannot move the provenance
-    // either.
+    // either. The kind, media, and payload identity follow the
+    // provenance to that earliest copy (the media under the
+    // usual rule: only when that copy holds media), or the
+    // surviving content would depend on the order the pairings
+    // were learned in while claiming the earliest copy's
+    // provenance.
     tx.execute(
         "UPDATE messages SET winner_rowid = (\
              SELECT MIN(dup.rowid) FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
                AND dup.id = messages.id AND dup.body IS messages.body \
-               AND dup.edited = 0) \
+               AND dup.edited = 0), \
+             kind = CASE WHEN (\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.id = messages.id AND dup.body IS messages.body \
+               AND dup.edited = 0 \
+             ORDER BY dup.rowid ASC LIMIT 1) IS NOT NULL THEN (\
+             SELECT dup.kind FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.id = messages.id AND dup.body IS messages.body \
+               AND dup.edited = 0 \
+             ORDER BY dup.rowid ASC LIMIT 1) \
+             ELSE messages.kind END, \
+             media_json = CASE WHEN (\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.id = messages.id AND dup.body IS messages.body \
+               AND dup.edited = 0 \
+             ORDER BY dup.rowid ASC LIMIT 1) IS NOT NULL THEN (\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.id = messages.id AND dup.body IS messages.body \
+               AND dup.edited = 0 \
+             ORDER BY dup.rowid ASC LIMIT 1) \
+             ELSE messages.media_json END, \
+             media_legacy = CASE WHEN (\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.id = messages.id AND dup.body IS messages.body \
+               AND dup.edited = 0 \
+             ORDER BY dup.rowid ASC LIMIT 1) IS NOT NULL THEN 0 \
+             ELSE messages.media_legacy END, \
+             legacy_key = CASE WHEN (\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.id = messages.id AND dup.body IS messages.body \
+               AND dup.edited = 0 \
+             ORDER BY dup.rowid ASC LIMIT 1) IS NOT NULL THEN NULL \
+             ELSE messages.legacy_key END, \
+             media_from_edit = CASE WHEN (\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.id = messages.id AND dup.body IS messages.body \
+               AND dup.edited = 0 \
+             ORDER BY dup.rowid ASC LIMIT 1) IS NOT NULL THEN 0 \
+             ELSE CASE WHEN messages.media_from_edit = 0 \
+             THEN -1 \
+             ELSE messages.media_from_edit END END, \
+             edit_payload_hash = (\
+             SELECT dup.edit_payload_hash FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.id = messages.id AND dup.body IS messages.body \
+               AND dup.edited = 0 \
+             ORDER BY dup.rowid ASC LIMIT 1), \
+             edit_payload_ts = (\
+             SELECT dup.edit_payload_ts FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.id = messages.id AND dup.body IS messages.body \
+               AND dup.edited = 0 \
+             ORDER BY dup.rowid ASC LIMIT 1), \
+             pending_publish = CASE WHEN (\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.id = messages.id AND dup.body IS messages.body \
+               AND dup.edited = 0 \
+             ORDER BY dup.rowid ASC LIMIT 1) IS NOT NULL AND ((\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.id = messages.id AND dup.body IS messages.body \
+               AND dup.edited = 0 \
+             ORDER BY dup.rowid ASC LIMIT 1) IS NOT messages.media_json OR (\
+             SELECT dup.kind FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.id = messages.id AND dup.body IS messages.body \
+               AND dup.edited = 0 \
+             ORDER BY dup.rowid ASC LIMIT 1) IS NOT messages.kind) \
+             THEN 1 ELSE messages.pending_publish END \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND messages.edited = 2 AND messages.winner_rowid > 0 \
            AND EXISTS (SELECT 1 FROM messages AS dup \
@@ -634,7 +945,18 @@ fn merge_lid_thread(
     // merge) or with a confirmed edit (the rule above). Legacy
     // rows whose edit state is unknown (edited = -1) are
     // excluded as candidates: they keep the conservative phone
-    // number wins behavior above.
+    // number wins behavior above. When the winning candidate
+    // holds no media and the phone number copy's media stands
+    // as the fallback, that media did not come from the
+    // winning copy: its provenance for the surviving row is
+    // unknown unless it is already known, so a plain delivery
+    // of the winning message can still repair it. The same
+    // holds when there is no media yet at all: a later fill
+    // inherits the uncertainty instead of resolving it. When
+    // the winning candidate is the phone number row itself,
+    // the merge replaces nothing, so its legacy evidence
+    // stays: clearing it would let a later merge record the
+    // surviving payload as discarded.
     tx.execute(
         "UPDATE messages SET body = (\
              SELECT cand.body FROM messages AS cand \
@@ -666,6 +988,216 @@ fn merge_lid_thread(
              ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
                            THEN cand.winner_rowid ELSE cand.rowid END ASC \
              LIMIT 1), \
+             kind = CASE WHEN (\
+             SELECT cand.media_json FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1) IS NOT NULL THEN (\
+             SELECT cand.kind FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1) ELSE messages.kind END, \
+             media_json = COALESCE((\
+             SELECT cand.media_json FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1), messages.media_json), \
+             media_legacy = CASE WHEN (\
+             SELECT cand.rowid FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1) IS messages.rowid THEN messages.media_legacy \
+             WHEN (\
+             SELECT cand.media_json FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1) IS NOT NULL OR (\
+             SELECT cand.body FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1) IS NOT messages.body THEN 0 \
+             ELSE messages.media_legacy END, \
+             legacy_key = CASE WHEN (\
+             SELECT cand.rowid FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1) IS messages.rowid THEN messages.legacy_key \
+             WHEN (\
+             SELECT cand.media_json FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1) IS NOT NULL OR (\
+             SELECT cand.body FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1) IS NOT messages.body THEN NULL \
+             ELSE messages.legacy_key END, \
+             media_from_edit = CASE WHEN (\
+             SELECT cand.media_json FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1) IS NOT NULL THEN (\
+             SELECT cand.media_from_edit FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1) ELSE CASE WHEN messages.media_from_edit = 0 \
+             THEN -1 \
+             ELSE messages.media_from_edit END END, \
+             edit_payload_hash = (\
+             SELECT cand.edit_payload_hash FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1), \
+             edit_payload_ts = (\
+             SELECT cand.edit_payload_ts FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1), \
+             edit_keyed = (\
+             SELECT cand.edit_keyed FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1), \
              winner_rowid = (\
              SELECT CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
                          THEN cand.winner_rowid ELSE cand.rowid END \
@@ -683,7 +1215,7 @@ fn merge_lid_thread(
              ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
                            THEN cand.winner_rowid ELSE cand.rowid END ASC \
              LIMIT 1), \
-             edited = 2 \
+             edited = 2, pending_publish = 1 \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND messages.edited IN (0, 2) \
            AND EXISTS (SELECT 1 FROM messages AS dup \
@@ -702,7 +1234,10 @@ fn merge_lid_thread(
     // The survivor is now selected for every duplicated id:
     // record each lid body this merge discarded at the surviving
     // key, so an exact replay of a discarded edit is recognised
-    // later. A merge can discard several bodies at one key (one
+    // later. A losing copy at key zero counts when its caption
+    // was accepted at an explicit key, or when that is unknown:
+    // zero is its explicit key, not an unedited row's default,
+    // unless the copy records a keyless edit. A merge can discard several bodies at one key (one
     // per lid form), so the records live in their own table, one
     // row per body, holding the body's hash rather than the body
     // itself: the check only needs equality, and a discarded
@@ -721,9 +1256,15 @@ fn merge_lid_thread(
     // the merge base did: an id-less delivery of the
     // discarded body at the stored key is an exact replay of
     // the edit that lost this merge, not a fresh correction.
+    // A losing caption whose own key sits below the surviving
+    // watermark is not recorded at the watermark at all: a
+    // replay of it at its own key is already stale, and
+    // recording it at the watermark would refuse a first
+    // delivery of that caption at the watermark, which the
+    // merge never adjudicated.
     {
         let mut stmt = tx.prepare(
-            "SELECT kept.id, dup.body_ts, dup.body, 1 \
+            "SELECT kept.id, dup.body_ts, dup.body, 1, dup.media_json IS NULL \
              FROM messages AS dup \
              JOIN messages AS kept \
                ON kept.session = dup.session AND kept.chat_jid = ?3 \
@@ -734,7 +1275,7 @@ fn merge_lid_thread(
                AND dup.body IS NOT NULL \
                AND dup.body IS NOT kept.body \
              UNION ALL \
-             SELECT kept.id, dup.edit_ts, dup.body, 0 \
+             SELECT kept.id, dup.edit_ts, dup.body, 0, dup.media_json IS NULL \
              FROM messages AS dup \
              JOIN messages AS kept \
                ON kept.session = dup.session AND kept.chat_jid = ?3 \
@@ -744,6 +1285,22 @@ fn merge_lid_thread(
                AND dup.edit_ts > 0 \
                AND dup.edit_ts = kept.edit_ts \
                AND dup.body IS NOT NULL \
+               AND dup.body IS NOT kept.body \
+             UNION ALL \
+             SELECT kept.id, kept.edit_ts, dup.body, \
+                    CASE WHEN dup.body_ts = kept.edit_ts \
+                          AND (dup.body_ts > 0 OR dup.edit_keyed IS NOT 0) \
+                         THEN 1 ELSE 0 END, \
+                    dup.media_json IS NULL \
+             FROM messages AS dup \
+             JOIN messages AS kept \
+               ON kept.session = dup.session AND kept.chat_jid = ?3 \
+              AND kept.id = dup.id \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND (dup.edit_ts > 0 OR (dup.edited = 1 AND dup.edit_keyed IS NOT 0)) \
+               AND dup.edit_ts = kept.edit_ts \
+               AND (dup.body_ts = kept.edit_ts OR dup.body_ts = 0) \
+               AND dup.body IS NOT NULL \
                AND dup.body IS NOT kept.body",
         )?;
         let rows = stmt.query_map(params![session, lid, pn], |row| {
@@ -752,26 +1309,248 @@ fn merge_lid_thread(
                 row.get::<_, i64>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
             ))
         })?;
-        let mut discards: Vec<(String, i64, String, i64)> = Vec::new();
+        let mut discards: Vec<(String, i64, String, i64, i64)> = Vec::new();
         for row in rows {
             discards.push(row?);
         }
         drop(stmt);
-        for (id, edit_ts, body, keyed) in discards {
+        for (id, edit_ts, body, keyed, media_none) in discards {
             // Two merges can discard the same body at the same
             // key with different classifications (one copy
             // keyed, one not): the record keeps the greater
-            // classification, regardless of merge order.
+            // classification, regardless of merge order. A losing
+            // copy that held no media leaves no payload the
+            // payload ledger could record: its discard also
+            // refuses the edit's media bearing form, which is the
+            // same delivery in full. A copy that held media is
+            // judged by the payload ledger alone, so an assembled
+            // combination the merge discarded stays deliverable
+            // in media form.
             tx.execute(
                 "INSERT INTO superseded_edits \
-                 (session, chat_jid, msg_id, edit_ts, body_hash, keyed) \
-                 VALUES (?1, ?3, ?4, ?5, ?6, ?7) \
+                 (session, chat_jid, msg_id, edit_ts, body_hash, keyed, media_form) \
+                 VALUES (?1, ?3, ?4, ?5, ?6, ?7, ?8) \
                  ON CONFLICT (session, chat_jid, msg_id, edit_ts, body_hash) \
-                 DO UPDATE SET keyed = MAX(keyed, excluded.keyed)",
-                params![session, lid, pn, id, edit_ts, hash_token(&body), keyed],
+                 DO UPDATE SET keyed = MAX(keyed, excluded.keyed), \
+                               media_form = MAX(superseded_edits.media_form, excluded.media_form)",
+                params![
+                    session,
+                    lid,
+                    pn,
+                    id,
+                    edit_ts,
+                    hash_token(&body),
+                    keyed,
+                    media_none
+                ],
             )?;
+        }
+    }
+    // The same recording for the deliveries the merge discarded
+    // whose identity the losing copy carries: the record is the
+    // losing copy's own accepted delivery identity, at the key
+    // that delivery was accepted at, never a hash reconstructed
+    // from the losing row's current fields, which a caption only
+    // edit can have assembled from more than one delivery. A
+    // losing copy whose identity and key both match the
+    // survivor's was not discarded: the same delivery stands. An
+    // identical payload accepted at a different key is a
+    // different delivery and is recorded as discarded. The one
+    // identity not recorded is a keyless one: a payload accepted
+    // without a key carries no key (NULL), so it has no key a
+    // record could be keyed by. An explicit negative key is a
+    // real key and records like any other.
+    {
+        let mut stmt = tx.prepare(
+            "SELECT kept.id, dup.edit_payload_ts, dup.edit_payload_hash, \
+                    kept.edit_payload_hash, kept.body, kept.kind, kept.media_json, \
+                    kept.media_legacy, kept.legacy_key \
+             FROM messages AS dup \
+             JOIN messages AS kept \
+               ON kept.session = dup.session AND kept.chat_jid = ?3 \
+              AND kept.id = dup.id \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.edit_payload_ts IS NOT NULL \
+               AND dup.edit_payload_hash IS NOT NULL \
+               AND (dup.edit_payload_hash IS NOT kept.edit_payload_hash \
+                    OR dup.edit_payload_ts IS NOT kept.edit_payload_ts)",
+        )?;
+        let rows = stmt.query_map(params![session, lid, pn], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, Option<i64>>(8)?,
+            ))
+        })?;
+        type IdentityDiscard = (
+            String,
+            i64,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+            i64,
+            Option<i64>,
+        );
+        let mut discards: Vec<IdentityDiscard> = Vec::new();
+        for row in rows {
+            discards.push(row?);
+        }
+        drop(stmt);
+        for (
+            id,
+            edit_ts,
+            payload_hash,
+            kept_hash,
+            kept_body,
+            kept_kind,
+            kept_media,
+            kept_legacy,
+            kept_legacy_key,
+        ) in discards
+        {
+            // The survivor can already hold this very payload
+            // as a legacy delivery: no recorded identity, the
+            // marker set, the same acceptance key, and fields
+            // that hash to the losing copy's payload. Recording
+            // it as discarded would refuse the redelivery that
+            // confirms the media the survivor holds. The keys
+            // must match: the same payload accepted at another
+            // key is a different delivery and is recorded.
+            let same_legacy_delivery = kept_hash.is_none()
+                && kept_legacy == 1
+                && kept_legacy_key == Some(edit_ts)
+                && edit_payload_hash(kept_body.as_deref(), &kept_kind, kept_media.as_deref())
+                    == payload_hash;
+            if same_legacy_delivery {
+                continue;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO superseded_edit_payloads \
+                 (session, chat_jid, msg_id, edit_ts, payload_hash) \
+                 VALUES (?1, ?3, ?4, ?5, ?6)",
+                params![session, lid, pn, id, edit_ts, payload_hash],
+            )?;
+        }
+    }
+    // The same recording for a losing copy that predates the
+    // identity columns: it carries no accepted identity, and
+    // its legacy delivery marker is still set, so its stored
+    // fields stand exactly as the pre-upgrade edit delivery
+    // left them and the payload it stands for is the delivery
+    // the merge discards, the only record of it there is. That
+    // payload is identified from the copy's own fields and
+    // recorded at its own key when it is not the delivery the
+    // survivor stands for, so an exact replay of the losing
+    // delivery is refused while a fresh payload at the same
+    // key still applies. A copy without the marker records
+    // nothing here: a combination the current build assembled
+    // from more than one delivery (an accepted media edit
+    // whose identity a later caption edit cleared, inherited
+    // media under an edited caption, or a plain fill of a
+    // marked row's media slot, each of which clears the
+    // marker) was never one delivery, and its accepted
+    // payload, if any, is already recorded through its
+    // identity above.
+    {
+        let mut stmt = tx.prepare(
+            "SELECT kept.id, dup.legacy_key, dup.body, dup.kind, dup.media_json, \
+                    kept.body, kept.kind, kept.media_json, kept.edit_payload_hash, \
+                    kept.edit_payload_ts, kept.legacy_key, kept.media_legacy \
+             FROM messages AS dup \
+             JOIN messages AS kept \
+               ON kept.session = dup.session AND kept.chat_jid = ?3 \
+              AND kept.id = dup.id \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.edit_payload_hash IS NULL \
+               AND dup.media_legacy = 1 \
+               AND dup.legacy_key IS NOT NULL \
+               AND dup.media_json IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![session, lid, pn], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<i64>>(9)?,
+                row.get::<_, Option<i64>>(10)?,
+                row.get::<_, i64>(11)?,
+            ))
+        })?;
+        let mut legacy: Vec<LegacyMergeRow> = Vec::new();
+        for row in rows {
+            legacy.push(row?);
+        }
+        drop(stmt);
+        for (
+            id,
+            legacy_key,
+            dup_body,
+            dup_kind,
+            dup_media,
+            kept_body,
+            kept_kind,
+            kept_media,
+            kept_hash,
+            kept_ts,
+            kept_legacy_key,
+            kept_legacy,
+        ) in legacy
+        {
+            let dup_hash = edit_payload_hash(dup_body.as_deref(), &dup_kind, dup_media.as_deref());
+            // The discard is skipped only when the survivor
+            // stands for this very delivery, on evidence rather
+            // than field equality: with a recorded identity, the
+            // same payload accepted at the same key (a keyless
+            // identity is a different acceptance from a keyed
+            // one); without one, the survivor is itself a legacy
+            // delivery's result, with the same payload at the
+            // same acceptance key. The keys compared and the
+            // key the discard is recorded at are the acceptance
+            // keys the legacy marker carries, never the rows'
+            // edit watermarks, which merges and advancing
+            // writes raise without accepting anything there. A
+            // survivor the current build merely assembled into
+            // the same fields is a different delivery, and the
+            // discard is recorded.
+            let same_delivery = match (&kept_hash, kept_ts) {
+                (Some(hash), Some(ts)) => dup_hash == *hash && legacy_key == ts,
+                (Some(_), None) => false,
+                (None, _) => {
+                    kept_legacy == 1
+                        && kept_legacy_key == Some(legacy_key)
+                        && dup_hash
+                            == edit_payload_hash(
+                                kept_body.as_deref(),
+                                &kept_kind,
+                                kept_media.as_deref(),
+                            )
+                }
+            };
+            if !same_delivery {
+                tx.execute(
+                    "INSERT OR IGNORE INTO superseded_edit_payloads \
+                     (session, chat_jid, msg_id, edit_ts, payload_hash) \
+                     VALUES (?1, ?3, ?4, ?5, ?6)",
+                    params![session, lid, pn, id, legacy_key, dup_hash],
+                )?;
+            }
         }
     }
     // Rebuild the search rows of every duplicated id from the
@@ -856,7 +1635,7 @@ fn merge_lid_thread(
     // order the divergence rule above compares, so a later merge
     // could take a later stored copy over the first stored one.
     tx.execute(
-        "UPDATE messages SET chat_jid = ?3 \
+        "UPDATE messages SET chat_jid = ?3, pending_publish = 1 \
          WHERE session = ?1 AND chat_jid = ?2 \
            AND id NOT IN (SELECT id FROM messages \
                           WHERE session = ?1 AND chat_jid = ?3)",
@@ -865,9 +1644,11 @@ fn merge_lid_thread(
     tx.execute(
         "INSERT OR IGNORE INTO messages \
          (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
-          is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid, body_ts) \
+          is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid, body_ts, \
+          edit_payload_hash, edit_payload_ts, media_from_edit, pending_publish) \
          SELECT session, ?3, id, sender_jid, ts, kind, body, media_json, \
-          is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid, body_ts \
+          is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid, body_ts, \
+          edit_payload_hash, edit_payload_ts, media_from_edit, 1 \
          FROM messages WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid, pn],
     )?;
@@ -939,6 +1720,25 @@ fn merge_lid_thread(
                          AND msg.edited = -1)",
         params![session, lid, pn],
     )?;
+    // Discarded payload records are keyed by chat too, and the
+    // edit checks look them up under the canonical chat only, so
+    // they follow the thread the same way: a record left under
+    // the lid would stop refusing a discarded edit whose message
+    // moved, and canonical chat deletion would never reach it.
+    // The union lands before the watermark pruning at the end of
+    // this merge, so moved records are pruned by the same rule
+    // as records the merge itself created.
+    tx.execute(
+        "INSERT OR IGNORE INTO superseded_edit_payloads \
+         (session, chat_jid, msg_id, edit_ts, payload_hash) \
+         SELECT session, ?3, msg_id, edit_ts, payload_hash \
+         FROM superseded_edit_payloads WHERE session = ?1 AND chat_jid = ?2",
+        params![session, lid, pn],
+    )?;
+    tx.execute(
+        "DELETE FROM superseded_edit_payloads WHERE session = ?1 AND chat_jid = ?2",
+        params![session, lid],
+    )?;
     tx.execute(
         "INSERT INTO chats (session, jid, kind, name, last_ts, last_preview) \
          SELECT session, ?3, kind, name, last_ts, last_preview \
@@ -990,6 +1790,16 @@ fn merge_lid_thread(
                          AND messages.chat_jid = superseded_edits.chat_jid \
                          AND messages.id = superseded_edits.msg_id \
                          AND messages.edit_ts > superseded_edits.edit_ts)",
+        params![session, lid, pn],
+    )?;
+    tx.execute(
+        "DELETE FROM superseded_edit_payloads \
+         WHERE session = ?1 AND chat_jid = ?3 \
+           AND EXISTS (SELECT 1 FROM messages \
+                       WHERE messages.session = superseded_edit_payloads.session \
+                         AND messages.chat_jid = superseded_edit_payloads.chat_jid \
+                         AND messages.id = superseded_edit_payloads.msg_id \
+                         AND messages.edit_ts > superseded_edit_payloads.edit_ts)",
         params![session, lid, pn],
     )?;
     Ok(())
@@ -1381,6 +2191,59 @@ impl Store {
             "ALTER TABLE superseded_edits ADD COLUMN keyed INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        // Same for the accepted edit payload identity column:
+        // NULL means the row's current state did not come from a
+        // media bearing edit delivery whose payload a later edit
+        // could displace (see edit_payload_hash).
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN edit_payload_hash TEXT", []);
+        // Same for the key that identity was accepted at: a
+        // payload is a delivery of its own key, so the key travels
+        // with the hash (0 when there is no identity).
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN edit_payload_ts INTEGER",
+            [],
+        );
+        // Same for whether the row's current caption was accepted
+        // at an explicit key: NULL means unknown (a row written
+        // before this column existed, or by a path that cannot
+        // tell), 1 an explicit key, 0 a keyless edit. A merge
+        // must not infer an explicit zero key from the edited
+        // marker alone: a keyless edit leaves the same marker
+        // and watermark as an explicit zero key edit.
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN edit_keyed INTEGER", []);
+        // Same for whether a merge changed this row's surviving
+        // content without any live subscriber being told: a row
+        // a thread merge moved or rewrote while its delivery was
+        // persisted only, never published. A later snapshot call
+        // that finds the flag set publishes the row once and
+        // clears it; any call that publishes the row clears it.
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN pending_publish INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        // Same for the media form flag on the discarded body
+        // ledger: records that already exist were all written
+        // before the payload ledger existed, so every one of
+        // them also refuses the discarded edit's media bearing
+        // form; records written afterwards carry the flag from
+        // the merge that creates them.
+        let migration = conn.unchecked_transaction()?;
+        if migration
+            .execute(
+                "ALTER TABLE superseded_edits ADD COLUMN media_form INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .is_ok()
+        {
+            migration.execute("UPDATE superseded_edits SET media_form = 1", [])?;
+        }
+        migration.commit()?;
+        // The ALTER above is only safe to ignore when the
+        // column already exists: any other failure (a busy
+        // database, a full disk) must fail initialization
+        // here instead of leaving a store whose edit queries
+        // fail on the missing column.
+        conn.prepare("SELECT media_form FROM superseded_edits")?;
 
         // Same for the edited marker on messages, which databases
         // created before it existed do not have yet. When the
@@ -1439,6 +2302,165 @@ impl Store {
             )?;
         }
         migration.commit()?;
+        // The media provenance flag column (1 when the row's
+        // media was supplied by an accepted media edit, as
+        // opposed to inherited from the original message; a
+        // caption only edit does not clear it, because it leaves
+        // the media, and its provenance, exactly as they were).
+        // This migration runs after the edited marker migration
+        // above, because its backfill reads the marker. A
+        // database the migration just added the column to
+        // predates provenance tracking: an edited row's stored
+        // media may be an accepted edit's media or the original
+        // message's, and the default 0 would claim the second
+        // for all of them. The same holds for a row whose edit
+        // state itself is unknown, which the marker migration
+        // just marked -1 because no alias proves whether it was
+        // edited. A row holding no media at all is in the same
+        // position: which media its edit carried is equally
+        // unknown, and a later fill does not resolve it. Mark such rows unknown (-1) instead,
+        // so the protections that rely on known provenance do
+        // not lock their media in, and a plain delivery of the
+        // edited message can still repair it. The column and the
+        // backfill commit in one transaction, like the marker
+        // migration, so an interrupted upgrade leaves the column
+        // absent and the next open retries the whole migration.
+        let migration = conn.unchecked_transaction()?;
+        if migration
+            .execute(
+                "ALTER TABLE messages ADD COLUMN media_from_edit INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .is_ok()
+        {
+            migration.execute(
+                "UPDATE messages SET media_from_edit = -1 \
+                 WHERE edited != 0",
+                [],
+            )?;
+        }
+        migration.commit()?;
+        // The legacy delivery marker: 1 when the row's stored
+        // fields are a pre-upgrade edit delivery's result, set
+        // only by this backfill (for rows that were already
+        // edited and hold media when the column first appears)
+        // and cleared by any current build write that replaces
+        // or assembles the row's content, so it always means the
+        // fields still stand as that legacy delivery left them.
+        // A merge uses it to tell a discarded legacy payload
+        // apart from a combination the current build assembled,
+        // whose provenance flag alone (-1 after a plain fill of
+        // a marked row's media slot) cannot make the distinction.
+        let migration = conn.unchecked_transaction()?;
+        if migration
+            .execute(
+                "ALTER TABLE messages ADD COLUMN media_legacy INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .is_ok()
+        {
+            migration.execute(
+                "UPDATE messages SET media_legacy = 1 \
+                 WHERE edited != 0 AND media_json IS NOT NULL",
+                [],
+            )?;
+        }
+        migration.commit()?;
+        // The legacy acceptance key: for a row the backfill
+        // above marks as a legacy delivery's result, the key
+        // that delivery was accepted at, carried separately
+        // from the row's edit watermark. Merges and watermark
+        // advancing writes raise the watermark without accepting
+        // anything at the raised key, so the watermark cannot
+        // identify the delivery; this column can. Only the
+        // receipt recovery below ever raises it after the
+        // backfill, and only when the backfill left it unknown
+        // and a single recorded edit identifies the delivery.
+        let migration = conn.unchecked_transaction()?;
+        if migration
+            .execute("ALTER TABLE messages ADD COLUMN legacy_key INTEGER", [])
+            .is_ok()
+        {
+            // The watermark is not evidence of the acceptance
+            // key: a merge can raise it past the key the stored
+            // delivery was accepted at while keeping the
+            // content. Such a raise leaves the losing edit's
+            // body as a superseded record at the raised key (or
+            // its payload, when a current build merge recorded
+            // it), so a row contradicted at its watermark keeps
+            // an unknown key instead of a wrong one. A replay of
+            // its payload then applies rather than being refused
+            // for a discard that never happened; a row no record
+            // contradicts keeps the watermark as its key, as
+            // before.
+            type LegacyRow = (
+                String,
+                String,
+                String,
+                Option<String>,
+                String,
+                Option<String>,
+                i64,
+            );
+            let mut stmt = migration.prepare(
+                "SELECT session, chat_jid, id, body, kind, media_json, edit_ts FROM messages \
+                 WHERE media_legacy = 1",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
+            })?;
+            let mut candidates: Vec<LegacyRow> = Vec::new();
+            for row in rows {
+                candidates.push(row?);
+            }
+            drop(stmt);
+            for (session, chat_jid, id, body, kind, media_json, edit_ts) in candidates {
+                let payload_hash = edit_payload_hash(body.as_deref(), &kind, media_json.as_deref());
+                let body_contradicted = match &body {
+                    Some(body) => {
+                        migration.query_row(
+                            "SELECT EXISTS (SELECT 1 FROM superseded_edits \
+                             WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                               AND edit_ts = ?4 AND body_hash != ?5)",
+                            params![session, chat_jid, id, edit_ts, hash_token(body)],
+                            |row| row.get::<_, i64>(0),
+                        )? != 0
+                    }
+                    None => false,
+                };
+                let payload_contradicted = migration.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM superseded_edit_payloads \
+                     WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                       AND edit_ts = ?4 AND payload_hash != ?5)",
+                    params![session, chat_jid, id, edit_ts, payload_hash],
+                    |row| row.get::<_, i64>(0),
+                )? != 0;
+                if !body_contradicted && !payload_contradicted {
+                    migration.execute(
+                        "UPDATE messages SET legacy_key = ?4 \
+                         WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                        params![session, chat_jid, id, edit_ts],
+                    )?;
+                }
+            }
+        }
+        migration.commit()?;
+        // The payload identity and provenance columns are load
+        // bearing for every edit write, so a migration that
+        // failed for a reason other than the column already
+        // existing (a full disk, say) must fail initialization
+        // here instead of leaving a store whose edit writes all
+        // fail: preparing a select of the columns errors when
+        // any of them is missing.
+        conn.prepare("SELECT edit_payload_hash, edit_payload_ts, edit_keyed, media_from_edit, media_legacy, legacy_key, pending_publish FROM messages")?;
         // The ALTERs above ignore their results (a failure
         // usually means the column is already present), but an
         // open must not succeed with a column the rest of the
@@ -1558,6 +2580,18 @@ impl Store {
         // because the stale branch of apply_edit records an alias
         // for an edit it refused to apply, and a merge can carry
         // an alias onto a body that never received the edit.
+        //
+        // The recovered key is also the legacy row's acceptance key,
+        // so it carries into legacy_key for legacy rows: the
+        // backfill keyed such a row at 0, and leaving that stale
+        // key behind would let a replacement at the recovered
+        // key skip recording the displaced legacy payload. The
+        // carry is narrow on purpose: only when the backfill
+        // left the key unknown (0 or NULL) and a single edit is
+        // recorded for the target, so the receipt can only be
+        // that edit's. A known key is never overwritten by a
+        // later edit's receipt, and several matching edits
+        // leave the key unknown instead of guessing one.
         {
             let mut alias_stmt = conn
                 .prepare("SELECT session, chat_jid, alias_id, canonical_id FROM message_aliases")?;
@@ -1621,17 +2655,38 @@ impl Store {
                     }
                 }
                 drop(receipt_stmt);
+                // A recovered key identifies the legacy delivery
+                // only when a single edit is recorded for the
+                // target: with several, no receipt can say which
+                // one supplied the retained media, and the key
+                // stays unknown rather than taking one edit's key
+                // on a guess.
+                let mut alias_counts: std::collections::HashMap<(String, String, String), usize> =
+                    std::collections::HashMap::new();
+                for (session, chat_jid, _alias_id, canonical_id) in &alias_rows {
+                    *alias_counts
+                        .entry((session.clone(), chat_jid.clone(), canonical_id.clone()))
+                        .or_insert(0) += 1;
+                }
                 for (session, chat_jid, alias_id, canonical_id) in &alias_rows {
                     let Some(key) =
                         keys.get(&(session.clone(), chat_jid.clone(), alias_id.clone()))
                     else {
                         continue;
                     };
+                    let single_edit = alias_counts
+                        .get(&(session.clone(), chat_jid.clone(), canonical_id.clone()))
+                        .copied()
+                        .unwrap_or(0)
+                        == 1;
                     conn.execute(
-                        "UPDATE messages SET edit_ts = MAX(edit_ts, ?4) \
+                        "UPDATE messages SET edit_ts = MAX(edit_ts, ?4), \
+                         legacy_key = CASE WHEN media_legacy = 1 \
+                           AND (legacy_key IS NULL OR legacy_key = 0) AND ?5 = 1 THEN ?4 \
+                           ELSE legacy_key END \
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
                            AND edited IN (1, -1)",
-                        params![session, chat_jid, canonical_id, key],
+                        params![session, chat_jid, canonical_id, key, i64::from(single_edit)],
                     )?;
                 }
             }
@@ -1647,7 +2702,7 @@ impl Store {
     /// The canonical form of a direct chat JID: the phone number
     /// form when this LID is a known alternate of one, otherwise the
     /// JID unchanged. Non-LID JIDs are returned as they are.
-    fn canonical_chat(&self, session: &SessionId, chat: &Jid) -> Jid {
+    pub fn canonical_chat(&self, session: &SessionId, chat: &Jid) -> Jid {
         if chat.kind() != JidKind::Lid {
             return chat.clone();
         }
@@ -1705,6 +2760,25 @@ impl Store {
     /// Record the LID and phone number pairings a message carries,
     /// and merge the stored LID thread into the phone number thread
     /// for each pairing learned for the first time.
+    /// The LID/phone-number pairings a delivery teaches. Pure
+    /// collection: callers decide when and how the mapping is
+    /// stored, so a plain upsert can keep the mapping, the merge,
+    /// and its own write in one transaction.
+    /// Record one pairing in the caller's transaction. Returns
+    /// true when the mapping is new.
+    fn insert_lid_pn_mapping(
+        tx: &Transaction,
+        session: &SessionId,
+        lid: &str,
+        pn: &str,
+    ) -> Result<bool, StoreError> {
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO lid_pn_map (session, lid, pn) VALUES (?1, ?2, ?3)",
+            params![session.as_str(), lid, pn],
+        )?;
+        Ok(inserted > 0)
+    }
+
     fn learn_lid_pn_pairs(
         &self,
         conn: &Connection,
@@ -1973,6 +3047,10 @@ impl Store {
             params![id.as_str()],
         )?;
         tx.execute(
+            "DELETE FROM superseded_edit_payloads WHERE session = ?1",
+            params![id.as_str()],
+        )?;
+        tx.execute(
             "DELETE FROM lid_pn_map WHERE session = ?1",
             params![id.as_str()],
         )?;
@@ -2037,29 +3115,129 @@ impl Store {
     }
 
     /// Store or update one delivered message. Returns whether
-    /// the delivered body is the body now stored: false exactly
-    /// when a marked edit protected a different stored body
-    /// against this delivery, so the caller can tell a stored
-    /// delivery apart from a rejected replay.
+    /// the delivered body, kind, and media are the ones now
+    /// stored: false exactly when a marked edit protected
+    /// different stored content against this delivery, so the
+    /// caller can tell a stored delivery apart from a rejected
+    /// replay.
     pub fn upsert_message(
         &self,
         session: &SessionId,
         msg: &NormalizedMessage,
     ) -> Result<bool, StoreError> {
+        Ok(self.upsert_message_inner(session, msg, false)?.0)
+    }
+
+    /// `upsert_message` with the stored content when this
+    /// delivery changed it without storing the delivery itself:
+    /// a redelivery that completes a marked row's inherited
+    /// media description field by field leaves the row holding
+    /// the completed description, which is neither the delivered
+    /// one nor the one it replaced. The second element is that
+    /// stored content then, so a caller announcing the delivery
+    /// publishes what the store holds; it is empty when the
+    /// delivery was stored as delivered or changed nothing.
+    pub fn upsert_message_snapshot(
+        &self,
+        session: &SessionId,
+        msg: &NormalizedMessage,
+    ) -> Result<(bool, Option<EditSnapshot>), StoreError> {
+        self.upsert_message_inner(session, msg, true)
+    }
+
+    // Clear a row's publication mark after the snapshot that
+    // carried it was sent to the hub. The mark survives the
+    // snapshot call itself on purpose: the snapshot is only a
+    // promise to publish, and an interruption between the store
+    // commit and the hub send must leave the mark for a later
+    // redelivery to recover. The publisher calls this after a
+    // successful send, for the row the snapshot came from and
+    // the content it published: the row can change between the
+    // snapshot and the send, and a clear for stale content
+    // would erase a newer merge's mark. The media is compared
+    // as the stored JSON, serialized the same way every write
+    // serializes it.
+    pub fn clear_pending_publish(
+        &self,
+        session: &SessionId,
+        chat: &Jid,
+        id: &MessageId,
+        body: Option<&str>,
+        kind: MessageKind,
+        media: Option<&MediaMeta>,
+    ) -> Result<(), StoreError> {
+        let media_json = match media {
+            Some(media) => Some(serde_json::to_string(media)?),
+            None => None,
+        };
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE messages SET pending_publish = 0 \
+             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
+               AND body IS ?4 AND kind = ?5 AND media_json IS ?6",
+            params![
+                session.as_str(),
+                chat.as_str(),
+                id.0,
+                body,
+                kind_str(kind),
+                media_json.as_deref(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn upsert_message_inner(
+        &self,
+        session: &SessionId,
+        msg: &NormalizedMessage,
+        want_snapshot: bool,
+    ) -> Result<(bool, Option<EditSnapshot>), StoreError> {
         let media_json = match &msg.media {
             Some(media) => Some(serde_json::to_string(media)?),
             None => None,
         };
         let read_flag: i64 = i64::from(msg.is_from_me);
-        let conn = self.lock();
-        self.learn_lid_pn_pairs(&conn, session, msg)?;
-        let chat_jid = canonical_chat_conn(&conn, session.as_str(), &msg.chat_jid);
+        let mut conn = self.lock();
+        // One encompassing transaction for the mapping, the
+        // merge, and the upsert: the mapping and the merge
+        // commit only with the upsert, so a failed attempt
+        // leaves everything for the retry, and the baseline
+        // below is read under the write lock, so no other
+        // writer can commit between it and the upsert.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Pairings the delivery teaches, collected first: a
+        // mapping inserted here is merged by this same call,
+        // and only then is the write chat resolved, so the
+        // destination follows the mapping the store holds
+        // after this call's inserts, not the one it held
+        // before them.
+        let mut pending_merges: Vec<(String, String)> = Vec::new();
+        for (lid, pn) in pairing_candidates(msg) {
+            if Self::insert_lid_pn_mapping(&tx, session, &lid, &pn)? {
+                pending_merges.push((lid, pn));
+            }
+        }
+        let chat_jid = canonical_chat_conn(&tx, session.as_str(), &msg.chat_jid);
+        // The stored content before this delivery, read before
+        // the pending merges below: a merge changes the row, so
+        // a baseline read after it would already hold the merged
+        // content and the change comparison below could not see
+        // the merge change the row.
+        let prior_snapshot = if want_snapshot {
+            edit_snapshot_opt(&tx, session.as_str(), chat_jid.as_str(), &msg.id.0)?
+        } else {
+            None
+        };
+        for (lid, pn) in &pending_merges {
+            merge_lid_thread(&tx, session.as_str(), lid, pn)?;
+        }
         // The stored timestamp of an existing row, read before
         // the upsert rewrites it: a delivery that corrects the
         // timestamp (the original of a message first stored by an
         // edit fallback at the edit's time) invalidates the chat
         // row the usual rise only update maintains.
-        let prior_ts: Option<i64> = conn
+        let prior_ts: Option<i64> = tx
             .query_row(
                 "SELECT ts FROM messages \
                  WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
@@ -2068,7 +3246,7 @@ impl Store {
             )
             .ok();
         let sender_jid = if chat_kind_of(&msg.chat_jid) == ChatKind::Dm {
-            canonical_chat_conn(&conn, session.as_str(), &msg.sender_jid)
+            canonical_chat_conn(&tx, session.as_str(), &msg.sender_jid)
         } else {
             msg.sender_jid.clone()
         };
@@ -2108,7 +3286,55 @@ impl Store {
         // (the envelope extraction reads none), so the original's
         // arrival restores it, the same enrichment as filling a
         // body that was stored empty.
-        conn.execute(
+        // in a later merge. The row's media counts as supplied by
+        // that edit only when the delivery changes the kind or
+        // the media itself: a caption only change leaves the
+        // media the original message's, so a later merge keeps
+        // the other copy's media alongside the new caption. The kind and media of a marked row are
+        // protected with its body: an edit stores the edited
+        // message's kind and media alongside its caption, and a
+        // stale redelivery must not roll those back while keeping
+        // the edited caption, which would leave a mixed record.
+        // One exception, parallel to the empty body enrichment
+        // above: a marked row holding no media at all (a media-less
+        // edit that landed through the fallback before its
+        // original arrived) acquires the delivery's kind and
+        // media, because there is no edited media to protect and
+        // the row would otherwise stay media-less forever. A
+        // marked row whose media provenance is unknown (a legacy
+        // row from before provenance was tracked, flagged -1 at
+        // migration) is not protected against a delivery that
+        // carries the surviving body itself: that delivery is a
+        // plain delivery of the edited message, and its media
+        // repairs the row, while a stale redelivery of the
+        // pre-edit original (a different body) stays refused.
+        // The fill of a marked row's empty media slot is the
+        // pre-edit original's media, and the edited row's own
+        // media was never established by its media-less edit,
+        // so the fill's provenance for the row is unknown too:
+        // a later delivery of the edited message can still
+        // supply the media its edit never described. That repair
+        // needs the delivery to carry media: a delivery with
+        // none leaves the stored description and kind standing,
+        // so a body the normalized comparison calls matching
+        // (an absent caption against an explicit empty one)
+        // cannot clear media the row holds. Two more
+        // rules ride on the same statement. A marked row whose
+        // media is inherited (not supplied by an accepted edit)
+        // accepts a field fill from a redelivery carrying the
+        // surviving caption: fields the stored description
+        // lacks are completed from the delivery's, fields it
+        // has stand, so a more complete description of the same
+        // attachment is not locked out by the protection above.
+        // And the legacy delivery marker clears whenever this
+        // statement replaces the row's media with a delivery's:
+        // the stored fields then stand as a current delivery
+        // left them, not as a pre-upgrade one did.
+        // The writes below commit together: a failure midway
+        // must not leave the row written while its preview and
+        // search rows are not, or a retry could find nothing
+        // left to change and announce.
+        tx.execute(
             "INSERT INTO messages \
              (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
               is_from_me, quoted_id, read_flag) \
@@ -2118,7 +3344,15 @@ impl Store {
                                   THEN messages.sender_jid \
                                   ELSE excluded.sender_jid END, \
               ts = excluded.ts, \
-              kind = CASE WHEN messages.edited IN (1, 2) THEN messages.kind \
+              kind = CASE WHEN messages.edited IN (1, 2) \
+                           AND messages.media_json IS NOT NULL \
+                           AND (messages.media_from_edit != -1 \
+                                OR COALESCE(excluded.body, '') IS NOT COALESCE(messages.body, '')) THEN messages.kind \
+                          WHEN messages.edited IN (1, 2) \
+                           AND messages.media_json IS NOT NULL \
+                           AND messages.media_from_edit = -1 \
+                           AND COALESCE(excluded.body, '') IS COALESCE(messages.body, '') \
+                           AND excluded.media_json IS NULL THEN messages.kind \
                           ELSE excluded.kind END, \
               body = CASE WHEN messages.edited IN (1, 2) THEN messages.body \
                           ELSE excluded.body END, \
@@ -2126,8 +3360,78 @@ impl Store {
                              WHEN excluded.body IS NOT messages.body THEN 0 \
                              ELSE messages.body_ts END, \
               media_json = CASE WHEN messages.edited IN (1, 2) \
-                                  THEN messages.media_json \
-                                  ELSE excluded.media_json END, \
+                                 AND messages.media_json IS NOT NULL \
+                                 AND messages.media_from_edit = 0 \
+                                 AND excluded.media_json IS NOT NULL \
+                                 AND COALESCE(excluded.body, '') IS COALESCE(messages.body, '') \
+                                 AND messages.kind IS excluded.kind \
+                                 AND json_extract(messages.media_json, '$.kind') IS json_extract(excluded.media_json, '$.kind') \
+                                 AND (json_extract(messages.media_json, '$.mime') IS NULL \
+                                      OR json_extract(excluded.media_json, '$.mime') IS NULL \
+                                      OR json_extract(messages.media_json, '$.mime') IS json_extract(excluded.media_json, '$.mime')) \
+                                 AND (json_extract(messages.media_json, '$.size_bytes') IS NULL \
+                                      OR json_extract(excluded.media_json, '$.size_bytes') IS NULL \
+                                      OR json_extract(messages.media_json, '$.size_bytes') IS json_extract(excluded.media_json, '$.size_bytes')) \
+                                 AND (json_extract(messages.media_json, '$.file_name') IS NULL \
+                                      OR json_extract(excluded.media_json, '$.file_name') IS NULL \
+                                      OR json_extract(messages.media_json, '$.file_name') IS json_extract(excluded.media_json, '$.file_name')) \
+                                THEN json_object( \
+                                       'kind', COALESCE(json_extract(messages.media_json, '$.kind'), json_extract(excluded.media_json, '$.kind')), \
+                                       'mime', COALESCE(json_extract(messages.media_json, '$.mime'), json_extract(excluded.media_json, '$.mime')), \
+                                       'size_bytes', COALESCE(CASE WHEN json_extract(messages.media_json, '$.size_bytes') IS NULL THEN NULL ELSE json(messages.media_json -> '$.size_bytes') END, \
+                                       CASE WHEN json_extract(excluded.media_json, '$.size_bytes') IS NULL THEN NULL ELSE json(excluded.media_json -> '$.size_bytes') END), \
+                                       'file_name', COALESCE(json_extract(messages.media_json, '$.file_name'), json_extract(excluded.media_json, '$.file_name'))) \
+                                WHEN messages.edited IN (1, 2) \
+                                 AND messages.media_json IS NOT NULL \
+                                 AND (messages.media_from_edit != -1 \
+                                      OR COALESCE(excluded.body, '') IS NOT COALESCE(messages.body, '')) THEN messages.media_json \
+                                WHEN messages.edited IN (1, 2) \
+                                 AND messages.media_json IS NOT NULL \
+                                 AND messages.media_from_edit = -1 \
+                                 AND COALESCE(excluded.body, '') IS COALESCE(messages.body, '') \
+                                 AND excluded.media_json IS NULL THEN messages.media_json \
+                                ELSE excluded.media_json END, \
+              media_from_edit = CASE WHEN messages.edited IN (1, 2) \
+                                 AND messages.media_json IS NOT NULL \
+                                 AND (messages.media_from_edit != -1 \
+                                      OR COALESCE(excluded.body, '') IS NOT COALESCE(messages.body, '')) THEN messages.media_from_edit \
+                                WHEN messages.edited IN (1, 2) \
+                                 AND messages.media_json IS NULL \
+                                 AND excluded.media_json IS NOT NULL THEN -1 \
+                                WHEN messages.edited NOT IN (1, 2) \
+                                 AND messages.body IS NOT NULL \
+                                 AND (messages.media_from_edit != -1 \
+                                      OR COALESCE(excluded.body, '') IS NOT COALESCE(messages.body, '')) \
+                                 AND excluded.body IS NOT messages.body \
+                                 AND excluded.media_json IS NOT NULL \
+                                 AND (excluded.media_json IS NOT messages.media_json \
+                                      OR excluded.kind IS NOT messages.kind) THEN 1 \
+                                WHEN messages.media_from_edit = -1 \
+                                 AND (COALESCE(excluded.body, '') IS COALESCE(messages.body, '') \
+                                      OR excluded.media_json IS NULL \
+                                      OR messages.media_json IS NULL \
+                                      OR (excluded.media_json IS messages.media_json \
+                                          AND excluded.kind IS messages.kind)) THEN -1 \
+                                ELSE 0 END, \
+              media_legacy = CASE WHEN messages.edited IN (1, 2) \
+                                 AND messages.media_json IS NOT NULL \
+                                 AND (messages.media_from_edit != -1 \
+                                      OR COALESCE(excluded.body, '') IS NOT COALESCE(messages.body, '')) THEN messages.media_legacy \
+                                WHEN messages.edited NOT IN (1, 2) \
+                                 AND excluded.body IS NOT messages.body THEN 0 \
+                                WHEN excluded.kind IS NOT messages.kind \
+                                 AND NOT (messages.edited IN (1, 2) \
+                                          AND messages.media_json IS NOT NULL \
+                                          AND (messages.media_from_edit != -1 \
+                                               OR COALESCE(excluded.body, '') IS NOT COALESCE(messages.body, '') \
+                                               OR excluded.media_json IS NULL)) THEN 0 \
+                                WHEN excluded.media_json IS NOT messages.media_json \
+                                 AND NOT (messages.edited IN (1, 2) \
+                                          AND messages.media_json IS NOT NULL \
+                                          AND (messages.media_from_edit != -1 \
+                                               OR COALESCE(excluded.body, '') IS NOT COALESCE(messages.body, '') \
+                                               OR excluded.media_json IS NULL)) THEN 0 \
+                                ELSE messages.media_legacy END, \
               is_from_me = CASE WHEN messages.edited IN (1, 2) \
                                   THEN messages.is_from_me \
                                   ELSE excluded.is_from_me END, \
@@ -2159,17 +3463,30 @@ impl Store {
         // follow the survivor, not the stale delivery. The column is
         // nullable, so it is read as an option: a stored NULL is a
         // real survivor (no body), not a lookup failure, and it must
-        // not fall back to the delivered body.
-        let surviving_body: Option<String> = conn.query_row(
-            "SELECT body FROM messages \
+        // not fall back to the delivered body. The surviving kind
+        // and media are read with it, because the return value below
+        // compares all three: an edit that changed only the media
+        // leaves the caption equal, and a body only comparison
+        // would report that delivery as stored when its media was
+        // refused.
+        let (surviving_body, surviving_kind, surviving_media_json, surviving_pending): (
+            Option<String>,
+            String,
+            Option<String>,
+            i64,
+        ) = tx.query_row(
+            "SELECT body, kind, media_json, pending_publish FROM messages \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
             params![session.as_str(), chat_jid.as_str(), msg.id.0],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
+        let surviving_media: Option<MediaMeta> = surviving_media_json
+            .as_deref()
+            .and_then(|text| serde_json::from_str(text).ok());
         let preview: Option<String> = surviving_body
             .as_ref()
             .map(|body| body.chars().take(120).collect());
-        conn.execute(
+        tx.execute(
             "INSERT INTO chats (session, jid, kind, name, last_ts, last_preview) \
              VALUES (?1, ?2, ?3, NULL, ?4, ?5) \
              ON CONFLICT (session, jid) DO UPDATE SET \
@@ -2186,13 +3503,13 @@ impl Store {
                 preview,
             ],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
             params![session.as_str(), chat_jid.as_str(), msg.id.0],
         )?;
         if let Some(body) = &surviving_body {
             if !body.is_empty() {
-                conn.execute(
+                tx.execute(
                     "INSERT INTO messages_fts (session, chat_jid, msg_id, body) \
                      VALUES (?1, ?2, ?3, ?4)",
                     params![session.as_str(), chat_jid.as_str(), msg.id.0, body],
@@ -2205,7 +3522,7 @@ impl Store {
         // stored message, the same source apply_edit uses.
         if let Some(prior) = prior_ts {
             if prior != msg.timestamp_unix {
-                let newest: Option<(Option<String>, i64)> = conn
+                let newest: Option<(Option<String>, i64)> = tx
                     .query_row(
                         "SELECT body, ts FROM messages \
                          WHERE session = ?1 AND chat_jid = ?2 \
@@ -2217,7 +3534,7 @@ impl Store {
                 if let Some((body, ts)) = newest {
                     let newest_preview: Option<String> =
                         body.as_ref().map(|text| text.chars().take(120).collect());
-                    conn.execute(
+                    tx.execute(
                         "UPDATE chats SET last_ts = ?3, last_preview = ?4 \
                          WHERE session = ?1 AND jid = ?2",
                         params![session.as_str(), chat_jid.as_str(), ts, newest_preview],
@@ -2225,7 +3542,35 @@ impl Store {
                 }
             }
         }
-        Ok(surviving_body == msg.body)
+        let stored = surviving_body == msg.body
+            && kind_parse(&surviving_kind) == msg.kind
+            && surviving_media == msg.media;
+        let after = EditSnapshot {
+            body: surviving_body,
+            kind: kind_parse(&surviving_kind),
+            media: surviving_media,
+        };
+        // A merge can commit a survivor change while no live
+        // subscriber is told about it: the delivery that taught
+        // the pairing was persisted only, and a later redelivery
+        // of the refused body reads the already merged row, so
+        // the comparison above sees no change in this call. The
+        // merge marks such a row, and the mark is what this call
+        // publishes: the redelivery is the only live chance to
+        // surface the merged survivor. The mark is not cleared
+        // here: the snapshot is only a promise to publish, and
+        // the publisher clears it with clear_pending_publish
+        // after the hub send, so an interruption between the two
+        // leaves the mark for a later redelivery to recover.
+        let pending = surviving_pending != 0;
+        let enriched =
+            if want_snapshot && !stored && (prior_snapshot.as_ref() != Some(&after) || pending) {
+                Some(after)
+            } else {
+                None
+            };
+        tx.commit()?;
+        Ok((stored, enriched))
     }
 
     /// Store a message that arrived as an edit whose target was
@@ -2247,10 +3592,46 @@ impl Store {
         msg: &NormalizedMessage,
         edit_id: Option<&MessageId>,
     ) -> Result<bool, StoreError> {
+        Ok(self
+            .upsert_edited_message_inner(session, msg, edit_id, false)?
+            .0)
+    }
+
+    /// `upsert_edited_message` with the stored row: when the
+    /// edit is stored, the second element is the message as this
+    /// edit's own transaction left it, so a caller announcing
+    /// the edit publishes that snapshot rather than reading the
+    /// row back after the commit.
+    pub fn upsert_edited_message_snapshot(
+        &self,
+        session: &SessionId,
+        msg: &NormalizedMessage,
+        edit_id: Option<&MessageId>,
+    ) -> Result<(bool, Option<EditSnapshot>), StoreError> {
+        self.upsert_edited_message_inner(session, msg, edit_id, true)
+    }
+
+    fn upsert_edited_message_inner(
+        &self,
+        session: &SessionId,
+        msg: &NormalizedMessage,
+        edit_id: Option<&MessageId>,
+        want_snapshot: bool,
+    ) -> Result<(bool, Option<EditSnapshot>), StoreError> {
         let media_json = match &msg.media {
             Some(media) => Some(serde_json::to_string(media)?),
             None => None,
         };
+        // The identity of this delivery when it describes media,
+        // as in the normal edit path: the payload identity the
+        // row records when this edit is accepted.
+        let delivery_payload_hash: Option<String> = msg.media.as_ref().map(|_| {
+            edit_payload_hash(
+                msg.body.as_deref(),
+                kind_str(msg.kind),
+                media_json.as_deref(),
+            )
+        });
         let read_flag: i64 = i64::from(msg.is_from_me);
         let conn = self.lock();
         // Pairing discovery is staged inside this transaction:
@@ -2280,18 +3661,7 @@ impl Store {
         } else {
             msg.sender_jid.clone()
         };
-        // Recheck the edit ordering guard inside this transaction:
-        // the caller's target miss and this write are separate
-        // store operations, so another writer may have landed this
-        // same edit, or a different edit of the same target, in
-        // between. An edit id that is already recorded is a
-        // redelivery and must no-op here too, not just in
-        // apply_edit. A target row that now exists was created by
-        // a different edit: this edit is fresh (its id is not
-        // recorded), so its body applies to that row exactly as
-        // apply_edit would have applied it, instead of keeping
-        // the other edit's body while recording this edit's alias
-        // as if it had landed.
+        type LegacyEvidence = (i64, Option<i64>, Option<String>, String, Option<String>);
         // The target is resolved again inside this transaction:
         // the caller's miss and this write are separate store
         // operations, so the edit this delivery's target names
@@ -2299,6 +3669,9 @@ impl Store {
         // recorded the target as an alias of the row it inserted.
         // Writing to the canonical row keeps one row per message
         // instead of inserting a second row under the edit id.
+        // It is resolved before the edit id recheck below, so
+        // that check can tell a proven alias from an unproven
+        // one carried onto a row the edit never reached.
         let canonical_target: Option<String> = tx
             .query_row(
                 "SELECT canonical_id FROM message_aliases \
@@ -2311,6 +3684,56 @@ impl Store {
             Some(canonical) if canonical != &msg.id.0 => canonical.as_str(),
             _ => msg.id.0.as_str(),
         };
+        // Recheck the edit ordering guard inside this transaction:
+        // the caller's target miss and this write are separate
+        // store operations, so another writer may have landed this
+        // same edit, or a different edit of the same target, in
+        // between. An edit id that is already recorded is a
+        // redelivery and must no-op here too, not just in
+        // apply_edit. A target row that now exists was created by
+        // a different edit: this edit is fresh (its id is not
+        // recorded), so its body applies to that row exactly as
+        // apply_edit would have applied it, instead of keeping
+        // the other edit's body while recording this edit's alias
+        // as if it had landed. The exception is an alias marked
+        // unproven at open: it proves nothing until the target
+        // row shows the edit is the one stored, so the delivery
+        // falls through to the carried alias handling below
+        // instead of no-opping here.
+        if let Some(edit_id) = edit_id {
+            if edit_id.0 != msg.id.0 {
+                let already: Option<(String, i64, i64)> = tx
+                    .query_row(
+                        "SELECT canonical_id, unproven, confirmed FROM message_aliases \
+                         WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+                        params![session.as_str(), chat_jid.as_str(), edit_id.0],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .ok();
+                if let Some((alias_target, alias_unproven, alias_confirmed)) = already {
+                    let row_state: Option<(i64, i64)> = tx
+                        .query_row(
+                            "SELECT edited, body_ts FROM messages \
+                             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                            params![session.as_str(), chat_jid.as_str(), target_id],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .ok();
+                    let demotable = alias_unproven != 0
+                        && alias_confirmed == 0
+                        && alias_target == target_id
+                        && match row_state {
+                            Some((edited, body_key)) => {
+                                edited == -1 || (body_key > 0 && msg.edit_order_key() > body_key)
+                            }
+                            None => false,
+                        };
+                    if !demotable {
+                        return Ok((false, None));
+                    }
+                }
+            }
+        }
         // A bodyless delivery that only reaches its target
         // through an unproven alias stores no body, so it must
         // not mark the target row or advance its watermark
@@ -2334,7 +3757,7 @@ impl Store {
                         .ok();
                     if let Some((alias_unproven, alias_confirmed)) = alias_flags {
                         if alias_unproven != 0 && alias_confirmed == 0 {
-                            return Ok(false);
+                            return Ok((false, None));
                         }
                     }
                 }
@@ -2388,7 +3811,7 @@ impl Store {
                             None => false,
                         };
                     if !unproven {
-                        return Ok(false);
+                        return Ok((false, None));
                     }
                     carried_alias = true;
                 }
@@ -2407,17 +3830,75 @@ impl Store {
         // recorded below, so its redelivery no-ops on the alias
         // check instead of being re-evaluated.
         let order_key = msg.edit_order_key();
+        // Whether this delivery carries an explicit edit key:
+        // the fallback's ordering key is derived from the
+        // message timestamp when no edit timestamp rides along,
+        // so keyedness is the edit timestamp's presence, not
+        // the derived key. The merge discard scan records a
+        // body only for a keyed edit, so a fallback accept at
+        // an explicit key must say so, exactly as the normal
+        // edit path does.
+        let keyed = i64::from(msg.edit_timestamp_ms.is_some());
         let mut exact_replay = false;
+        let mut replay_record: Option<String> = None;
+        let mut kept_body: Option<String> = None;
         let mut stored_edit_ts = 0_i64;
         let stale_edit = if target_exists {
-            let stored_row: (i64, Option<String>) = tx.query_row(
-                "SELECT edit_ts, body FROM messages \
+            type StoredRow = (
+                i64,
+                Option<String>,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<i64>,
+                i64,
+                i64,
+            );
+            let stored_row: StoredRow = tx.query_row(
+                "SELECT edit_ts, body, kind, media_json, edit_payload_hash, edit_payload_ts, edited, \
+                 media_from_edit \
+                 FROM messages \
                  WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                 params![session.as_str(), chat_jid.as_str(), target_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ))
+                },
             )?;
-            let (stored_ts, stored_body) = stored_row;
+            let (
+                stored_ts,
+                stored_body,
+                stored_kind,
+                stored_media_json,
+                stored_hash,
+                stored_key,
+                stored_edited,
+                stored_media_from_edit,
+            ) = stored_row;
             stored_edit_ts = stored_ts;
+            kept_body = stored_body.clone();
+            let accepted_identity = stored_hash.map(|hash| (hash, stored_key));
+            // The stored media, parsed once for the alias and
+            // exact replay checks below: a media bearing delivery
+            // matches the stored row only when its kind and media
+            // are the stored ones.
+            let stored_media: Option<MediaMeta> = stored_media_json
+                .as_deref()
+                .and_then(|text| serde_json::from_str(text).ok());
+            let media_matches = match &msg.media {
+                Some(media) => {
+                    kind_parse(&stored_kind) == msg.kind && stored_media.as_ref() == Some(media)
+                }
+                None => true,
+            };
             // A bodyless delivery through a carried alias
             // stores no body, so it must not mark or confirm
             // the row either: the unknown row stays unknown.
@@ -2425,17 +3906,23 @@ impl Store {
             // below, where a bodyless stored row would
             // otherwise compare equal (None == None).
             if carried_alias && msg.body.is_none() {
-                return Ok(false);
+                return Ok((false, None));
             }
             // The unproven carried alias falls through to here:
             // a delivery whose body already equals the stored
             // body changed nothing, so it reports not stored
-            // like the normal path's duplicate outcome. Its key
-            // still advances the watermark, as in the normal
-            // path: the stored body is this edit's body, and an
-            // unmoved watermark would let an older edit of the
-            // same row pass the guard later.
-            if carried_alias && stored_body == msg.body {
+            // like the normal path's duplicate outcome. A media
+            // bearing delivery must also match the stored media:
+            // a newer edit through the alias that supplies
+            // different media is a real change, not a no-op, and
+            // must reach the ordering and discard checks below
+            // instead of confirming the alias on a delivery the
+            // row does not hold. Its key still advances the
+            // watermark, as in the normal path: the stored body
+            // is this edit's body, and an unmoved watermark
+            // would let an older edit of the same row pass the
+            // guard later.
+            if carried_alias && stored_body == msg.body && media_matches {
                 if order_key > stored_edit_ts {
                     tx.execute(
                         "UPDATE messages SET edit_ts = ?4 \
@@ -2453,7 +3940,7 @@ impl Store {
                     )?;
                 }
                 tx.commit()?;
-                return Ok(false);
+                return Ok((false, None));
             }
             // A carried alias whose body a merge recorded as
             // superseded at the stored key was already
@@ -2481,56 +3968,582 @@ impl Store {
                 )? != 0
             {
                 tx.commit()?;
-                return Ok(false);
+                return Ok((false, None));
+            }
+            // A carried alias delivering a payload a merge or a
+            // later edit discarded at the stored key is a replay
+            // of that payload, not a fresh edit: the alias is
+            // unproven, so its distinct id proves nothing about
+            // the delivery, and the refusal does not confirm the
+            // alias. A fresh distinct id restores the content:
+            // it arrives without a carried alias, so this check
+            // never applies to it.
+            let carried_payload_discarded = carried_alias
+                && order_key == stored_edit_ts
+                && match &delivery_payload_hash {
+                    Some(delivery) => {
+                        tx.query_row(
+                            "SELECT EXISTS (SELECT 1 FROM superseded_edit_payloads \
+                             WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                               AND edit_ts = ?4 AND payload_hash = ?5)",
+                            params![
+                                session.as_str(),
+                                chat_jid.as_str(),
+                                target_id,
+                                order_key,
+                                delivery
+                            ],
+                            |row| row.get::<_, i64>(0),
+                        )? != 0
+                    }
+                    None => false,
+                };
+            if carried_payload_discarded {
+                tx.commit()?;
+                return Ok((false, None));
             }
             // The same exact replay rules the normal edit path
             // applies: a delivery with no distinct edit id whose
             // key and body match what is already stored (or a body
             // a merge superseded at that key) changed nothing, so
             // it reports not stored instead of being presented as
-            // a new change.
-            let no_distinct_id = edit_id.is_none_or(|edit| edit.0 == target_id);
+            // a new change. The media must match too when the
+            // delivery carries a media description: a media only
+            // change at the same key is a distinct edit, not a
+            // replay. The stored media is parsed above, with the
+            // alias check, so this block uses the same binding.
+            // A redelivery of a payload a later edit at the same
+            // key, or a merge, discarded is likewise not a new
+            // change, even though its body can match the stored
+            // body: refuse it through the same not stored report.
+            let payload_discarded = match &delivery_payload_hash {
+                Some(delivery) => {
+                    tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM superseded_edit_payloads \
+                         WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                           AND edit_ts = ?4 AND payload_hash = ?5)",
+                        params![
+                            session.as_str(),
+                            chat_jid.as_str(),
+                            target_id,
+                            order_key,
+                            delivery
+                        ],
+                        |row| row.get::<_, i64>(0),
+                    )? != 0
+                }
+                None => false,
+            };
+            let no_distinct_id =
+                edit_id.is_none_or(|edit| edit.0 == target_id || edit.0 == msg.id.0);
+            // A media bearing delivery that matches the stored
+            // row exactly is refused as a replay below. It is
+            // recorded as seen at this key only when it is the
+            // payload the row accepted, the one its stored
+            // identity names, and only when this key is above
+            // the acceptance key: a merge can raise the key past
+            // the acceptance, and the record at the raised key keeps
+            // the refusal in force after a later edit at that
+            // key, as the normal edit path does. At the acceptance
+            // key itself the payload still stands, so no record
+            // is made there. A delivery that
+            // merely matches the stored content was never
+            // accepted as one delivery: the content can be a
+            // combination a caption only edit assembled, or an
+            // accepted captionless edit's preserved caption with
+            // its media, and marking such a delivery superseded
+            // would refuse it forever after, even against a
+            // later state it never lost to. A payload accepted
+            // without a key is not recorded either: its identity
+            // carries no key, and the same payload arriving with
+            // a real key is a different, keyed delivery, not a
+            // replay of the keyless one. A negative key is a real
+            // key and records like any other.
+            if no_distinct_id
+                && order_key == stored_edit_ts
+                && msg.body == stored_body
+                && media_matches
+                && msg.media.is_some()
+            {
+                replay_record = match &accepted_identity {
+                    Some((hash, Some(key)))
+                        if order_key > *key && delivery_payload_hash.as_ref() == Some(hash) =>
+                    {
+                        delivery_payload_hash.clone()
+                    }
+                    _ => None,
+                };
+            }
+            // A delivery that is the row's accepted delivery
+            // itself is an exact replay too, even when it
+            // carries no caption to compare against the stored
+            // one: a captionless media edit preserves the stored
+            // caption, so its repeat never matches on body, but
+            // its identity and key are the accepted ones.
+            let identity_matches = match (&delivery_payload_hash, &accepted_identity) {
+                (Some(delivery), Some((hash, Some(key)))) => delivery == hash && order_key == *key,
+                _ => false,
+            };
+            // A delivery whose body a merge recorded as
+            // superseded at this key is a replay of a discarded
+            // edit, whatever the row's own marker says, in its
+            // media bearing form as much as its body only form:
+            // the body ledger is the only discard record a
+            // pre-upgrade merge could leave. The normal edit path
+            // limits the media bearing refusal to records whose
+            // losing copy held no media, so a fresh edit can
+            // restore a discarded caption with new media there;
+            // this path carries no edit id to tell such a fresh
+            // edit from a replay of the discarded body, so the
+            // body record alone refuses it here. A media form
+            // record is checked even when the caption already
+            // matches: a fresh edit can restore a discarded
+            // caption while keeping the survivor's media, and a
+            // later media bearing replay of that caption is the
+            // discarded delivery, not a new edit. A body only
+            // redelivery of an already stored caption is still
+            // a no-op, not a discard.
+            // The body check refuses a delivery that names the
+            // discarded caption at its key. A media bearing
+            // delivery that carries a distinct edit id follows
+            // the normal path's media form rule: a discard the
+            // losing copy recorded while it held media refuses
+            // only the media-less form, so the same caption with
+            // a different media still applies. A no-id delivery
+            // cannot be told apart from a replay of the discarded
+            // caption, so it stays refused on the body alone:
+            // that is the A3 invariant, and the no-id form is the
+            // only one that can reach this check as a replay.
+            // The no-id override applies only to a caption
+            // restoration, a delivery whose body differs from the
+            // stored body: a media only change to the current
+            // caption is judged by the settled-key guard and the
+            // payload ledger, not by the body alone, so a first
+            // different media at a settled key still applies
+            // when the ledger names another payload. A body-only
+            // discard still refuses the media bearing form of
+            // its own caption, because no payload exists to tell
+            // the delivery apart from the discarded one.
+            let body_discarded = msg.body.is_some()
+                && (stored_body != msg.body || msg.media.is_some())
+                && tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM superseded_edits \
+                     WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                       AND edit_ts = ?4 AND body_hash = ?5 \
+                       AND (?6 = 0 OR (?7 = 1 AND ?8 = 1) OR media_form = 1))",
+                    params![
+                        session.as_str(),
+                        chat_jid.as_str(),
+                        target_id,
+                        order_key,
+                        hash_token(msg.body.as_deref().unwrap_or_default()),
+                        i64::from(msg.media.is_some()),
+                        i64::from(edit_id.is_none()),
+                        i64::from(stored_body != msg.body),
+                    ],
+                    |row| row.get::<_, i64>(0),
+                )? != 0;
+            // A captionless payload whose identity the row
+            // accepted is a replay at the watermark too, even
+            // when the watermark has moved past the acceptance
+            // key: its caption is absent, so it can never match
+            // the caption the edit retained, and its key is the
+            // acceptance key, not the watermark. The identity
+            // names it at either key. A keyless acceptance is not
+            // attributed to the watermark: it carries no key to
+            // raise. An explicit empty caption is a different
+            // identity by construction and never matches here.
+            // The match records a replay only above the acceptance
+            // key: at the acceptance key itself the payload still
+            // stands, and the own-key replay is refused through
+            // identity_matches instead.
+            let watermark_identity_match = order_key == stored_edit_ts
+                && match (&delivery_payload_hash, &accepted_identity) {
+                    (Some(delivery), Some((hash, Some(key)))) => {
+                        delivery == hash && order_key > *key
+                    }
+                    _ => false,
+                };
+            if watermark_identity_match {
+                replay_record = delivery_payload_hash.clone();
+            }
+            // The same settled key rule as the normal edit path:
+            // a no-id delivery at the stored key that keeps the
+            // stored caption while swapping the media is a replay
+            // of a displaced payload even when the displacement
+            // record is missing, when a merge recorded a discarded
+            // body at this key. The stored payload must have been
+            // accepted at this key too, and its media must have
+            // arrived through an edit at this key: when the
+            // watermark was raised past its acceptance, or the
+            // stored media was only kept by a merge, a distinct
+            // payload at the key is a fresh delivery, not a replay.
+            // The discard evidence must match this delivery: an
+            // exact replay of a discarded payload, a body-only
+            // discard of this caption, or a discard whose payload
+            // identity is unknown because no payload ledger entry
+            // exists at the key at all. When the ledger names a
+            // different payload at the key, this delivery is a
+            // fresh payload, not the discarded one.
+            let settled_key_swap = msg.body.is_some()
+                && msg.body == stored_body
+                && msg.media.is_some()
+                && !media_matches
+                && matches!(&accepted_identity, Some((_, Some(key))) if *key == stored_edit_ts)
+                && stored_media_from_edit == 1
+                && tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM superseded_edit_payloads \
+                     WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                       AND edit_ts = ?4 AND payload_hash = ?5) \
+                     OR EXISTS (SELECT 1 FROM superseded_edits \
+                     WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                       AND edit_ts = ?4 AND body_hash = ?6 AND media_form = 1) \
+                     OR (EXISTS (SELECT 1 FROM superseded_edits \
+                     WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                       AND edit_ts = ?4) \
+                     AND NOT EXISTS (SELECT 1 FROM superseded_edit_payloads \
+                     WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                       AND edit_ts = ?4))",
+                    params![
+                        session.as_str(),
+                        chat_jid.as_str(),
+                        target_id,
+                        order_key,
+                        delivery_payload_hash.as_deref(),
+                        hash_token(msg.body.as_deref().unwrap_or_default())
+                    ],
+                    |row| row.get::<_, i64>(0),
+                )? != 0;
+            // A replay must rest on an accepted edit: a
+            // confirmed marker, an accepted payload identity, or
+            // a discard record. A media less delivery keeps the
+            // original equality check instead: matching the
+            // stored body at the stored key is a no-op whatever
+            // the row's marker, and it must not mark the row. An
+            // inferred marker alone records only that a merge
+            // selected this copy, and an unknown legacy marker
+            // records only that the edit state is unknown; neither
+            // proves a media bearing delivery was accepted.
             exact_replay = no_distinct_id
                 && order_key == stored_edit_ts
-                && (msg.body == stored_body
-                    || (msg.body.is_some()
-                        && stored_body != msg.body
-                        && tx.query_row(
-                            "SELECT EXISTS (SELECT 1 FROM superseded_edits \
-                             WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
-                               AND edit_ts = ?4 AND body_hash = ?5)",
-                            params![
-                                session.as_str(),
-                                chat_jid.as_str(),
-                                target_id,
-                                order_key,
-                                hash_token(msg.body.as_deref().unwrap_or_default())
-                            ],
-                            |row| row.get::<_, i64>(0),
-                        )? != 0));
+                && (msg.media.is_none()
+                    || stored_edited == 1
+                    || accepted_identity.is_some()
+                    || payload_discarded
+                    || body_discarded
+                    || settled_key_swap)
+                && (payload_discarded
+                    || identity_matches
+                    || watermark_identity_match
+                    || (msg.body == stored_body
+                        && media_matches
+                        && !(msg.media.is_some()
+                            && stored_media_from_edit != 1
+                            && delivery_payload_hash.as_ref()
+                                != accepted_identity.as_ref().map(|(hash, _)| hash)))
+                    || body_discarded
+                    || settled_key_swap);
             order_key < stored_edit_ts
         } else {
             false
         };
         if exact_replay {
-            return Ok(false);
-        }
-        if target_exists {
-            if stale_edit {
-                // No body or marker change: the newer edit stands.
-            } else if let Some(body) = &msg.body {
+            if let Some(delivery) = &replay_record {
                 tx.execute(
-                    "UPDATE messages SET body = ?4, edited = 1, \
-                     edit_ts = MAX(edit_ts, ?5), body_ts = ?5 \
-                     WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                    "INSERT OR IGNORE INTO superseded_edit_payloads \
+                     (session, chat_jid, msg_id, edit_ts, payload_hash) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![
                         session.as_str(),
                         chat_jid.as_str(),
                         target_id,
-                        body,
-                        order_key
+                        order_key,
+                        delivery
                     ],
                 )?;
+                tx.commit()?;
+            }
+            return Ok((false, None));
+        }
+        if target_exists {
+            if stale_edit {
+                // No body or marker change: the newer edit stands.
+            } else if msg.media.is_some() || msg.body.is_some() {
+                // An accepted edit stores its media alongside the
+                // caption, exactly as the normal edit path does:
+                // this row appeared between that path's lookup and
+                // this transaction, and accepting the edit while
+                // keeping the row's old media would publish media
+                // the store does not hold. A delivery with no media
+                // description leaves the row's kind and media alone.
+                // A delivery with no caption is a media only edit:
+                // the stored body stands and the media still lands,
+                // with the caption kept as the option it is: an
+                // absent stored caption stays absent, not empty.
+                let body: Option<&str> = match &msg.body {
+                    Some(body) => Some(body),
+                    None => kept_body.as_deref(),
+                };
+                if msg.media.is_some() {
+                    // An equal key write here displaces the
+                    // delivery that produced the stored state:
+                    // record its identity as discarded at the key,
+                    // as the normal edit path does, so a redelivery
+                    // of the displaced delivery is refused instead
+                    // of restoring the older media.
+                    if order_key == stored_edit_ts {
+                        let current: Option<(String, Option<i64>)> = tx
+                            .query_row(
+                                "SELECT edit_payload_hash, edit_payload_ts FROM messages \
+                                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                                params![session.as_str(), chat_jid.as_str(), target_id],
+                                |row| {
+                                    Ok((
+                                        row.get::<_, Option<String>>(0)?,
+                                        row.get::<_, Option<i64>>(1)?,
+                                    ))
+                                },
+                            )
+                            .ok()
+                            .and_then(|(hash, ts)| hash.map(|hash| (hash, ts)));
+                        if let Some((previous, previous_ts)) = &current {
+                            if *previous_ts == Some(stored_edit_ts) {
+                                let displaced = match &delivery_payload_hash {
+                                    Some(delivery) => previous != delivery,
+                                    None => true,
+                                };
+                                if displaced {
+                                    tx.execute(
+                                        "INSERT OR IGNORE INTO superseded_edit_payloads \
+                                         (session, chat_jid, msg_id, edit_ts, payload_hash) \
+                                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                                        params![
+                                            session.as_str(),
+                                            chat_jid.as_str(),
+                                            target_id,
+                                            stored_edit_ts,
+                                            previous
+                                        ],
+                                    )?;
+                                }
+                            }
+                        }
+                        // A legacy row carries no recorded identity,
+                        // so the block above records nothing for it:
+                        // record the payload its stored fields
+                        // describe at its acceptance key instead,
+                        // before the write below clears the
+                        // evidence, or its replay would restore
+                        // media this edit displaced. The stored
+                        // fields are read here, like the identity
+                        // above, because the row read that produced
+                        // them is out of scope in this branch.
+                        if current.is_none() {
+                            let legacy: Option<LegacyEvidence> = tx
+                                .query_row(
+                                    "SELECT media_legacy, legacy_key, body, kind, media_json \
+                                     FROM messages \
+                                     WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                                    params![session.as_str(), chat_jid.as_str(), target_id],
+                                    |row| {
+                                        Ok((
+                                            row.get(0)?,
+                                            row.get(1)?,
+                                            row.get(2)?,
+                                            row.get(3)?,
+                                            row.get(4)?,
+                                        ))
+                                    },
+                                )
+                                .ok();
+                            if let Some((
+                                legacy_flag,
+                                legacy_key,
+                                legacy_body,
+                                legacy_kind,
+                                legacy_media,
+                            )) = legacy
+                            {
+                                if legacy_flag == 1 && legacy_key == Some(order_key) {
+                                    let legacy_hash = edit_payload_hash(
+                                        legacy_body.as_deref(),
+                                        &legacy_kind,
+                                        legacy_media.as_deref(),
+                                    );
+                                    let displaced = match &delivery_payload_hash {
+                                        Some(delivery) => legacy_hash != *delivery,
+                                        None => true,
+                                    };
+                                    if displaced {
+                                        tx.execute(
+                                            "INSERT OR IGNORE INTO superseded_edit_payloads \
+                                             (session, chat_jid, msg_id, edit_ts, payload_hash) \
+                                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                                            params![
+                                                session.as_str(),
+                                                chat_jid.as_str(),
+                                                target_id,
+                                                order_key,
+                                                legacy_hash
+                                            ],
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // A delivery with no caption is a media only
+                    // edit: the media acceptance key is the edit
+                    // timestamp, but the retained caption keeps
+                    // its own key and keyedness. Stamping the
+                    // media key onto the caption would let a merge
+                    // record the caption as a keyed discard at a
+                    // key no edit ever supplied it at.
+                    tx.execute(
+                        "UPDATE messages SET body = ?4, edited = 1, \
+                         edit_ts = MAX(edit_ts, ?5), body_ts = CASE WHEN ?10 = 1 THEN body_ts ELSE ?5 END, kind = ?6, media_json = ?7, \
+                         edit_payload_hash = ?8, edit_payload_ts = ?5, edit_keyed = CASE WHEN ?10 = 1 THEN edit_keyed ELSE ?9 END, \
+                         media_from_edit = 1, media_legacy = 0 \
+                         WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                        params![
+                            session.as_str(),
+                            chat_jid.as_str(),
+                            target_id,
+                            body,
+                            order_key,
+                            kind_str(msg.kind),
+                            media_json,
+                            delivery_payload_hash,
+                            keyed,
+                            i64::from(msg.body.is_none()),
+                        ],
+                    )?;
+                } else {
+                    // A caption only write at the stored key
+                    // displaces the stored delivery too: record
+                    // its identity before clearing it, exactly as
+                    // in the media branch above. A write that
+                    // changes neither the caption nor the key
+                    // displaces nothing: the accepted payload
+                    // stands and is preserved below.
+                    if order_key == stored_edit_ts && body != kept_body.as_deref() {
+                        let current: Option<(String, Option<i64>)> = tx
+                            .query_row(
+                                "SELECT edit_payload_hash, edit_payload_ts FROM messages \
+                                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                                params![session.as_str(), chat_jid.as_str(), target_id],
+                                |row| {
+                                    Ok((
+                                        row.get::<_, Option<String>>(0)?,
+                                        row.get::<_, Option<i64>>(1)?,
+                                    ))
+                                },
+                            )
+                            .ok()
+                            .and_then(|(hash, ts)| hash.map(|hash| (hash, ts)));
+                        if let Some((previous, previous_ts)) = &current {
+                            if *previous_ts == Some(stored_edit_ts) {
+                                tx.execute(
+                                    "INSERT OR IGNORE INTO superseded_edit_payloads \
+                                     (session, chat_jid, msg_id, edit_ts, payload_hash) \
+                                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                                    params![
+                                        session.as_str(),
+                                        chat_jid.as_str(),
+                                        target_id,
+                                        stored_edit_ts,
+                                        previous
+                                    ],
+                                )?;
+                            }
+                        }
+                        // As in the media branch above: a legacy
+                        // row carries no recorded identity, so
+                        // record the payload its stored fields
+                        // describe at its acceptance key. This
+                        // branch only runs when the caption
+                        // changes, so the stored payload is
+                        // displaced.
+                        if current.is_none() {
+                            let legacy: Option<LegacyEvidence> = tx
+                                .query_row(
+                                    "SELECT media_legacy, legacy_key, body, kind, media_json \
+                                     FROM messages \
+                                     WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                                    params![session.as_str(), chat_jid.as_str(), target_id],
+                                    |row| {
+                                        Ok((
+                                            row.get(0)?,
+                                            row.get(1)?,
+                                            row.get(2)?,
+                                            row.get(3)?,
+                                            row.get(4)?,
+                                        ))
+                                    },
+                                )
+                                .ok();
+                            if let Some((
+                                legacy_flag,
+                                legacy_key,
+                                legacy_body,
+                                legacy_kind,
+                                legacy_media,
+                            )) = legacy
+                            {
+                                if legacy_flag == 1 && legacy_key == Some(order_key) {
+                                    let legacy_hash = edit_payload_hash(
+                                        legacy_body.as_deref(),
+                                        &legacy_kind,
+                                        legacy_media.as_deref(),
+                                    );
+                                    tx.execute(
+                                        "INSERT OR IGNORE INTO superseded_edit_payloads \
+                                         (session, chat_jid, msg_id, edit_ts, payload_hash) \
+                                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                                        params![
+                                            session.as_str(),
+                                            chat_jid.as_str(),
+                                            target_id,
+                                            order_key,
+                                            legacy_hash
+                                        ],
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    if body == kept_body.as_deref() {
+                        tx.execute(
+                            "UPDATE messages SET body = ?4, edited = 1, \
+                             edit_ts = MAX(edit_ts, ?5), body_ts = ?5, \
+                             edit_keyed = CASE WHEN ?6 = 1 THEN 1 ELSE edit_keyed END \
+                             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                            params![
+                                session.as_str(),
+                                chat_jid.as_str(),
+                                target_id,
+                                body,
+                                order_key,
+                                keyed
+                            ],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "UPDATE messages SET body = ?4, edited = 1, \
+                             edit_ts = MAX(edit_ts, ?5), body_ts = ?5, edit_keyed = ?6, \
+                             edit_payload_hash = NULL, edit_payload_ts = NULL, media_legacy = 0 \
+                             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                            params![
+                                session.as_str(),
+                                chat_jid.as_str(),
+                                target_id,
+                                body,
+                                order_key,
+                                keyed
+                            ],
+                        )?;
+                    }
+                }
             } else {
                 tx.execute(
                     "UPDATE messages SET edited = 1, \
@@ -2543,8 +4556,9 @@ impl Store {
             tx.execute(
                 "INSERT INTO messages \
                  (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
-                  is_from_me, quoted_id, read_flag, edited, edit_ts, body_ts) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12)",
+                  is_from_me, quoted_id, read_flag, edited, edit_ts, body_ts, \
+                  edit_payload_hash, edit_payload_ts, media_from_edit, edit_keyed) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12, ?13, ?12, ?14, ?15)",
                 params![
                     session.as_str(),
                     chat_jid.as_str(),
@@ -2558,6 +4572,9 @@ impl Store {
                     msg.quoted_id.as_ref().map(|q| q.0.as_str()),
                     read_flag,
                     order_key,
+                    delivery_payload_hash,
+                    i64::from(msg.media.is_some()),
+                    keyed,
                 ],
             )?;
         }
@@ -2570,9 +4587,15 @@ impl Store {
                    AND edit_ts < ?4",
                 params![session.as_str(), chat_jid.as_str(), target_id, order_key],
             )?;
+            tx.execute(
+                "DELETE FROM superseded_edit_payloads \
+                 WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                   AND edit_ts < ?4",
+                params![session.as_str(), chat_jid.as_str(), target_id, order_key],
+            )?;
         }
         if let Some(edit_id) = edit_id {
-            if edit_id.0 != msg.id.0 {
+            if edit_id.0 != msg.id.0 && edit_id.0 != target_id {
                 tx.execute(
                     "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
                      VALUES (?1, ?2, ?3, ?4) \
@@ -2673,8 +4696,24 @@ impl Store {
                 )?;
             }
         }
+        // The stored row's announced fields, read inside the
+        // same transaction when this edit is the one stored, for
+        // the snapshot variant. The publication mark is not
+        // cleared here: the snapshot is only a promise to
+        // publish, and the publisher clears it with
+        // clear_pending_publish after the hub send.
+        let snapshot = if stale_edit || !want_snapshot {
+            None
+        } else {
+            Some(edit_snapshot(
+                &tx,
+                session.as_str(),
+                chat_jid.as_str(),
+                target_id,
+            )?)
+        };
         tx.commit()?;
-        Ok(!stale_edit)
+        Ok((!stale_edit, snapshot))
     }
 
     /// Apply a successful edit to a stored message. The body is
@@ -2729,7 +4768,26 @@ impl Store {
         new_body: &str,
         edit_id: Option<&MessageId>,
         edit_ts: Option<i64>,
-    ) -> Result<EditOutcome, StoreError> {
+        media_update: Option<(MessageKind, Option<&MediaMeta>)>,
+        delivery_aware: bool,
+        want_snapshot: bool,
+    ) -> Result<(EditOutcome, Option<EditSnapshot>), StoreError> {
+        // The media an applied edit carries, serialized before the
+        // transaction opens: an edit delivery that describes the
+        // edited message's media (a caption edit of a media message
+        // does) replaces the stored kind and media alongside the
+        // body, so the stored message is the message the delivery
+        // announced. A delivery that carries no media description
+        // (a text form edit) leaves the stored kind and media
+        // untouched, exactly like callers that pass no update.
+        let media_update = media_update.filter(|(_, media)| media.is_some());
+        let media_json: Option<Option<String>> = match &media_update {
+            Some((_, media)) => Some(match media {
+                Some(media) => Some(serde_json::to_string(media)?),
+                None => None,
+            }),
+            None => None,
+        };
         let resolved = self.canonical_chat(session, chat);
         let chat = &resolved;
         let conn = self.lock();
@@ -2813,12 +4871,43 @@ impl Store {
                             None => false,
                         };
                     if !unproven {
-                        return Ok(EditOutcome::Duplicate);
+                        return Ok((EditOutcome::Duplicate, None));
                     }
                     carried_alias = true;
                 }
             }
         }
+        // An edit id equal to the target itself is not a
+        // distinct edit id: the same id form carries the target
+        // id, and treating it as distinct would let it bypass
+        // the replay and discard checks below, which only a
+        // genuinely distinct edit id may do (its alias then
+        // proves the delivery is new, or already landed). The
+        // id the caller addressed the edit through counts the
+        // same way: addressed through an alias, it is still the
+        // target under another name. The normalization belongs
+        // to the delivery entry point: the body only entry
+        // points predate it, and a body only edit addressed with
+        // the target's id keeps the result it always had there.
+        let edit_id = if delivery_aware {
+            match edit_id {
+                Some(id) if id == target || id == original_id => None,
+                other => other,
+            }
+        } else {
+            edit_id
+        };
+        // The id the delivery was addressed through, kept for
+        // envelope cleanup when the alias redirects it: the
+        // normalization above can consume the only id that names
+        // the shadowing envelope row, and an address-only edit
+        // records no alias of its own to clean it with. The
+        // addressed id is never re-recorded as an alias.
+        let addressed_id = if target != original_id {
+            Some(original_id)
+        } else {
+            None
+        };
         // The body, search row, alias and chat preview changes
         // commit in the transaction opened above: a failure
         // midway must not leave an alias recorded for an edit
@@ -2831,29 +4920,54 @@ impl Store {
         // is a first time edit id that no alias records yet (two
         // distinct edits of one target can persist in either order
         // through the actor route and the overflow sink).
-        let stored_row: Option<(i64, Option<String>)> = tx
+        type StoredRow = (i64, Option<String>, String, Option<String>, i64);
+        let stored_row: Option<StoredRow> = tx
             .query_row(
-                "SELECT edit_ts, body FROM messages \
+                "SELECT edit_ts, body, kind, media_json, edited FROM messages \
                  WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                 params![session.as_str(), chat.as_str(), target.0],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .ok();
-        let Some((stored_edit_ts, stored_body)) = stored_row else {
-            return Ok(EditOutcome::Missing);
+        let Some((stored_edit_ts, stored_body, stored_kind, stored_media_json, stored_edited)) =
+            stored_row
+        else {
+            return Ok((EditOutcome::Missing, None));
         };
         // The unproven carried alias falls through to here: a
         // delivery whose body already equals the stored body is
         // a genuine no-op, reported as a duplicate, while a
         // different body continues to the ordering guard and the
-        // apply path below. The duplicate still advances the
-        // watermark to its key: the stored body is this edit's
-        // body, so its key is real ordering evidence, and
-        // leaving the watermark behind would let an older edit
-        // of the same row pass the guard below it later. The
-        // marker does not move: matching a body does not prove
-        // which delivery put it there.
-        if carried_alias && stored_body.as_deref() == Some(new_body) {
+        // apply path below. A media bearing delivery must also
+        // match the stored media: a newer edit through the alias
+        // that supplies different media is a real change, not a
+        // no-op, and must reach the ordering and discard checks
+        // below instead of confirming the alias on a delivery
+        // the row does not hold. The duplicate still advances
+        // the watermark to its key: the stored body is this
+        // edit's body, so its key is real ordering evidence,
+        // and leaving the watermark behind would let an older
+        // edit of the same row pass the guard below it later.
+        // The marker does not move: matching a body does not
+        // prove which delivery put it there.
+        let stored_media: Option<MediaMeta> = stored_media_json
+            .as_deref()
+            .and_then(|text| serde_json::from_str(text).ok());
+        let media_matches = match &media_update {
+            Some((kind, media)) => {
+                kind_parse(&stored_kind) == *kind && stored_media.as_ref() == media.as_deref()
+            }
+            None => true,
+        };
+        if carried_alias && stored_body.as_deref() == Some(new_body) && media_matches {
             if let Some(key) = edit_ts {
                 if key > stored_edit_ts {
                     tx.execute(
@@ -2873,18 +4987,169 @@ impl Store {
                 )?;
             }
             tx.commit()?;
-            return Ok(EditOutcome::Duplicate);
+            return Ok((EditOutcome::Duplicate, None));
         }
+        // The payload identity of the delivery that produced the
+        // stored state, and the key that delivery was accepted
+        // at, read with the row: a displacing edit records the
+        // identity as discarded at its own key (below).
+        type StoredIdentity = (Option<(String, Option<i64>)>, i64, i64, Option<i64>);
+        let (stored_payload, stored_media_from_edit, stored_media_legacy, stored_legacy_key): StoredIdentity = tx
+            .query_row(
+                "SELECT edit_payload_hash, edit_payload_ts, media_from_edit, media_legacy, legacy_key FROM messages \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                params![session.as_str(), chat.as_str(), target.0],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                    ))
+                },
+            )
+            .ok()
+            .map(|(hash, ts, flag, legacy, legacy_key)| {
+                (hash.map(|hash| (hash, ts)), flag, legacy, legacy_key)
+            })
+            .unwrap_or((None, 0, 0, None));
+        let (stored_payload_hash, stored_payload_ts) = match &stored_payload {
+            Some((hash, ts)) => (Some(hash.clone()), *ts),
+            None => (None, None),
+        };
+        // The identity of the delivery being applied, when it
+        // describes media: the payload a later edit at this key
+        // would displace. Media-less deliveries carry no payload
+        // identity and clear the stored one when they apply: the
+        // row's caption and media can then be a combination no
+        // single delivery carried, and no payload may be recorded
+        // as discarded on their behalf.
+        let delivery_payload_hash: Option<String> = media_update.as_ref().map(|(kind, _)| {
+            edit_payload_hash(
+                Some(new_body),
+                kind_str(*kind),
+                media_json.as_ref().and_then(|json| json.as_deref()),
+            )
+        });
         // A same id delivery (it carries no distinct edit id)
         // whose key and body both match what is already stored is
         // an exact replay of the edit that produced the current
         // state: a no-op, reported as a duplicate so the caller
-        // does not present it as a new change. A different body
+        // does not present it as a new change. A delivery that
+        // describes media must rest on an accepted edit, a
+        // confirmed marker or an accepted payload identity: an
+        // inferred marker records only that a merge selected
+        // this copy, not that any edit was accepted, and a row
+        // at the default key with neither was produced by a
+        // plain delivery, so a first media edit that happens to
+        // carry the default key and the stored content is that
+        // first edit, not a replay of it. Calls through the body
+        // only entry points keep the original predicate:
+        // matching the stored body at the stored key is a
+        // duplicate whatever the row's marker, because it
+        // changes nothing and must not mark the row. A different body
         // at an equal key still applies under the equal key rule.
-        if edit_id.is_none() {
+        // The media must match too when the delivery carries a
+        // media update: a media only change at an equal key (the
+        // stanza key has second precision, so two edits in one
+        // second share it) is a distinct edit, not a replay.
+        if edit_id.is_none()
+            && (!delivery_aware
+                || media_update.is_none()
+                || stored_edited == 1
+                || stored_payload.is_some())
+        {
             if let Some(edit_ts) = edit_ts {
                 if edit_ts == stored_edit_ts && stored_body.as_deref() == Some(new_body) {
-                    return Ok(EditOutcome::Duplicate);
+                    let media_matches = match &media_update {
+                        Some((kind, media)) => {
+                            kind_parse(&stored_kind) == *kind && stored_media.as_ref() == *media
+                        }
+                        None => true,
+                    };
+                    // A media bearing delivery whose payload the
+                    // row never accepted is not a replay when the
+                    // stored media's provenance is unknown: the
+                    // marker can come from a caption only edit and
+                    // the media from a fill, and neither accepted
+                    // this delivery. It applies below and
+                    // establishes the provenance, unless the
+                    // payload check further down refuses it as a
+                    // discarded delivery.
+                    let establishes = media_update.is_some()
+                        && stored_media_from_edit != 1
+                        && delivery_payload_hash.as_deref() != stored_payload_hash.as_deref();
+                    if media_matches && !establishes {
+                        // A media bearing delivery refused as an
+                        // exact replay at this key is recorded as
+                        // seen at this key: the stored key can be
+                        // a watermark a merge raised past the key
+                        // the payload was accepted at, so the
+                        // displacement recording below, which is
+                        // keyed by acceptance, cannot refuse its
+                        // return after a later edit at this key
+                        // replaces the content. A payload refused
+                        // as a replay here stays refused here. The
+                        // record is only for the payload the row
+                        // accepted, the one its stored identity
+                        // names: a delivery that merely matches
+                        // the stored content was never accepted
+                        // as one delivery (the content can be a
+                        // combination a caption only edit
+                        // assembled, or an accepted captionless
+                        // edit's preserved caption with its
+                        // media), and marking it superseded would
+                        // refuse it forever after, as the fallback
+                        // path also holds. A payload accepted
+                        // without a key is not recorded either:
+                        // its identity carries no key, and the
+                        // same payload arriving with a real key
+                        // is a different, keyed delivery, not a
+                        // replay of the keyless one. A negative
+                        // key is a real key and records like any
+                        // other. A replay at the acceptance key
+                        // itself is not recorded: the payload
+                        // still stands there, and only a replay
+                        // above the acceptance key displaces it.
+                        let record_replay = matches!(
+                            &stored_payload,
+                            Some((hash, Some(key)))
+                                if delivery_payload_hash.as_ref() == Some(hash)
+                                    && edit_ts > *key
+                        );
+                        if record_replay {
+                            if let Some(delivery) = &delivery_payload_hash {
+                                tx.execute(
+                                    "INSERT OR IGNORE INTO superseded_edit_payloads \
+                                 (session, chat_jid, msg_id, edit_ts, payload_hash) \
+                                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                                    params![
+                                        session.as_str(),
+                                        chat.as_str(),
+                                        target.0,
+                                        edit_ts,
+                                        delivery
+                                    ],
+                                )?;
+                            }
+                        }
+                        // A duplicate replay records no alias,
+                        // but the address it came through can
+                        // still shadow one: reconcile that
+                        // envelope too, and commit so the cleanup
+                        // persists.
+                        if let Some(addressed) = addressed_id {
+                            delete_confirmed_envelope_row(
+                                &tx,
+                                session.as_str(),
+                                chat.as_str(),
+                                &addressed.0,
+                            )?;
+                        }
+                        tx.commit()?;
+                        return Ok((EditOutcome::Duplicate, None));
+                    }
                 }
             }
         }
@@ -2920,7 +5185,42 @@ impl Store {
                     )? != 0;
                     if superseded {
                         tx.commit()?;
-                        return Ok(EditOutcome::Duplicate);
+                        return Ok((EditOutcome::Duplicate, None));
+                    }
+                }
+            }
+        }
+        // A carried alias delivering a payload a merge or a
+        // later edit discarded at the stored key is a replay of
+        // that payload, not a fresh edit: the alias is unproven,
+        // so its distinct id proves nothing about the delivery,
+        // and the refusal does not confirm the alias. A fresh
+        // distinct id restores the content: it arrives without
+        // a carried alias, so this check never applies to it.
+        if carried_alias {
+            if let Some(edit_ts) = edit_ts {
+                if edit_ts == stored_edit_ts {
+                    let carried_payload_discarded = match &delivery_payload_hash {
+                        Some(delivery) => {
+                            tx.query_row(
+                                "SELECT EXISTS (SELECT 1 FROM superseded_edit_payloads \
+                                 WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                                   AND edit_ts = ?4 AND payload_hash = ?5)",
+                                params![
+                                    session.as_str(),
+                                    chat.as_str(),
+                                    target.0,
+                                    edit_ts,
+                                    delivery
+                                ],
+                                |row| row.get::<_, i64>(0),
+                            )? != 0
+                        }
+                        None => false,
+                    };
+                    if carried_payload_discarded {
+                        tx.commit()?;
+                        return Ok((EditOutcome::Duplicate, None));
                     }
                 }
             }
@@ -2932,26 +5232,191 @@ impl Store {
         // with a distinct edit id is never refused on body alone:
         // its id is either already recorded (the alias check
         // above) or it is a fresh edit that happens to restore a
-        // discarded body, and it applies.
+        // discarded body, and it applies. A delivery that
+        // describes media is refused on its body here too: the
+        // body ledger is the only discard record a pre-upgrade
+        // merge could leave, and the discarded edit in its full
+        // form is exactly that body with its media, which the
+        // payload ledger below cannot know about. The record
+        // carries that reach explicitly: it refuses the media
+        // bearing form only when the losing copy held no media
+        // (or predates the flag), so a payload the payload
+        // ledger knows about is judged there alone, and an
+        // assembled combination the merge discarded stays
+        // deliverable in media form.
         if edit_id.is_none() {
             if let Some(edit_ts) = edit_ts {
-                if edit_ts == stored_edit_ts && stored_body.as_deref() != Some(new_body) {
+                // A media form record is checked even when the
+                // caption already matches: a fresh edit can
+                // restore a discarded caption while keeping the
+                // survivor's media, and a later media bearing
+                // replay of that caption is the discarded
+                // delivery, not a new edit. A body only
+                // redelivery of an already stored caption is
+                // still a no-op, not a discard.
+                if edit_ts == stored_edit_ts
+                    && (stored_body.as_deref() != Some(new_body) || media_update.is_some())
+                {
                     let superseded: bool = tx.query_row(
                         "SELECT EXISTS (SELECT 1 FROM superseded_edits \
                          WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
-                           AND edit_ts = ?4 AND body_hash = ?5)",
+                           AND edit_ts = ?4 AND body_hash = ?5 \
+                           AND (?6 = 0 OR media_form = 1))",
                         params![
                             session.as_str(),
                             chat.as_str(),
                             target.0,
                             edit_ts,
-                            hash_token(new_body)
+                            hash_token(new_body),
+                            i64::from(media_update.is_some())
                         ],
                         |row| row.get::<_, i64>(0),
                     )? != 0;
                     if superseded {
-                        return Ok(EditOutcome::Duplicate);
+                        // As on the replay return above: a
+                        // duplicate records no alias, but the
+                        // address it came through can still
+                        // shadow an envelope row.
+                        if let Some(addressed) = addressed_id {
+                            delete_confirmed_envelope_row(
+                                &tx,
+                                session.as_str(),
+                                chat.as_str(),
+                                &addressed.0,
+                            )?;
+                        }
+                        tx.commit()?;
+                        return Ok((EditOutcome::Duplicate, None));
                     }
+                }
+            }
+        }
+        // A redelivery of a payload a later edit at the same key,
+        // or a merge, already discarded: its body can match the
+        // surviving body while only its media differs, so neither
+        // the exact replay check nor the superseded body check
+        // above can see it. The discarded payload records refuse
+        // it here. A genuinely new media only edit at the same
+        // key has no record and still applies below.
+        if edit_id.is_none() {
+            if let (Some(edit_ts), Some((kind, _))) = (edit_ts, &media_update) {
+                if edit_ts == stored_edit_ts {
+                    let discarded: bool = tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM superseded_edit_payloads \
+                         WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                           AND edit_ts = ?4 AND payload_hash = ?5)",
+                        params![
+                            session.as_str(),
+                            chat.as_str(),
+                            target.0,
+                            edit_ts,
+                            edit_payload_hash(
+                                Some(new_body),
+                                kind_str(*kind),
+                                media_json.as_ref().and_then(|json| json.as_deref()),
+                            )
+                        ],
+                        |row| row.get::<_, i64>(0),
+                    )? != 0;
+                    if discarded {
+                        // As on the replay return above: a
+                        // duplicate records no alias, but the
+                        // address it came through can still
+                        // shadow an envelope row.
+                        if let Some(addressed) = addressed_id {
+                            delete_confirmed_envelope_row(
+                                &tx,
+                                session.as_str(),
+                                chat.as_str(),
+                                &addressed.0,
+                            )?;
+                        }
+                        tx.commit()?;
+                        return Ok((EditOutcome::Duplicate, None));
+                    }
+                }
+            }
+        }
+        // A no-id delivery at the stored key that keeps the
+        // stored caption while swapping the media is a replay of
+        // a payload a merge or a later edit displaced, even when
+        // the displacement record itself is missing: the legacy
+        // displaced-payload write records nothing when the
+        // backfill left the legacy acceptance key unknown, so a
+        // superseded legacy photo can return with no record to
+        // refuse it. The key being settled is the evidence that
+        // remains, and the stored payload must have been accepted
+        // at this key too: a merge recorded a discarded body at
+        // this key, so the key's adjudication is done, and a media
+        // swap that carries no edit id to prove it is a fresh edit
+        // is refused as that displaced payload. The stored media
+        // must also have arrived through an edit at this key: a
+        // merge-kept media at a settled key takes a fresh media
+        // edit, which is a different delivery, not a replay of
+        // the discarded one. The discard evidence must match
+        // this delivery: an exact replay of a discarded payload,
+        // a body-only discard of this caption, or a discard whose
+        // payload identity is unknown because no payload ledger
+        // entry exists at the key at all. When the ledger names a
+        // different payload at the key, this delivery is a fresh
+        // payload, not the discarded one. When the watermark
+        // was raised past the stored payload's acceptance, a
+        // distinct payload at the raised key is a fresh delivery,
+        // not a replay. A delivery with a distinct edit id still
+        // applies below, and a key with no discard record at all
+        // still takes a genuinely new media only edit.
+        if edit_id.is_none() {
+            if let (Some(edit_ts), Some(_)) = (edit_ts, &media_update) {
+                // The comparison is against the payload the stored
+                // fields describe, not the recorded identity: a
+                // legacy row carries no identity, so comparing
+                // against it would refuse a delivery whose fields
+                // are the stored fields, a distinct payload that
+                // only shares the stored caption and media.
+                let stored_fields_hash = edit_payload_hash(
+                    stored_body.as_deref(),
+                    &stored_kind,
+                    stored_media_json.as_deref(),
+                );
+                if edit_ts == stored_edit_ts
+                    && stored_body.as_deref() == Some(new_body)
+                    && stored_payload_ts == Some(stored_edit_ts)
+                    && stored_media_from_edit == 1
+                    && delivery_payload_hash.as_deref() != Some(stored_fields_hash.as_str())
+                    && tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM superseded_edit_payloads \
+                         WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                           AND edit_ts = ?4 AND payload_hash = ?5) \
+                         OR EXISTS (SELECT 1 FROM superseded_edits \
+                         WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                           AND edit_ts = ?4 AND body_hash = ?6 AND media_form = 1) \
+                         OR (EXISTS (SELECT 1 FROM superseded_edits \
+                         WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                           AND edit_ts = ?4) \
+                         AND NOT EXISTS (SELECT 1 FROM superseded_edit_payloads \
+                         WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                           AND edit_ts = ?4))",
+                        params![
+                            session.as_str(),
+                            chat.as_str(),
+                            target.0,
+                            edit_ts,
+                            delivery_payload_hash.as_deref(),
+                            hash_token(new_body)
+                        ],
+                        |row| row.get::<_, i64>(0),
+                    )? != 0
+                {
+                    if let Some(addressed) = addressed_id {
+                        delete_confirmed_envelope_row(
+                            &tx,
+                            session.as_str(),
+                            chat.as_str(),
+                            &addressed.0,
+                        )?;
+                    }
+                    tx.commit()?;
+                    return Ok((EditOutcome::Duplicate, None));
                 }
             }
         }
@@ -3002,28 +5467,221 @@ impl Store {
                         )?;
                     }
                 }
+                // An address-only edit records no alias, but the
+                // address it came through can still shadow one:
+                // reconcile that envelope too.
+                if let Some(addressed) = addressed_id {
+                    delete_confirmed_envelope_row(
+                        &tx,
+                        session.as_str(),
+                        chat.as_str(),
+                        &addressed.0,
+                    )?;
+                }
                 tx.commit()?;
-                return Ok(EditOutcome::Stale);
+                return Ok((EditOutcome::Stale, None));
             }
         }
         let applied_edit_ts = match edit_ts {
             Some(edit_ts) => edit_ts.max(stored_edit_ts),
             None => stored_edit_ts,
         };
-        let changed = tx.execute(
-            "UPDATE messages SET body = ?4, edited = 1, edit_ts = ?5, body_ts = ?6 \
-             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
-            params![
-                session.as_str(),
-                chat.as_str(),
-                target.0,
-                new_body,
-                applied_edit_ts,
-                edit_ts.unwrap_or(0)
-            ],
-        )?;
+        // The key the applied delivery's identity is recorded
+        // under: its own key when it carries one (an explicit
+        // zero is a key, and so is an explicit negative key). A
+        // keyless delivery that repeats the stored payload is
+        // an idempotent reapply of an already accepted delivery,
+        // so its identity keeps the key it was accepted at; a
+        // keyless delivery of a different payload has no key of
+        // its own, recorded as no key at all (NULL), which stays
+        // distinct from every real key, an explicit minus one
+        // included. A legacy row carries no modern identity, so
+        // the same reapply would drop its known acceptance key:
+        // when the keyless delivery exactly matches the retained
+        // legacy payload, its identity keeps that key instead,
+        // so a later edit at the key can still record the
+        // displaced payload.
+        let legacy_payload_hash =
+            (stored_payload_hash.is_none() && stored_media_legacy == 1).then(|| {
+                edit_payload_hash(
+                    stored_body.as_deref(),
+                    &stored_kind,
+                    stored_media_json.as_deref(),
+                )
+            });
+        let identity_ts: Option<i64> = match edit_ts {
+            Some(edit_ts) => Some(edit_ts),
+            None => {
+                if delivery_payload_hash.is_some()
+                    && delivery_payload_hash.as_deref() == stored_payload_hash.as_deref()
+                {
+                    stored_payload_ts
+                } else if delivery_payload_hash.is_some()
+                    && delivery_payload_hash.as_deref() == legacy_payload_hash.as_deref()
+                {
+                    stored_legacy_key
+                } else {
+                    None
+                }
+            }
+        };
+        let changed = match (&media_update, &media_json) {
+            (Some((kind, _)), Some(media_json)) => tx.execute(
+                "UPDATE messages SET body = ?4, edited = 1, edit_ts = ?5, body_ts = ?6, \
+                 kind = ?7, media_json = ?8, edit_payload_hash = ?9, \
+                 edit_payload_ts = ?10, edit_keyed = ?11, media_from_edit = 1, media_legacy = 0 \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                params![
+                    session.as_str(),
+                    chat.as_str(),
+                    target.0,
+                    new_body,
+                    applied_edit_ts,
+                    edit_ts.unwrap_or(0),
+                    kind_str(*kind),
+                    media_json,
+                    delivery_payload_hash,
+                    identity_ts,
+                    i64::from(edit_ts.is_some()),
+                ],
+            )?,
+            _ => {
+                // A caption only write that leaves the caption
+                // unchanged preserves the accepted payload, even
+                // when it advances the watermark: the row's
+                // content is still the accepted delivery's, and
+                // clearing its identity would disarm the raised
+                // key replay recording below. The identity is
+                // cleared only when the caption changes.
+                if stored_body.as_deref() == Some(new_body) {
+                    tx.execute(
+                        "UPDATE messages SET body = ?4, edited = 1, edit_ts = ?5, body_ts = ?6, \
+                         edit_keyed = CASE WHEN ?7 = 1 THEN 1 ELSE edit_keyed END \
+                         WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                        params![
+                            session.as_str(),
+                            chat.as_str(),
+                            target.0,
+                            new_body,
+                            applied_edit_ts,
+                            edit_ts.unwrap_or(0),
+                            i64::from(edit_ts.is_some())
+                        ],
+                    )?
+                } else {
+                    tx.execute(
+                        "UPDATE messages SET body = ?4, edited = 1, edit_ts = ?5, body_ts = ?6, \
+                         edit_keyed = ?7, edit_payload_hash = NULL, edit_payload_ts = NULL, \
+                         media_legacy = 0 \
+                         WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                        params![
+                            session.as_str(),
+                            chat.as_str(),
+                            target.0,
+                            new_body,
+                            applied_edit_ts,
+                            edit_ts.unwrap_or(0),
+                            i64::from(edit_ts.is_some())
+                        ],
+                    )?
+                }
+            }
+        };
         if changed == 0 {
-            return Ok(EditOutcome::Missing);
+            return Ok((EditOutcome::Missing, None));
+        }
+        // An edit that lands at the stored key displaces the
+        // delivery that produced the stored state, whether it
+        // changes the media or only the caption: record that
+        // delivery's identity as discarded at its own key, so
+        // its redelivery is refused by the payload check above
+        // instead of rolling the content back. The identity is
+        // the accepted delivery's own payload, never a
+        // combination assembled in storage, and a stored state
+        // with no media bearing delivery behind it records
+        // nothing. The identity's own key must be the stored
+        // key: a merge can raise the stored key past the key a
+        // payload was accepted at, and that payload is a
+        // delivery of its older key (the stale check refuses it
+        // there), not a discarded delivery of the raised key.
+        // A newer key needs no record either: the stale check
+        // refuses older keys outright.
+        if applied_edit_ts == stored_edit_ts
+            && stored_payload_ts == Some(stored_edit_ts)
+            && !(delivery_payload_hash.is_none() && stored_body.as_deref() == Some(new_body))
+        {
+            if let Some(previous) = &stored_payload_hash {
+                let displaced = match &delivery_payload_hash {
+                    Some(delivery) => previous != delivery,
+                    None => true,
+                };
+                if displaced {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO superseded_edit_payloads \
+                         (session, chat_jid, msg_id, edit_ts, payload_hash) \
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            session.as_str(),
+                            chat.as_str(),
+                            target.0,
+                            stored_edit_ts,
+                            previous
+                        ],
+                    )?;
+                }
+            }
+        }
+        // A legacy row carries no recorded identity, so the
+        // block above cannot record its payload: the legacy
+        // evidence is the record. An edit landing at the legacy
+        // delivery's own acceptance key displaces that delivery,
+        // and the write above cleared the evidence, so record
+        // the payload the stored fields describe at that key
+        // first, or its replay would apply as a fresh edit. The
+        // record is keyed by the acceptance key, never by a
+        // later watermark, and only when this delivery's payload
+        // is a different one.
+        if stored_payload_hash.is_none()
+            && stored_media_legacy == 1
+            && stored_legacy_key == Some(applied_edit_ts)
+        {
+            let legacy_hash = edit_payload_hash(
+                stored_body.as_deref(),
+                &stored_kind,
+                stored_media_json.as_deref(),
+            );
+            // What the row holds after this write: a media
+            // bearing delivery's own payload, or the stored
+            // media under the new caption for a caption only
+            // write. A write that leaves that payload unchanged
+            // displaces nothing, even though its delivery hash
+            // (computed without the preserved media) differs.
+            let new_payload_hash = match &media_update {
+                Some((_, Some(_))) => delivery_payload_hash.clone(),
+                _ => Some(edit_payload_hash(
+                    Some(new_body),
+                    &stored_kind,
+                    stored_media_json.as_deref(),
+                )),
+            };
+            let displaced = match &new_payload_hash {
+                Some(new) => *new != legacy_hash,
+                None => false,
+            };
+            if displaced {
+                tx.execute(
+                    "INSERT OR IGNORE INTO superseded_edit_payloads \
+                     (session, chat_jid, msg_id, edit_ts, payload_hash) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        session.as_str(),
+                        chat.as_str(),
+                        target.0,
+                        applied_edit_ts,
+                        legacy_hash
+                    ],
+                )?;
+            }
         }
         // The watermark advanced: superseded records from older
         // keys no longer describe this row and are dropped, so a
@@ -3032,6 +5690,12 @@ impl Store {
         if applied_edit_ts > stored_edit_ts {
             tx.execute(
                 "DELETE FROM superseded_edits \
+                 WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                   AND edit_ts < ?4",
+                params![session.as_str(), chat.as_str(), target.0, applied_edit_ts],
+            )?;
+            tx.execute(
+                "DELETE FROM superseded_edit_payloads \
                  WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
                    AND edit_ts < ?4",
                 params![session.as_str(), chat.as_str(), target.0, applied_edit_ts],
@@ -3078,6 +5742,12 @@ impl Store {
                 delete_confirmed_envelope_row(&tx, session.as_str(), chat.as_str(), &edit_id.0)?;
             }
         }
+        // An address-only edit records no alias, but the
+        // address it came through can still shadow one:
+        // reconcile that envelope too.
+        if let Some(addressed) = addressed_id {
+            delete_confirmed_envelope_row(&tx, session.as_str(), chat.as_str(), &addressed.0)?;
+        }
         // Refresh the chat row from the newest stored message, the
         // same source upsert_message maintains, so a preview that
         // quoted the pre-edit body cannot survive the edit. The
@@ -3103,8 +5773,28 @@ impl Store {
                 params![session.as_str(), chat.as_str(), ts, preview],
             )?;
         }
+        // The applied row's announced fields, read inside the
+        // same transaction for the delivery entry point, whose
+        // caller announces the edit: it publishes exactly what
+        // this edit left, never a later writer's content picked
+        // up by a separate read after the commit. Body only
+        // callers discard the snapshot, so their writes do not
+        // depend on the read. The publication mark is not
+        // cleared here: the snapshot is only a promise to
+        // publish, and the publisher clears it with
+        // clear_pending_publish after the hub send.
+        let snapshot = if want_snapshot {
+            Some(edit_snapshot(
+                &tx,
+                session.as_str(),
+                chat.as_str(),
+                &target.0,
+            )?)
+        } else {
+            None
+        };
         tx.commit()?;
-        Ok(EditOutcome::Applied)
+        Ok((EditOutcome::Applied, snapshot))
     }
 
     /// `apply_edit_inner` as a boolean: true when the target is
@@ -3120,10 +5810,20 @@ impl Store {
         edit_id: Option<&MessageId>,
         edit_ts: Option<i64>,
     ) -> Result<bool, StoreError> {
-        Ok(
-            self.apply_edit_inner(session, chat, original_id, new_body, edit_id, edit_ts)?
-                != EditOutcome::Missing,
-        )
+        Ok(self
+            .apply_edit_inner(
+                session,
+                chat,
+                original_id,
+                new_body,
+                edit_id,
+                edit_ts,
+                None,
+                false,
+                false,
+            )?
+            .0
+            != EditOutcome::Missing)
     }
 
     /// `apply_edit_inner` with its full outcome, for callers that
@@ -3138,7 +5838,88 @@ impl Store {
         edit_id: Option<&MessageId>,
         edit_ts: Option<i64>,
     ) -> Result<EditOutcome, StoreError> {
-        self.apply_edit_inner(session, chat, original_id, new_body, edit_id, edit_ts)
+        Ok(self
+            .apply_edit_inner(
+                session,
+                chat,
+                original_id,
+                new_body,
+                edit_id,
+                edit_ts,
+                None,
+                false,
+                false,
+            )?
+            .0)
+    }
+
+    /// `apply_edit_detailed` for an edit delivery that describes
+    /// the edited message in full: when the edit applies and the
+    /// delivery carries a media description, the stored kind and
+    /// media are replaced with the delivery's alongside the body,
+    /// so the stored message is the message the delivery
+    /// announced. A delivery with no media description leaves the
+    /// stored kind and media untouched. A refused edit (stale or
+    /// duplicate) changes nothing, media included. The session
+    /// layer routes every readable inbound edit through here,
+    /// because its deliveries carry the edited message's media
+    /// description for media messages.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_edit_delivery(
+        &self,
+        session: &SessionId,
+        chat: &Jid,
+        original_id: &MessageId,
+        new_body: &str,
+        edit_id: Option<&MessageId>,
+        edit_ts: Option<i64>,
+        kind: MessageKind,
+        media: Option<&MediaMeta>,
+    ) -> Result<EditOutcome, StoreError> {
+        Ok(self
+            .apply_edit_inner(
+                session,
+                chat,
+                original_id,
+                new_body,
+                edit_id,
+                edit_ts,
+                Some((kind, media)),
+                true,
+                false,
+            )?
+            .0)
+    }
+
+    /// `apply_edit_delivery` with the applied row: on an applied
+    /// edit, the second element is the stored message as this
+    /// edit's own transaction left it, so a caller announcing
+    /// the edit publishes that snapshot rather than reading the
+    /// row back after the commit, where a later writer's edit
+    /// could already have replaced it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_edit_delivery_snapshot(
+        &self,
+        session: &SessionId,
+        chat: &Jid,
+        original_id: &MessageId,
+        new_body: &str,
+        edit_id: Option<&MessageId>,
+        edit_ts: Option<i64>,
+        kind: MessageKind,
+        media: Option<&MediaMeta>,
+    ) -> Result<(EditOutcome, Option<EditSnapshot>), StoreError> {
+        self.apply_edit_inner(
+            session,
+            chat,
+            original_id,
+            new_body,
+            edit_id,
+            edit_ts,
+            Some((kind, media)),
+            true,
+            true,
+        )
     }
 
     pub fn list_chats(
@@ -3948,26 +6729,35 @@ impl Store {
         let resolved = self.canonical_chat(session, chat);
         let chat = &resolved;
         let conn = self.lock();
-        conn.execute(
+        // One transaction for the whole deletion, like
+        // remove_session: a failure partway must not leave the
+        // chat half deleted.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
             "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?2",
             params![session.as_str(), chat.as_str()],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM message_aliases WHERE session = ?1 AND chat_jid = ?2",
             params![session.as_str(), chat.as_str()],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM superseded_edits WHERE session = ?1 AND chat_jid = ?2",
             params![session.as_str(), chat.as_str()],
         )?;
-        conn.execute(
+        tx.execute(
+            "DELETE FROM superseded_edit_payloads WHERE session = ?1 AND chat_jid = ?2",
+            params![session.as_str(), chat.as_str()],
+        )?;
+        tx.execute(
             "DELETE FROM messages WHERE session = ?1 AND chat_jid = ?2",
             params![session.as_str(), chat.as_str()],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM chats WHERE session = ?1 AND jid = ?2",
             params![session.as_str(), chat.as_str()],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -3989,22 +6779,31 @@ impl Store {
         let resolved = self.canonical_chat(session, chat);
         let chat = &resolved;
         let conn = self.lock();
-        conn.execute(
+        // One transaction for the whole clearing, like
+        // remove_session: a failure partway must not leave the
+        // chat half cleared.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
             "DELETE FROM messages_fts WHERE session = ?1 AND chat_jid = ?2",
             params![session.as_str(), chat.as_str()],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM message_aliases WHERE session = ?1 AND chat_jid = ?2",
             params![session.as_str(), chat.as_str()],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM superseded_edits WHERE session = ?1 AND chat_jid = ?2",
             params![session.as_str(), chat.as_str()],
         )?;
-        let changed = conn.execute(
+        tx.execute(
+            "DELETE FROM superseded_edit_payloads WHERE session = ?1 AND chat_jid = ?2",
+            params![session.as_str(), chat.as_str()],
+        )?;
+        let changed = tx.execute(
             "DELETE FROM messages WHERE session = ?1 AND chat_jid = ?2",
             params![session.as_str(), chat.as_str()],
         )?;
+        tx.commit()?;
         Ok(changed)
     }
 
@@ -4779,6 +7578,8826 @@ mod tests {
             return None;
         }
         Some((store, session, chat, sender))
+    }
+
+    #[test]
+    fn apply_edit_delivery_replaces_the_stored_media_with_the_delivery_media() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let mut original = msg("m1", &chat, &sender, 100, Some("old caption"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(100),
+            file_name: None,
+        });
+        store.upsert_message(&session, &original).unwrap();
+        // An edit delivery describing the edited message's media:
+        // the applied edit replaces the stored kind and media
+        // alongside the caption.
+        let edited_media = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        };
+        let outcome = store
+            .apply_edit_delivery(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "new caption",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(200_000),
+                MessageKind::Image,
+                Some(&edited_media),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("new caption"));
+        assert_eq!(fetched.media, Some(edited_media));
+        // A stale edit delivery is refused and changes nothing,
+        // media included.
+        let stale_media = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/gif".to_owned()),
+            size_bytes: Some(300),
+            file_name: None,
+        };
+        let outcome = store
+            .apply_edit_delivery(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "stale caption",
+                Some(&MessageId("edit-0".to_owned())),
+                Some(150_000),
+                MessageKind::Image,
+                Some(&stale_media),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Stale);
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("new caption"));
+        assert_eq!(
+            fetched
+                .media
+                .as_ref()
+                .and_then(|media| media.mime.as_deref()),
+            Some("image/png"),
+            "a refused edit must not replace the stored media"
+        );
+        // The plain edit entry points leave the media untouched:
+        // their callers describe no media.
+        assert!(store
+            .apply_edit(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "caption only wording",
+                None,
+            )
+            .unwrap());
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption only wording"));
+        assert_eq!(
+            fetched
+                .media
+                .as_ref()
+                .and_then(|media| media.mime.as_deref()),
+            Some("image/png"),
+            "a body only edit must keep the stored media"
+        );
+    }
+
+    #[test]
+    fn apply_edit_delivery_without_media_keeps_the_stored_media() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let mut original = msg("m1", &chat, &sender, 100, Some("old caption"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(100),
+            file_name: None,
+        });
+        store.upsert_message(&session, &original).unwrap();
+        // An edit delivery carrying no media description (a text
+        // form edit) updates the body only: it must not clear the
+        // stored media or change the stored kind.
+        let outcome = store
+            .apply_edit_delivery(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "new caption",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("new caption"));
+        assert_eq!(fetched.kind, MessageKind::Image);
+        assert_eq!(
+            fetched
+                .media
+                .as_ref()
+                .and_then(|media| media.mime.as_deref()),
+            Some("image/jpeg"),
+            "a media-less edit delivery must keep the stored media"
+        );
+    }
+
+    #[test]
+    fn merge_keeps_the_edited_copy_media_with_its_body() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("old caption"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(100),
+            file_name: None,
+        });
+        store.upsert_message(&session, &pn_copy).unwrap();
+        let mut lid_copy = msg("m1", &lid, &lid, 100, Some("old caption"), false);
+        lid_copy.kind = MessageKind::Image;
+        lid_copy.media = Some(pn_copy.media.clone().unwrap());
+        store.upsert_message(&session, &lid_copy).unwrap();
+        // The message is edited under the lid only, media included.
+        let edited_media = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        };
+        let outcome = store
+            .apply_edit_delivery(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "new caption",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(200_000),
+                MessageKind::Image,
+                Some(&edited_media),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        // Learning the pairing merges the lid thread into the
+        // phone number thread: the edited body wins, and its media
+        // must follow it instead of staying with the pre-edit copy.
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("new caption"));
+        assert_eq!(
+            fetched.media,
+            Some(edited_media),
+            "the merged survivor must keep the edited copy's media with its body"
+        );
+    }
+
+    #[test]
+    fn merge_diverged_copies_keep_the_winning_copy_media_with_its_body() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // The lid copy is stored first, carrying its own caption
+        // and media; the phone number copy arrives later with a
+        // different caption and media and no edit marker on either
+        // side, so the divergence rule keeps the first stored
+        // copy. Its media must follow its body onto the survivor.
+        let mut lid_copy = msg("m1", &lid, &lid, 100, Some("lid caption"), false);
+        lid_copy.kind = MessageKind::Image;
+        lid_copy.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        });
+        store.upsert_message(&session, &lid_copy).unwrap();
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("pn caption"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(100),
+            file_name: None,
+        });
+        store.upsert_message(&session, &pn_copy).unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("lid caption"));
+        assert_eq!(
+            fetched
+                .media
+                .as_ref()
+                .and_then(|media| media.mime.as_deref()),
+            Some("image/png"),
+            "the winning copy's media must follow its body onto the survivor"
+        );
+    }
+
+    #[test]
+    fn upsert_fills_the_media_of_a_fallback_row_that_has_none() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        // A media-less edit arrives before its original: the
+        // fallback stores the edited caption as a marked text row
+        // with no media, because the edit described none.
+        let mut fallback = msg("m1", &chat, &sender, 200, Some("edited caption"), false);
+        fallback.edit_timestamp_ms = Some(200_000);
+        assert!(store
+            .upsert_edited_message(&session, &fallback, Some(&MessageId("edit-1".to_owned())))
+            .unwrap());
+        // The original image delivery arrives later: it must not
+        // revert the edited caption, but its kind and media fill
+        // the fallback row's missing ones. A marked row that
+        // already holds edited media stays protected (covered by
+        // the session replay tests).
+        let mut original = msg("m1", &chat, &sender, 100, Some("old caption"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(100),
+            file_name: None,
+        });
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the message must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("edited caption"));
+        assert_eq!(fetched.kind, MessageKind::Image);
+        assert_eq!(
+            fetched
+                .media
+                .as_ref()
+                .and_then(|media| media.mime.as_deref()),
+            Some("image/jpeg"),
+            "the original delivery must fill the fallback row's missing media"
+        );
+    }
+
+    #[test]
+    fn merge_media_less_lid_edit_keeps_the_pn_copy_media() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // The phone number copy is the original image.
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("old caption"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(100),
+            file_name: None,
+        });
+        store.upsert_message(&session, &pn_copy).unwrap();
+        // Under the lid, only a media-less edit of the message was
+        // ever seen: the fallback stored the edited caption as a
+        // marked text row with no media.
+        let fallback = msg("m1", &lid, &lid, 200, Some("edited caption"), false);
+        assert!(store
+            .upsert_edited_message(&session, &fallback, Some(&MessageId("edit-1".to_owned())))
+            .unwrap());
+        // The merge moves the edited caption onto the phone number
+        // row; the edited copy has no media to give, so the phone
+        // number copy's kind and media must stand.
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("edited caption"));
+        assert_eq!(fetched.kind, MessageKind::Image);
+        assert_eq!(
+            fetched
+                .media
+                .as_ref()
+                .and_then(|media| media.mime.as_deref()),
+            Some("image/jpeg"),
+            "a media-less edited copy must not erase the surviving copy's media"
+        );
+    }
+
+    #[test]
+    fn upsert_edited_message_applies_media_to_a_row_that_appeared_first() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        // The target row exists by the time the fallback runs (it
+        // appeared between the edit path's lookup and the fallback
+        // transaction, as a concurrent writer can arrange): the
+        // fallback accepts the fresh edit, so it must store the
+        // delivery's media alongside the caption, exactly as the
+        // normal edit path would have.
+        let mut original = msg("m1", &chat, &sender, 100, Some("old caption"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(100),
+            file_name: None,
+        });
+        store.upsert_message(&session, &original).unwrap();
+        let mut edit = msg("m1", &chat, &sender, 200, Some("new caption"), false);
+        edit.kind = MessageKind::Image;
+        edit.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        });
+        edit.edit_timestamp_ms = Some(200_000);
+        assert!(store
+            .upsert_edited_message(&session, &edit, Some(&MessageId("edit-1".to_owned())))
+            .unwrap());
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("new caption"));
+        assert_eq!(
+            fetched
+                .media
+                .as_ref()
+                .and_then(|media| media.mime.as_deref()),
+            Some("image/png"),
+            "the fallback must store an accepted edit's media on an existing row"
+        );
+    }
+
+    #[test]
+    fn merge_discarded_media_only_edit_stays_refused_on_redelivery() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // Both copies carry the same caption. The phone number
+        // copy holds the original media and a confirmed edit at
+        // key 100000 that changed nothing but the key.
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("same caption"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(100),
+            file_name: None,
+        });
+        store.upsert_message(&session, &pn_copy).unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "same caption",
+                None,
+                Some(100_000),
+            )
+            .unwrap());
+        // The lid copy is edited at a newer key, media only.
+        let mut lid_copy = msg("m1", &lid, &lid, 100, Some("same caption"), false);
+        lid_copy.kind = MessageKind::Image;
+        lid_copy.media = Some(pn_copy.media.clone().unwrap());
+        store.upsert_message(&session, &lid_copy).unwrap();
+        let png = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        };
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "same caption",
+                    None,
+                    Some(300_999),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The merge keeps the phone number content (both copies
+        // carry confirmed edits) and raises the key to the lid
+        // edit's key: the lid media is discarded at that key.
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(
+            fetched
+                .media
+                .as_ref()
+                .and_then(|media| media.mime.as_deref()),
+            Some("image/jpeg"),
+            "control: the merge keeps the phone number media"
+        );
+        // A redelivery of the discarded lid edit at the surviving
+        // key must be refused as a duplicate: its caption matches
+        // and only its media differs, exactly the content the
+        // merge discarded.
+        let outcome = store
+            .apply_edit_delivery(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "same caption",
+                None,
+                Some(300_999),
+                MessageKind::Image,
+                Some(&png),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Duplicate,
+            "a redelivered edit the merge discarded must stay refused"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must still be stored");
+        assert_eq!(
+            fetched
+                .media
+                .as_ref()
+                .and_then(|media| media.mime.as_deref()),
+            Some("image/jpeg"),
+            "the refused redelivery must not replace the surviving media"
+        );
+    }
+
+    #[test]
+    fn merge_moves_discarded_payload_records_with_the_thread() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // A lid only message: two same key media only edits land
+        // under the lid, so the first edit's payload is recorded
+        // as discarded under the lid chat.
+        let mut original = msg("m1", &lid, &lid, 100, Some("same caption"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(100),
+            file_name: None,
+        });
+        store.upsert_message(&session, &original).unwrap();
+        let png = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        };
+        let gif = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/gif".to_owned()),
+            size_bytes: Some(300),
+            file_name: None,
+        };
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "same caption",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "same caption",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&gif),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The pairing is learned: the message moves to the phone
+        // number thread. Its discarded payload record must move
+        // with it, or a redelivery of the discarded edit resolves
+        // under the canonical chat, misses the record, and rolls
+        // the media back.
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let outcome = store
+            .apply_edit_delivery(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "same caption",
+                None,
+                Some(200_000),
+                MessageKind::Image,
+                Some(&png),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Duplicate,
+            "the discarded edit must stay refused after the merge"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the moved message must be stored under pn");
+        assert_eq!(
+            fetched
+                .media
+                .as_ref()
+                .and_then(|media| media.mime.as_deref()),
+            Some("image/gif"),
+            "the surviving media must stand after the refused redelivery"
+        );
+    }
+
+    #[test]
+    fn upsert_edited_message_records_the_payload_it_displaces() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        // Two fallback writes for a target that was missing when
+        // each was first evaluated, same caption, same edit key,
+        // different media: the first inserts its media, the
+        // second replaces it on the now existing row. The second
+        // must record the payload it displaced, or a redelivery
+        // of the first passes every replay check and restores
+        // the older media.
+        let mut first = msg("m1", &chat, &sender, 200, Some("same caption"), false);
+        first.kind = MessageKind::Image;
+        first.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        });
+        first.edit_timestamp_ms = Some(200_000);
+        assert!(store.upsert_edited_message(&session, &first, None).unwrap());
+        let mut second = msg("m1", &chat, &sender, 200, Some("same caption"), false);
+        second.kind = MessageKind::Image;
+        second.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/gif".to_owned()),
+            size_bytes: Some(300),
+            file_name: None,
+        });
+        second.edit_timestamp_ms = Some(200_000);
+        assert!(store
+            .upsert_edited_message(&session, &second, None)
+            .unwrap());
+        assert!(
+            !store.upsert_edited_message(&session, &first, None).unwrap(),
+            "a redelivery of the displaced payload must report not stored"
+        );
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(
+            fetched
+                .media
+                .as_ref()
+                .and_then(|media| media.mime.as_deref()),
+            Some("image/gif"),
+            "the second write's media must stand"
+        );
+    }
+
+    fn media_meta(mime: &str, size: u64) -> MediaMeta {
+        MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some(mime.to_owned()),
+            size_bytes: Some(size),
+            file_name: None,
+        }
+    }
+
+    #[test]
+    fn media_less_caption_edit_between_media_edits_keeps_new_payloads_eligible() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let mut original = msg("m1", &chat, &sender, 100, Some("first"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        let png = media_meta("image/png", 200);
+        let gif = media_meta("image/gif", 300);
+        // A media edit lands at the key.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "first",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // A media-less caption edit at the same key: the row now
+        // holds a combination (the new caption with the previous
+        // media) that no single delivery ever carried.
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "second",
+                None,
+                Some(200_000),
+            )
+            .unwrap());
+        // A media edit with the new caption applies.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "second",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&gif),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The combination the row briefly held was never a
+        // delivery, so a genuine edit carrying it must not be
+        // refused as a discarded payload.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "second",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "an assembled combination is not a discarded delivery"
+        );
+    }
+
+    #[test]
+    fn caption_only_change_at_the_same_key_records_the_displaced_payload() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let mut original = msg("m1", &chat, &sender, 100, Some("zero"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        let png = media_meta("image/png", 200);
+        let gif = media_meta("image/gif", 300);
+        for (body, media) in [("first", &png), ("second", &png), ("second", &gif)] {
+            assert_eq!(
+                store
+                    .apply_edit_delivery(
+                        &session,
+                        &chat,
+                        &MessageId("m1".to_owned()),
+                        body,
+                        None,
+                        Some(200_000),
+                        MessageKind::Image,
+                        Some(media),
+                    )
+                    .unwrap(),
+                EditOutcome::Applied
+            );
+        }
+        // The first delivery was displaced by the second (same
+        // media, new caption), so its redelivery is a duplicate,
+        // not an equal key win that restores the old caption and
+        // marks the current payload discarded in turn.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "first",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "a displaced payload stays refused even when only its caption changed"
+        );
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("second"));
+        assert_eq!(fetched.media, Some(gif));
+    }
+
+    #[test]
+    fn fresh_media_edit_after_a_merge_discard_is_not_refused_for_its_caption() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // The phone number copy: caption A, original media, and a
+        // confirmed edit at the key.
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("caption a"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &pn_copy).unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "caption a",
+                None,
+                Some(200_000),
+            )
+            .unwrap());
+        // The lid copy is an edit at the same key carrying
+        // caption B and different media.
+        let mut lid_edit = msg("m1", &lid, &lid, 200, Some("caption b"), false);
+        lid_edit.kind = MessageKind::Image;
+        lid_edit.media = Some(media_meta("image/png", 200));
+        lid_edit.edit_timestamp_ms = Some(200_000);
+        assert!(store
+            .upsert_edited_message(&session, &lid_edit, Some(&MessageId("edit-1".to_owned())),)
+            .unwrap());
+        // The merge keeps the phone number copy (both copies
+        // carry confirmed edits) and discards caption B and its
+        // payload at the key.
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption a"));
+        // A fresh edit carrying the discarded caption with new
+        // media was never discarded itself: the caption record
+        // alone must not refuse it.
+        let gif = media_meta("image/gif", 300);
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&gif),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "a fresh payload under a discarded caption still applies"
+        );
+        // The exact discarded payload stays refused.
+        let png = media_meta("image/png", 200);
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the discarded payload itself stays refused"
+        );
+    }
+
+    #[test]
+    fn second_merge_aligns_media_with_the_earliest_copy() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid1 = Jid::parse("11111111111111@lid").unwrap();
+        let lid2 = Jid::parse("22222222222222@lid").unwrap();
+        // Three unedited copies of one message, stored in this
+        // order: lid1 holds caption A with the original media,
+        // lid2 holds caption A with other media, the phone number
+        // copy holds caption B with the original media.
+        let mut copy1 = msg("m1", &lid1, &lid1, 100, Some("caption a"), false);
+        copy1.kind = MessageKind::Image;
+        copy1.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &copy1).unwrap();
+        let mut copy2 = msg("m1", &lid2, &lid2, 100, Some("caption a"), false);
+        copy2.kind = MessageKind::Image;
+        copy2.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &copy2).unwrap();
+        let mut copy3 = msg("m1", &pn, &pn, 100, Some("caption b"), false);
+        copy3.kind = MessageKind::Image;
+        copy3.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &copy3).unwrap();
+        // Lid2 merges first: its copy was stored before the phone
+        // number copy, so its caption and media win.
+        let mut trigger2 = msg("in2", &lid2, &lid2, 300, Some("trigger body"), false);
+        trigger2.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger2).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(
+            fetched
+                .media
+                .as_ref()
+                .and_then(|media| media.mime.as_deref()),
+            Some("image/png"),
+            "control: the first merge takes the earlier stored copy's media"
+        );
+        // Lid1 merges next: its copy was stored first of all, so
+        // the provenance moves to it. The captions are equal, so
+        // the divergence rule does not fire, but the media must
+        // follow the provenance or the outcome depends on the
+        // order the pairings were learned in.
+        let mut trigger1 = msg("in1", &lid1, &lid1, 300, Some("trigger body"), false);
+        trigger1.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger1).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must still be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption a"));
+        assert_eq!(
+            fetched
+                .media
+                .as_ref()
+                .and_then(|media| media.mime.as_deref()),
+            Some("image/jpeg"),
+            "the earliest copy's media must follow its provenance"
+        );
+    }
+
+    #[test]
+    fn merge_never_records_an_assembled_payload_as_discarded() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // Under the lid: a media edit lands, then a media-less
+        // caption edit at the same key, so the lid row holds a
+        // combination no single delivery carried.
+        let mut lid_copy = msg("m1", &lid, &lid, 100, Some("original"), false);
+        lid_copy.kind = MessageKind::Image;
+        lid_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &lid_copy).unwrap();
+        let png = media_meta("image/png", 200);
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "caption b",
+                None,
+                Some(200_000),
+            )
+            .unwrap());
+        // The phone number copy carries its own confirmed edit.
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("caption c"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &pn_copy).unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "caption c",
+                None,
+                Some(200_000),
+            )
+            .unwrap());
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption c"));
+        // The media edit the lid row actually accepted stays
+        // refused after the merge: its displacement was recorded
+        // when the caption edit landed, and the record moved with
+        // the thread.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the accepted lid media edit stays refused after the merge"
+        );
+        // The assembled combination was never a delivery, so a
+        // genuine edit carrying it is not a discarded payload.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "an assembled combination is not a discarded delivery"
+        );
+    }
+
+    #[test]
+    fn caption_only_edit_records_the_media_delivery_it_displaces() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let mut original = msg("m1", &chat, &sender, 100, Some("zero"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        let png = media_meta("image/png", 200);
+        let gif = media_meta("image/gif", 300);
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // A caption only edit with a distinct edit id at the same
+        // key: it displaces the media delivery, so that delivery
+        // must be recorded before its identity is cleared.
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "caption b",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(200_000),
+            )
+            .unwrap());
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&gif),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the displaced media delivery stays refused"
+        );
+        // The assembled combination was never delivered and
+        // stays eligible.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "an assembled combination is not a discarded delivery"
+        );
+    }
+
+    #[test]
+    fn merge_caption_edit_on_the_lid_keeps_the_phone_number_media() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // The lid copy was edited in caption only: its media is
+        // the original message's media, inherited, not media the
+        // edit supplied.
+        let mut lid_copy = msg("m1", &lid, &lid, 100, Some("original"), false);
+        lid_copy.kind = MessageKind::Image;
+        lid_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &lid_copy).unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "edited caption",
+                None,
+                Some(200_000),
+            )
+            .unwrap());
+        // The phone number copy is unedited and holds different
+        // media for the same message.
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("original"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &pn_copy).unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("edited caption"));
+        assert_eq!(
+            fetched
+                .media
+                .as_ref()
+                .and_then(|media| media.mime.as_deref()),
+            Some("image/png"),
+            "a caption only lid edit must not replace the phone number media with inherited media"
+        );
+    }
+
+    #[test]
+    fn displaced_payload_keeps_its_original_key_across_a_merge_watermark() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // The phone number copy accepted a media edit at key
+        // 100000.
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("original"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &pn_copy).unwrap();
+        let png = media_meta("image/png", 200);
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(100_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // A losing lid edit at a newer key raises the merged
+        // row's watermark to 200000 while the phone number
+        // content stands.
+        let mut lid_copy = msg("m1", &lid, &lid, 100, Some("original"), false);
+        lid_copy.kind = MessageKind::Image;
+        lid_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &lid_copy).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "caption d",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        // A fresh edit at the watermark key applies.
+        let gif = media_meta("image/gif", 300);
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption c",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&gif),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The payload accepted at key 100000 was displaced at
+        // key 200000, but it is a delivery of key 100000: as a
+        // delivery at key 200000 it was never discarded, and the
+        // stale guard already refuses it at its own key.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "a payload from an older key is fresh at the watermark key"
+        );
+    }
+
+    #[test]
+    fn merge_discarded_caption_with_inherited_media_refuses_no_new_payload() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // The phone number copy carries a confirmed edit at the
+        // key with caption A.
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("caption a"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &pn_copy).unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "caption a",
+                None,
+                Some(200_000),
+            )
+            .unwrap());
+        // The lid copy holds caption B with media, edited in
+        // caption only, so it carries no payload identity: the
+        // merge can record its discarded caption, but no payload.
+        let mut lid_copy = msg("m1", &lid, &lid, 100, Some("original"), false);
+        lid_copy.kind = MessageKind::Image;
+        lid_copy.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &lid_copy).unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "caption b",
+                None,
+                Some(200_000),
+            )
+            .unwrap());
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        // The discarded caption combined with the media the lid
+        // copy inherited from its original message was never a
+        // single delivery: the caption arrived in a media-less
+        // edit and the media in the original message. A genuine
+        // edit carrying that combination is a new payload, not
+        // a discarded one, and the caption record alone must not
+        // refuse it, exactly as for an assembled combination.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "a discarded caption with inherited media refuses no new payload"
+        );
+    }
+
+    #[test]
+    fn merge_records_a_discarded_delivery_whose_payload_matches_at_a_newer_key() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // Both copies end up holding the same payload, accepted
+        // at different keys: the phone number copy at 100000, the
+        // lid copy at 200000.
+        let png = media_meta("image/png", 200);
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("original"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &pn_copy).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(100_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut lid_edit = msg("m1", &lid, &lid, 200, Some("caption a"), false);
+        lid_edit.kind = MessageKind::Image;
+        lid_edit.media = Some(png.clone());
+        lid_edit.edit_timestamp_ms = Some(200_000);
+        assert!(store
+            .upsert_edited_message(&session, &lid_edit, Some(&MessageId("edit-1".to_owned())),)
+            .unwrap());
+        // The merge keeps the phone number delivery and raises
+        // the watermark: the lid delivery, though identical in
+        // content, is a delivery of a different key and is
+        // discarded as one.
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let gif = media_meta("image/gif", 300);
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&gif),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the lid delivery discarded by the merge stays refused at its own key"
+        );
+    }
+
+    #[test]
+    fn merge_media_edit_then_caption_edit_still_brings_its_media() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // The lid copy accepts a media edit, then a caption only
+        // edit at the same key: the caption edit leaves the media
+        // alone, so the media in the row is still the accepted
+        // edit's media, not the original message's.
+        let mut lid_copy = msg("m1", &lid, &lid, 100, Some("original"), false);
+        lid_copy.kind = MessageKind::Image;
+        lid_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &lid_copy).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "caption b",
+                None,
+                Some(200_000),
+            )
+            .unwrap());
+        // The phone number copy is unedited with other media.
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("original"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/gif", 300));
+        store.upsert_message(&session, &pn_copy).unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(
+            fetched
+                .media
+                .as_ref()
+                .and_then(|media| media.mime.as_deref()),
+            Some("image/png"),
+            "media an accepted edit supplied follows its caption through a later caption only edit"
+        );
+    }
+
+    #[test]
+    fn replay_refused_at_a_raised_key_stays_refused_after_a_later_edit() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // The phone number copy accepts a media edit at 100000; a
+        // losing lid edit then raises the merged watermark to
+        // 200000 while the phone number content stands.
+        let png = media_meta("image/png", 200);
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("original"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &pn_copy).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(100_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut lid_copy = msg("m1", &lid, &lid, 100, Some("original"), false);
+        lid_copy.kind = MessageKind::Image;
+        lid_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &lid_copy).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "caption d",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        // The surviving payload presented at the raised key is
+        // an exact replay and is refused.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate
+        );
+        // A different edit at that key applies.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption c",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The payload refused as a replay at that key stays
+        // refused now that the row has moved on.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "a payload refused as an exact replay at a key stays refused at that key"
+        );
+    }
+
+    #[test]
+    fn fallback_distinguishes_an_absent_caption_from_an_empty_one() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        // A fallback edit with no caption and media inserts.
+        let mut first = msg("m1", &chat, &sender, 200, None, false);
+        first.kind = MessageKind::Image;
+        first.media = Some(media_meta("image/png", 200));
+        first.edit_timestamp_ms = Some(200_000);
+        assert!(store.upsert_edited_message(&session, &first, None).unwrap());
+        // An edit with an empty caption and other media replaces
+        // it at the same key.
+        let mut second = msg("m1", &chat, &sender, 200, Some(""), false);
+        second.kind = MessageKind::Image;
+        second.media = Some(media_meta("image/gif", 300));
+        second.edit_timestamp_ms = Some(200_000);
+        assert!(store
+            .upsert_edited_message(&session, &second, None)
+            .unwrap());
+        // The empty caption edit carrying the first edit's media
+        // is a different delivery from the captionless one: it
+        // was never discarded and must apply.
+        let mut third = msg("m1", &chat, &sender, 200, Some(""), false);
+        third.kind = MessageKind::Image;
+        third.media = Some(media_meta("image/png", 200));
+        third.edit_timestamp_ms = Some(200_000);
+        assert!(
+            store.upsert_edited_message(&session, &third, None).unwrap(),
+            "an empty caption is not the absent caption's delivery"
+        );
+    }
+
+    #[test]
+    fn fallback_replay_of_a_captionless_payload_is_refused() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        // A captionless media edit lands through the fallback.
+        let mut first = msg("m1", &chat, &sender, 200, None, false);
+        first.kind = MessageKind::Image;
+        first.media = Some(media_meta("image/png", 200));
+        first.edit_timestamp_ms = Some(200_000);
+        assert!(store.upsert_edited_message(&session, &first, None).unwrap());
+        // An empty caption edit with other media replaces it at
+        // the same key, recording the captionless delivery as
+        // discarded.
+        let mut second = msg("m1", &chat, &sender, 200, Some(""), false);
+        second.kind = MessageKind::Image;
+        second.media = Some(media_meta("image/gif", 300));
+        second.edit_timestamp_ms = Some(200_000);
+        assert!(store
+            .upsert_edited_message(&session, &second, None)
+            .unwrap());
+        // A replay of the captionless delivery is refused: its
+        // payload identity does not need a caption to be checked.
+        assert!(
+            !store.upsert_edited_message(&session, &first, None).unwrap(),
+            "a captionless discarded payload stays refused on replay"
+        );
+    }
+
+    #[test]
+    fn fallback_captionless_media_edit_stores_its_media() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let mut original = msg("m1", &chat, &sender, 100, Some("original"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        // A captionless media edit at a newer key: the media is
+        // the edit, and the stored body stands.
+        let mut edit = msg("m1", &chat, &sender, 200, None, false);
+        edit.kind = MessageKind::Image;
+        edit.media = Some(media_meta("image/png", 200));
+        edit.edit_timestamp_ms = Some(200_000);
+        assert!(store.upsert_edited_message(&session, &edit, None).unwrap());
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("original"));
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "a captionless fallback edit stores the media it carries"
+        );
+    }
+
+    #[test]
+    fn edit_id_equal_to_the_target_is_a_same_id_delivery() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let mut original = msg("m1", &chat, &sender, 100, Some("zero"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        let png = media_meta("image/png", 200);
+        let gif = media_meta("image/gif", 300);
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&gif),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // A replay of the discarded payload that names the
+        // target itself as its edit id is a same id delivery:
+        // the target's own id is not a distinct edit id and
+        // cannot bypass the discard checks.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    Some(&MessageId("m1".to_owned())),
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "an edit id equal to the target is a same id delivery"
+        );
+    }
+
+    #[test]
+    fn keyless_reapply_of_the_stored_payload_keeps_its_identity_key() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let mut original = msg("m1", &chat, &sender, 100, Some("zero"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        let png = media_meta("image/png", 200);
+        let gif = media_meta("image/gif", 300);
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The same payload again, this time without a key: an
+        // idempotent reapply that must leave the accepted
+        // identity and its key exactly as they were.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    None,
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&gif),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the keyless reapply kept the identity key, so the displaced payload stays refused"
+        );
+    }
+
+    #[test]
+    fn plain_upsert_that_marks_a_row_keeps_its_media_through_a_merge() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // Under the lid, a plain redelivery changes the body
+        // and the media: the store treats the change as an edit
+        // and marks the row, so the media is media an edit
+        // supplied, not inherited media.
+        let mut lid_copy = msg("m1", &lid, &lid, 100, Some("caption a"), false);
+        lid_copy.kind = MessageKind::Image;
+        lid_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &lid_copy).unwrap();
+        let mut lid_change = msg("m1", &lid, &lid, 100, Some("caption b"), false);
+        lid_change.kind = MessageKind::Image;
+        lid_change.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &lid_change).unwrap();
+        // The phone number copy is unedited with other media.
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("caption a"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/gif", 300));
+        store.upsert_message(&session, &pn_copy).unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "media a plain delivery supplied while marking the row follows its body through the merge"
+        );
+    }
+
+    #[test]
+    fn merge_records_a_discarded_delivery_keyed_zero() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // Both copies carry a confirmed edit at key zero: an
+        // explicit zero key is a key, not the absence of one.
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("caption orig"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &pn_copy).unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "caption c",
+                None,
+                Some(0),
+            )
+            .unwrap());
+        let mut lid_copy = msg("m1", &lid, &lid, 100, Some("caption orig"), false);
+        lid_copy.kind = MessageKind::Image;
+        lid_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &lid_copy).unwrap();
+        // The lid edit carries the surviving caption with
+        // different media, so only its payload identity can
+        // refuse its replay: no body record distinguishes it.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "caption c",
+                    None,
+                    Some(0),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        // The merge kept the phone number copy; the lid delivery
+        // was discarded at key zero and its replay is refused.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption c",
+                    None,
+                    Some(0),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "a discarded delivery keyed zero stays refused"
+        );
+    }
+
+    #[test]
+    fn fallback_media_only_update_preserves_a_null_caption() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        // A captionless media message lands through the
+        // fallback.
+        let mut first = msg("m1", &chat, &sender, 100, None, false);
+        first.kind = MessageKind::Image;
+        first.media = Some(media_meta("image/jpeg", 100));
+        first.edit_timestamp_ms = Some(100_000);
+        assert!(store.upsert_edited_message(&session, &first, None).unwrap());
+        // A newer captionless media edit: the media lands and
+        // the caption stays absent, not empty.
+        let mut second = msg("m1", &chat, &sender, 200, None, false);
+        second.kind = MessageKind::Image;
+        second.media = Some(media_meta("image/png", 200));
+        second.edit_timestamp_ms = Some(200_000);
+        assert!(store
+            .upsert_edited_message(&session, &second, None)
+            .unwrap());
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(
+            fetched.body, None,
+            "a media only edit keeps a null caption null"
+        );
+        assert_eq!(fetched.media, Some(media_meta("image/png", 200)));
+        // And its exact replay is not a new change.
+        assert!(
+            !store
+                .upsert_edited_message(&session, &second, None)
+                .unwrap(),
+            "an exact replay of a captionless media edit is not a new change"
+        );
+    }
+
+    #[test]
+    fn fallback_repeat_of_a_captionless_media_edit_is_not_a_new_change() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let mut original = msg("m1", &chat, &sender, 100, Some("caption a"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        // A captionless media edit: the caption stands, the
+        // media lands, and the delivery becomes the row's
+        // accepted identity.
+        let mut edit = msg("m1", &chat, &sender, 200, None, false);
+        edit.kind = MessageKind::Image;
+        edit.media = Some(media_meta("image/png", 200));
+        edit.edit_timestamp_ms = Some(200_000);
+        assert!(store.upsert_edited_message(&session, &edit, None).unwrap());
+        // Its exact repeat is the accepted delivery itself, not
+        // a new change, even though the delivery carries no
+        // caption to compare against the stored one.
+        assert!(
+            !store.upsert_edited_message(&session, &edit, None).unwrap(),
+            "an exact repeat of the accepted captionless edit is not a new change"
+        );
+    }
+
+    #[test]
+    fn same_id_replay_addressed_through_an_alias_is_refused() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let mut original = msg("m1", &chat, &sender, 100, Some("zero"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        let png = media_meta("image/png", 200);
+        let gif = media_meta("image/gif", 300);
+        // A distinct edit lands under an edit id, recording it
+        // as an alias of the target.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    Some(&MessageId("e0".to_owned())),
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&gif),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // A replay of the discarded payload addressed through
+        // the alias, naming the alias as its edit id, is still
+        // a same id delivery: the alias is the target under
+        // another name, not a distinct edit.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("e0".to_owned()),
+                    "caption a",
+                    Some(&MessageId("e0".to_owned())),
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "a same id replay addressed through an alias stays refused"
+        );
+    }
+
+    #[test]
+    fn fallback_replay_addressed_through_an_alias_is_refused() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let mut original = msg("m1", &chat, &sender, 100, Some("zero"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        let png = media_meta("image/png", 200);
+        let gif = media_meta("image/gif", 300);
+        // A distinct edit lands under an edit id, recording it
+        // as an alias of the target, and a second edit displaces
+        // it at the same key.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    Some(&MessageId("e0".to_owned())),
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&gif),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The discarded payload replayed through the fallback,
+        // addressed through the alias and naming the alias as
+        // its edit id, is a same id delivery and is refused.
+        let mut replay = msg("e0", &chat, &sender, 200, Some("caption a"), false);
+        replay.kind = MessageKind::Image;
+        replay.media = Some(png);
+        replay.edit_timestamp_ms = Some(200_000);
+        assert!(
+            !store
+                .upsert_edited_message(&session, &replay, Some(&MessageId("e0".to_owned())))
+                .unwrap(),
+            "a discarded payload replayed through an alias stays refused in the fallback"
+        );
+    }
+
+    #[test]
+    fn legacy_edited_media_keeps_a_repair_path() {
+        // A database written by a build from before the media
+        // provenance column existed: its messages table has no
+        // such column, and it holds an edit before original
+        // stored under the lid by the old fallback, marked
+        // edited, carrying the edit's media.
+        let dir =
+            std::path::PathBuf::from(format!("/tmp/whandlr-store-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let lid = "27170734866654@lid";
+        let pn = "6285196519731@s.whatsapp.net";
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption b', ?2, 1, 200000)",
+                rusqlite::params![lid, png_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let lid_jid = Jid::parse(lid).unwrap();
+        // The unedited phone number copy holds the original
+        // media.
+        let mut pn_copy = msg("m1", &pn_jid, &pn_jid, 100, Some("caption a"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &pn_copy).unwrap();
+        let mut trigger = msg("in2", &lid_jid, &lid_jid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn_jid.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        // A plain delivery of the edited message with its media
+        // repairs the media: the surviving row's media
+        // provenance is unknown, not a known accepted edit's,
+        // so the repair path the old build had stays open.
+        let mut repair = msg("m1", &pn_jid, &pn_jid, 100, Some("caption b"), false);
+        repair.kind = MessageKind::Image;
+        repair.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &repair).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must still be stored under pn");
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "a legacy edited row keeps a repair path for its media"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_database_without_the_edited_marker_still_migrates_provenance() {
+        // A database from before the edited marker existed as
+        // well: its messages table has neither the marker nor
+        // any of the provenance columns, and an alias proves
+        // one row was edited.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-legacy-marker-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let jpeg_json = serde_json::to_string(&media_meta("image/jpeg", 100)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id)); \
+                 CREATE TABLE message_aliases (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, alias_id TEXT NOT NULL, \
+                     canonical_id TEXT NOT NULL, \
+                     PRIMARY KEY (session, chat_jid, alias_id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption b', ?2, 200000)",
+                rusqlite::params![pn, jpeg_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('legacy', ?1, 'e0', 'm1')",
+                rusqlite::params![pn],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        // The alias proved the row edited, so its media
+        // provenance is unknown, and a plain delivery of the
+        // edited message repairs its media.
+        let mut repair = msg("m1", &pn_jid, &pn_jid, 100, Some("caption b"), false);
+        repair.kind = MessageKind::Image;
+        repair.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &repair).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the legacy message must be stored");
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "a database without the edited marker still migrates provenance and repairs"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_plain_replay_does_not_close_the_repair_path() {
+        // A migrated legacy row holding the edited caption with
+        // the original media: its provenance is unknown.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-legacy-replay-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let jpeg_json = serde_json::to_string(&media_meta("image/jpeg", 100)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption b', ?2, 1, 200000)",
+                rusqlite::params![pn, jpeg_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        // A plain replay of exactly what is stored changes
+        // nothing and establishes no provenance: the row stays
+        // unknown.
+        let mut replay = msg("m1", &pn_jid, &pn_jid, 100, Some("caption b"), false);
+        replay.kind = MessageKind::Image;
+        replay.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &replay).unwrap();
+        // So the repair delivery can still land afterwards.
+        let mut repair = msg("m1", &pn_jid, &pn_jid, 100, Some("caption b"), false);
+        repair.kind = MessageKind::Image;
+        repair.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &repair).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the legacy message must be stored");
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "a plain replay does not close the legacy repair path"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_inferred_winner_keeps_unknown_provenance_through_a_merge() {
+        // A migrated legacy row on the phone number side,
+        // already an inferred winner with unknown media
+        // provenance.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-legacy-winner-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let lid = "27170734866654@lid";
+        let jpeg_json = serde_json::to_string(&media_meta("image/jpeg", 100)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 2, 200000)",
+                rusqlite::params![pn, jpeg_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let lid_jid = Jid::parse(lid).unwrap();
+        // A divergent unedited lid copy arrives later in
+        // storage order: the merge keeps the phone number copy
+        // as the inferred winner again.
+        let mut lid_copy = msg("m1", &lid_jid, &lid_jid, 100, Some("caption b"), false);
+        lid_copy.kind = MessageKind::Image;
+        lid_copy.media = Some(media_meta("image/gif", 300));
+        store.upsert_message(&session, &lid_copy).unwrap();
+        let mut trigger = msg("in2", &lid_jid, &lid_jid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn_jid.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption a"));
+        assert_eq!(fetched.media, Some(media_meta("image/jpeg", 100)));
+        // The winner's provenance is still unknown, so a plain
+        // delivery of the winning message can still repair its
+        // media.
+        let mut repair = msg("m1", &pn_jid, &pn_jid, 100, Some("caption a"), false);
+        repair.kind = MessageKind::Image;
+        repair.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &repair).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must still be stored under pn");
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "an inferred winner keeps its unknown provenance through a merge"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn caption_only_plain_delivery_does_not_mark_the_media_as_edit_supplied() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // Both copies of the message stand unedited, with
+        // different media: the phone number copy carries the
+        // png, the lid copy the jpeg.
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("caption a"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &pn_copy).unwrap();
+        let mut lid_copy = msg("m1", &lid, &lid, 100, Some("caption a"), false);
+        lid_copy.kind = MessageKind::Image;
+        lid_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &lid_copy).unwrap();
+        // A plain lid redelivery changes only the caption: the
+        // body change marks the copy edited, but its media is
+        // still the original message's media, not an edit's.
+        let mut redelivery = msg("m1", &lid, &lid, 100, Some("caption b"), false);
+        redelivery.kind = MessageKind::Image;
+        redelivery.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &redelivery).unwrap();
+        // The merge takes the edited caption from the lid copy
+        // and keeps the phone number copy's media, exactly as
+        // it did before edit media provenance was tracked.
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "a caption only change does not make the media edit supplied"
+        );
+    }
+
+    #[test]
+    fn legacy_row_without_an_alias_keeps_its_repair_path() {
+        // A database from before the edited marker existed,
+        // with no alias to prove the row edited: the marker
+        // migration leaves the row's edit state unknown.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-legacy-noalias-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let jpeg_json = serde_json::to_string(&media_meta("image/jpeg", 100)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption b', ?2, 200000)",
+                rusqlite::params![pn, jpeg_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        // A caption only edit confirms the row edited and
+        // leaves its media, whose provenance is still unknown.
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn_jid,
+                &MessageId("m1".to_owned()),
+                "caption c",
+                None,
+                Some(300_000),
+            )
+            .unwrap());
+        // A plain delivery of the edited message can still
+        // repair the media.
+        let mut repair = msg("m1", &pn_jid, &pn_jid, 100, Some("caption c"), false);
+        repair.kind = MessageKind::Image;
+        repair.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &repair).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the legacy message must be stored");
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "an unknown provenance row keeps its repair path when an edit confirms it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_ambiguous_media_replacement_keeps_provenance_unknown() {
+        // A migrated legacy row holding the edited caption
+        // with the edited media: its provenance is unknown.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-legacy-ambiguous-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption b', ?2, 1, 200000)",
+                rusqlite::params![pn, png_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        // A plain delivery of the pre-edit media with the
+        // surviving caption replaces the media through the
+        // repair path, but it does not prove which delivery
+        // supplied the media, so provenance stays unknown.
+        let mut stale = msg("m1", &pn_jid, &pn_jid, 100, Some("caption b"), false);
+        stale.kind = MessageKind::Image;
+        stale.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &stale).unwrap();
+        // The edited media delivery can therefore still
+        // correct the row afterwards.
+        let mut repair = msg("m1", &pn_jid, &pn_jid, 100, Some("caption b"), false);
+        repair.kind = MessageKind::Image;
+        repair.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &repair).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the legacy message must be stored");
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "an ambiguous media replacement does not close the repair path"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallback_content_match_is_not_recorded_as_superseded() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        // The stored row carries an empty caption with the
+        // original media.
+        let mut original = msg("m1", &chat, &sender, 100, Some(""), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        // A captionless media edit lands through the fallback:
+        // it keeps the stored caption and records its own
+        // identity, the absent caption with the png.
+        let mut captionless = msg("m1", &chat, &sender, 200, None, false);
+        captionless.kind = MessageKind::Image;
+        captionless.media = Some(media_meta("image/png", 200));
+        captionless.edit_timestamp_ms = Some(200_000);
+        assert!(store
+            .upsert_edited_message(&session, &captionless, None)
+            .unwrap());
+        // An empty caption delivery of the same media matches
+        // the stored content exactly and reports not stored,
+        // but it is a different delivery from the captionless
+        // one and must not be marked superseded.
+        let mut empty = msg("m1", &chat, &sender, 200, Some(""), false);
+        empty.kind = MessageKind::Image;
+        empty.media = Some(media_meta("image/png", 200));
+        empty.edit_timestamp_ms = Some(200_000);
+        assert!(!store.upsert_edited_message(&session, &empty, None).unwrap());
+        // A gif edit replaces the media at the same key.
+        let mut gif = msg("m1", &chat, &sender, 200, None, false);
+        gif.kind = MessageKind::Image;
+        gif.media = Some(media_meta("image/gif", 300));
+        gif.edit_timestamp_ms = Some(200_000);
+        assert!(store.upsert_edited_message(&session, &gif, None).unwrap());
+        // The empty caption png delivery is fresh against the
+        // gif state and applies.
+        assert!(
+            store.upsert_edited_message(&session, &empty, None).unwrap(),
+            "a delivery that only matched stored content is not superseded"
+        );
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.media, Some(media_meta("image/png", 200)));
+    }
+
+    #[test]
+    fn merge_keeps_unknown_provenance_when_the_lid_edit_is_caption_only() {
+        // A migrated phone number row that is an inferred
+        // winner with unknown media provenance.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-legacy-merge-flag-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let lid = "27170734866654@lid";
+        let jpeg_json = serde_json::to_string(&media_meta("image/jpeg", 100)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 2, 200000)",
+                rusqlite::params![pn, jpeg_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let lid_jid = Jid::parse(lid).unwrap();
+        // The lid copy stands unedited with the same media,
+        // then takes a caption only edit: its media stays the
+        // original message's, with known provenance.
+        let mut lid_copy = msg("m1", &lid_jid, &lid_jid, 100, Some("caption a"), false);
+        lid_copy.kind = MessageKind::Image;
+        lid_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &lid_copy).unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &lid_jid,
+                &MessageId("m1".to_owned()),
+                "caption b",
+                None,
+                Some(300_000),
+            )
+            .unwrap());
+        // The merge takes the edited caption and keeps the
+        // phone number copy's media: the surviving media is
+        // the phone number copy's, so its unknown provenance
+        // survives with it.
+        store.bind_owner(&session, &pn_jid, Some(&lid_jid)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(fetched.media, Some(media_meta("image/jpeg", 100)));
+        // A plain delivery of the winning message can still
+        // repair the media.
+        let mut repair = msg("m1", &pn_jid, &pn_jid, 100, Some("caption b"), false);
+        repair.kind = MessageKind::Image;
+        repair.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &repair).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must still be stored under pn");
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "the merge keeps the unknown provenance of the media it keeps"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_path_content_match_is_not_recorded_as_superseded() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        // The stored row carries an empty caption with the
+        // original media.
+        let mut original = msg("m1", &chat, &sender, 100, Some(""), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        // A captionless media edit lands through the fallback:
+        // it keeps the stored caption and records its own
+        // identity, the absent caption with the png.
+        let mut captionless = msg("m1", &chat, &sender, 200, None, false);
+        captionless.kind = MessageKind::Image;
+        captionless.media = Some(media_meta("image/png", 200));
+        captionless.edit_timestamp_ms = Some(200_000);
+        assert!(store
+            .upsert_edited_message(&session, &captionless, None)
+            .unwrap());
+        // An edit delivery with the explicit empty caption and
+        // the same media matches the stored content and is a
+        // duplicate, but it is a different delivery from the
+        // captionless one and must not be marked superseded.
+        let png = media_meta("image/png", 200);
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate
+        );
+        // A gif edit with a new caption replaces the media at
+        // the same key.
+        let gif = media_meta("image/gif", 300);
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&gif),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The empty caption png delivery is fresh against the
+        // gif state and applies, exactly as the fallback treats
+        // the same input.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "a delivery that only matched stored content is not superseded"
+        );
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.media, Some(media_meta("image/png", 200)));
+    }
+
+    #[test]
+    fn legacy_caption_only_plain_delivery_keeps_provenance_unknown() {
+        // A database from before the edited marker existed,
+        // with no alias: the row's edit state and its media
+        // provenance are both unknown after migration.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-legacy-caption-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let jpeg_json = serde_json::to_string(&media_meta("image/jpeg", 100)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 0)",
+                rusqlite::params![pn, jpeg_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        // A plain delivery changes only the caption: it marks
+        // the row edited, but it does not change the media, so
+        // the media provenance stays unknown.
+        let mut redelivery = msg("m1", &pn_jid, &pn_jid, 100, Some("caption b"), false);
+        redelivery.kind = MessageKind::Image;
+        redelivery.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &redelivery).unwrap();
+        // A plain delivery of the edited message can therefore
+        // still repair the media.
+        let mut repair = msg("m1", &pn_jid, &pn_jid, 100, Some("caption b"), false);
+        repair.kind = MessageKind::Image;
+        repair.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &repair).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the legacy message must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "a caption only plain delivery does not resolve unknown media provenance"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn content_match_after_a_caption_only_edit_is_not_recorded_as_superseded() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        // The original message, then a media edit at the key:
+        // its payload is the accepted identity at that key.
+        let mut original = msg("m1", &chat, &sender, 100, Some("caption a"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        let png = media_meta("image/png", 200);
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // A caption only edit at the same key replaces the
+        // caption and clears the accepted payload identity: the
+        // stored state is now a combination no single delivery
+        // carried.
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "caption b",
+                None,
+                Some(200_000),
+            )
+            .unwrap());
+        // A delivery of exactly that combination matches the
+        // stored content and is a duplicate, but it was never
+        // an accepted delivery, so it must not be recorded as
+        // superseded.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate
+        );
+        // A gif edit with a new caption applies at the same
+        // key.
+        let gif = media_meta("image/gif", 300);
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption c",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&gif),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The combination delivery is fresh against the gif
+        // state and applies.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "a combination no delivery carried is not superseded"
+        );
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.media, Some(media_meta("image/png", 200)));
+    }
+
+    #[test]
+    fn legacy_media_fill_keeps_provenance_unknown() {
+        // A legacy lid row holding an edit before original,
+        // marked edited, its media provenance unknown after
+        // migration.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-legacy-fill-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let lid = "27170734866654@lid";
+        let pn = "6285196519731@s.whatsapp.net";
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption b', ?2, 1, 200000)",
+                rusqlite::params![lid, png_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let lid_jid = Jid::parse(lid).unwrap();
+        // The phone number copy holds no media at all.
+        let pn_copy = msg("m1", &pn_jid, &pn_jid, 100, Some("caption a"), false);
+        store.upsert_message(&session, &pn_copy).unwrap();
+        // The merge takes the edited caption and fills the
+        // missing media from the winning copy; the filled
+        // media's provenance stays unknown, because the fill
+        // does not establish which delivery it belongs to.
+        let mut trigger = msg("in2", &lid_jid, &lid_jid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn_jid.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(fetched.media, Some(media_meta("image/png", 200)));
+        // The stale original cannot displace the filled media
+        // while the edited caption stands.
+        let mut stale = msg("m1", &pn_jid, &pn_jid, 100, Some("caption a"), false);
+        stale.kind = MessageKind::Image;
+        stale.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &stale).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must still be stored under pn");
+        assert_eq!(fetched.media, Some(media_meta("image/png", 200)));
+        // And a plain delivery of the edited message can still
+        // repair the filled media, because its provenance is
+        // unknown rather than a known accepted edit's.
+        let mut repair = msg("m1", &pn_jid, &pn_jid, 100, Some("caption b"), false);
+        repair.kind = MessageKind::Image;
+        repair.media = Some(media_meta("image/gif", 300));
+        store.upsert_message(&session, &repair).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must still be stored under pn");
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/gif", 300)),
+            "media filled by a merge does not resolve unknown provenance"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keyless_payload_is_not_recorded_at_a_timestamped_key() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let mut original = msg("m1", &chat, &sender, 100, Some("caption a"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        // A timestamped caption edit raises the watermark.
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "caption b",
+                None,
+                Some(200_000),
+            )
+            .unwrap());
+        // A keyless media edit restores the caption and lands
+        // the png: its acceptance has no key.
+        let png = media_meta("image/png", 200);
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    None,
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The same payload arriving with the watermark key
+        // matches the stored content and is a duplicate, but
+        // the keyless acceptance must not be recorded as
+        // discarded at that key: the timestamped delivery is a
+        // different delivery from the keyless one.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate
+        );
+        // A gif edit applies at the watermark key.
+        let gif = media_meta("image/gif", 300);
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&gif),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The timestamped png delivery is fresh against the
+        // gif state and applies.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "a keyless payload is not discarded at a timestamped key"
+        );
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.media, Some(media_meta("image/png", 200)));
+    }
+
+    #[test]
+    fn legacy_edited_row_without_media_keeps_a_repair_path() {
+        // A legacy edited row that holds no media at all: the
+        // old edit path stored the edited caption without the
+        // edit's media, so which media the edit carried is
+        // unknown exactly as it is for a row holding media.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-legacy-nomedia-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption b', NULL, 1, 200000)",
+                rusqlite::params![pn],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        // The stale original fills the missing media.
+        let mut stale = msg("m1", &pn_jid, &pn_jid, 100, Some("caption a"), false);
+        stale.kind = MessageKind::Image;
+        stale.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &stale).unwrap();
+        // A plain delivery of the edited message can still
+        // repair the media afterwards.
+        let mut repair = msg("m1", &pn_jid, &pn_jid, 100, Some("caption b"), false);
+        repair.kind = MessageKind::Image;
+        repair.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &repair).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the legacy message must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "an edited row that held no media keeps its repair path"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_media_less_plain_delivery_keeps_provenance_unknown() {
+        // A database from before the edited marker existed,
+        // with no alias: the row's edit state and its media
+        // provenance are both unknown after migration.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-legacy-medialess-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let jpeg_json = serde_json::to_string(&media_meta("image/jpeg", 100)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 0)",
+                rusqlite::params![pn, jpeg_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        // A plain delivery with a new caption and no media at
+        // all marks the row edited and clears its media: it
+        // supplies no media, so it establishes no provenance.
+        let redelivery = msg("m1", &pn_jid, &pn_jid, 100, Some("caption b"), false);
+        store.upsert_message(&session, &redelivery).unwrap();
+        // The stale original fills the media again.
+        let mut stale = msg("m1", &pn_jid, &pn_jid, 100, Some("caption a"), false);
+        stale.kind = MessageKind::Image;
+        stale.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &stale).unwrap();
+        // A plain delivery of the edited message can still
+        // repair the media.
+        let mut repair = msg("m1", &pn_jid, &pn_jid, 100, Some("caption b"), false);
+        repair.kind = MessageKind::Image;
+        repair.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &repair).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the legacy message must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "a media less plain delivery does not resolve unknown provenance"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_fallback_media_keeps_a_repair_path() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // The earlier lid copy carries the winning caption and
+        // no media; the later phone number copy carries media.
+        let mut lid_copy = msg("m1", &lid, &lid, 100, Some("caption a"), false);
+        lid_copy.kind = MessageKind::Image;
+        store.upsert_message(&session, &lid_copy).unwrap();
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("caption b"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &pn_copy).unwrap();
+        // The merge keeps the winning caption and falls back
+        // to the phone number copy's media: that media did not
+        // come from the winning copy, so its provenance for
+        // the surviving row is unknown.
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption a"));
+        assert_eq!(fetched.media, Some(media_meta("image/jpeg", 100)));
+        // A plain delivery of the winning message can repair
+        // the fallback media.
+        let mut repair = msg("m1", &pn, &pn, 100, Some("caption a"), false);
+        repair.kind = MessageKind::Image;
+        repair.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &repair).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must still be stored under pn");
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "fallback media in a merge keeps a repair path"
+        );
+        // And a stale delivery of the losing copy still
+        // cannot roll the media back.
+        let mut stale = msg("m1", &pn, &pn, 100, Some("caption b"), false);
+        stale.kind = MessageKind::Image;
+        stale.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &stale).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must still be stored under pn");
+        assert_eq!(fetched.media, Some(media_meta("image/png", 200)));
+    }
+
+    #[test]
+    fn first_edit_at_key_zero_marks_the_row() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let mut original = msg("m1", &chat, &sender, 100, Some("caption a"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &original).unwrap();
+        // A first edit delivery in the same id form with an
+        // explicit key of zero, carrying exactly the stored
+        // content: the row's key is the default because no edit
+        // has applied yet, not because this edit already did,
+        // so the delivery applies and marks the row.
+        let png = media_meta("image/png", 200);
+        let edit_id = MessageId("m1".to_owned());
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    Some(&edit_id),
+                    Some(0),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "a first edit at the default key is not a replay"
+        );
+        // Its repeat is a duplicate.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    Some(&edit_id),
+                    Some(0),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate
+        );
+        // And a later plain delivery with another caption
+        // cannot overwrite the marked row.
+        let mut stale = msg("m1", &chat, &sender, 100, Some("caption b"), false);
+        stale.kind = MessageKind::Image;
+        stale.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &stale).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption a"));
+        assert_eq!(fetched.media, Some(media_meta("image/png", 200)));
+    }
+
+    #[test]
+    fn second_merge_provenance_alignment_keeps_fallback_media_repairable() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid1 = Jid::parse("27170734866654@lid").unwrap();
+        let lid2 = Jid::parse("27170734866655@lid").unwrap();
+        // The earliest copy, in the first lid thread, carries
+        // the winning caption and no media.
+        let mut first = msg("m1", &lid1, &lid1, 100, Some("caption a"), false);
+        first.kind = MessageKind::Image;
+        store.upsert_message(&session, &first).unwrap();
+        // The second lid thread's copy carries the caption
+        // with the png.
+        let mut second = msg("m1", &lid2, &lid2, 100, Some("caption a"), false);
+        second.kind = MessageKind::Image;
+        second.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &second).unwrap();
+        // The phone number copy carries another caption with
+        // the jpeg.
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("caption b"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &pn_copy).unwrap();
+        // The second lid pairing is learned first: the
+        // survivor becomes the caption with the png.
+        let mut trigger2 = msg("in2", &lid2, &lid2, 300, Some("trigger body"), false);
+        trigger2.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger2).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption a"));
+        assert_eq!(fetched.media, Some(media_meta("image/png", 200)));
+        // The first lid pairing is learned: the earlier media
+        // less copy becomes the provenance source, and the png
+        // stands as fallback media that did not come from the
+        // winning copy.
+        let mut trigger1 = msg("in3", &lid1, &lid1, 300, Some("trigger body"), false);
+        trigger1.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger1).unwrap();
+        // A plain delivery of the winning message can repair
+        // the fallback media.
+        let mut repair = msg("m1", &pn, &pn, 100, Some("caption a"), false);
+        repair.kind = MessageKind::Image;
+        repair.media = Some(media_meta("image/gif", 300));
+        store.upsert_message(&session, &repair).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must still be stored under pn");
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/gif", 300)),
+            "fallback media aligned by a second merge keeps a repair path"
+        );
+    }
+
+    #[test]
+    fn media_less_merge_winner_keeps_a_repair_path_after_a_fill() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // Neither copy of the message has media: the earlier
+        // lid copy carries the winning caption.
+        let lid_copy = msg("m1", &lid, &lid, 100, Some("caption a"), false);
+        store.upsert_message(&session, &lid_copy).unwrap();
+        let pn_copy = msg("m1", &pn, &pn, 100, Some("caption b"), false);
+        store.upsert_message(&session, &pn_copy).unwrap();
+        // The merge keeps the winning caption. The winner
+        // supplied no media, so what media belongs with the
+        // surviving row is unknown even though there is no
+        // media yet.
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption a"));
+        assert_eq!(fetched.media, None);
+        // A stale delivery of the losing copy fills the empty
+        // media slot without changing the caption.
+        let mut stale = msg("m1", &pn, &pn, 100, Some("caption b"), false);
+        stale.kind = MessageKind::Image;
+        stale.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &stale).unwrap();
+        // A plain delivery of the winning message can still
+        // replace the filled media.
+        let mut repair = msg("m1", &pn, &pn, 100, Some("caption a"), false);
+        repair.kind = MessageKind::Image;
+        repair.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &repair).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must still be stored under pn");
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "a media less merge winner keeps its repair path after a fill"
+        );
+    }
+
+    #[test]
+    fn merge_records_a_discarded_payload_at_a_negative_key() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // Both copies arrive as fallback edits at the same
+        // explicit negative key: the phone number copy first,
+        // so its payload stands when the threads merge.
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("caption b"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/jpeg", 100));
+        pn_copy.edit_timestamp_ms = Some(-200_000);
+        assert!(store
+            .upsert_edited_message(&session, &pn_copy, None)
+            .unwrap());
+        let mut lid_copy = msg("m1", &lid, &lid, 100, Some("caption a"), false);
+        lid_copy.kind = MessageKind::Image;
+        lid_copy.media = Some(media_meta("image/png", 200));
+        lid_copy.edit_timestamp_ms = Some(-200_000);
+        assert!(store
+            .upsert_edited_message(&session, &lid_copy, None)
+            .unwrap());
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(fetched.media, Some(media_meta("image/jpeg", 100)));
+        // A redelivery of the discarded payload at its key is
+        // refused, exactly as a payload discarded at key zero
+        // is: a negative key is a real key, not the keyless
+        // sentinel.
+        let png = media_meta("image/png", 200);
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(-200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "a payload discarded at a negative key stays refused"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must still be stored under pn");
+        assert_eq!(fetched.media, Some(media_meta("image/jpeg", 100)));
+    }
+
+    #[test]
+    fn merge_fills_missing_media_from_the_winning_lid_copy() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // The phone number copy has the caption and no media.
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("caption a"), false);
+        pn_copy.kind = MessageKind::Image;
+        store.upsert_message(&session, &pn_copy).unwrap();
+        // The lid copy has the caption with the png, then a
+        // caption only edit: its media is the original
+        // message's, with known inherited provenance.
+        let mut lid_copy = msg("m1", &lid, &lid, 100, Some("caption a"), false);
+        lid_copy.kind = MessageKind::Image;
+        lid_copy.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &lid_copy).unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "caption b",
+                None,
+                Some(200_000),
+            )
+            .unwrap());
+        // The merge takes the edited caption and fills the
+        // phone number copy's missing media from the winning
+        // copy, without marking the inherited media as edit
+        // supplied.
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "the merge fills missing media from the winning copy"
+        );
+        // A stale delivery of the original cannot roll the
+        // filled media back while the edited caption stands.
+        let mut stale = msg("m1", &pn, &pn, 100, Some("caption a"), false);
+        stale.kind = MessageKind::Image;
+        stale.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &stale).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must still be stored under pn");
+        assert_eq!(fetched.media, Some(media_meta("image/png", 200)));
+    }
+
+    #[test]
+    fn first_confirmed_edit_confirms_an_inferred_winner() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // Two unedited copies diverge: the earlier lid copy
+        // wins the merge as an inferred winner, with no
+        // accepted payload identity and the default key.
+        let mut lid_copy = msg("m1", &lid, &lid, 100, Some("caption a"), false);
+        lid_copy.kind = MessageKind::Image;
+        lid_copy.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &lid_copy).unwrap();
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("caption b"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &pn_copy).unwrap();
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption a"));
+        // The first explicit edit of the surviving message,
+        // carrying its content at the explicit zero key, is
+        // not a replay of an edit: no edit has been accepted
+        // yet. It applies and confirms the inferred row.
+        let png = media_meta("image/png", 200);
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(0),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "an inferred marker alone is not proof of a replay"
+        );
+        // Its exact repeat is a duplicate.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(0),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate
+        );
+    }
+
+    #[test]
+    fn fill_on_a_media_less_edited_row_keeps_a_repair_path() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        // A caption only edit with no media lands through the
+        // fallback before its original arrives: the row stands
+        // edited with no media at all.
+        let mut edit = msg("m1", &chat, &sender, 200, Some("caption b"), false);
+        edit.edit_timestamp_ms = Some(200_000);
+        assert!(store.upsert_edited_message(&session, &edit, None).unwrap());
+        // The original then arrives and fills the empty media
+        // slot: the fill is the pre-edit original's media, and
+        // the edited row's own media was never established by
+        // its edit, so the fill's provenance for this row is
+        // unknown.
+        let mut original = msg("m1", &chat, &sender, 100, Some("caption a"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(fetched.media, Some(media_meta("image/jpeg", 100)));
+        // A later plain delivery of the edited message can
+        // still supply the media its edit never described.
+        let mut repair = msg("m1", &chat, &sender, 100, Some("caption b"), false);
+        repair.kind = MessageKind::Image;
+        repair.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &repair).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must still be stored");
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "media filled onto a media less edited row keeps a repair path"
+        );
+    }
+
+    #[test]
+    fn merge_media_less_confirmed_winner_leaves_kept_media_repairable() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // The phone number copy holds the original with media.
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("caption a"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &pn_copy).unwrap();
+        // The lid copy holds a caption only edit with no media.
+        let lid_copy = msg("m1", &lid, &lid, 100, Some("caption a"), false);
+        store.upsert_message(&session, &lid_copy).unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "caption b",
+                None,
+                Some(200_000),
+            )
+            .unwrap());
+        assert_eq!(
+            store.bind_owner(&session, &pn, Some(&lid)).unwrap(),
+            OwnerBindOutcome::NewlyBound
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(fetched.media, Some(media_meta("image/jpeg", 100)));
+        // The kept media did not come from the winning copy,
+        // so a plain delivery of the edited message can still
+        // repair it.
+        let mut repair = msg("m1", &pn, &pn, 100, Some("caption b"), false);
+        repair.kind = MessageKind::Image;
+        repair.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &repair).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must still be stored under pn");
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "media kept beside a media less winning edit stays repairable"
+        );
+    }
+
+    #[test]
+    fn captionless_delivery_repairs_unknown_media_after_a_caption_removal() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        // A media less edit that removed the caption lands
+        // through the fallback before its original arrives.
+        let mut edit = msg("m1", &chat, &sender, 200, Some(""), false);
+        edit.edit_timestamp_ms = Some(200_000);
+        assert!(store.upsert_edited_message(&session, &edit, None).unwrap());
+        // The original fills the empty media slot, with
+        // unknown provenance for the edited row.
+        let mut original = msg("m1", &chat, &sender, 100, Some("caption a"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some(""));
+        assert_eq!(fetched.media, Some(media_meta("image/jpeg", 100)));
+        // A captionless plain delivery of the edited message
+        // carries the surviving caption in its absent form and
+        // can repair the media.
+        let mut repair = msg("m1", &chat, &sender, 100, None, false);
+        repair.kind = MessageKind::Image;
+        repair.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &repair).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must still be stored");
+        assert_eq!(fetched.body.as_deref(), Some(""));
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "an absent caption matches a removed caption for the repair check"
+        );
+        // A delivery with a different nonempty caption is
+        // still refused.
+        let mut other = msg("m1", &chat, &sender, 100, Some("caption c"), false);
+        other.kind = MessageKind::Image;
+        other.media = Some(media_meta("image/gif", 300));
+        store.upsert_message(&session, &other).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must still be stored");
+        assert_eq!(fetched.media, Some(media_meta("image/png", 200)));
+    }
+
+    #[test]
+    fn edit_supplying_delivery_on_an_unknown_row_marks_its_media() {
+        // An unmarked row with no media and unknown provenance:
+        // the state a merge can leave behind.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-unknown-mark-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("unknownmark").unwrap();
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        {
+            let store = Store::open(&db).unwrap();
+            assert!(store.register_session(&session, false).is_ok());
+            let original = msg("m1", &chat, &chat, 100, Some("caption a"), false);
+            store.upsert_message(&session, &original).unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE messages SET media_from_edit = -1 \
+                 WHERE session = 'unknownmark'",
+                [],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db).unwrap();
+        // A plain delivery that changes the caption and
+        // supplies media is an edit supplying its media, even
+        // on an unknown provenance row.
+        let mut edit = msg("m1", &chat, &chat, 100, Some("caption b"), false);
+        edit.kind = MessageKind::Image;
+        edit.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &edit).unwrap();
+        // Its media is therefore protected like any accepted
+        // edit's: a same caption delivery with different media
+        // is refused.
+        let mut other = msg("m1", &chat, &chat, 100, Some("caption b"), false);
+        other.kind = MessageKind::Image;
+        other.media = Some(media_meta("image/gif", 300));
+        store.upsert_message(&session, &other).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "an edit supplying delivery on an unknown row marks its media"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn body_only_no_op_at_the_default_key_stays_a_duplicate() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let original = msg("m1", &chat, &sender, 100, Some("caption a"), false);
+        store.upsert_message(&session, &original).unwrap();
+        // A body only edit entry point delivering the stored
+        // body at the default key is the no-op it was before
+        // the delivery aware entry point existed: a duplicate
+        // that does not mark the row.
+        assert_eq!(
+            store
+                .apply_edit_detailed(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(0),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate
+        );
+        // The row is still unmarked, so a later plain delivery
+        // updates the body.
+        let next = msg("m1", &chat, &sender, 100, Some("caption b"), false);
+        store.upsert_message(&session, &next).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+    }
+
+    #[test]
+    fn explicit_minus_one_key_payload_is_recorded_by_a_merge() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // Both copies accept a fallback media edit at the
+        // explicit key -1, with the same caption and different
+        // media.
+        let mut pn_edit = msg("m1", &pn, &pn, 200, Some("caption a"), false);
+        pn_edit.kind = MessageKind::Image;
+        pn_edit.media = Some(media_meta("image/png", 200));
+        pn_edit.edit_timestamp_ms = Some(-1);
+        assert!(store
+            .upsert_edited_message(&session, &pn_edit, None)
+            .unwrap());
+        let mut lid_edit = msg("m1", &lid, &lid, 200, Some("caption a"), false);
+        lid_edit.kind = MessageKind::Image;
+        lid_edit.media = Some(media_meta("image/gif", 300));
+        lid_edit.edit_timestamp_ms = Some(-1);
+        assert!(store
+            .upsert_edited_message(&session, &lid_edit, None)
+            .unwrap());
+        assert_eq!(
+            store.bind_owner(&session, &pn, Some(&lid)).unwrap(),
+            OwnerBindOutcome::NewlyBound
+        );
+        // The merge kept the phone number copy; the lid copy's
+        // payload was displaced at an explicit key, so it is
+        // recorded, and its replay at that key is a duplicate.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(-1),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "an explicit minus one key is a real key, not a missing one"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.media, Some(media_meta("image/png", 200)));
+    }
+
+    #[test]
+    fn replay_at_a_raised_key_is_recorded_for_a_negative_key_payload() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let png = media_meta("image/png", 200);
+        let gif = media_meta("image/gif", 300);
+        // The phone number copy is created by a fallback media
+        // edit accepted at a negative key, before its original
+        // ever arrived.
+        let mut edit = msg("m1", &pn, &pn, 200, Some("caption a"), false);
+        edit.kind = MessageKind::Image;
+        edit.media = Some(png.clone());
+        edit.edit_timestamp_ms = Some(-2);
+        assert!(store.upsert_edited_message(&session, &edit, None).unwrap());
+        // An unedited lid copy at the default key merges in and
+        // raises the surviving row's watermark to that key.
+        let mut lid_copy = msg("m1", &lid, &lid, 100, Some("caption a"), false);
+        lid_copy.kind = MessageKind::Image;
+        lid_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &lid_copy).unwrap();
+        assert_eq!(
+            store.bind_owner(&session, &pn, Some(&lid)).unwrap(),
+            OwnerBindOutcome::NewlyBound
+        );
+        // The accepted payload replayed at the raised key is a
+        // duplicate, and the refusal records it at that key.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(0),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate
+        );
+        // A different payload applies at the raised key.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(0),
+                    MessageKind::Image,
+                    Some(&gif),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The recorded replay is still refused afterwards.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(0),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "a replay recorded at a raised key stays refused"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.media, Some(gif));
+    }
+
+    #[test]
+    fn media_less_fallback_no_op_at_the_default_key_stays_unmarked() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let original = msg("m1", &chat, &sender, 100, Some("caption a"), false);
+        store.upsert_message(&session, &original).unwrap();
+        // A media less fallback delivery of the stored body at
+        // the default key is a no-op: not stored, and the row
+        // stays unmarked, exactly as through the normal path.
+        let mut noop = msg("m1", &chat, &sender, 100, Some("caption a"), false);
+        noop.edit_timestamp_ms = Some(0);
+        assert!(!store.upsert_edited_message(&session, &noop, None).unwrap());
+        // A later plain delivery still updates the body.
+        let next = msg("m1", &chat, &sender, 100, Some("caption b"), false);
+        store.upsert_message(&session, &next).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+    }
+
+    #[test]
+    fn captionless_fallback_replay_is_recognized_at_a_raised_watermark() {
+        // A standalone store on its own file, so the test can
+        // raise the row's watermark directly, the state a merge
+        // leaves behind when it keeps the row.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-captionless-replay-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("captionlessreplay").unwrap();
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let png = media_meta("image/png", 200);
+        let gif = media_meta("image/gif", 300);
+        let mut original = msg("m1", &chat, &chat, 100, Some("caption a"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        // A captionless media edit lands through the fallback
+        // at key 100: the caption stands and the payload
+        // identity records the absent caption.
+        let mut edit = msg("m1", &chat, &chat, 200, None, false);
+        edit.kind = MessageKind::Image;
+        edit.media = Some(png.clone());
+        edit.edit_timestamp_ms = Some(100);
+        assert!(store.upsert_edited_message(&session, &edit, None).unwrap());
+        // The merge raise: the watermark moves past the
+        // acceptance key while the row and its identity stand.
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE messages SET edit_ts = 200 WHERE session = 'captionlessreplay'",
+                [],
+            )
+            .unwrap();
+        }
+        // The same captionless payload at the raised key is a
+        // replay: not stored, and recorded at that key.
+        let mut replay = msg("m1", &chat, &chat, 200, None, false);
+        replay.kind = MessageKind::Image;
+        replay.media = Some(png.clone());
+        replay.edit_timestamp_ms = Some(200);
+        assert!(
+            !store
+                .upsert_edited_message(&session, &replay, None)
+                .unwrap(),
+            "a captionless replay at a raised watermark is not a new change"
+        );
+        // A different captionless payload applies at that key.
+        let mut other = msg("m1", &chat, &chat, 200, None, false);
+        other.kind = MessageKind::Image;
+        other.media = Some(gif.clone());
+        other.edit_timestamp_ms = Some(200);
+        assert!(store.upsert_edited_message(&session, &other, None).unwrap());
+        // The recorded replay is still refused afterwards.
+        assert!(
+            !store
+                .upsert_edited_message(&session, &replay, None)
+                .unwrap(),
+            "a recorded captionless replay stays refused"
+        );
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.media, Some(gif));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn body_only_edit_with_the_target_id_applies_and_marks() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let original = msg("m1", &chat, &sender, 100, Some("caption a"), false);
+        store.upsert_message(&session, &original).unwrap();
+        // A body only edit addressed with the target's own id
+        // keeps its pre-existing result through the body only
+        // entry points: it applies and marks the row, as it did
+        // before same id normalization existed for deliveries.
+        assert_eq!(
+            store
+                .apply_edit_detailed(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    Some(&MessageId("m1".to_owned())),
+                    Some(0),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The row is marked, so a later plain delivery of a
+        // different body is refused.
+        let next = msg("m1", &chat, &sender, 100, Some("caption b"), false);
+        store.upsert_message(&session, &next).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption a"));
+    }
+
+    #[test]
+    fn full_edit_establishes_provenance_on_unknown_media() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        // A media less edit lands through the fallback before
+        // its original: the row stands edited with no media.
+        let mut edit = msg("m1", &chat, &sender, 200, Some("caption b"), false);
+        edit.edit_timestamp_ms = Some(200);
+        assert!(store.upsert_edited_message(&session, &edit, None).unwrap());
+        // The original fills the media slot with unknown
+        // provenance: the caption only marker is not acceptance
+        // of that media.
+        let mut original = msg("m1", &chat, &sender, 100, Some("caption a"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        // The full edit of the edited message, body and media
+        // together, is not a replay of anything that was
+        // accepted: it applies and establishes the provenance.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200),
+                    MessageKind::Image,
+                    Some(&media_meta("image/jpeg", 100)),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "a full edit establishes provenance on unknown media"
+        );
+        // Its exact repeat is a duplicate.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200),
+                    MessageKind::Image,
+                    Some(&media_meta("image/jpeg", 100)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate
+        );
+        // And the established provenance protects the media: a
+        // plain delivery of the edited caption with different
+        // media is refused.
+        let mut other = msg("m1", &chat, &sender, 100, Some("caption b"), false);
+        other.kind = MessageKind::Image;
+        other.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &other).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.media, Some(media_meta("image/jpeg", 100)));
+    }
+
+    #[test]
+    fn full_fallback_edit_establishes_provenance_on_unknown_media() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let mut edit = msg("m1", &chat, &sender, 200, Some("caption b"), false);
+        edit.edit_timestamp_ms = Some(200);
+        assert!(store.upsert_edited_message(&session, &edit, None).unwrap());
+        let mut original = msg("m1", &chat, &sender, 100, Some("caption a"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        // The full edit through the fallback applies and
+        // establishes the provenance, as through the normal
+        // path.
+        let mut full = msg("m1", &chat, &sender, 200, Some("caption b"), false);
+        full.kind = MessageKind::Image;
+        full.media = Some(media_meta("image/jpeg", 100));
+        full.edit_timestamp_ms = Some(200);
+        assert!(
+            store.upsert_edited_message(&session, &full, None).unwrap(),
+            "a full fallback edit establishes provenance on unknown media"
+        );
+        let mut other = msg("m1", &chat, &sender, 100, Some("caption b"), false);
+        other.kind = MessageKind::Image;
+        other.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &other).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.media, Some(media_meta("image/jpeg", 100)));
+    }
+
+    #[test]
+    fn media_less_delivery_no_op_at_the_default_key() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let original = msg("m1", &chat, &sender, 100, Some("caption a"), false);
+        store.upsert_message(&session, &original).unwrap();
+        // A media less delivery through the delivery entry
+        // point that matches the stored body at the default key
+        // is a no-op, as through the body only entry points.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(0),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Duplicate
+        );
+        // The row stays unmarked, so a later plain delivery
+        // updates the body.
+        let next = msg("m1", &chat, &sender, 100, Some("caption b"), false);
+        store.upsert_message(&session, &next).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+    }
+
+    #[test]
+    fn caption_only_no_change_write_preserves_the_accepted_payload() {
+        // A standalone store on its own file, so the test can
+        // raise the rows' watermarks directly, the state a merge
+        // leaves behind when it keeps the rows.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-caption-preserve-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("captionpreserve").unwrap();
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let png = media_meta("image/png", 200);
+        let gif = media_meta("image/gif", 300);
+        // Both messages accept the same media payload at key
+        // 100 through the fallback.
+        for id in ["m1", "m2"] {
+            let mut edit = msg(id, &chat, &chat, 200, Some("caption a"), false);
+            edit.kind = MessageKind::Image;
+            edit.media = Some(png.clone());
+            edit.edit_timestamp_ms = Some(100);
+            assert!(store.upsert_edited_message(&session, &edit, None).unwrap());
+        }
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE messages SET edit_ts = 200 WHERE session = 'captionpreserve'",
+                [],
+            )
+            .unwrap();
+        }
+        // A caption only write with a distinct edit id at the
+        // raised key changes neither the caption nor the
+        // watermark, through the normal path for m1 and through
+        // the fallback for m2.
+        assert_eq!(
+            store
+                .apply_edit_detailed(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    Some(&MessageId("e9".to_owned())),
+                    Some(200),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut noop = msg("m2", &chat, &chat, 200, Some("caption a"), false);
+        noop.edit_timestamp_ms = Some(200);
+        assert!(store
+            .upsert_edited_message(&session, &noop, Some(&MessageId("e8".to_owned())))
+            .unwrap());
+        // The accepted payload replayed at the raised key is a
+        // duplicate on both, and the refusal records it there.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate
+        );
+        let mut replay = msg("m2", &chat, &chat, 200, Some("caption a"), false);
+        replay.kind = MessageKind::Image;
+        replay.media = Some(png.clone());
+        replay.edit_timestamp_ms = Some(200);
+        assert!(!store
+            .upsert_edited_message(&session, &replay, None)
+            .unwrap());
+        // A different payload applies at the raised key on
+        // both.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200),
+                    MessageKind::Image,
+                    Some(&gif),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut other = msg("m2", &chat, &chat, 200, Some("caption a"), false);
+        other.kind = MessageKind::Image;
+        other.media = Some(gif.clone());
+        other.edit_timestamp_ms = Some(200);
+        assert!(store.upsert_edited_message(&session, &other, None).unwrap());
+        // The recorded replays are still refused afterwards.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the preserved payload's raised key replay stays refused"
+        );
+        assert!(
+            !store
+                .upsert_edited_message(&session, &replay, None)
+                .unwrap(),
+            "the preserved payload's raised key replay stays refused"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_row_keeps_provenance_unknown_across_empty_caption_forms() {
+        // A standalone store on its own file, so the test can
+        // set the pre-upgrade state directly.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-empty-forms-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("emptyforms").unwrap();
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let mut original = msg("m1", &chat, &chat, 100, Some(""), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &original).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE messages SET edited = -1, media_from_edit = -1 \
+                 WHERE session = 'emptyforms'",
+                [],
+            )
+            .unwrap();
+        }
+        // A captionless delivery of the same message in the
+        // other empty form updates the media but establishes
+        // nothing about its provenance: absent and empty are
+        // the same caption for that decision.
+        let mut delivery = msg("m1", &chat, &chat, 100, None, false);
+        delivery.kind = MessageKind::Image;
+        delivery.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &delivery).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.media, Some(media_meta("image/jpeg", 100)));
+        // So a later captionless delivery can still repair the
+        // media.
+        let mut repair = msg("m1", &chat, &chat, 100, None, false);
+        repair.kind = MessageKind::Image;
+        repair.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &repair).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must still be stored");
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "a different representation of an empty caption establishes no provenance"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_edit_establishes_provenance_on_inherited_media() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        // Both messages receive a caption only edit: the marker
+        // and the new caption are an accepted edit's, the media
+        // is still the inherited original's, and no payload
+        // identity was ever accepted.
+        for id in ["m1", "m2"] {
+            let mut original = msg(id, &chat, &sender, 100, Some("caption a"), false);
+            original.kind = MessageKind::Image;
+            original.media = Some(media_meta("image/jpeg", 100));
+            store.upsert_message(&session, &original).unwrap();
+            assert!(store
+                .apply_edit_at(
+                    &session,
+                    &chat,
+                    &MessageId(id.to_owned()),
+                    "caption b",
+                    None,
+                    Some(200),
+                )
+                .unwrap());
+        }
+        // The full edit of the edited message, through the
+        // normal path for m1 and the fallback for m2, is not a
+        // replay of anything that was accepted: it applies and
+        // establishes the provenance.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200),
+                    MessageKind::Image,
+                    Some(&media_meta("image/jpeg", 100)),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "a full edit establishes provenance on inherited media"
+        );
+        let mut full = msg("m2", &chat, &sender, 200, Some("caption b"), false);
+        full.kind = MessageKind::Image;
+        full.media = Some(media_meta("image/jpeg", 100));
+        full.edit_timestamp_ms = Some(200);
+        assert!(
+            store.upsert_edited_message(&session, &full, None).unwrap(),
+            "a full fallback edit establishes provenance on inherited media"
+        );
+        // The established provenance protects the media on both.
+        for id in ["m1", "m2"] {
+            let mut other = msg(id, &chat, &sender, 100, Some("caption b"), false);
+            other.kind = MessageKind::Image;
+            other.media = Some(media_meta("image/png", 200));
+            store.upsert_message(&session, &other).unwrap();
+            let fetched = store
+                .get_message(&session, &chat, &MessageId(id.to_owned()))
+                .unwrap()
+                .expect("the target must be stored");
+            assert_eq!(fetched.media, Some(media_meta("image/jpeg", 100)));
+        }
+    }
+
+    #[test]
+    fn fallback_unchanged_caption_at_an_advanced_key_preserves_identity() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let png = media_meta("image/png", 200);
+        let gif = media_meta("image/gif", 300);
+        // The message accepts a media payload at key 100 through
+        // the fallback.
+        let mut edit = msg("m1", &chat, &sender, 200, Some("caption a"), false);
+        edit.kind = MessageKind::Image;
+        edit.media = Some(png.clone());
+        edit.edit_timestamp_ms = Some(100);
+        assert!(store.upsert_edited_message(&session, &edit, None).unwrap());
+        // A caption carrying fallback write at key 200 changes
+        // neither the caption nor the media, only the watermark.
+        let mut write = msg("m1", &chat, &sender, 200, Some("caption a"), false);
+        write.edit_timestamp_ms = Some(200);
+        assert!(store.upsert_edited_message(&session, &write, None).unwrap());
+        // The accepted payload replayed at the new watermark is
+        // a duplicate, and the refusal records it there.
+        let mut replay = msg("m1", &chat, &sender, 200, Some("caption a"), false);
+        replay.kind = MessageKind::Image;
+        replay.media = Some(png.clone());
+        replay.edit_timestamp_ms = Some(200);
+        assert!(!store
+            .upsert_edited_message(&session, &replay, None)
+            .unwrap());
+        // A different payload applies at that key.
+        let mut other = msg("m1", &chat, &sender, 200, Some("caption a"), false);
+        other.kind = MessageKind::Image;
+        other.media = Some(gif.clone());
+        other.edit_timestamp_ms = Some(200);
+        assert!(store.upsert_edited_message(&session, &other, None).unwrap());
+        // The recorded replay is still refused afterwards.
+        assert!(
+            !store
+                .upsert_edited_message(&session, &replay, None)
+                .unwrap(),
+            "the preserved identity's replay at the advanced key stays refused"
+        );
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.media, Some(gif));
+    }
+
+    #[test]
+    fn edit_unchanged_caption_at_an_advanced_key_preserves_identity() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let png = media_meta("image/png", 200);
+        let gif = media_meta("image/gif", 300);
+        // The message accepts a media payload at key 100 through
+        // the normal edit path.
+        let mut original = msg("m1", &chat, &sender, 100, Some("caption a"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(100),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // A caption only delivery at key 200 changes neither the
+        // caption nor the media, only the watermark.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The accepted payload replayed at the new watermark is
+        // a duplicate.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate
+        );
+        // A different payload applies at that key.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200),
+                    MessageKind::Image,
+                    Some(&gif),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The earlier payload stays refused afterwards.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the preserved identity's replay at the advanced key stays refused"
+        );
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.media, Some(gif));
+    }
+
+    #[test]
+    fn edit_snapshot_is_the_row_as_the_edit_left_it() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let mut original = msg("m1", &chat, &sender, 100, Some("caption a"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        // The first edit's snapshot is taken inside its own
+        // transaction.
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "caption b",
+                None,
+                Some(200),
+                MessageKind::Image,
+                Some(&media_meta("image/png", 200)),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let snapshot = snapshot.expect("an applied edit returns its row");
+        assert_eq!(snapshot.body.as_deref(), Some("caption b"));
+        assert_eq!(snapshot.media, Some(media_meta("image/png", 200)));
+        // A later edit replaces the stored row, but the first
+        // edit's snapshot still describes the row as that edit
+        // left it, so an announcement built from it cannot carry
+        // the later edit's content.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption c",
+                    None,
+                    Some(300),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        assert_eq!(snapshot.body.as_deref(), Some("caption b"));
+        assert_eq!(snapshot.media, Some(media_meta("image/png", 200)));
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption c"));
+        // The fallback snapshot follows the same rule.
+        let mut fallback = msg("m2", &chat, &sender, 200, Some("caption x"), false);
+        fallback.kind = MessageKind::Image;
+        fallback.media = Some(media_meta("image/png", 200));
+        fallback.edit_timestamp_ms = Some(200);
+        let (stored, snapshot) = store
+            .upsert_edited_message_snapshot(&session, &fallback, None)
+            .unwrap();
+        assert!(stored);
+        let snapshot = snapshot.expect("a stored fallback edit returns its row");
+        assert_eq!(snapshot.body.as_deref(), Some("caption x"));
+        assert_eq!(snapshot.media, Some(media_meta("image/png", 200)));
+    }
+
+    #[test]
+    fn legacy_merge_records_the_losing_payload() {
+        // Both copies predate the payload identity columns: the
+        // same message edited under the phone number chat and
+        // the lid chat by fallback edits at the same key, with
+        // the same caption and different media.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-legacy-merge-payload-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let lid = "27170734866654@lid";
+        let jpeg_json = serde_json::to_string(&media_meta("image/jpeg", 100)).unwrap();
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 1, 200000)",
+                rusqlite::params![pn, jpeg_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 1, 200000)",
+                rusqlite::params![lid, png_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let lid_jid = Jid::parse(lid).unwrap();
+        // Pairing the two chats merges the threads; the phone
+        // number copy stands.
+        let mut trigger = msg("in2", &lid_jid, &lid_jid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn_jid.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption a"));
+        assert_eq!(fetched.media, Some(media_meta("image/jpeg", 100)));
+        // A replay of the losing delivery at the same key is
+        // refused on the normal path: the merge discarded that
+        // payload, identity columns or not.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the losing legacy payload must stay refused after the merge"
+        );
+        // And on the fallback path.
+        let mut replay = msg("m1", &pn_jid, &pn_jid, 200, Some("caption a"), false);
+        replay.kind = MessageKind::Image;
+        replay.media = Some(media_meta("image/png", 200));
+        replay.edit_timestamp_ms = Some(200000);
+        assert!(
+            !store
+                .upsert_edited_message(&session, &replay, None)
+                .unwrap(),
+            "the losing legacy payload must stay refused on the fallback too"
+        );
+        // A fresh payload at the same key still applies.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "a fresh payload at the merge key must still apply"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_never_records_a_current_build_fill_as_discarded() {
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // Under the lid, a caption only fallback edit stores
+        // caption b with no media, and a plain delivery of the
+        // original then fills the empty media slot: the row
+        // holds a combination no single edit delivered, assembled
+        // entirely by the current build.
+        let mut fallback = msg("m1", &lid, &lid, 200, Some("caption b"), false);
+        fallback.edit_timestamp_ms = Some(200_000);
+        assert!(store
+            .upsert_edited_message(&session, &fallback, None)
+            .unwrap());
+        let mut fill = msg("m1", &lid, &lid, 100, Some("caption a"), false);
+        fill.kind = MessageKind::Image;
+        fill.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &fill).unwrap();
+        // The phone number copy carries its own confirmed edit
+        // at the same key and wins the merge.
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("caption c"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &pn_copy).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption c",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption c"));
+        // The assembled combination was never an edit delivery,
+        // so a genuine first edit carrying it is not a discarded
+        // payload.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "a current build media fill is not a discarded edit"
+        );
+    }
+
+    #[test]
+    fn legacy_merge_records_a_payload_the_survivor_accepted_at_another_key() {
+        // The lid copy predates the identity columns; the phone
+        // number copy accepted the same payload under the current
+        // build at an earlier key.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-legacy-merge-other-key-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let lid = "27170734866654@lid";
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 1, 200000)",
+                rusqlite::params![lid, png_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let lid_jid = Jid::parse(lid).unwrap();
+        // The phone number copy accepts the same payload at the
+        // earlier key 100000.
+        let mut pn_copy = msg("m1", &pn_jid, &pn_jid, 100, Some("caption a"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &pn_copy).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(100_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // Pairing merges the threads; the phone number copy
+        // stands and its watermark rises to the lid key.
+        let mut trigger = msg("in2", &lid_jid, &lid_jid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn_jid.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.media, Some(media_meta("image/png", 200)));
+        // A fresh payload lands at the merge key.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The lid delivery, accepted by the survivor only at the
+        // earlier key, stays refused at the merge key.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the lid payload accepted at another key must stay refused at the merge key"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marked_row_with_inherited_media_accepts_a_metadata_fill() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        // An image arrives with incomplete metadata and receives
+        // a caption only edit: the media stays the inherited
+        // original's.
+        let mut original = msg("m1", &chat, &sender, 100, Some("caption a"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "caption b",
+                None,
+                Some(200),
+            )
+            .unwrap());
+        // A redelivery of the edited message whose media
+        // description completes the missing file name: the fill
+        // lands, the stored fields that were present stand, and
+        // the delivery counts as stored.
+        let mut completed = media_meta("image/jpeg", 100);
+        completed.file_name = Some("photo.jpg".to_owned());
+        let mut redelivery = msg("m1", &chat, &sender, 100, Some("caption b"), false);
+        redelivery.kind = MessageKind::Image;
+        redelivery.media = Some(completed.clone());
+        assert!(
+            store.upsert_message(&session, &redelivery).unwrap(),
+            "a metadata completing redelivery of the edited message must count as stored"
+        );
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.media, Some(completed));
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+    }
+
+    #[test]
+    fn legacy_merge_records_the_losing_payload_at_key_zero() {
+        // The round twenty nine construction at an explicit key
+        // of zero: both copies are pre-upgrade fallback edits,
+        // the phone number copy stands, and the losing payload
+        // stays refused at key zero.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-legacy-merge-key-zero-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let lid = "27170734866654@lid";
+        let jpeg_json = serde_json::to_string(&media_meta("image/jpeg", 100)).unwrap();
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            for (chat_jid, media) in [(pn, &jpeg_json), (lid, &png_json)] {
+                conn.execute(
+                    "INSERT INTO messages \
+                     (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                     VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 1, 0)",
+                    rusqlite::params![chat_jid, media],
+                )
+                .unwrap();
+            }
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let lid_jid = Jid::parse(lid).unwrap();
+        let mut trigger = msg("in2", &lid_jid, &lid_jid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn_jid.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.media, Some(media_meta("image/jpeg", 100)));
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(0),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the losing legacy payload must stay refused at key zero"
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(0),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "a fresh payload at key zero must still apply"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_payload_is_recorded_when_the_survivor_only_matches_its_fields() {
+        // The lid copy is a pre-upgrade fallback edit. The phone
+        // number copy reaches the same fields by assembly under
+        // the current build: an accepted media edit, then a
+        // caption only edit that clears its identity.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-legacy-merge-assembled-survivor-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let lid = "27170734866654@lid";
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption b', ?2, 1, 200000)",
+                rusqlite::params![lid, png_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let lid_jid = Jid::parse(lid).unwrap();
+        let mut pn_copy = msg("m1", &pn_jid, &pn_jid, 100, Some("caption a"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &pn_copy).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(100_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn_jid,
+                &MessageId("m1".to_owned()),
+                "caption b",
+                None,
+                Some(200_000),
+            )
+            .unwrap());
+        // The merge keeps the phone number copy.
+        let mut trigger = msg("in2", &lid_jid, &lid_jid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn_jid.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(fetched.media, Some(media_meta("image/png", 200)));
+        // A fresh payload lands at the merge key.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The legacy lid delivery was discarded by the merge,
+        // not supplied by the survivor, so its replay is
+        // refused even though the survivor's fields matched it.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "field equality with an assembled survivor is not the same delivery"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marked_row_fill_requires_agreeing_media_descriptions() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let mut original = msg("m1", &chat, &sender, 100, Some("caption a"), false);
+        original.kind = MessageKind::Image;
+        let mut pdf = media_meta("application/pdf", 100);
+        pdf.kind = MessageKind::Document;
+        original.media = Some(pdf.clone());
+        store.upsert_message(&session, &original).unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "caption b",
+                None,
+                Some(200),
+            )
+            .unwrap());
+        // A redelivery describing a different attachment (a
+        // Word document of another size) that happens to carry
+        // a file name must not have its fields mixed into the
+        // stored description.
+        let mut conflicting = media_meta("application/msword", 200);
+        conflicting.kind = MessageKind::Document;
+        conflicting.file_name = Some("report.docx".to_owned());
+        let mut redelivery = msg("m1", &chat, &sender, 100, Some("caption b"), false);
+        redelivery.kind = MessageKind::Document;
+        redelivery.media = Some(conflicting);
+        assert!(
+            !store.upsert_message(&session, &redelivery).unwrap(),
+            "a conflicting redelivery must not count as stored"
+        );
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(
+            fetched.media,
+            Some(pdf),
+            "the stored description must stand unmixed"
+        );
+    }
+
+    #[test]
+    fn media_fill_keeps_an_oversized_size_exact() {
+        // A document whose sender declared size is above
+        // i64::MAX, stored by a caption only edit with no file
+        // name: a redelivery that adds the file name and omits
+        // the size must complete the stored description without
+        // rewriting the stored size through a float.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let mut original = msg("m1", &chat, &sender, 100, Some("caption a"), false);
+        original.kind = MessageKind::Document;
+        let mut pdf = MediaMeta {
+            kind: MessageKind::Document,
+            mime: Some("application/pdf".to_owned()),
+            size_bytes: Some(1u64 << 63),
+            file_name: None,
+        };
+        original.media = Some(pdf.clone());
+        store.upsert_message(&session, &original).unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "caption b",
+                None,
+                Some(200),
+            )
+            .unwrap());
+        let mut redelivery = msg("m1", &chat, &sender, 100, Some("caption b"), false);
+        redelivery.kind = MessageKind::Document;
+        let mut filled = pdf.clone();
+        filled.size_bytes = None;
+        filled.file_name = Some("report.pdf".to_owned());
+        redelivery.media = Some(filled);
+        store.upsert_message(&session, &redelivery).unwrap();
+        pdf.file_name = Some("report.pdf".to_owned());
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(
+            fetched.media,
+            Some(pdf),
+            "the fill must keep the oversized size exact"
+        );
+    }
+
+    #[test]
+    fn open_fails_when_the_media_form_migration_cannot_add_the_column() {
+        // A view in place of the superseded_edits table makes
+        // the media_form ALTER fail for a reason other than
+        // the column already existing: a busy database or a
+        // full disk fails the same way, but neither can be
+        // arranged deterministically here. The migration must
+        // not silently open a store without the column its
+        // edit queries use. The view carries keyed, so the
+        // older keyed probe cannot be the failure: the open
+        // must fail on the media_form probe, and the error
+        // must name media_form.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-media-form-migration-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE VIEW superseded_edits AS \
+                 SELECT 1 AS session, 1 AS chat_jid, 1 AS msg_id, \
+                        1 AS edit_ts, 1 AS body_hash, 1 AS keyed;",
+            )
+            .unwrap();
+        }
+        let err = Store::open(&db)
+            .err()
+            .expect("init must fail when the media_form column is missing");
+        assert!(
+            err.to_string().contains("media_form"),
+            "init must fail on the missing media_form column, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_copies_at_different_keys_are_different_deliveries() {
+        // The same legacy payload under both chats, accepted at
+        // different keys: the lid delivery at key 200 is a
+        // different delivery from the phone number one at key
+        // 100, even though the merge raises the survivor's
+        // watermark to 200.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-legacy-merge-two-keys-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let lid = "27170734866654@lid";
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            for (chat_jid, key) in [(pn, 100), (lid, 200)] {
+                conn.execute(
+                    "INSERT INTO messages \
+                     (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                     VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 1, ?3)",
+                    rusqlite::params![chat_jid, png_json, key],
+                )
+                .unwrap();
+            }
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let lid_jid = Jid::parse(lid).unwrap();
+        let mut trigger = msg("in2", &lid_jid, &lid_jid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn_jid.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        // A distinct payload lands at the merge key.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The lid delivery, accepted at a different key from
+        // the survivor's own, stays refused at the merge key.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the same payload at a different key is a different delivery"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn noop_caption_writes_keep_legacy_delivery_evidence() {
+        // Two legacy lid rows receive caption only writes that
+        // change neither the caption nor the key, one through
+        // the normal path and one through the fallback: the
+        // rows still stand as their legacy deliveries left
+        // them, so a merge still records their payloads.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-legacy-noop-caption-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let lid = "27170734866654@lid";
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            for id in ["m1", "m2"] {
+                conn.execute(
+                    "INSERT INTO messages \
+                     (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                     VALUES ('legacy', ?1, ?2, ?1, 100, 'image', 'caption a', ?3, 1, 200000)",
+                    rusqlite::params![lid, id, png_json],
+                )
+                .unwrap();
+            }
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let lid_jid = Jid::parse(lid).unwrap();
+        // A distinct edit id, so the write reaches the
+        // preserving branch instead of returning Duplicate
+        // before it: the assertion must see Applied.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    Some(&MessageId("e1".to_owned())),
+                    Some(200_000),
+                    MessageKind::Image,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The fallback write advances the watermark by one:
+        // an identical redelivery at the stored key is refused
+        // as already landed before any write happens, so only
+        // an advancing write reaches the preserving branch.
+        let mut noop = msg("m2", &lid_jid, &lid_jid, 200, Some("caption a"), false);
+        noop.edit_timestamp_ms = Some(200_001);
+        assert!(store.upsert_edited_message(&session, &noop, None).unwrap());
+        // Both writes kept the legacy evidence: the rows still
+        // stand as their legacy deliveries left them.
+        for id in ["m1", "m2"] {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let (legacy, key): (i64, Option<i64>) = conn
+                .query_row(
+                    "SELECT media_legacy, legacy_key FROM messages \
+                     WHERE session = 'legacy' AND chat_jid = ?1 AND id = ?2",
+                    rusqlite::params![lid, id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                (legacy, key),
+                (1, Some(200_000)),
+                "{id} kept its legacy evidence"
+            );
+        }
+        // Confirmed phone number winners at the same key.
+        for (id, key) in [("m1", 200_000), ("m2", 200_001)] {
+            let mut winner = msg(id, &pn_jid, &pn_jid, 100, Some("caption c"), false);
+            winner.kind = MessageKind::Image;
+            winner.media = Some(media_meta("image/jpeg", 100));
+            store.upsert_message(&session, &winner).unwrap();
+            assert_eq!(
+                store
+                    .apply_edit_delivery(
+                        &session,
+                        &pn_jid,
+                        &MessageId(id.to_owned()),
+                        "caption c",
+                        None,
+                        Some(key),
+                        MessageKind::Image,
+                        Some(&media_meta("image/gif", 300)),
+                    )
+                    .unwrap(),
+                EditOutcome::Applied
+            );
+        }
+        let mut trigger = msg("in2", &lid_jid, &lid_jid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn_jid.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        // The first row's losing payload stays refused at its
+        // acceptance key.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "a no-op caption write must not disarm the legacy discard"
+        );
+        // The second row's payload was accepted at 200000, and
+        // the advancing write only raised its watermark: a
+        // replay at the acceptance key is stale under the
+        // raised watermark, and a delivery at the raised key is
+        // a new edit there, not the recorded payload.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m2".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Stale
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m2".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_001),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "the legacy payload was never accepted at the raised key"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_source_survivor_is_not_legacy_delivery_evidence() {
+        // Merge one mixes sources: a legacy lid copy's caption
+        // wins onto a phone number row whose own media stands,
+        // because the legacy copy's provenance is unknown. The
+        // mixed row is not a legacy delivery's result. When a
+        // genuine legacy delivery of exactly the mixed fields
+        // later loses a second merge, its payload is recorded.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-legacy-mixed-survivor-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let lid = "27170734866654@lid";
+        let lid2 = "19999999999999@lid";
+        let jpeg_json = serde_json::to_string(&media_meta("image/jpeg", 100)).unwrap();
+        let gif_json = serde_json::to_string(&media_meta("image/gif", 300)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption b', ?2, 1, 200000)",
+                rusqlite::params![lid, jpeg_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let lid_jid = Jid::parse(lid).unwrap();
+        let lid2_jid = Jid::parse(lid2).unwrap();
+        // The phone number copy is unedited, holding its own
+        // gif media under another caption.
+        let mut pn_copy = msg("m1", &pn_jid, &pn_jid, 100, Some("caption c"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/gif", 300));
+        store.upsert_message(&session, &pn_copy).unwrap();
+        // Merge one: the legacy caption wins, the gif stands.
+        let mut trigger = msg("in2", &lid_jid, &lid_jid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn_jid.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(fetched.media, Some(media_meta("image/gif", 300)));
+        // A genuine legacy delivery of exactly those fields
+        // exists under a second lid form, marked as the upgrade
+        // backfill would have marked it.
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts, media_legacy, legacy_key) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption b', ?2, 1, 200000, 1, 200000)",
+                rusqlite::params![lid2, gif_json],
+            )
+            .unwrap();
+        }
+        // Merge two pairs the second lid form in; the mixed
+        // survivor stands, and the genuine legacy payload is
+        // recorded as discarded.
+        let mut trigger2 = msg("in3", &lid2_jid, &lid2_jid, 400, Some("trigger two"), false);
+        trigger2.sender_alt = Some(pn_jid.clone());
+        store.upsert_message(&session, &trigger2).unwrap();
+        // A distinct payload lands at the key, then the genuine
+        // legacy payload's replay is refused.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the genuine legacy payload must be recorded even though the survivor's fields match it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // CodeRabbit round 43, review 6214627875, lib.rs:847-858: the
+    // matching-caption provenance arm of a merge can replace the
+    // survivor's media (A/PNG to A/JPEG) without setting
+    // pending_publish, so a persist-only merge's media change is
+    // never published. The JPEG copy must sit in a second lid
+    // form stored before the phone number copy, so the
+    // provenance arm sees it as the earlier copy carrying the
+    // winning body when that form's pairing is learned later.
+    #[test]
+    fn matching_caption_merge_marks_a_media_change_for_publication() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let lid2 = Jid::parse("19999999999999@lid").unwrap();
+        // An earlier second-form copy supplies A/JPEG.
+        let mut early_copy = msg("m1", &lid2, &lid2, 90, Some("caption a"), false);
+        early_copy.kind = MessageKind::Image;
+        early_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &early_copy).unwrap();
+        // PN copy A/PNG, LID copy B/JPEG: divergent bodies, so
+        // the first merge keeps A/PNG as edited 2 under PN.
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("caption a"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &pn_copy).unwrap();
+        let mut lid_copy = msg("m1", &lid, &lid, 100, Some("caption b"), false);
+        lid_copy.kind = MessageKind::Image;
+        lid_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &lid_copy).unwrap();
+        let mut pair = msg("m2", &lid, &pn, 300, Some("pair"), false);
+        pair.sender_alt = Some(lid.clone());
+        store.learn_message_pairings(&session, &pair).unwrap();
+        let survivor = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must sit under pn");
+        assert_eq!(survivor.body.as_deref(), Some("caption a"));
+        assert_eq!(
+            survivor.media,
+            Some(media_meta("image/png", 200)),
+            "the first merge must keep the PN media"
+        );
+        // Publish the first merge's result, clearing its mark: an
+        // identical redelivery reports stored and returns no
+        // snapshot, and the publisher clears the mark after the
+        // hub send, which the test performs here in its place.
+        let (stored, published) = store.upsert_message_snapshot(&session, &pn_copy).unwrap();
+        assert!(stored, "the redelivery is the stored content");
+        assert!(
+            published.is_none(),
+            "an identical redelivery returns no snapshot"
+        );
+        store
+            .clear_pending_publish(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                Some("caption a"),
+                MessageKind::Image,
+                Some(&media_meta("image/png", 200)),
+            )
+            .unwrap();
+        let pending: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending, 0,
+            "the first merge's mark must be cleared before the provenance arm runs"
+        );
+        // Learning the second form's pairing runs a second
+        // merge: the provenance arm follows the earliest copy
+        // carrying the winning body and replaces the survivor's
+        // media, through a persist-only call.
+        let mut pair2 = msg("m3", &lid2, &pn, 400, Some("pair two"), false);
+        pair2.sender_alt = Some(lid2.clone());
+        store.learn_message_pairings(&session, &pair2).unwrap();
+        let after_merge = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must still sit under pn");
+        assert_eq!(
+            after_merge.media,
+            Some(media_meta("image/jpeg", 100)),
+            "the provenance arm must have replaced the media"
+        );
+        // A later snapshot redelivery of the pre-merge content
+        // must surface the JPEG survivor: the persist-only merge
+        // marked it pending, and the redelivery differs from the
+        // stored row, so the pending snapshot is returned.
+        let (stored, snapshot) = store.upsert_message_snapshot(&session, &pn_copy).unwrap();
+        assert!(!stored, "the redelivery stores nothing new");
+        assert_eq!(
+            snapshot.as_ref().and_then(|snap| snap.media.as_ref()),
+            Some(&media_meta("image/jpeg", 100)),
+            "the media change must publish on the next redelivery"
+        );
+    }
+
+    // CodeRabbit round 43, review 6214627875, architecture row B:
+    // the pending mark is cleared inside the store transaction,
+    // before the publisher sends the snapshot to the hub, so an
+    // interruption between the two leaves no pending state for a
+    // later redelivery to recover. The mark must survive a
+    // snapshot call until the publisher clears it after sending.
+    #[test]
+    fn pending_publish_survives_a_snapshot_call_until_cleared() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let mut original = msg("m1", &chat, &sender, 150, Some("caption a"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        // An edit marks the row edited, so a later plain
+        // redelivery of different media is refused by the stored
+        // row instead of overwriting it.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    Some(&MessageId("e-gif".to_owned())),
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET pending_publish = 1 \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![chat.as_str()],
+            )
+            .unwrap();
+        }
+        // A redelivery of different media is refused by the
+        // stored row, so the pending mark is what publishes the
+        // survivor.
+        let mut redelivery = msg("m1", &chat, &sender, 300, Some("caption a"), false);
+        redelivery.kind = MessageKind::Image;
+        redelivery.media = Some(media_meta("image/png", 200));
+        let (stored, snapshot) = store
+            .upsert_message_snapshot(&session, &redelivery)
+            .unwrap();
+        assert!(!stored, "the redelivery stores nothing new");
+        assert_eq!(
+            snapshot.as_ref().and_then(|snap| snap.media.as_ref()),
+            Some(&media_meta("image/gif", 300)),
+            "the pending survivor must publish on the redelivery"
+        );
+        let pending: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![chat.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending, 1,
+            "the mark must survive the snapshot call until the publisher clears it after sending"
+        );
+        store
+            .clear_pending_publish(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                Some("caption a"),
+                MessageKind::Image,
+                Some(&media_meta("image/gif", 300)),
+            )
+            .unwrap();
+        let pending: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![chat.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(pending, 0, "clearing the mark must clear it");
+        let (_, snapshot) = store
+            .upsert_message_snapshot(&session, &redelivery)
+            .unwrap();
+        assert!(
+            snapshot.is_none(),
+            "once the mark is cleared, a redelivery that changes nothing publishes nothing"
+        );
+    }
+
+    // CodeRabbit round 44, review 6215042527, lib.rs:3931: a
+    // merge can keep an unknown PN row with A/JPEG and discard
+    // a LID A/PNG edit at key K. An unconfirmed carried alias
+    // delivering that exact A/PNG then replaces the merge
+    // winner, because neither path applies the payload discard
+    // to a delivery with a distinct edit id. The payload ledger
+    // must be consulted for a carried alias before accepting
+    // the payload; a fresh distinct id still restores it.
+    #[test]
+    fn carried_alias_delivery_of_a_discarded_payload_is_refused() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let jpeg_json = serde_json::to_string(&media_meta("image/jpeg", 100)).unwrap();
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, body, \
+                 media_json, edited, edit_ts) \
+                 VALUES ('alpha', ?1, 'x1', ?1, 100, 'image', 'a', ?2, -1, 0)",
+                rusqlite::params![pn.as_str(), jpeg_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
+                 VALUES ('alpha', ?1, 'r2-edit-1', 'x1', 1, 0)",
+                rusqlite::params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO superseded_edit_payloads (session, chat_jid, msg_id, edit_ts, payload_hash) \
+                 VALUES ('alpha', ?1, 'x1', 0, ?2)",
+                rusqlite::params![
+                    pn.as_str(),
+                    edit_payload_hash(Some("a"), "image", Some(&png_json))
+                ],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("x1".to_owned()),
+                    "a",
+                    Some(&MessageId("r2-edit-1".to_owned())),
+                    Some(0),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "a carried alias delivering a discarded payload must be refused without confirming the alias"
+        );
+        let (unproven, confirmed): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT unproven, confirmed FROM message_aliases \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND alias_id = 'r2-edit-1'",
+                rusqlite::params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(unproven, 1, "the refusal must not confirm the alias");
+        assert_eq!(confirmed, 0, "the refusal must not confirm the alias");
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/jpeg", 100)),
+            "the discarded PNG must not replace the stored JPEG"
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("x1".to_owned()),
+                    "a",
+                    Some(&MessageId("e-fresh".to_owned())),
+                    Some(0),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "a fresh distinct id must still be able to restore the discarded payload"
+        );
+    }
+
+    // Same carried-alias payload rule on the edit fallback.
+    #[test]
+    fn carried_alias_delivery_of_a_discarded_payload_is_refused_on_the_fallback_path() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let jpeg_json = serde_json::to_string(&media_meta("image/jpeg", 100)).unwrap();
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, body, \
+                 media_json, edited, edit_ts) \
+                 VALUES ('alpha', ?1, 'x1', ?1, 100, 'image', 'a', ?2, -1, 0)",
+                rusqlite::params![pn.as_str(), jpeg_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
+                 VALUES ('alpha', ?1, 'r2-edit-1', 'x1', 1, 0)",
+                rusqlite::params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO superseded_edit_payloads (session, chat_jid, msg_id, edit_ts, payload_hash) \
+                 VALUES ('alpha', ?1, 'x1', 0, ?2)",
+                rusqlite::params![
+                    pn.as_str(),
+                    edit_payload_hash(Some("a"), "image", Some(&png_json))
+                ],
+            )
+            .unwrap();
+        }
+        let mut delivery = msg("x1", &pn, &pn, 100, Some("a"), false);
+        delivery.kind = MessageKind::Image;
+        delivery.media = Some(media_meta("image/png", 200));
+        delivery.edit_of = Some(MessageId("x1".to_owned()));
+        delivery.edit_timestamp_ms = Some(0);
+        assert!(
+            !store
+                .upsert_edited_message(
+                    &session,
+                    &delivery,
+                    Some(&MessageId("r2-edit-1".to_owned()))
+                )
+                .unwrap(),
+            "a carried alias delivering a discarded payload must be refused on the fallback path"
+        );
+        let (unproven, confirmed): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT unproven, confirmed FROM message_aliases \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND alias_id = 'r2-edit-1'",
+                rusqlite::params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(unproven, 1, "the refusal must not confirm the alias");
+        assert_eq!(confirmed, 0, "the refusal must not confirm the alias");
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/jpeg", 100)),
+            "the discarded PNG must not replace the stored JPEG"
+        );
+        assert!(
+            store
+                .upsert_edited_message(&session, &delivery, Some(&MessageId("e-fresh".to_owned())))
+                .unwrap(),
+            "a fresh distinct id must still be able to restore the discarded payload on the fallback path"
+        );
+    }
+
+    // CodeRabbit round 44, review 6215042527, lib.rs:4150-4156:
+    // both settled-key refusals treat any superseded_edits row
+    // at the key as proof of a replay. A merge that discards
+    // B/PNG can therefore block a later, different media edit
+    // at the same key. The refusal must rest on discard
+    // evidence matching the incoming delivery: the payload
+    // ledger entry for its hash, a body-only discard of this
+    // body, or a discard whose payload identity is unknown.
+    #[test]
+    fn settled_key_guard_refuses_only_a_matching_discarded_payload() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, body, \
+                 media_json, edited, edit_ts, edit_payload_hash, edit_payload_ts, \
+                 edit_keyed, media_from_edit) \
+                 VALUES ('alpha', ?1, 'm1', ?1, 100, 'image', 'b', ?2, 1, 200, ?3, 200, 1, 0)",
+                rusqlite::params![
+                    pn.as_str(),
+                    png_json,
+                    edit_payload_hash(Some("b"), "image", Some(&png_json))
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO superseded_edits (session, chat_jid, msg_id, edit_ts, body_hash, keyed, media_form) \
+                 VALUES ('alpha', ?1, 'm1', 200, ?2, 0, 0)",
+                rusqlite::params![pn.as_str(), hash_token("b")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO superseded_edit_payloads (session, chat_jid, msg_id, edit_ts, payload_hash) \
+                 VALUES ('alpha', ?1, 'm1', 200, ?2)",
+                rusqlite::params![
+                    pn.as_str(),
+                    edit_payload_hash(Some("b"), "image", Some(&png_json))
+                ],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "b",
+                    Some(&MessageId("e-gif".to_owned())),
+                    Some(200),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 400)),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "the B/GIF edit must land so the stored media comes from an edit at the settled key"
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "b",
+                    None,
+                    Some(200),
+                    MessageKind::Image,
+                    Some(&media_meta("image/webp", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "a first B/WebP at the settled key must apply: the ledger names B/PNG, not B/WebP"
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "b",
+                    None,
+                    Some(200),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the discarded B/PNG replay must still be refused"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/webp", 300)),
+            "the WebP edit must survive the PNG replay"
+        );
+    }
+
+    // Same settled-key rule on the edit fallback.
+    #[test]
+    fn settled_key_guard_refuses_only_a_matching_discarded_payload_on_the_fallback_path() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        let jpeg_json = serde_json::to_string(&media_meta("image/jpeg", 100)).unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, body, \
+                 media_json, edited, edit_ts, edit_payload_hash, edit_payload_ts, \
+                 edit_keyed, media_from_edit) \
+                 VALUES ('alpha', ?1, 'm1', ?1, 100, 'image', 'b', ?2, 1, 200, ?3, 200, 1, 0)",
+                rusqlite::params![
+                    pn.as_str(),
+                    png_json,
+                    edit_payload_hash(Some("b"), "image", Some(&png_json))
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO superseded_edits (session, chat_jid, msg_id, edit_ts, body_hash, keyed, media_form) \
+                 VALUES ('alpha', ?1, 'm1', 200, ?2, 0, 0)",
+                rusqlite::params![pn.as_str(), hash_token("b")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO superseded_edit_payloads (session, chat_jid, msg_id, edit_ts, payload_hash) \
+                 VALUES ('alpha', ?1, 'm1', 200, ?2)",
+                rusqlite::params![
+                    pn.as_str(),
+                    edit_payload_hash(Some("b"), "image", Some(&png_json))
+                ],
+            )
+            .unwrap();
+        }
+        let mut gif = msg("m1", &pn, &pn, 200, Some("b"), false);
+        gif.kind = MessageKind::Image;
+        gif.media = Some(media_meta("image/gif", 400));
+        gif.edit_of = Some(MessageId("m1".to_owned()));
+        gif.edit_timestamp_ms = Some(200);
+        assert!(
+            store
+                .upsert_edited_message(&session, &gif, Some(&MessageId("e-gif".to_owned())))
+                .unwrap(),
+            "the B/GIF edit must land on the fallback path"
+        );
+        let mut webp = msg("m1", &pn, &pn, 200, Some("b"), false);
+        webp.kind = MessageKind::Image;
+        webp.media = Some(media_meta("image/webp", 300));
+        webp.edit_of = Some(MessageId("m1".to_owned()));
+        webp.edit_timestamp_ms = Some(200);
+        assert!(
+            store.upsert_edited_message(&session, &webp, None).unwrap(),
+            "a first B/WebP at the settled key must apply on the fallback path"
+        );
+        let mut replay = msg("m1", &pn, &pn, 200, Some("b"), false);
+        replay.kind = MessageKind::Image;
+        replay.media = Some(media_meta("image/png", 200));
+        replay.edit_of = Some(MessageId("m1".to_owned()));
+        replay.edit_timestamp_ms = Some(200);
+        assert!(
+            !store
+                .upsert_edited_message(&session, &replay, None)
+                .unwrap(),
+            "the discarded B/PNG replay must still be refused on the fallback path"
+        );
+        let _ = jpeg_json;
+    }
+
+    // CodeRabbit round 44, review 6215042527, lib.rs:1294: the
+    // merge discard scan records a losing caption at the
+    // surviving watermark even when its own key sits below it:
+    // a captionless fallback edit advances edit_ts to 200
+    // while the retained caption keeps body_ts 100, and the
+    // merge then records B at 200 as unkeyed, refusing the
+    // first B delivery at 200. Only a caption keyed at the
+    // surviving watermark, or one whose key is unknown, may be
+    // recorded there.
+    #[test]
+    fn merge_does_not_record_an_older_caption_at_a_newer_watermark() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut original = msg("m1", &lid, &lid, 100, Some("x"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        // Caption B accepted at key 100, so its own key is 100.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "b",
+                    Some(&MessageId("e-b".to_owned())),
+                    Some(100),
+                    MessageKind::Image,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut capless = msg("m1", &lid, &lid, 200, None, false);
+        capless.kind = MessageKind::Image;
+        capless.media = Some(media_meta("image/png", 200));
+        capless.edit_of = Some(MessageId("m1".to_owned()));
+        capless.edit_timestamp_ms = Some(200);
+        assert!(
+            store
+                .upsert_edited_message(&session, &capless, Some(&MessageId("e-png".to_owned())))
+                .unwrap(),
+            "the captionless media edit must land"
+        );
+        let (body_ts, edit_ts): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT body_ts, edit_ts FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![lid.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(body_ts, 100, "the retained caption keeps its own key");
+        assert_eq!(edit_ts, 200, "the media edit advances the watermark");
+        let mut pn_original = msg("m1", &pn, &pn, 100, Some("c0"), false);
+        pn_original.kind = MessageKind::Image;
+        pn_original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &pn_original).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "c",
+                    Some(&MessageId("e-c".to_owned())),
+                    Some(200),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut pair = msg("m2", &lid, &pn, 300, Some("pair"), false);
+        pair.sender_alt = Some(lid.clone());
+        store.learn_message_pairings(&session, &pair).unwrap();
+        let winner = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the winner must sit under pn");
+        assert_eq!(winner.body.as_deref(), Some("c"));
+        let recorded: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT COUNT(*) FROM superseded_edits \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND msg_id = 'm1' \
+                   AND edit_ts = 200 AND body_hash = ?2",
+                rusqlite::params![pn.as_str(), hash_token("b")],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            recorded, 0,
+            "the merge must not record B at 200: its own key is 100"
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "b",
+                    None,
+                    Some(200),
+                    MessageKind::Image,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "the first B delivery at 200 must apply"
+        );
+    }
+
+    // CodeRabbit round 44, review 6215042527, lib.rs:3189: the
+    // actor clears pending_publish by row id after the hub send,
+    // but the row can change between the persist call and that
+    // clear: an overflow write can commit a newer merge on the
+    // same row in between, and the older event then clears the
+    // newer merge's mark. The clear must only fire when the row
+    // still holds the published body, kind, and media.
+    #[test]
+    fn clear_pending_publish_requires_the_published_content() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let mut original = msg("m1", &chat, &sender, 150, Some("caption a"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET pending_publish = 1 \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![chat.as_str()],
+            )
+            .unwrap();
+        }
+        let png = media_meta("image/png", 200);
+        store
+            .clear_pending_publish(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                Some("caption a"),
+                MessageKind::Image,
+                Some(&png),
+            )
+            .unwrap();
+        let pending: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![chat.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending, 1,
+            "a clear for different content must leave the mark: the row changed after the publish"
+        );
+        let jpeg = media_meta("image/jpeg", 100);
+        store
+            .clear_pending_publish(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                Some("caption a"),
+                MessageKind::Image,
+                Some(&jpeg),
+            )
+            .unwrap();
+        let pending: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![chat.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending, 0,
+            "a clear for the published content must clear the mark"
+        );
+    }
+
+    // CodeRabbit round 43, review 6214627875, lib.rs:5199-5205:
+    // the settled-key guard refuses a fresh media edit at a key
+    // whose discard names another caption. The stored media here
+    // was kept by the merge, not set by an edit at this key, so
+    // a first A/GIF at the key is a fresh edit, not a replay of
+    // the discarded B/JPEG.
+    #[test]
+    fn settled_key_guard_allows_a_fresh_media_edit_when_the_stored_media_was_not_set_by_an_edit() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        let jpeg_json = serde_json::to_string(&media_meta("image/jpeg", 100)).unwrap();
+        let gif_json = serde_json::to_string(&media_meta("image/gif", 400)).unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, body, \
+                 media_json, edited, edit_ts, edit_payload_hash, edit_payload_ts, \
+                 edit_keyed, media_from_edit) \
+                 VALUES ('alpha', ?1, 'm1', ?1, 100, 'image', 'a', ?2, 1, 200, ?3, 200, 1, 0)",
+                rusqlite::params![
+                    pn.as_str(),
+                    png_json,
+                    edit_payload_hash(Some("a"), "image", Some(&png_json))
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO superseded_edits (session, chat_jid, msg_id, edit_ts, body_hash, keyed, media_form) \
+                 VALUES ('alpha', ?1, 'm1', 200, ?2, 0, 0)",
+                rusqlite::params![pn.as_str(), hash_token("b")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO superseded_edit_payloads (session, chat_jid, msg_id, edit_ts, payload_hash) \
+                 VALUES ('alpha', ?1, 'm1', 200, ?2)",
+                rusqlite::params![
+                    pn.as_str(),
+                    edit_payload_hash(Some("b"), "image", Some(&jpeg_json))
+                ],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "a",
+                    None,
+                    Some(200),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 400)),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "a fresh media edit at a settled key must apply when the discard names another caption"
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "b",
+                    None,
+                    Some(200),
+                    MessageKind::Image,
+                    Some(&media_meta("image/jpeg", 100)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the recorded B/JPEG replay must still be refused"
+        );
+        let _ = gif_json;
+    }
+
+    // Same settled-key rule on the edit fallback: a no-id A/GIF
+    // at the key must apply when the stored media was kept by
+    // the merge, while the recorded B/JPEG replay stays refused.
+    #[test]
+    fn settled_key_guard_allows_a_fresh_media_edit_on_the_fallback_path() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        let jpeg_json = serde_json::to_string(&media_meta("image/jpeg", 100)).unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, body, \
+                 media_json, edited, edit_ts, edit_payload_hash, edit_payload_ts, \
+                 edit_keyed, media_from_edit) \
+                 VALUES ('alpha', ?1, 'm1', ?1, 100, 'image', 'a', ?2, 1, 200, ?3, 200, 1, 0)",
+                rusqlite::params![
+                    pn.as_str(),
+                    png_json,
+                    edit_payload_hash(Some("a"), "image", Some(&png_json))
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO superseded_edits (session, chat_jid, msg_id, edit_ts, body_hash, keyed, media_form) \
+                 VALUES ('alpha', ?1, 'm1', 200, ?2, 0, 0)",
+                rusqlite::params![pn.as_str(), hash_token("b")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO superseded_edit_payloads (session, chat_jid, msg_id, edit_ts, payload_hash) \
+                 VALUES ('alpha', ?1, 'm1', 200, ?2)",
+                rusqlite::params![
+                    pn.as_str(),
+                    edit_payload_hash(Some("b"), "image", Some(&jpeg_json))
+                ],
+            )
+            .unwrap();
+        }
+        let mut fresh = msg("m1", &pn, &pn, 200, Some("a"), false);
+        fresh.kind = MessageKind::Image;
+        fresh.media = Some(media_meta("image/gif", 400));
+        fresh.edit_of = Some(MessageId("m1".to_owned()));
+        fresh.edit_timestamp_ms = Some(200);
+        assert!(
+            store.upsert_edited_message(&session, &fresh, None).unwrap(),
+            "a fresh media edit at a settled key must apply on the fallback path"
+        );
+        let mut replay = msg("m1", &pn, &pn, 200, Some("b"), false);
+        replay.kind = MessageKind::Image;
+        replay.media = Some(media_meta("image/jpeg", 100));
+        replay.edit_of = Some(MessageId("m1".to_owned()));
+        replay.edit_timestamp_ms = Some(200);
+        assert!(
+            !store
+                .upsert_edited_message(&session, &replay, None)
+                .unwrap(),
+            "the recorded B/JPEG replay must still be refused on the fallback path"
+        );
+    }
+
+    // CodeRabbit round 43, review 6214627875, lib.rs:4273-4274:
+    // a captionless media edit must not stamp the retained
+    // caption's body_ts and keyedness with the media key, or
+    // the merge records the caption as a keyed discard at a key
+    // no edit at that key ever supplied it at.
+    #[test]
+    fn captionless_media_edit_keeps_the_retained_caption_key() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // LID original, then a keyless caption edit to B: the
+        // caption is accepted with no key at all.
+        let mut original = msg("m1", &lid, &lid, 100, Some("x"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "b",
+                    Some(&MessageId("e-b".to_owned())),
+                    None,
+                    MessageKind::Image,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // A captionless PNG edit at 200 through the fallback:
+        // the media lands, the retained caption keeps its key.
+        let mut capless = msg("m1", &lid, &lid, 200, None, false);
+        capless.kind = MessageKind::Image;
+        capless.media = Some(media_meta("image/png", 200));
+        capless.edit_of = Some(MessageId("m1".to_owned()));
+        capless.edit_timestamp_ms = Some(200);
+        assert!(
+            store
+                .upsert_edited_message(&session, &capless, Some(&MessageId("e-png".to_owned())))
+                .unwrap(),
+            "the captionless media edit must land"
+        );
+        let (body_ts, edit_keyed): (i64, Option<i64>) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT body_ts, edit_keyed FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![lid.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            body_ts, 0,
+            "the retained caption's key must not move to the media key"
+        );
+        assert_eq!(
+            edit_keyed,
+            Some(0),
+            "the retained caption must stay keyless"
+        );
+        // PN copy A/GIF at 200, confirmed, wins the merge.
+        let mut pn_original = msg("m1", &pn, &pn, 100, Some("c0"), false);
+        pn_original.kind = MessageKind::Image;
+        pn_original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &pn_original).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "a",
+                    Some(&MessageId("e-a".to_owned())),
+                    Some(200),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut pair = msg("m2", &lid, &pn, 300, Some("pair"), false);
+        pair.sender_alt = Some(lid.clone());
+        store.learn_message_pairings(&session, &pair).unwrap();
+        let winner = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the winner must sit under pn");
+        assert_eq!(winner.body.as_deref(), Some("a"));
+        let keyed: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT keyed FROM superseded_edits \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND msg_id = 'm1' \
+                   AND edit_ts = 200 AND body_hash = ?2",
+                rusqlite::params![pn.as_str(), hash_token("b")],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            keyed, 0,
+            "the merge must not record B as a keyed discard at a key it never had"
+        );
+    }
+
+    // CodeRabbit round 43, review 6214627875, lib.rs:3894 and
+    // 4846: a carried-alias no-op must compare the supplied
+    // media, not just the caption. An unknown row holding A/JPEG
+    // with an unconfirmed alias, edited through that alias to
+    // A/PNG, must apply the PNG instead of confirming the alias
+    // on a delivery the row does not hold.
+    #[test]
+    fn carried_alias_noop_compares_the_supplied_media() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let jpeg_json = serde_json::to_string(&media_meta("image/jpeg", 100)).unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, body, \
+                 media_json, edited, edit_ts) \
+                 VALUES ('alpha', ?1, 'x1', ?1, 100, 'image', 'a', ?2, -1, 0)",
+                rusqlite::params![pn.as_str(), jpeg_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
+                 VALUES ('alpha', ?1, 'r2-edit-1', 'x1', 1, 0)",
+                rusqlite::params![pn.as_str()],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("x1".to_owned()),
+                    "a",
+                    Some(&MessageId("r2-edit-1".to_owned())),
+                    Some(900_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "a media-bearing edit through a carried alias must apply when its media differs"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "the supplied media must replace the stored media"
+        );
+    }
+
+    // Same carried-alias rule on the edit fallback.
+    #[test]
+    fn carried_alias_noop_compares_the_supplied_media_on_the_fallback_path() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let jpeg_json = serde_json::to_string(&media_meta("image/jpeg", 100)).unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, body, \
+                 media_json, edited, edit_ts) \
+                 VALUES ('alpha', ?1, 'x1', ?1, 100, 'image', 'a', ?2, -1, 0)",
+                rusqlite::params![pn.as_str(), jpeg_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
+                 VALUES ('alpha', ?1, 'r2-edit-1', 'x1', 1, 0)",
+                rusqlite::params![pn.as_str()],
+            )
+            .unwrap();
+        }
+        let mut delivery = msg("x1", &pn, &pn, 100, Some("a"), false);
+        delivery.kind = MessageKind::Image;
+        delivery.media = Some(media_meta("image/png", 200));
+        delivery.edit_of = Some(MessageId("x1".to_owned()));
+        delivery.edit_timestamp_ms = Some(900_000);
+        assert!(
+            store
+                .upsert_edited_message(
+                    &session,
+                    &delivery,
+                    Some(&MessageId("r2-edit-1".to_owned()))
+                )
+                .unwrap(),
+            "a media-bearing edit through a carried alias must apply on the fallback path"
+        );
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("x1".to_owned()))
+            .unwrap()
+            .expect("the row must still be stored");
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "the supplied media must replace the stored media"
+        );
+    }
+
+    // CodeRabbit round 43, review 6214627875, lib.rs:4038: the
+    // fallback body-discard lookup must honor media_form for an
+    // edit that carries its own id. The store treats an edit id
+    // equal to the target id as no distinct id, so a same-ID
+    // B/GIF edit is refused on the caption alone while the
+    // normal path applies it; a fresh payload must not be
+    // refused for carrying the target's id. A delivery with no
+    // id at all stays refused on the body alone, as the
+    // critic's A3 test requires.
+    #[test]
+    fn fallback_body_discard_honors_media_form_for_an_id_carrying_edit() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let jpeg_json = serde_json::to_string(&media_meta("image/jpeg", 100)).unwrap();
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, body, \
+                 media_json, edited, edit_ts, edit_payload_hash, edit_payload_ts, \
+                 edit_keyed, media_from_edit) \
+                 VALUES ('alpha', ?1, 'm1', ?1, 100, 'image', 'a', ?2, 1, 200, ?3, 200, 1, 0)",
+                rusqlite::params![
+                    pn.as_str(),
+                    jpeg_json,
+                    edit_payload_hash(Some("a"), "image", Some(&jpeg_json))
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO superseded_edits (session, chat_jid, msg_id, edit_ts, body_hash, keyed, media_form) \
+                 VALUES ('alpha', ?1, 'm1', 200, ?2, 0, 0)",
+                rusqlite::params![pn.as_str(), hash_token("b")],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO superseded_edit_payloads (session, chat_jid, msg_id, edit_ts, payload_hash) \
+                 VALUES ('alpha', ?1, 'm1', 200, ?2)",
+                rusqlite::params![
+                    pn.as_str(),
+                    edit_payload_hash(Some("b"), "image", Some(&png_json))
+                ],
+            )
+            .unwrap();
+        }
+        let mut noid = msg("m1", &pn, &pn, 200, Some("b"), false);
+        noid.kind = MessageKind::Image;
+        noid.media = Some(media_meta("image/gif", 400));
+        noid.edit_of = Some(MessageId("m1".to_owned()));
+        noid.edit_timestamp_ms = Some(200);
+        assert!(
+            !store.upsert_edited_message(&session, &noid, None).unwrap(),
+            "a delivery with no id at all stays refused on the discarded caption"
+        );
+        let mut fresh = msg("m1", &pn, &pn, 200, Some("b"), false);
+        fresh.kind = MessageKind::Image;
+        fresh.media = Some(media_meta("image/gif", 400));
+        fresh.edit_of = Some(MessageId("m1".to_owned()));
+        fresh.edit_timestamp_ms = Some(200);
+        assert!(
+            store
+                .upsert_edited_message(&session, &fresh, Some(&MessageId("m1".to_owned())))
+                .unwrap(),
+            "a same-ID B/GIF edit must apply past a B/PNG media_form 0 discard"
+        );
+        let mut replay = msg("m1", &pn, &pn, 200, Some("b"), false);
+        replay.kind = MessageKind::Image;
+        replay.media = Some(media_meta("image/png", 200));
+        replay.edit_of = Some(MessageId("m1".to_owned()));
+        replay.edit_timestamp_ms = Some(200);
+        assert!(
+            !store
+                .upsert_edited_message(&session, &replay, None)
+                .unwrap(),
+            "the recorded B/PNG replay must still be refused"
+        );
+    }
+
+    // CodeRabbit round 43, review 6214627875, lib.rs:4386 and
+    // 5355: a same-caption edit that supplies an explicit key
+    // records that keyedness, even when the caption does not
+    // change. A LID row edited keylessly to B, then edited again
+    // to B at explicit key 0, must have B recorded as a keyed
+    // discard when the merge keeps a confirmed PN caption C at
+    // zero, so a later id-less replay at zero cannot restore B.
+    #[test]
+    fn same_caption_edit_records_keyedness_at_an_explicit_key() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let original = msg("m1", &lid, &lid, 100, Some("x"), false);
+        store.upsert_message(&session, &original).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "b",
+                    Some(&MessageId("e-b1".to_owned())),
+                    None,
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "b",
+                    Some(&MessageId("e-b2".to_owned())),
+                    Some(0),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let pn_original = msg("m1", &pn, &pn, 100, Some("c0"), false);
+        store.upsert_message(&session, &pn_original).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "c",
+                    Some(&MessageId("e-c".to_owned())),
+                    Some(0),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut pair = msg("m2", &lid, &pn, 300, Some("pair"), false);
+        pair.sender_alt = Some(lid.clone());
+        store.learn_message_pairings(&session, &pair).unwrap();
+        let winner = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the winner must sit under pn");
+        assert_eq!(
+            winner.body.as_deref(),
+            Some("c"),
+            "the confirmed PN caption must win the merge"
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "b",
+                    None,
+                    Some(0),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "an id-less replay of the discarded B at zero must not restore it"
+        );
+    }
+
+    // Same keyedness rule on the edit fallback: the distinct-ID
+    // B at explicit key 0 arrives through the fallback's
+    // same-caption arm, and the later id-less replay at zero
+    // must still be refused after the merge.
+    #[test]
+    fn same_caption_edit_records_keyedness_at_an_explicit_key_on_the_fallback_path() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let original = msg("m1", &lid, &lid, 100, Some("x"), false);
+        store.upsert_message(&session, &original).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "b",
+                    Some(&MessageId("e-b1".to_owned())),
+                    None,
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut second = msg("m1", &lid, &lid, 0, Some("b"), false);
+        second.edit_of = Some(MessageId("m1".to_owned()));
+        second.edit_timestamp_ms = Some(0);
+        assert!(
+            store
+                .upsert_edited_message(&session, &second, Some(&MessageId("e-b2".to_owned())))
+                .unwrap(),
+            "the distinct-ID B at explicit key 0 must land through the fallback"
+        );
+        let pn_original = msg("m1", &pn, &pn, 100, Some("c0"), false);
+        store.upsert_message(&session, &pn_original).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "c",
+                    Some(&MessageId("e-c".to_owned())),
+                    Some(0),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut pair = msg("m2", &lid, &pn, 300, Some("pair"), false);
+        pair.sender_alt = Some(lid.clone());
+        store.learn_message_pairings(&session, &pair).unwrap();
+        let winner = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the winner must sit under pn");
+        assert_eq!(
+            winner.body.as_deref(),
+            Some("c"),
+            "the confirmed PN caption must win the merge"
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "b",
+                    None,
+                    Some(0),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "an id-less replay of the discarded B at zero must not restore it"
+        );
+    }
+
+    #[test]
+    fn legacy_keys_survive_a_watermark_raising_merge() {
+        // The phone number copy is a legacy delivery accepted
+        // at key 100. A first merge raises its watermark to
+        // 200 without accepting anything there. A second lid
+        // copy is a legacy delivery of the same payload accepted
+        // at 200: a different delivery, whose discard the second
+        // merge must record.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-legacy-key-carried-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let lid = "27170734866654@lid";
+        let lid2 = "19999999999999@lid";
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 1, 100)",
+                rusqlite::params![pn, png_json],
+            )
+            .unwrap();
+            // An unedited lid copy at key 200: merging it
+            // raises the survivor's watermark without accepting
+            // its content.
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption x', ?2, 0, 200)",
+                rusqlite::params![lid, png_json],
+            )
+            .unwrap();
+            // The second lid form, present since before the
+            // upgrade: the same payload accepted at key 200.
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 1, 200)",
+                rusqlite::params![lid2, png_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let lid_jid = Jid::parse(lid).unwrap();
+        let lid2_jid = Jid::parse(lid2).unwrap();
+        let mut trigger = msg("in2", &lid_jid, &lid_jid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn_jid.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption a"));
+        let mut trigger2 = msg("in3", &lid2_jid, &lid2_jid, 400, Some("trigger two"), false);
+        trigger2.sender_alt = Some(pn_jid.clone());
+        store.upsert_message(&session, &trigger2).unwrap();
+        // A distinct payload lands at key 200.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200),
+                    MessageKind::Image,
+                    Some(&media_meta("image/webp", 400)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The second lid delivery stays refused at its own key.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "a legacy delivery is identified by its acceptance key, not the merge watermark"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_keeps_legacy_evidence_when_the_winning_payload_survives() {
+        // The lid copy is a legacy edit holding B/PNG at key
+        // 200; the unedited phone number copy holds A/PNG with
+        // identical kind and media, so the merged row holds
+        // B/PNG, the winning delivery's own payload. The merge
+        // must carry that delivery's evidence with it: clearing
+        // it lets the legacy scan record B/PNG as discarded,
+        // refusing the redelivery that could confirm it.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-merge-keeps-winning-legacy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let lid = "27170734866654@lid";
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption b', ?2, 1, 200)",
+                rusqlite::params![lid, png_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 0, 0)",
+                rusqlite::params![pn, png_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let lid_jid = Jid::parse(lid).unwrap();
+        let mut trigger = msg("in2", &lid_jid, &lid_jid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn_jid.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(fetched.media, Some(media_meta("image/png", 200)));
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let (legacy, key): (i64, Option<i64>) = conn
+            .query_row(
+                "SELECT media_legacy, legacy_key FROM messages \
+                 WHERE session = 'legacy' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (legacy, key),
+            (1, Some(200)),
+            "the surviving payload's legacy evidence must be carried, not cleared"
+        );
+        let payload_hash = edit_payload_hash(Some("caption b"), "image", Some(&png_json));
+        let discarded: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM superseded_edit_payloads \
+                 WHERE session = 'legacy' AND chat_jid = ?1 AND msg_id = 'm1' \
+                   AND edit_ts = 200 AND payload_hash = ?2)",
+                rusqlite::params![pn, payload_hash],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+            != 0;
+        assert!(
+            !discarded,
+            "the scan must not record the surviving payload as discarded"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn divergent_merge_replacing_only_the_caption_clears_its_legacy_evidence() {
+        // The phone number copy is an inferred winner holding
+        // A/JPEG as a legacy delivery; the earlier unedited lid
+        // copy holds B with no media, so the merge stores B/JPEG:
+        // the media is kept as a fallback, but the caption the
+        // evidence describes is gone, so the evidence must go
+        // with it. Otherwise a later edit at that key records
+        // B/JPEG as a discarded legacy payload, refusing a
+        // first full delivery of it.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-caption-only-merge-clears-legacy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let lid = "27170734866654@lid";
+        let jpeg_json = serde_json::to_string(&media_meta("image/jpeg", 100)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     winner_rowid INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'text', 'caption b', NULL, 0, 0)",
+                rusqlite::params![lid],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts, winner_rowid) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 2, 0, 0)",
+                rusqlite::params![pn, jpeg_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let lid_jid = Jid::parse(lid).unwrap();
+        let mut trigger = msg("in2", &lid_jid, &lid_jid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn_jid.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/jpeg", 100)),
+            "the fallback media must be kept"
+        );
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let (legacy, key): (i64, Option<i64>) = conn
+            .query_row(
+                "SELECT media_legacy, legacy_key FROM messages \
+                 WHERE session = 'legacy' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (legacy, key),
+            (0, None),
+            "the replaced caption's legacy evidence must not survive the merge"
+        );
+        // A later edit at that key displaces the assembled
+        // B/JPEG combination: with the evidence cleared it
+        // records nothing, so a first full B/JPEG delivery
+        // still applies afterwards.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption c",
+                    Some(&MessageId("e5".to_owned())),
+                    Some(0),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(0),
+                    MessageKind::Image,
+                    Some(&media_meta("image/jpeg", 100)),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "the first full B/JPEG delivery must apply once the evidence is cleared"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_replacing_stored_media_clears_its_legacy_evidence() {
+        // The phone number copy is an inferred winner the
+        // backfill marks as a legacy delivery accepted at key
+        // 0. The earlier unedited lid copy carries different
+        // media, so the divergent rule replaces the stored
+        // media with it: the legacy marker and key still
+        // describe the replaced media unless the merge clears
+        // them.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-merge-clears-legacy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let lid = "27170734866654@lid";
+        seed_legacy_merge_db(&db, pn, lid, "caption a", "caption b", 0);
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let lid_jid = Jid::parse(lid).unwrap();
+        let mut trigger = msg("in2", &lid_jid, &lid_jid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn_jid.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "the earlier lid copy's media must replace the stored media"
+        );
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let (legacy, key): (i64, Option<i64>) = conn
+            .query_row(
+                "SELECT media_legacy, legacy_key FROM messages \
+                 WHERE session = 'legacy' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (legacy, key),
+            (0, None),
+            "the replaced media's legacy evidence must not survive the merge"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matching_caption_merge_replacing_stored_media_clears_its_legacy_evidence() {
+        // The same legacy evidence, cleared by the matching
+        // caption update instead: the earlier unedited lid
+        // copy carries the winning body with different media,
+        // so the merge follows the provenance to that copy.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-caption-merge-clears-legacy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let lid = "27170734866654@lid";
+        seed_legacy_merge_db(&db, pn, lid, "caption a", "caption a", 2);
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let lid_jid = Jid::parse(lid).unwrap();
+        let mut trigger = msg("in2", &lid_jid, &lid_jid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn_jid.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(
+            fetched.media,
+            Some(media_meta("image/png", 200)),
+            "the earlier lid copy's media must replace the stored media"
+        );
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let (legacy, key): (i64, Option<i64>) = conn
+            .query_row(
+                "SELECT media_legacy, legacy_key FROM messages \
+                 WHERE session = 'legacy' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (legacy, key),
+            (0, None),
+            "the replaced media's legacy evidence must not survive the merge"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pre-upgrade database for the merge legacy tests: the
+    /// phone number copy is an inferred winner the backfill
+    /// marks as a legacy delivery accepted at key 0, and the
+    /// lid copy is an unedited copy stored first, so the merge
+    /// rules pick it. The phone number row's winner rowid is
+    /// the caller's: 0 for the divergent case, its own rowid
+    /// for the matching caption case.
+    fn seed_legacy_merge_db(
+        db: &std::path::Path,
+        pn: &str,
+        lid: &str,
+        pn_body: &str,
+        lid_body: &str,
+        pn_winner_rowid: i64,
+    ) {
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        let jpeg_json = serde_json::to_string(&media_meta("image/jpeg", 100)).unwrap();
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages (\
+                 session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                 sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                 kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                 is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                 read_flag INTEGER NOT NULL DEFAULT 0, \
+                 edited INTEGER NOT NULL DEFAULT 0, \
+                 edit_ts INTEGER NOT NULL DEFAULT 0, \
+                 winner_rowid INTEGER NOT NULL DEFAULT 0, \
+                 PRIMARY KEY (session, chat_jid, id));",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages \
+             (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+             VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', ?2, ?3, 0, 0)",
+            rusqlite::params![lid, lid_body, png_json],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages \
+             (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts, winner_rowid) \
+             VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', ?2, ?3, 2, 0, ?4)",
+            rusqlite::params![pn, pn_body, jpeg_json, pn_winner_rowid],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn receipt_recovery_keeps_a_known_legacy_key_when_a_later_receipt_arrives() {
+        // The legacy media was accepted at key 100, and a
+        // later caption only edit at key 200 preserved it: the
+        // backfill keyed the row at 100, and the caption edit's
+        // receipt must not reassign that key to 200, although
+        // the watermark itself still recovers to 200.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-receipt-keeps-legacy-key-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id)); \
+                 CREATE TABLE message_aliases (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, \
+                     alias_id TEXT NOT NULL, canonical_id TEXT NOT NULL, \
+                     PRIMARY KEY (session, chat_jid, alias_id)); \
+                 CREATE TABLE operations (\
+                     op_id TEXT NOT NULL, session TEXT NOT NULL, \
+                     status TEXT NOT NULL, result_json TEXT NOT NULL, \
+                     content_hash TEXT NOT NULL DEFAULT '', \
+                     PRIMARY KEY (op_id, session));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 1, 100)",
+                rusqlite::params![pn, png_json],
+            )
+            .unwrap();
+            for (alias_id, op_id, key) in [("edit-1", "op1", 100_000), ("edit-2", "op2", 200_000)] {
+                conn.execute(
+                    "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                     VALUES ('legacy', ?1, ?2, 'm1')",
+                    rusqlite::params![pn, alias_id],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO operations (op_id, session, status, result_json) \
+                     VALUES (?2, 'legacy', 'done', ?1)",
+                    rusqlite::params![
+                        format!(
+                            "{{\"message_id\":\"{alias_id}\",\"chat_jid\":\"{pn}\",\"timestamp_unix\":100,\"edit_timestamp_ms\":{key}}}"
+                        ),
+                        op_id
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        let store = Store::open(&db).unwrap();
+        drop(store);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let (edit_ts, legacy, key): (i64, i64, Option<i64>) = conn
+            .query_row(
+                "SELECT edit_ts, media_legacy, legacy_key FROM messages \
+                 WHERE session = 'legacy' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(edit_ts, 200_000, "the watermark must still recover");
+        assert_eq!(
+            (legacy, key),
+            (1, Some(100)),
+            "the acceptance key must stay with the media delivery"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn receipt_recovery_leaves_an_unknown_legacy_key_alone_when_several_edits_match() {
+        // The backfill could not key this legacy row, and two
+        // edits match it: no single receipt identifies the
+        // media delivery, so the key stays unknown instead of
+        // taking one edit's key on a guess.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-receipt-unknown-legacy-key-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id)); \
+                 CREATE TABLE message_aliases (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, \
+                     alias_id TEXT NOT NULL, canonical_id TEXT NOT NULL, \
+                     PRIMARY KEY (session, chat_jid, alias_id)); \
+                 CREATE TABLE operations (\
+                     op_id TEXT NOT NULL, session TEXT NOT NULL, \
+                     status TEXT NOT NULL, result_json TEXT NOT NULL, \
+                     content_hash TEXT NOT NULL DEFAULT '', \
+                     PRIMARY KEY (op_id, session));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 1, 0)",
+                rusqlite::params![pn, png_json],
+            )
+            .unwrap();
+            for (alias_id, op_id, key) in [("edit-1", "op1", 100_000), ("edit-2", "op2", 200_000)] {
+                conn.execute(
+                    "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                     VALUES ('legacy', ?1, ?2, 'm1')",
+                    rusqlite::params![pn, alias_id],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO operations (op_id, session, status, result_json) \
+                     VALUES (?2, 'legacy', 'done', ?1)",
+                    rusqlite::params![
+                        format!(
+                            "{{\"message_id\":\"{alias_id}\",\"chat_jid\":\"{pn}\",\"timestamp_unix\":100,\"edit_timestamp_ms\":{key}}}"
+                        ),
+                        op_id
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        let store = Store::open(&db).unwrap();
+        drop(store);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let (edit_ts, legacy, key): (i64, i64, Option<i64>) = conn
+            .query_row(
+                "SELECT edit_ts, media_legacy, legacy_key FROM messages \
+                 WHERE session = 'legacy' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(edit_ts, 200_000, "the watermark must still recover");
+        assert_eq!(
+            (legacy, key),
+            (1, Some(0)),
+            "an ambiguous key must stay unknown, not take one edit's key"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn receipt_recovery_carries_the_recovered_key_into_legacy_key() {
+        // A legacy row the backfill keys at 0, whose saved send
+        // receipt supplies its actual edit key: startup raises
+        // the watermark from the receipt, so the acceptance key
+        // must follow it, or a replacement at the recovered key
+        // would skip recording the displaced legacy payload.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-receipt-legacy-key-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id)); \
+                 CREATE TABLE message_aliases (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, \
+                     alias_id TEXT NOT NULL, canonical_id TEXT NOT NULL, \
+                     PRIMARY KEY (session, chat_jid, alias_id)); \
+                 CREATE TABLE operations (\
+                     op_id TEXT NOT NULL, session TEXT NOT NULL, \
+                     status TEXT NOT NULL, result_json TEXT NOT NULL, \
+                     content_hash TEXT NOT NULL DEFAULT '', \
+                     PRIMARY KEY (op_id, session));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 1, 0)",
+                rusqlite::params![pn, png_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('legacy', ?1, 'edit-1', 'm1')",
+                rusqlite::params![pn],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO operations (op_id, session, status, result_json) \
+                 VALUES ('op1', 'legacy', 'done', ?1)",
+                rusqlite::params![r#"{"message_id":"edit-1","chat_jid":"6285196519731@s.whatsapp.net","timestamp_unix":100,"edit_timestamp_ms":200000}"#],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db).unwrap();
+        drop(store);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let (edit_ts, legacy, key): (i64, i64, Option<i64>) = conn
+            .query_row(
+                "SELECT edit_ts, media_legacy, legacy_key FROM messages \
+                 WHERE session = 'legacy' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(edit_ts, 200_000, "the receipt must raise the watermark");
+        assert_eq!(
+            (legacy, key),
+            (1, Some(200_000)),
+            "the acceptance key must follow the recovered key"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_replay_of_a_body_discarded_caption_is_refused() {
+        // A legacy lid edit carried only a caption (its media
+        // was never the edit's), so the merge records its body
+        // as discarded and no payload record exists. The same
+        // caption returning with media at the surviving key is
+        // the discarded edit in its full form: refused on both
+        // paths, as the body only form already is.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-body-discard-media-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let lid = "27170734866654@lid";
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'text', 'caption b', NULL, 1, 200000)",
+                rusqlite::params![lid],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let lid_jid = Jid::parse(lid).unwrap();
+        let mut winner = msg("m1", &pn_jid, &pn_jid, 100, Some("caption c"), false);
+        winner.kind = MessageKind::Image;
+        winner.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &winner).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption c",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut trigger = msg("in2", &lid_jid, &lid_jid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn_jid.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "a media delivery of a body discarded caption is the discarded edit"
+        );
+        let mut replay = msg("m1", &pn_jid, &pn_jid, 200, Some("caption b"), false);
+        replay.kind = MessageKind::Image;
+        replay.media = Some(media_meta("image/png", 200));
+        replay.edit_timestamp_ms = Some(200_000);
+        assert!(
+            !store
+                .upsert_edited_message(&session, &replay, None)
+                .unwrap(),
+            "the fallback must refuse it too"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_merge_upgrades_a_body_discard_to_its_media_form() {
+        // Two lid forms discard the same caption at the same
+        // key: the first copy holds media (its payloads are
+        // judged by the payload ledger), the second holds
+        // none. The discard that remains must refuse the
+        // edit's media bearing form too: the media-less
+        // discard is the one that leaves no payload record.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-body-discard-upgrade-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let lid = "27170734866654@lid";
+        let lid2 = "19999999999999@lid";
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption b', ?2, 0, 200000)",
+                rusqlite::params![lid, png_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'text', 'caption b', NULL, 0, 200000)",
+                rusqlite::params![lid2],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let lid_jid = Jid::parse(lid).unwrap();
+        let lid2_jid = Jid::parse(lid2).unwrap();
+        let mut winner = msg("m1", &pn_jid, &pn_jid, 100, Some("caption c"), false);
+        winner.kind = MessageKind::Image;
+        winner.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &winner).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption c",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        for (chat_jid, trigger_id) in [(&lid_jid, "in2"), (&lid2_jid, "in3")] {
+            let mut trigger = msg(
+                trigger_id,
+                chat_jid,
+                chat_jid,
+                300,
+                Some("trigger body"),
+                false,
+            );
+            trigger.sender_alt = Some(pn_jid.clone());
+            store.upsert_message(&session, &trigger).unwrap();
+        }
+        // The discarded caption in media form is refused: the
+        // media-less discard upgraded the record.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "a media-less discard of the same caption must refuse the media form"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_caption_change_clears_legacy_delivery_evidence() {
+        // A legacy lid row in the unknown edit state: a plain
+        // delivery rewrites its caption while its media stands.
+        // The combination is a current assembly, not the legacy
+        // delivery's result, so a merge must not record it as a
+        // discarded legacy payload.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-plain-caption-clears-legacy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let lid = "27170734866654@lid";
+        let jpeg_json = serde_json::to_string(&media_meta("image/jpeg", 100)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, -1, 200000)",
+                rusqlite::params![lid, jpeg_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let lid_jid = Jid::parse(lid).unwrap();
+        // The plain delivery rewrites the caption.
+        let mut plain = msg("m1", &lid_jid, &lid_jid, 100, Some("caption b"), false);
+        plain.kind = MessageKind::Image;
+        plain.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &plain).unwrap();
+        // A confirmed phone number winner at the same key.
+        let mut winner = msg("m1", &pn_jid, &pn_jid, 100, Some("caption d"), false);
+        winner.kind = MessageKind::Image;
+        winner.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &winner).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption d",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut trigger = msg("in2", &lid_jid, &lid_jid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn_jid.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        // A genuine first edit carrying the assembled
+        // combination is not a discarded legacy payload.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/jpeg", 100)),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "a plain caption change must clear the legacy evidence"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn displaced_legacy_payload_is_recorded_before_its_evidence_clears() {
+        // A legacy row's payload is displaced by a current
+        // build edit at its acceptance key: the edit records
+        // the legacy payload as discarded at that key before
+        // its own write clears the legacy evidence, so the
+        // payload's replay is refused like any displaced
+        // delivery's.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-displaced-legacy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 1, 200000)",
+                rusqlite::params![pn, png_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The displaced legacy payload's replay is refused.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the displaced legacy payload must be recorded at its acceptance key"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raised_watermark_is_not_a_legacy_acceptance_key() {
+        // A merge base row whose watermark a losing edit raised:
+        // the phone number copy accepted A/PNG at key 100000,
+        // then kept that content when a losing lid edit at
+        // 200000 raised its watermark, leaving the losing body
+        // as a superseded record at that key. The backfill must
+        // not read the raised watermark as the acceptance key:
+        // a later edit at 200000 displaces A/PNG, and its
+        // redelivery must still apply, as it did on the merge
+        // base, which had discarded the lid caption, not A.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-raised-watermark-key-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id)); \
+                 CREATE TABLE superseded_edits (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, msg_id TEXT NOT NULL, \
+                     edit_ts INTEGER NOT NULL, body_hash TEXT NOT NULL, \
+                     media_form INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, msg_id, edit_ts, body_hash));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 1, 200000)",
+                rusqlite::params![pn, png_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO superseded_edits \
+                 (session, chat_jid, msg_id, edit_ts, body_hash) \
+                 VALUES ('legacy', ?1, 'm1', 200000, ?2)",
+                rusqlite::params![pn, hash_token("caption d")],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption c",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/webp", 400)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "a watermark raised by a losing edit is not the legacy payload's acceptance key"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unchanged_caption_write_does_not_discard_the_legacy_payload() {
+        // A distinct id caption only write that changes neither
+        // the caption nor the media leaves the legacy payload
+        // standing: recording it as discarded would refuse the
+        // full delivery that could still confirm its media.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-unchanged-legacy-caption-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 1, 200000)",
+                rusqlite::params![pn, png_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    Some(&MessageId("e1".to_owned())),
+                    Some(200_000),
+                    MessageKind::Image,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "an unchanged caption write displaces nothing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_does_not_discard_a_payload_the_survivor_already_holds_as_legacy() {
+        // The phone number copy is a legacy fallback holding
+        // A/PNG at key 200000; the lid copy holds the same
+        // payload with a modern identity accepted at the same
+        // key. The merge leaves the phone number copy standing,
+        // so recording the lid payload as discarded would
+        // refuse the full redelivery that confirms the legacy
+        // media it already holds.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-merge-legacy-same-payload-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let lid = "27170734866654@lid";
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 1, 200000)",
+                rusqlite::params![pn, png_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let lid_jid = Jid::parse(lid).unwrap();
+        let mut lid_copy = msg("m1", &lid_jid, &lid_jid, 100, Some("original"), false);
+        lid_copy.kind = MessageKind::Image;
+        lid_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &lid_copy).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut trigger = msg("in2", &lid_jid, &lid_jid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn_jid.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "the survivor already holds this payload as a legacy delivery"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallback_replacing_a_legacy_row_records_its_payload() {
+        // The fallback path replaces a legacy row that appeared
+        // after the normal path missed it: the displaced legacy
+        // payload must be recorded at its acceptance key, like
+        // the normal path records it, or its replay restores
+        // media the new edit displaced.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-fallback-legacy-payload-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 1, 200000)",
+                rusqlite::params![pn, png_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let mut fallback = msg("m1", &pn_jid, &pn_jid, 100, Some("caption b"), false);
+        fallback.kind = MessageKind::Image;
+        fallback.media = Some(media_meta("image/gif", 300));
+        fallback.edit_timestamp_ms = Some(200_000);
+        assert!(store
+            .upsert_edited_message(&session, &fallback, None)
+            .unwrap());
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the fallback must record the legacy payload it displaced"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallback_caption_write_replacing_a_legacy_row_records_its_payload() {
+        // Same as the media fallback, for a caption only
+        // fallback write that changes the caption at the
+        // legacy delivery's acceptance key.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-fallback-legacy-caption-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                     session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                     sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                     kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                     is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                     read_flag INTEGER NOT NULL DEFAULT 0, \
+                     edited INTEGER NOT NULL DEFAULT 0, \
+                     edit_ts INTEGER NOT NULL DEFAULT 0, \
+                     PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 1, 200000)",
+                rusqlite::params![pn, png_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let mut fallback = msg("m1", &pn_jid, &pn_jid, 100, Some("caption b"), false);
+        fallback.edit_timestamp_ms = Some(200_000);
+        assert!(store
+            .upsert_edited_message(&session, &fallback, None)
+            .unwrap());
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the caption only fallback must record the legacy payload it displaced"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_snapshot_reads_only_the_announced_fields() {
+        // A standalone store on its own file, so the test can
+        // corrupt the stored sender directly.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-snapshot-fields-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("snapfields").unwrap();
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let mut original = msg("m1", &chat, &chat, 100, Some("caption a"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE messages SET sender_jid = 'not a jid' \
+                 WHERE session = 'snapfields'",
+                [],
+            )
+            .unwrap();
+        }
+        // A caption only edit of the message announces the
+        // stored body, kind, and media. Reading those fields
+        // must not depend on decoding the rest of the row: the
+        // corrupt sender makes a full row read fail, and the
+        // applied edit would lose its announcement with it.
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "caption b",
+                None,
+                Some(200),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let snapshot = snapshot.expect("the applied edit must return its snapshot");
+        assert_eq!(snapshot.body.as_deref(), Some("caption b"));
+        assert_eq!(snapshot.kind, MessageKind::Image);
+        assert_eq!(snapshot.media, Some(media_meta("image/jpeg", 100)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallback_alias_write_uses_the_resolved_target() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        // An edit with the distinct id e0 lands on m1, recording
+        // the alias e0 -> m1.
+        let mut original = msg("m1", &chat, &sender, 100, Some("caption a"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    Some(&MessageId("e0".to_owned())),
+                    Some(200),
+                    MessageKind::Image,
+                    Some(&media_meta("image/jpeg", 100)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // A fallback edit addressed through the alias, carrying
+        // the target's own id as its edit id, applies to the
+        // resolved target. It must not record a self alias for
+        // the target.
+        let mut via_alias = msg("e0", &chat, &sender, 200, Some("caption a"), false);
+        via_alias.kind = MessageKind::Image;
+        via_alias.media = Some(media_meta("image/png", 200));
+        via_alias.edit_timestamp_ms = Some(200);
+        assert!(store
+            .upsert_edited_message(&session, &via_alias, Some(&MessageId("m1".to_owned())),)
+            .unwrap());
+        // A later edit with the same addressing at a newer key
+        // is a new edit, not a redelivery of an alias that was
+        // never a distinct edit.
+        assert_eq!(
+            store
+                .apply_edit_detailed(
+                    &session,
+                    &chat,
+                    &MessageId("e0".to_owned()),
+                    "caption c",
+                    Some(&MessageId("m1".to_owned())),
+                    Some(300),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "no self alias may refuse a later edit carrying the target id"
+        );
     }
 
     #[test]
@@ -9852,6 +21471,1891 @@ mod tests {
             .unwrap()
             .expect("the current bodyless row must still be stored");
         assert_eq!(ordinary.id.0, "e3");
+    }
+
+    #[test]
+    fn address_only_edit_reconciles_the_legacy_envelope_it_came_through() {
+        // e0 already maps to m1, and a legacy envelope row
+        // shadows e0. A stale delivery addressed to e0 carrying
+        // e0 as its edit id resolves to m1, so its id is only
+        // an address, not a distinct edit id: the normalization
+        // removes it, and the envelope must still be reconciled
+        // so the address resolves to the edited message.
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "newer wording",
+                Some(&MessageId("e-new".to_owned())),
+                Some(300_000),
+            )
+            .unwrap());
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, \
+                 body, media_json, is_from_me, quoted_id, read_flag, edited) \
+                 VALUES ('alpha', ?1, 'e0', ?1, 200, 'other', NULL, NULL, 0, NULL, 0, -1)",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('alpha', ?1, 'e0', 'm1')",
+                params![pn.as_str()],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("e0".to_owned()),
+                    "stale wording",
+                    Some(&MessageId("e0".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Stale
+        );
+        let via_alias = store
+            .get_message(&session, &pn, &MessageId("e0".to_owned()))
+            .unwrap()
+            .expect("the addressed id must resolve to the edited message");
+        assert_eq!(via_alias.id.0, "m1");
+        assert_eq!(
+            via_alias.body.as_deref(),
+            Some("newer wording"),
+            "the stale path keeps the newer body"
+        );
+    }
+
+    #[test]
+    fn duplicate_replay_reconciles_the_legacy_envelope_it_came_through() {
+        // Same setup as the stale path: e0 maps to m1, and a
+        // legacy envelope row shadows e0. A delivery addressed
+        // to e0 carrying e0 as its edit id, at exactly the
+        // stored key with the stored body, is an exact replay:
+        // the duplicate return must still reconcile the
+        // envelope, or the address keeps resolving to it.
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "newer wording",
+                Some(&MessageId("e-new".to_owned())),
+                Some(300_000),
+            )
+            .unwrap());
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, \
+                 body, media_json, is_from_me, quoted_id, read_flag, edited) \
+                 VALUES ('alpha', ?1, 'e0', ?1, 200, 'other', NULL, NULL, 0, NULL, 0, -1)",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('alpha', ?1, 'e0', 'm1')",
+                params![pn.as_str()],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("e0".to_owned()),
+                    "newer wording",
+                    Some(&MessageId("e0".to_owned())),
+                    Some(300_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Duplicate
+        );
+        let via_alias = store
+            .get_message(&session, &pn, &MessageId("e0".to_owned()))
+            .unwrap()
+            .expect("the addressed id must resolve to the edited message");
+        assert_eq!(via_alias.id.0, "m1");
+        assert_eq!(
+            via_alias.body.as_deref(),
+            Some("newer wording"),
+            "the duplicate path keeps the newer body"
+        );
+    }
+
+    #[test]
+    fn duplicate_superseded_body_reconciles_the_legacy_envelope_it_came_through() {
+        // Same envelope setup, but the delivery is refused by
+        // the superseded body check instead of the exact replay
+        // check: its body lost a merge at the stored key. The
+        // duplicate return must reconcile the envelope too.
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "newer wording",
+                Some(&MessageId("e-new".to_owned())),
+                Some(300_000),
+            )
+            .unwrap());
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, \
+                 body, media_json, is_from_me, quoted_id, read_flag, edited) \
+                 VALUES ('alpha', ?1, 'e0', ?1, 200, 'other', NULL, NULL, 0, NULL, 0, -1)",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('alpha', ?1, 'e0', 'm1')",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO superseded_edits (session, chat_jid, msg_id, edit_ts, body_hash, media_form) \
+                 VALUES ('alpha', ?1, 'm1', 300000, ?2, 0)",
+                params![pn.as_str(), hash_token("b")],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("e0".to_owned()),
+                    "b",
+                    Some(&MessageId("e0".to_owned())),
+                    Some(300_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Duplicate
+        );
+        let via_alias = store
+            .get_message(&session, &pn, &MessageId("e0".to_owned()))
+            .unwrap()
+            .expect("the addressed id must resolve to the edited message");
+        assert_eq!(via_alias.id.0, "m1");
+    }
+
+    #[test]
+    fn duplicate_discarded_payload_reconciles_the_legacy_envelope_it_came_through() {
+        // Same envelope setup, but the delivery is refused by
+        // the payload discard check: its payload was recorded
+        // as discarded at the stored key. The duplicate return
+        // must reconcile the envelope too.
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "newer wording",
+                Some(&MessageId("e-new".to_owned())),
+                Some(300_000),
+            )
+            .unwrap());
+        let gif_json = serde_json::to_string(&media_meta("image/gif", 300)).unwrap();
+        let hash = edit_payload_hash(Some("b"), "image", Some(&gif_json));
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, \
+                 body, media_json, is_from_me, quoted_id, read_flag, edited) \
+                 VALUES ('alpha', ?1, 'e0', ?1, 200, 'other', NULL, NULL, 0, NULL, 0, -1)",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES ('alpha', ?1, 'e0', 'm1')",
+                params![pn.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO superseded_edit_payloads (session, chat_jid, msg_id, edit_ts, payload_hash) \
+                 VALUES ('alpha', ?1, 'm1', 300000, ?2)",
+                params![pn.as_str(), hash],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("e0".to_owned()),
+                    "b",
+                    Some(&MessageId("e0".to_owned())),
+                    Some(300_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate
+        );
+        let via_alias = store
+            .get_message(&session, &pn, &MessageId("e0".to_owned()))
+            .unwrap()
+            .expect("the addressed id must resolve to the edited message");
+        assert_eq!(via_alias.id.0, "m1");
+    }
+
+    #[test]
+    fn plain_upsert_changing_only_the_kind_clears_its_legacy_evidence() {
+        // An upgraded row holds A/Image/PNG with unknown
+        // provenance. A plain delivery with the same caption
+        // and media but outer kind Document changes the stored
+        // kind, assembling a payload no delivery supplied:
+        // the legacy marker must go with the replaced kind,
+        // or a later edit at the legacy key records the
+        // assembled payload as discarded and refuses it.
+        let Some((store, session, _chat, sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, body, \
+                 media_json, edited, edit_ts, media_from_edit, media_legacy, legacy_key) \
+                 VALUES ('alpha', ?1, 'm1', ?2, 100, 'image', 'caption a', ?3, 1, 0, -1, 1, 0)",
+                params![pn.as_str(), sender.as_str(), png_json],
+            )
+            .unwrap();
+        }
+        let mut redelivery = msg("m1", &pn, &pn, 100, Some("caption a"), false);
+        redelivery.kind = MessageKind::Document;
+        redelivery.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &redelivery).unwrap();
+        let (kind, legacy): (String, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT kind, media_legacy FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(kind, "document");
+        assert_eq!(
+            legacy, 0,
+            "the kind change replaces the legacy payload, so its evidence must go"
+        );
+    }
+
+    #[test]
+    fn history_clearing_forgets_payload_refusal_records_too() {
+        // The architecture row claims clearing or deleting
+        // history leaves payload refusal records behind, so a
+        // rebuilt history could be suppressed by a stale
+        // refusal. Each clearing writer deletes them in the
+        // same scope as the caption records: prove it for all
+        // three, and prove a rebuilt delivery applies after a
+        // clear instead of being refused by the old record.
+        fn store_with_payload_record() -> (Store, SessionId, Jid) {
+            let (store, session, _chat, _sender) = fixtures().expect("fixtures");
+            let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+            store
+                .upsert_message(&session, &msg("m1", &pn, &pn, 100, Some("a"), false))
+                .unwrap();
+            let gif_json = serde_json::to_string(&media_meta("image/gif", 300)).unwrap();
+            let hash = edit_payload_hash(Some("b"), "image", Some(&gif_json));
+            {
+                let conn = store.lock();
+                conn.execute(
+                    "INSERT INTO superseded_edit_payloads (session, chat_jid, msg_id, edit_ts, payload_hash) \
+                     VALUES ('alpha', ?1, 'm1', 100000, ?2)",
+                    params![pn.as_str(), hash],
+                )
+                .unwrap();
+            }
+            (store, session, pn)
+        }
+        fn payload_count(store: &Store) -> i64 {
+            let conn = store.lock();
+            conn.query_row("SELECT COUNT(*) FROM superseded_edit_payloads", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        }
+        let (store, session, pn) = store_with_payload_record();
+        assert_eq!(payload_count(&store), 1, "the record is seeded");
+        store.clear_chat(&session, &pn).unwrap();
+        assert_eq!(
+            payload_count(&store),
+            0,
+            "clear_chat must forget the record"
+        );
+        let (store, session, pn) = store_with_payload_record();
+        store.delete_chat(&session, &pn).unwrap();
+        assert_eq!(
+            payload_count(&store),
+            0,
+            "delete_chat must forget the record"
+        );
+        let (store, session, _pn) = store_with_payload_record();
+        store.remove_session(&session).unwrap();
+        assert_eq!(
+            payload_count(&store),
+            0,
+            "remove_session must forget the record"
+        );
+        // Rebuilt history: the same payload at the same key
+        // applies after the clear instead of being refused.
+        let (store, session, pn) = store_with_payload_record();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "x",
+                Some(&MessageId("e-x".to_owned())),
+                Some(100_000),
+            )
+            .unwrap());
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "b",
+                    None,
+                    Some(100_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "before the clear the old record refuses the payload"
+        );
+        store.clear_chat(&session, &pn).unwrap();
+        store
+            .upsert_message(&session, &msg("m1", &pn, &pn, 100, Some("a"), false))
+            .unwrap();
+        assert!(store
+            .apply_edit_at(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "x",
+                Some(&MessageId("e-x".to_owned())),
+                Some(100_000),
+            )
+            .unwrap());
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "b",
+                    None,
+                    Some(100_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "after the clear the rebuilt delivery must apply"
+        );
+    }
+
+    #[test]
+    fn divergent_merge_selecting_the_pn_row_keeps_its_legacy_evidence() {
+        // The phone number copy is a migrated inferred winner
+        // holding A/PNG at key 0; the earlier unedited lid copy
+        // holds B with no media, so the merge keeps A/PNG: the
+        // selected candidate is the phone number row itself, and
+        // clearing its evidence would let a later merge record
+        // the surviving payload as discarded. A second legacy
+        // lid copy holding the same A/PNG at key 0 must then
+        // record nothing, and a full redelivery of A/PNG at
+        // that key must apply instead of being refused.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-pn-row-merge-keeps-legacy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let lid = "27170734866654@lid";
+        let lid2 = "27170734866655@lid";
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                 session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                 sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                 kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                 is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                 read_flag INTEGER NOT NULL DEFAULT 0, \
+                 edited INTEGER NOT NULL DEFAULT 0, \
+                 edit_ts INTEGER NOT NULL DEFAULT 0, \
+                 winner_rowid INTEGER NOT NULL DEFAULT 0, \
+                 PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts, winner_rowid) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 2, 0, 0)",
+                rusqlite::params![pn, png_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'text', 'caption b', NULL, 0, 0)",
+                rusqlite::params![lid],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let lid_jid = Jid::parse(lid).unwrap();
+        let lid2_jid = Jid::parse(lid2).unwrap();
+        let mut trigger = msg("in2", &lid_jid, &lid_jid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn_jid.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption a"));
+        assert_eq!(fetched.media, Some(media_meta("image/png", 200)));
+        let (legacy, key): (i64, Option<i64>) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT media_legacy, legacy_key FROM messages \
+                 WHERE session = 'legacy' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            (legacy, key),
+            (1, Some(0)),
+            "the phone number row's own legacy evidence must survive the merge"
+        );
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, body, \
+                 media_json, edited, edit_ts, media_from_edit, media_legacy, legacy_key) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 1, 0, -1, 1, 0)",
+                rusqlite::params![lid2, png_json],
+            )
+            .unwrap();
+        }
+        store
+            .bind_owner(&session, &pn_jid, Some(&lid2_jid))
+            .unwrap();
+        let payload_hash = edit_payload_hash(Some("caption a"), "image", Some(&png_json));
+        let discarded: bool = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM superseded_edit_payloads \
+                 WHERE session = 'legacy' AND chat_jid = ?1 AND msg_id = 'm1' \
+                   AND edit_ts = 0 AND payload_hash = ?2)",
+                rusqlite::params![pn, payload_hash],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        } != 0;
+        assert!(
+            !discarded,
+            "the second merge must not record the surviving payload as discarded"
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(0),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "a full redelivery of the surviving payload must confirm it, not be refused"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edited_message_upsert_honors_a_media_form_discard_when_the_caption_matches() {
+        // A merge kept B/GIF and recorded the losing
+        // caption-only B with media_form = 1 at key 100000; a
+        // fresh distinct edit restored B and kept GIF. A plain
+        // B/PNG delivery with the same caption is a replay of
+        // the discarded media form, not a new edit: the edited
+        // message upsert must refuse it even though B is
+        // already stored.
+        let Some((store, session, _chat, sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let gif_json = serde_json::to_string(&media_meta("image/gif", 300)).unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, body, \
+                 media_json, edited, edit_ts, media_from_edit) \
+                 VALUES ('alpha', ?1, 'm1', ?2, 100, 'image', 'b', ?3, 1, 100000, 0)",
+                rusqlite::params![pn.as_str(), sender.as_str(), gif_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO superseded_edits (session, chat_jid, msg_id, edit_ts, body_hash, media_form) \
+                 VALUES ('alpha', ?1, 'm1', 100000, ?2, 1)",
+                rusqlite::params![pn.as_str(), hash_token("b")],
+            )
+            .unwrap();
+        }
+        let mut delivery = msg("m1", &pn, &pn, 100, Some("b"), false);
+        delivery.kind = MessageKind::Image;
+        delivery.media = Some(media_meta("image/png", 200));
+        delivery.edit_timestamp_ms = Some(100_000);
+        assert!(
+            !store
+                .upsert_edited_message(&session, &delivery, None)
+                .unwrap(),
+            "the discarded media form must not replace the kept media"
+        );
+        let media: Option<String> = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT media_json FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(media.as_deref(), Some(gif_json.as_str()));
+    }
+
+    #[test]
+    fn edit_path_honors_a_media_form_discard_when_the_caption_matches() {
+        // Same setup as the upsert path, through apply_edit:
+        // an id-less B/PNG delivery at the stored key with the
+        // stored caption is a replay of the discarded media
+        // form and must be refused, not applied over GIF.
+        let Some((store, session, _chat, sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let gif_json = serde_json::to_string(&media_meta("image/gif", 300)).unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, body, \
+                 media_json, edited, edit_ts, media_from_edit) \
+                 VALUES ('alpha', ?1, 'm1', ?2, 100, 'image', 'b', ?3, 1, 100000, 0)",
+                rusqlite::params![pn.as_str(), sender.as_str(), gif_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO superseded_edits (session, chat_jid, msg_id, edit_ts, body_hash, media_form) \
+                 VALUES ('alpha', ?1, 'm1', 100000, ?2, 1)",
+                rusqlite::params![pn.as_str(), hash_token("b")],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "b",
+                    None,
+                    Some(100_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the discarded media form must not replace the kept media"
+        );
+        let media: Option<String> = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT media_json FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(media.as_deref(), Some(gif_json.as_str()));
+    }
+
+    #[test]
+    fn keyless_reapply_carries_a_known_legacy_key_into_its_identity() {
+        // A migrated fallback holds A/PNG at key 200000 with a
+        // known legacy acceptance key but no modern hash. A
+        // keyless reapply of exactly that payload must carry
+        // the key into its modern identity: otherwise a later
+        // A/GIF edit at that key cannot record the displaced
+        // PNG, and a replay of PNG would restore it.
+        let Some((store, session, _chat, sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, body, \
+                 media_json, edited, edit_ts, media_from_edit, media_legacy, legacy_key) \
+                 VALUES ('alpha', ?1, 'm1', ?2, 100, 'image', 'a', ?3, 1, 200000, -1, 1, 200000)",
+                rusqlite::params![pn.as_str(), sender.as_str(), png_json],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "a",
+                    None,
+                    None,
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let (hash, key, legacy): (Option<String>, Option<i64>, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT edit_payload_hash, edit_payload_ts, media_legacy FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+        };
+        let png_hash = edit_payload_hash(Some("a"), "image", Some(&png_json));
+        assert_eq!(hash.as_deref(), Some(png_hash.as_str()));
+        assert_eq!(
+            key,
+            Some(200_000),
+            "the reapply keeps the legacy acceptance key"
+        );
+        assert_eq!(legacy, 0);
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let recorded: bool = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM superseded_edit_payloads \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND msg_id = 'm1' \
+                   AND edit_ts = 200000 AND payload_hash = ?2)",
+                rusqlite::params![pn.as_str(), png_hash],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        } != 0;
+        assert!(
+            recorded,
+            "the GIF edit must record the displaced PNG at its key"
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the displaced PNG must stay refused at its key"
+        );
+    }
+
+    #[test]
+    fn merge_records_a_caption_only_discard_at_explicit_key_zero() {
+        // The phone number copy keeps C/GIF at key 0; the lid
+        // copy is a confirmed caption-only B at the same key.
+        // The merge must record B as discarded at 0 even
+        // though the key is zero: it is an explicit key, not
+        // an unedited row's default. A fresh edit can restore
+        // B while keeping GIF, but a later B/PNG delivery at
+        // 0 is the discarded media form and must be refused.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-discard-at-key-zero-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let lid = "27170734866654@lid";
+        let gif_json = serde_json::to_string(&media_meta("image/gif", 300)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                 session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                 sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                 kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                 is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                 read_flag INTEGER NOT NULL DEFAULT 0, \
+                 edited INTEGER NOT NULL DEFAULT 0, \
+                 edit_ts INTEGER NOT NULL DEFAULT 0, \
+                 winner_rowid INTEGER NOT NULL DEFAULT 0, \
+                 PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption c', ?2, 1, 0)",
+                rusqlite::params![pn, gif_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'text', 'caption b', NULL, 1, 0)",
+                rusqlite::params![lid],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let lid_jid = Jid::parse(lid).unwrap();
+        let mut trigger = msg("in2", &lid_jid, &lid_jid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn_jid.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn_jid, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption c"));
+        assert_eq!(fetched.media, Some(media_meta("image/gif", 300)));
+        let recorded: bool = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM superseded_edits \
+                 WHERE session = 'legacy' AND chat_jid = ?1 AND msg_id = 'm1' \
+                   AND edit_ts = 0 AND body_hash = ?2 AND media_form = 1)",
+                rusqlite::params![pn, hash_token("caption b")],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        } != 0;
+        assert!(
+            recorded,
+            "the merge must record the discarded caption at its explicit key zero"
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    Some(&MessageId("e-restore".to_owned())),
+                    Some(0),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(0),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the discarded media form must not replace the kept media"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exact_replay_at_its_acceptance_key_records_no_discard() {
+        // The phone number copy holds legacy A/PNG at key 200;
+        // the lid copy accepted the same payload at the same
+        // key. Replaying that edit under the lid before pairing
+        // is an exact replay of a delivery that still stands:
+        // it must record nothing at its own acceptance key, or
+        // the merge imports the record and a later full A/PNG
+        // redelivery is refused instead of confirming the
+        // retained legacy media.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-replay-at-acceptance-key-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let lid = "27170734866654@lid";
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                 session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                 sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                 kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                 is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                 read_flag INTEGER NOT NULL DEFAULT 0, \
+                 edited INTEGER NOT NULL DEFAULT 0, \
+                 edit_ts INTEGER NOT NULL DEFAULT 0, \
+                 winner_rowid INTEGER NOT NULL DEFAULT 0, \
+                 PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 1, 200)",
+                rusqlite::params![pn, png_json],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 1, 200)",
+                rusqlite::params![lid, png_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let lid_jid = Jid::parse(lid).unwrap();
+        let png_hash = edit_payload_hash(Some("caption a"), "image", Some(&png_json));
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edit_payload_hash = ?2, edit_payload_ts = 200, \
+                 media_from_edit = 1, media_legacy = 0 \
+                 WHERE session = 'legacy' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![lid, png_hash],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the replay under the lid is an exact replay"
+        );
+        store.bind_owner(&session, &pn_jid, Some(&lid_jid)).unwrap();
+        let imported: bool = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM superseded_edit_payloads \
+                 WHERE session = 'legacy' AND chat_jid = ?1 AND msg_id = 'm1' \
+                   AND edit_ts = 200 AND payload_hash = ?2)",
+                rusqlite::params![pn, png_hash],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        } != 0;
+        assert!(
+            !imported,
+            "the merge must not import a discard for a payload that still stands"
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn_jid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    None,
+                    Some(200),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "a full redelivery of the retained legacy media must confirm it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn caption_change_at_the_same_key_records_the_displaced_media() {
+        // A same-key caption change by the current build
+        // displaces the accepted media edit and records it:
+        // the redelivery of the displaced payload is then
+        // refused. The architecture row describes the older
+        // writer leaving no such record; the current build
+        // leaves one on every path that displaces.
+        let Some((store, session, _chat, sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
+        let png_hash = edit_payload_hash(Some("a"), "image", Some(&png_json));
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, body, \
+                 media_json, edited, edit_ts, media_from_edit, edit_payload_hash, edit_payload_ts) \
+                 VALUES ('alpha', ?1, 'm1', ?2, 100, 'image', 'a', ?3, 1, 200000, 1, ?4, 200000)",
+                rusqlite::params![pn.as_str(), sender.as_str(), png_json, png_hash],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "b",
+                    Some(&MessageId("e-cap".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let recorded: bool = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM superseded_edit_payloads \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND msg_id = 'm1' \
+                   AND edit_ts = 200000 AND payload_hash = ?2)",
+                rusqlite::params![pn.as_str(), png_hash],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        } != 0;
+        assert!(
+            recorded,
+            "the caption change must record the media it displaced"
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "a",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the displaced media must stay refused at its key"
+        );
+    }
+
+    #[test]
+    fn keyless_caption_edits_are_not_recorded_as_zero_key_discards() {
+        // Both copies carry a caption from a keyless edit: the
+        // phone number copy keeps C, the lid copy loses B, and
+        // neither edit had a key. The merge must not record B at
+        // key 0: a later edit that explicitly supplies B at 0 is
+        // a new keyed edit, not a replay of a discarded one.
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut original_pn = msg("m1", &pn, &pn, 100, Some("caption a"), false);
+        original_pn.kind = MessageKind::Text;
+        store.upsert_message(&session, &original_pn).unwrap();
+        let mut original_lid = msg("m1", &lid, &lid, 100, Some("caption a"), false);
+        original_lid.kind = MessageKind::Text;
+        store.upsert_message(&session, &original_lid).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption c",
+                    Some(&MessageId("e-c".to_owned())),
+                    None,
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    Some(&MessageId("e-b".to_owned())),
+                    None,
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("caption c"));
+        let recorded: bool = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM superseded_edits \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND msg_id = 'm1' \
+                   AND edit_ts = 0 AND body_hash = ?2)",
+                rusqlite::params![pn.as_str(), hash_token("caption b")],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        } != 0;
+        assert!(
+            !recorded,
+            "a keyless caption must not be recorded as discarded at key 0"
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(0),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied,
+            "an explicit key zero edit of the losing caption must apply"
+        );
+    }
+
+    #[test]
+    fn keyless_caption_edit_discard_is_not_refused_by_the_fallback() {
+        // The same keyless setup as above, through the fallback
+        // path: the edited message upsert must store the key zero
+        // B edit instead of refusing it as a discarded body.
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut original_pn = msg("m1", &pn, &pn, 100, Some("caption a"), false);
+        original_pn.kind = MessageKind::Text;
+        store.upsert_message(&session, &original_pn).unwrap();
+        let mut original_lid = msg("m1", &lid, &lid, 100, Some("caption a"), false);
+        original_lid.kind = MessageKind::Text;
+        store.upsert_message(&session, &original_lid).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption c",
+                    Some(&MessageId("e-c".to_owned())),
+                    None,
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    Some(&MessageId("e-b".to_owned())),
+                    None,
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        let mut fallback = msg("m1", &pn, &pn, 100, Some("caption b"), false);
+        fallback.kind = MessageKind::Text;
+        // The fallback orders by the edit's key: carry key 0 so
+        // the discard check reads the record at that key. The
+        // call carries no edit id: a distinct id is a new edit
+        // that restores the caption by design, while a no-id
+        // delivery at the recorded key is the refused replay.
+        fallback.edit_timestamp_ms = Some(0);
+        assert!(
+            store
+                .upsert_edited_message(&session, &fallback, None)
+                .unwrap(),
+            "the fallback must store the key zero edit of the losing caption"
+        );
+    }
+
+    #[test]
+    fn explicit_zero_key_caption_edit_is_recorded_as_a_discard() {
+        // A genuine zero key discard keeps recording: the lid
+        // copy's caption was accepted at explicit key 0, so the
+        // merge records it and a later key zero redelivery of
+        // that caption is refused.
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut original_pn = msg("m1", &pn, &pn, 100, Some("caption a"), false);
+        original_pn.kind = MessageKind::Text;
+        store.upsert_message(&session, &original_pn).unwrap();
+        let mut original_lid = msg("m1", &lid, &lid, 100, Some("caption a"), false);
+        original_lid.kind = MessageKind::Text;
+        store.upsert_message(&session, &original_lid).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption c",
+                    Some(&MessageId("e-c".to_owned())),
+                    Some(0),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    Some(&MessageId("e-b".to_owned())),
+                    Some(0),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        let recorded: bool = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM superseded_edits \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND msg_id = 'm1' \
+                   AND edit_ts = 0 AND body_hash = ?2)",
+                rusqlite::params![pn.as_str(), hash_token("caption b")],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        } != 0;
+        assert!(
+            recorded,
+            "an explicit key zero discard must still be recorded"
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption b",
+                    None,
+                    Some(0),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Duplicate,
+            "the recorded zero key discard must refuse its redelivery"
+        );
+    }
+
+    #[test]
+    fn pairing_merge_media_change_publishes_the_committed_snapshot() {
+        // A plain PNG delivery in the phone number thread
+        // supplies the pairing; the lid copy holds a confirmed
+        // GIF edit with the same caption. Learning the pairing
+        // commits GIF to the phone number row, so the snapshot
+        // upsert must publish that committed GIF instead of
+        // returning nothing for the refused PNG.
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut original = msg("m1", &lid, &lid, 100, Some("caption a"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    Some(&MessageId("e-gif".to_owned())),
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut delivery = msg("m1", &pn, &pn, 300, Some("caption a"), false);
+        delivery.kind = MessageKind::Image;
+        delivery.media = Some(media_meta("image/png", 200));
+        delivery.sender_alt = Some(lid.clone());
+        let (stored, snapshot) = store.upsert_message_snapshot(&session, &delivery).unwrap();
+        assert!(!stored, "the refused PNG delivery is not stored");
+        let snapshot = snapshot.expect("the merge committed GIF must publish");
+        assert_eq!(snapshot.body.as_deref(), Some("caption a"));
+        assert_eq!(snapshot.kind, MessageKind::Image);
+        assert_eq!(snapshot.media, Some(media_meta("image/gif", 300)));
+    }
+
+    #[test]
+    fn unchanged_png_replay_after_a_gif_edit_stays_suppressed() {
+        // No pairing is learned here, so no merge changes the
+        // row: a PNG replay against the GIF edit is refused and
+        // publishes nothing, exactly as before.
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let mut original = msg("m1", &pn, &pn, 100, Some("caption a"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    Some(&MessageId("e-gif".to_owned())),
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut replay = msg("m1", &pn, &pn, 300, Some("caption a"), false);
+        replay.kind = MessageKind::Image;
+        replay.media = Some(media_meta("image/png", 200));
+        let (stored, snapshot) = store.upsert_message_snapshot(&session, &replay).unwrap();
+        assert!(!stored, "the refused PNG replay is not stored");
+        assert!(snapshot.is_none(), "an unchanged replay publishes nothing");
+    }
+
+    #[test]
+    fn pairing_merge_from_the_lid_thread_publishes_the_committed_snapshot() {
+        // The same merge change, supplied by a delivery in the
+        // lid thread instead: the phone number row holds PNG
+        // before the merge and GIF after it, so the snapshot
+        // upsert must publish GIF.
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut original_pn = msg("m1", &pn, &pn, 100, Some("caption a"), false);
+        original_pn.kind = MessageKind::Image;
+        original_pn.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &original_pn).unwrap();
+        let mut original_lid = msg("m1", &lid, &lid, 100, Some("caption a"), false);
+        original_lid.kind = MessageKind::Image;
+        original_lid.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original_lid).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    Some(&MessageId("e-gif".to_owned())),
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut delivery = msg("m1", &lid, &lid, 300, Some("caption a"), false);
+        delivery.kind = MessageKind::Image;
+        delivery.media = Some(media_meta("image/png", 200));
+        delivery.sender_alt = Some(pn.clone());
+        let (stored, snapshot) = store.upsert_message_snapshot(&session, &delivery).unwrap();
+        assert!(!stored, "the refused PNG delivery is not stored");
+        let snapshot = snapshot.expect("the merge committed GIF must publish");
+        assert_eq!(snapshot.body.as_deref(), Some("caption a"));
+        assert_eq!(snapshot.kind, MessageKind::Image);
+        assert_eq!(snapshot.media, Some(media_meta("image/gif", 300)));
+    }
+
+    #[test]
+    fn pairing_merge_that_changes_nothing_publishes_nothing() {
+        // The phone number copy already holds the GIF edit, so
+        // the merge changes nothing for this message: the PNG
+        // delivery in the lid thread is refused and publishes
+        // nothing. The baseline must be the phone number row,
+        // not the lid row the delivery arrived in.
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut original_pn = msg("m1", &pn, &pn, 100, Some("caption a"), false);
+        original_pn.kind = MessageKind::Image;
+        original_pn.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original_pn).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    Some(&MessageId("e-gif".to_owned())),
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut original_lid = msg("m1", &lid, &lid, 100, Some("caption a"), false);
+        original_lid.kind = MessageKind::Image;
+        original_lid.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original_lid).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    Some(&MessageId("e-png".to_owned())),
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut delivery = msg("m1", &lid, &lid, 300, Some("caption a"), false);
+        delivery.kind = MessageKind::Image;
+        delivery.media = Some(media_meta("image/png", 200));
+        delivery.sender_alt = Some(pn.clone());
+        let (stored, snapshot) = store.upsert_message_snapshot(&session, &delivery).unwrap();
+        assert!(!stored, "the refused PNG delivery is not stored");
+        assert!(
+            snapshot.is_none(),
+            "a merge that changes nothing publishes nothing"
+        );
+    }
+
+    #[test]
+    fn media_less_delivery_keeps_unknown_provenance_media() {
+        // A media-less edit stores an explicit empty caption;
+        // the original then fills the row's media with JPEG,
+        // leaving provenance unknown. A plain delivery carrying
+        // neither caption nor media must not clear that JPEG:
+        // it supplies nothing to replace the description with.
+        // A captionless delivery that does supply PNG still
+        // repairs the row.
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let original = msg("m1", &pn, &pn, 100, Some("hello"), false);
+        store.upsert_message(&session, &original).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "",
+                    Some(&MessageId("e-cap".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut fill = msg("m1", &pn, &pn, 100, Some("hello"), false);
+        fill.kind = MessageKind::Image;
+        fill.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &fill).unwrap();
+        let filled = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the message must be stored");
+        assert_eq!(filled.body.as_deref(), Some(""));
+        assert_eq!(filled.media, Some(media_meta("image/jpeg", 100)));
+        let bare = msg("m1", &pn, &pn, 300, None, false);
+        store.upsert_message(&session, &bare).unwrap();
+        let kept = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the message must be stored");
+        assert_eq!(kept.body.as_deref(), Some(""));
+        assert_eq!(kept.kind, MessageKind::Image);
+        assert_eq!(
+            kept.media,
+            Some(media_meta("image/jpeg", 100)),
+            "a delivery with no media must not clear the stored media"
+        );
+        let mut repair = msg("m1", &pn, &pn, 300, None, false);
+        repair.kind = MessageKind::Image;
+        repair.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &repair).unwrap();
+        let repaired = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the message must be stored");
+        assert_eq!(
+            repaired.media,
+            Some(media_meta("image/png", 200)),
+            "a delivery that supplies media still repairs the row"
+        );
+    }
+
+    #[test]
+    fn plain_redelivery_keeps_a_marked_rows_media_and_identity() {
+        // A plain redelivery must not overwrite the kind and
+        // media of a marked edited row, nor its accepted payload
+        // identity: the current upsert protects all three, so a
+        // rollback overwrite by an older writer cannot arise
+        // from current writes.
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let mut original = msg("m1", &pn, &pn, 100, Some("a"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "a",
+                    Some(&MessageId("e-png".to_owned())),
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/png", 200)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let stored_hash: Option<String> = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT edit_payload_hash FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert!(stored_hash.is_some(), "the media edit records its identity");
+        let mut stale = msg("m1", &pn, &pn, 300, Some("a"), false);
+        stale.kind = MessageKind::Image;
+        stale.media = Some(media_meta("image/gif", 300));
+        store.upsert_message(&session, &stale).unwrap();
+        let mut stale_body = msg("m1", &pn, &pn, 300, Some("b"), false);
+        stale_body.kind = MessageKind::Image;
+        stale_body.media = Some(media_meta("image/gif", 300));
+        store.upsert_message(&session, &stale_body).unwrap();
+        let kept = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the message must be stored");
+        assert_eq!(kept.body.as_deref(), Some("a"));
+        assert_eq!(kept.kind, MessageKind::Image);
+        assert_eq!(kept.media, Some(media_meta("image/png", 200)));
+        let kept_hash: Option<String> = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT edit_payload_hash FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(kept_hash, stored_hash, "the payload identity must survive");
+    }
+
+    #[test]
+    fn pairing_delivery_writes_to_the_chat_the_stored_mapping_names() {
+        // A delivery in the lid thread whose sender pair teaches
+        // the pairing writes to the phone number thread: the
+        // sender is the phone number, its alternate is the lid,
+        // and the chat pair alone names no phone number. The
+        // write must follow the mapping the learn stores, not
+        // the chat the delivery arrived in.
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut delivery = msg("m1", &lid, &pn, 300, Some("hello"), false);
+        delivery.sender_alt = Some(lid.clone());
+        store.upsert_message(&session, &delivery).unwrap();
+        assert!(
+            store
+                .get_message(&session, &pn, &MessageId("m1".to_owned()))
+                .unwrap()
+                .is_some(),
+            "the delivery must be stored under the phone number thread"
+        );
+        // The lookup above canonicalizes, so the absence of a
+        // stored lid row is checked raw: no row may keep the lid
+        // chat after the mapping names the phone number thread.
+        let lid_rows: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT COUNT(*) FROM messages WHERE session = 'alpha' AND chat_jid = ?1",
+                rusqlite::params![lid.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            lid_rows, 0,
+            "the delivery must not stay under the lid thread"
+        );
+    }
+
+    #[test]
+    fn pairing_delivery_follows_the_stored_mapping_over_a_new_pair() {
+        // The store already maps the lid to a first phone
+        // number; a delivery that pairs it with a second one
+        // must still write to the first: the insert keeps the
+        // stored mapping, so the destination follows it.
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let p1 = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let p2 = Jid::parse("6289999999999@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        store.bind_owner(&session, &p1, Some(&lid)).unwrap();
+        let mut delivery = msg("m1", &lid, &lid, 300, Some("hello"), false);
+        delivery.sender_alt = Some(p2.clone());
+        store.upsert_message(&session, &delivery).unwrap();
+        assert!(
+            store
+                .get_message(&session, &p1, &MessageId("m1".to_owned()))
+                .unwrap()
+                .is_some(),
+            "the delivery must be stored under the stored mapping"
+        );
+        assert!(
+            store
+                .get_message(&session, &p2, &MessageId("m1".to_owned()))
+                .unwrap()
+                .is_none(),
+            "the delivery must not follow the unstored pair"
+        );
+    }
+
+    #[test]
+    fn failed_upsert_leaves_the_pairing_merge_for_retry() {
+        // The pairing learn commits GIF to the phone number row
+        // and the upsert then fails on its own write: the whole
+        // attempt must roll back, so the retry learns the pairing
+        // and the merge again and still publishes the GIF
+        // snapshot. The failure is injected with a trigger that
+        // fires only for the upsert's write: the merge never
+        // sets the timestamp the trigger watches.
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut original = msg("m1", &lid, &lid, 100, Some("caption a"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    Some(&MessageId("e-gif".to_owned())),
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let mut delivery = msg("m1", &pn, &pn, 300, Some("caption a"), false);
+        delivery.kind = MessageKind::Image;
+        delivery.media = Some(media_meta("image/png", 200));
+        delivery.sender_alt = Some(lid.clone());
+        {
+            let conn = store.lock();
+            conn.execute(
+                "CREATE TRIGGER fail_upsert AFTER UPDATE ON messages \
+                 WHEN NEW.ts = 300 \
+                 BEGIN SELECT RAISE(ABORT, 'injected upsert failure'); END;",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(
+            store.upsert_message_snapshot(&session, &delivery).is_err(),
+            "the upsert must fail on its own write"
+        );
+        let mapping: bool = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM lid_pn_map \
+                 WHERE session = 'alpha' AND lid = ?1 AND pn = ?2)",
+                rusqlite::params![lid.as_str(), pn.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        } != 0;
+        assert!(!mapping, "a failed attempt must not keep the pairing");
+        assert!(
+            store
+                .get_message(&session, &pn, &MessageId("m1".to_owned()))
+                .unwrap()
+                .is_none(),
+            "a failed attempt must not commit the merge"
+        );
+        assert!(
+            store
+                .get_message(&session, &lid, &MessageId("m1".to_owned()))
+                .unwrap()
+                .is_some(),
+            "a failed attempt must leave the lid copy in place"
+        );
+        {
+            let conn = store.lock();
+            conn.execute("DROP TRIGGER fail_upsert", []).unwrap();
+        }
+        let (stored, snapshot) = store.upsert_message_snapshot(&session, &delivery).unwrap();
+        assert!(!stored, "the refused PNG delivery is not stored");
+        let snapshot = snapshot.expect("the retry must publish the merged GIF");
+        assert_eq!(snapshot.media, Some(media_meta("image/gif", 300)));
+    }
+
+    #[test]
+    fn plain_upsert_keeps_legacy_evidence_when_it_keeps_the_media() {
+        // A legacy row holds an empty caption and JPEG media
+        // with unknown provenance. A plain delivery carrying
+        // neither caption nor media keeps the stored kind and
+        // media, so it must also keep the legacy marker: the
+        // row's resulting values did not change.
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-legacy-kept-media-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let pn = "6285196519731@s.whatsapp.net";
+        let jpeg_json = serde_json::to_string(&media_meta("image/jpeg", 100)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (\
+                 session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                 sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                 kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                 is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                 read_flag INTEGER NOT NULL DEFAULT 0, \
+                 edited INTEGER NOT NULL DEFAULT 0, \
+                 edit_ts INTEGER NOT NULL DEFAULT 0, \
+                 winner_rowid INTEGER NOT NULL DEFAULT 0, \
+                 PRIMARY KEY (session, chat_jid, id));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages \
+                 (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+                 VALUES ('legacy', ?1, 'm1', ?1, 100, 'image', '', ?2, 1, 100000)",
+                rusqlite::params![pn, jpeg_json],
+            )
+            .unwrap();
+        }
+        let session = SessionId::new("legacy").unwrap();
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let pn_jid = Jid::parse(pn).unwrap();
+        let before: (i64, String, Option<String>) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT media_legacy, kind, media_json FROM messages \
+                 WHERE session = 'legacy' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(before.0, 1, "the legacy row must carry its marker");
+        let bare = msg("m1", &pn_jid, &pn_jid, 300, None, false);
+        store.upsert_message(&session, &bare).unwrap();
+        let after: (i64, String, Option<String>) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT media_legacy, kind, media_json FROM messages \
+                 WHERE session = 'legacy' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(after.1, "image", "the kind must stay image");
+        assert_eq!(
+            after.2.as_deref(),
+            Some(jpeg_json.as_str()),
+            "the media must stay JPEG"
+        );
+        assert_eq!(
+            after.0, 1,
+            "a delivery that changes nothing must keep the legacy marker"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
