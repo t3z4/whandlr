@@ -3539,6 +3539,28 @@ impl Store {
         session: &SessionId,
         msg: &NormalizedMessage,
     ) -> Result<(bool, Option<EditSnapshot>, i64), StoreError> {
+        let (stored, enriched, seq, _) = self.upsert_message_inner(session, msg, true)?;
+        Ok((stored, enriched, seq))
+    }
+
+    /// `upsert_message_snapshot` with the chat the row is filed
+    /// under as this call's transaction left it: the canonical
+    /// form of the delivery chat, resolved inside this call's
+    /// transaction after the pairings the delivery teaches are
+    /// inserted, so it is the chat the persist itself saw. The
+    /// publisher binds its clear to it instead of looking the
+    /// canonical chat up again after the persist returns: a
+    /// pairing learned by another delivery in between would
+    /// redirect that lookup onto a row this persist never saw,
+    /// and an ack for this delivery's mark could then clear a
+    /// fresh mark a merge set on that row. The fourth element
+    /// is that chat; the first three are as
+    /// `upsert_message_snapshot`.
+    pub fn upsert_message_snapshot_with_canonical_chat(
+        &self,
+        session: &SessionId,
+        msg: &NormalizedMessage,
+    ) -> Result<(bool, Option<EditSnapshot>, i64, Jid), StoreError> {
         self.upsert_message_inner(session, msg, true)
     }
 
@@ -3622,7 +3644,7 @@ impl Store {
         session: &SessionId,
         msg: &NormalizedMessage,
         want_snapshot: bool,
-    ) -> Result<(bool, Option<EditSnapshot>, i64), StoreError> {
+    ) -> Result<(bool, Option<EditSnapshot>, i64, Jid), StoreError> {
         let media_json = match &msg.media {
             Some(media) => Some(serde_json::to_string(media)?),
             None => None,
@@ -4066,7 +4088,7 @@ impl Store {
             }
         }
         tx.commit()?;
-        Ok((stored, enriched, seq))
+        Ok((stored, enriched, seq, chat_jid))
     }
 
     /// Store a message that arrived as an edit whose target was
@@ -17107,6 +17129,64 @@ mod tests {
         assert!(
             snapshot.is_some(),
             "the redelivery must surface the merged survivor while the mark stands"
+        );
+    }
+
+    // The persist call returns the chat the row is filed
+    // under as its own transaction left it, so the publisher
+    // can bind its clear to it: a pairing learned after the
+    // persist cannot redirect the clear onto a row the persist
+    // never saw. Before the pairing is learned the chat is the
+    // delivery chat itself; after it is learned the same call
+    // files the row under the phone number thread instead.
+    #[test]
+    fn persist_returns_the_canonical_chat_as_of_its_own_transaction() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid3 = Jid::parse("33333333333333@lid").unwrap();
+        let mut copy = msg("m1", &lid3, &lid3, 100, Some("caption x"), false);
+        copy.kind = MessageKind::Image;
+        copy.media = Some(media_meta("image/jpeg", 200));
+        let (stored, _snapshot, seq, chat) = store
+            .upsert_message_snapshot_with_canonical_chat(&session, &copy)
+            .unwrap();
+        assert!(stored, "control: the lid3 copy stores");
+        assert_eq!(
+            seq, 1,
+            "control: the lid3 copy carries a mark at sequence 1"
+        );
+        assert_eq!(
+            chat, lid3,
+            "the persist reports the delivery chat while no pairing is known"
+        );
+        // Learn the pairing now: the lookup moves, the captured
+        // chat does not.
+        let mut pair = msg("in3", &lid3, &lid3, 300, Some("trigger body"), false);
+        pair.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &pair).unwrap();
+        assert_eq!(
+            store.canonical_chat(&session, &lid3),
+            pn,
+            "control: the lookup now resolves the lid3 chat to the phone number thread"
+        );
+        assert_eq!(
+            chat, lid3,
+            "the captured chat stays the delivery chat after the pairing is learned"
+        );
+        // A later delivery under the now-paired chat files under
+        // the phone number thread.
+        let mut copy2 = msg("m2", &lid3, &lid3, 400, Some("caption x"), false);
+        copy2.kind = MessageKind::Image;
+        copy2.media = Some(media_meta("image/jpeg", 200));
+        let (stored2, _snapshot2, _seq2, chat2) = store
+            .upsert_message_snapshot_with_canonical_chat(&session, &copy2)
+            .unwrap();
+        assert!(stored2, "control: the second copy stores");
+        assert_eq!(
+            chat2, pn,
+            "the persist reports the phone number thread once the pairing is known"
         );
     }
 

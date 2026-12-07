@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ fix a stale ack clearing a merge's fresh mark when the pairing was learned after the delivery's persist: the publisher now clears against the chat the persist call itself resolved in its own transaction instead of looking the canonical chat up again afterwards, so a pairing learned in between cannot redirect the ack onto a row the persist never saw
 + fix a stale ack from a copy whose pairing was learned late clearing an earlier merge's fresh mark: the confirmed-edit, matching-caption, and divergent-copy steps now advance the mark sequence past every copy's sequence for the id, not only the winner's and the merging copy's, so an ack bound to a late-paired copy's mark cannot clear the merge's mark even when the content is byte-identical
 + fix a stale ack for the merging copy's mark clearing a divergent merge's fresh mark when another copy wins: the divergent-copy step now advances the mark sequence past the merging copy's sequence as well as the winning copy's, so an ack bound to the copy being merged cannot clear the merge's mark even when the content is byte-identical
 + fix a stale ack for an adopted copy's mark clearing a fresh repair mark a thread merge sets: the confirmed-edit, matching-caption, and divergent-copy steps now advance the mark sequence past the adopted copy's sequence, so an ack bound to the copy's mark cannot clear the merge's mark even when the content is byte-identical, while a merge that changes only provenance still leaves an in-flight ack valid

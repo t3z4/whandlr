@@ -562,12 +562,22 @@ pub fn merge_seq(persisted: u64, memory: u64) -> u64 {
 /// left it: the caller binds its clear to it, so a merge that
 /// (re)marks the row after the persist cannot have its mark
 /// cleared by this event's ack. It is 0 on the persist only
-/// route, which publishes nothing and clears nothing.
+/// route, which publishes nothing and clears nothing. The third
+/// element is the chat the row is filed under as the persist's
+/// own transaction left it, for a plain delivery: the caller
+/// binds its clear to it instead of looking the canonical chat
+/// up again after the persist returns, where a pairing learned
+/// in between would redirect the clear onto a row the persist
+/// never saw. An edit delivery still reports the canonical chat
+/// looked up after its persist returns, as before: the edit
+/// entry points do not return it, so the same window stays open
+/// for edits until they do. On the persist only route the third
+/// element is the delivery chat, which no caller uses.
 fn persist_incoming_message(
     store: &Store,
     session: &SessionId,
     message: &NormalizedMessage,
-) -> Result<Option<(NormalizedMessage, i64)>, whandlr_store::StoreError> {
+) -> Result<Option<(NormalizedMessage, i64, Jid)>, whandlr_store::StoreError> {
     persist_incoming_message_impl(store, session, message, true)
 }
 
@@ -590,7 +600,7 @@ fn persist_incoming_message_impl(
     session: &SessionId,
     message: &NormalizedMessage,
     want_snapshot: bool,
-) -> Result<Option<(NormalizedMessage, i64)>, whandlr_store::StoreError> {
+) -> Result<Option<(NormalizedMessage, i64, Jid)>, whandlr_store::StoreError> {
     if let Some(edit_of) = &message.edit_of {
         let body = match message.body.as_deref() {
             Some(body) => body,
@@ -652,9 +662,14 @@ fn persist_incoming_message_impl(
                 // Without a snapshot (the persist only route)
                 // the delivery itself stands in; that route
                 // publishes nothing, so the value is discarded.
+                // The chat is looked up after the edit's persist
+                // returns, as before: the edit entry points do
+                // not return the chat the persist saw, so the
+                // same window stays open for edits until they do.
+                let chat = store.canonical_chat(session, &message.chat_jid);
                 return Ok(match snapshot {
-                    Some(stored) => Some((event_message(message, &stored), seq)),
-                    None => Some((message.clone(), seq)),
+                    Some(stored) => Some((event_message(message, &stored), seq, chat)),
+                    None => Some((message.clone(), seq, chat)),
                 });
             }
             // A stale or duplicate edit changed nothing in the
@@ -700,16 +715,28 @@ fn persist_incoming_message_impl(
     // redelivery completing a marked row's inherited media
     // description): that committed enrichment publishes with
     // the stored content, like an applied edit.
-    let (stored, enriched, seq) = if want_snapshot {
-        store.upsert_message_snapshot(session, message)?
+    // The chat the row is filed under comes back with the
+    // snapshot on the publishing route, bound to the persist's
+    // own transaction: a pairing learned after this call returns
+    // cannot redirect the clear that follows the send onto a row
+    // the persist never saw. The persist only route publishes
+    // nothing, so it reports the delivery chat, which no caller
+    // uses.
+    let (stored, enriched, seq, chat) = if want_snapshot {
+        store.upsert_message_snapshot_with_canonical_chat(session, message)?
     } else {
-        (store.upsert_message(session, message)?, None, 0)
+        (
+            store.upsert_message(session, message)?,
+            None,
+            0,
+            message.chat_jid.clone(),
+        )
     };
     if stored {
-        return Ok(Some((message.clone(), seq)));
+        return Ok(Some((message.clone(), seq, chat)));
     }
     if let Some(snapshot) = enriched {
-        return Ok(Some((event_message(message, &snapshot), seq)));
+        return Ok(Some((event_message(message, &snapshot), seq, chat)));
     }
     Ok(None)
 }
@@ -964,13 +991,22 @@ impl SessionActor {
                 // The stored row the published event describes,
                 // captured while the delivery is in scope: the
                 // edit's target when the delivery is an edit, and
-                // the delivery itself otherwise. The chat is the
-                // canonical form of the delivery chat, the form
-                // the store files the row under once a pairing is
-                // known: a LID delivery that teaches a pairing
-                // moves the row to the phone number thread, so
-                // clearing under the delivery chat would match
-                // no row.
+                // the delivery itself otherwise. The chat comes
+                // back with the persist call, bound to the
+                // persist's own transaction: it is the form the
+                // store filed the row under, so a pairing learned
+                // by another delivery after the persist cannot
+                // redirect the clear that follows the send onto
+                // a row the persist never saw. A plain delivery
+                // that teaches a pairing itself still reports the
+                // phone number thread, since the persist resolved
+                // it after inserting the pairing; only a pairing
+                // learned after the persist leaves the delivery
+                // chat standing, and clearing under it then
+                // matches no row, which is the point: the merged
+                // row keeps its mark. An edit delivery still
+                // reports the chat looked up after its persist
+                // returns, as before.
                 let mut published_row: Option<(Jid, MessageId, i64)> = None;
                 if let Some(message) = event.message.clone() {
                     // Store first: an event whose message cannot
@@ -984,10 +1020,10 @@ impl SessionActor {
                     // store holds it, which the persist step
                     // returns.
                     match persist_incoming_message(&self.store, &self.id, &message) {
-                        Ok(Some((stored, seq))) => {
+                        Ok(Some((stored, seq, chat))) => {
                             event.message = Some(stored);
                             published_row = Some((
-                                self.store.canonical_chat(&self.id, &message.chat_jid),
+                                chat,
                                 message
                                     .edit_of
                                     .clone()
