@@ -3095,77 +3095,23 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
     let prompt_result = prompt_owner_confirmation("Type the new owner number to confirm: ", &guard);
     #[cfg(not(unix))]
     let prompt_result = prompt_owner_confirmation("Type the new owner number to confirm: ");
-    let line = match prompt_result {
-        Ok(Some(line)) => line,
-        Ok(None) => {
-            let result = owner_set_interrupted(&data_dir(cli), &sid, &new_owner);
-            #[cfg(unix)]
-            drop(guard);
-            return result;
-        }
-        Err(e) => {
-            // Check after dropping the guard: a signal recorded
-            // while the guard is being dropped must still reach
-            // the audit instead of the output error. When the
-            // flag is already set, the audit runs under SIGINT
-            // coverage first; the drop waits for in-flight
-            // handlers, so a second read catches a Ctrl-C that
-            // arrived between the first read and the drop.
-            #[cfg(unix)]
-            {
-                if OwnerPromptSigintGuard::interrupted() {
-                    let result = owner_set_interrupted(&data_dir(cli), &sid, &new_owner);
-                    drop(guard);
-                    return result;
-                }
-                drop(guard);
-                if OwnerPromptSigintGuard::interrupted() {
-                    // A Ctrl-C recorded while the guard was being
-                    // dropped still reaches the audit, under a
-                    // fresh guard so a further Ctrl-C cannot kill
-                    // the process before the row is written.
-                    let late_guard = OwnerPromptSigintGuard::install();
-                    let result = owner_set_interrupted(&data_dir(cli), &sid, &new_owner);
-                    drop(late_guard);
-                    return result;
-                }
-            }
-            return Err(e);
-        }
-    };
-    let outcome = confirm_owner_set(&data_dir(cli), &sid, &new_owner, &digits, &line);
-    // A Ctrl-C recorded after the prompt's last flag check must
-    // cancel the change instead of letting a matching answer
-    // proceed: route it to the denial audit before the owner
-    // changes or the daemon starts. A mismatched answer already
-    // wrote its own denial row, so it keeps its outcome and the
-    // attempt still writes at most one row.
     #[cfg(unix)]
-    let outcome = {
-        if outcome.is_ok() && OwnerPromptSigintGuard::interrupted() {
-            let result = owner_set_interrupted(&data_dir(cli), &sid, &new_owner);
-            drop(guard);
-            return result;
-        }
-        drop(guard);
-        if outcome.is_ok() && OwnerPromptSigintGuard::interrupted() {
-            // As above: a late signal still reaches the audit,
-            // under a fresh guard.
-            let late_guard = OwnerPromptSigintGuard::install();
-            let result = owner_set_interrupted(&data_dir(cli), &sid, &new_owner);
-            drop(late_guard);
-            return result;
-        }
-        // A Ctrl-C recorded after mismatch_rejection()
-        // sampled the flag but before the guard was dropped:
-        // the rejection was created synchronous, so mark it
-        // bounded here. The denial row is already written,
-        // so no second denial is appended.
-        match outcome {
-            Err(err) if OwnerPromptSigintGuard::interrupted() => Err(err.bounded()),
-            other => other,
-        }
-    };
+    let outcome = dispatch_owner_set_prompt(
+        &data_dir(cli),
+        &sid,
+        &new_owner,
+        &digits,
+        prompt_result,
+        guard,
+    );
+    #[cfg(not(unix))]
+    let outcome = dispatch_owner_set_prompt(
+        &data_dir(cli),
+        &sid,
+        &new_owner,
+        &digits,
+        prompt_result,
+    );
     outcome?;
     ensure_owner_set_session_exists(&data_dir(cli), &sid)?;
     let daemon = Daemon::start(daemon_config(cli, Adapter::Upstream))
@@ -3187,6 +3133,113 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
     result.map_err(|e| CliError::general(format!("changing the trusted owner failed: {e}")))?;
     println!("trusted owner for {sid} is now +{digits}");
     Ok(())
+}
+
+/// Dispatch the owner-set prompt result to its outcome: an
+/// interrupted prompt cancels with the interruption rejection,
+/// a typed line goes through the mismatch check, and a prompt
+/// error still lets a late Ctrl-C reach the audit. The guard
+/// is taken by value and dropped once the audit (if any) has
+/// returned, so SIGINT stays covered through it.
+#[cfg(unix)]
+fn dispatch_owner_set_prompt(
+    dir: &Path,
+    sid: &SessionId,
+    new_owner: &Jid,
+    digits: &str,
+    prompt_result: CliResult<Option<String>>,
+    guard: OwnerPromptSigintGuard,
+) -> CliResult<()> {
+let line = match prompt_result {
+    Ok(Some(line)) => line,
+    Ok(None) => {
+        let result = owner_set_interrupted(dir, sid, new_owner);
+        #[cfg(unix)]
+        drop(guard);
+        return result;
+    }
+    Err(e) => {
+        // Check after dropping the guard: a signal recorded
+        // while the guard is being dropped must still reach
+        // the audit instead of the output error. When the
+        // flag is already set, the audit runs under SIGINT
+        // coverage first; the drop waits for in-flight
+        // handlers, so a second read catches a Ctrl-C that
+        // arrived between the first read and the drop.
+        #[cfg(unix)]
+        {
+            if OwnerPromptSigintGuard::interrupted() {
+                let result = owner_set_interrupted(dir, sid, new_owner);
+                drop(guard);
+                return result;
+            }
+            drop(guard);
+            if OwnerPromptSigintGuard::interrupted() {
+                // A Ctrl-C recorded while the guard was being
+                // dropped still reaches the audit, under a
+                // fresh guard so a further Ctrl-C cannot kill
+                // the process before the row is written.
+                let late_guard = OwnerPromptSigintGuard::install();
+                let result = owner_set_interrupted(dir, sid, new_owner);
+                drop(late_guard);
+                return result;
+            }
+        }
+        return Err(e);
+    }
+};
+let outcome = confirm_owner_set(dir, sid, new_owner, digits, &line);
+// A Ctrl-C recorded after the prompt's last flag check must
+// cancel the change instead of letting a matching answer
+// proceed: route it to the denial audit before the owner
+// changes or the daemon starts. A mismatched answer already
+// wrote its own denial row, so it keeps its outcome and the
+// attempt still writes at most one row.
+{
+    if outcome.is_ok() && OwnerPromptSigintGuard::interrupted() {
+        let result = owner_set_interrupted(dir, sid, new_owner);
+        drop(guard);
+        return result;
+    }
+    drop(guard);
+    if outcome.is_ok() && OwnerPromptSigintGuard::interrupted() {
+        // As above: a late signal still reaches the audit,
+        // under a fresh guard.
+        let late_guard = OwnerPromptSigintGuard::install();
+        let result = owner_set_interrupted(dir, sid, new_owner);
+        drop(late_guard);
+        return result;
+    }
+    // A Ctrl-C recorded after mismatch_rejection()
+    // sampled the flag but before the guard was dropped:
+    // the rejection was created synchronous, so mark it
+    // bounded here. The denial row is already written,
+    // so no second denial is appended.
+    match outcome {
+        Err(err) if OwnerPromptSigintGuard::interrupted() => Err(err.bounded()),
+        other => other,
+    }
+}
+}
+
+/// The same dispatch without a SIGINT guard: no prompt
+/// interruption is covered on this platform, so an
+/// interrupted prompt and a typed line take the same two
+/// branches as above, minus the late-Ctrl-C handling.
+#[cfg(not(unix))]
+fn dispatch_owner_set_prompt(
+    dir: &Path,
+    sid: &SessionId,
+    new_owner: &Jid,
+    digits: &str,
+    prompt_result: CliResult<Option<String>>,
+) -> CliResult<()> {
+    let line = match prompt_result {
+        Ok(Some(line)) => line,
+        Ok(None) => return owner_set_interrupted(dir, sid, new_owner),
+        Err(e) => return Err(e),
+    };
+    confirm_owner_set(dir, sid, new_owner, digits, &line)
 }
 
 /// The Ctrl-C path of `session owner-set`: the operator interrupted
@@ -7537,6 +7590,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
+
 
     /// Install the default SIGINT disposition for a handler test:
     /// the test binary may be launched with SIGINT ignored (a
