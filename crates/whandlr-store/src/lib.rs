@@ -4288,10 +4288,17 @@ impl Store {
                             }
                         }
                     }
+                    // A delivery with no caption is a media only
+                    // edit: the media acceptance key is the edit
+                    // timestamp, but the retained caption keeps
+                    // its own key and keyedness. Stamping the
+                    // media key onto the caption would let a merge
+                    // record the caption as a keyed discard at a
+                    // key no edit ever supplied it at.
                     tx.execute(
                         "UPDATE messages SET body = ?4, edited = 1, \
-                         edit_ts = MAX(edit_ts, ?5), body_ts = ?5, kind = ?6, media_json = ?7, \
-                         edit_payload_hash = ?8, edit_payload_ts = ?5, edit_keyed = ?9, \
+                         edit_ts = MAX(edit_ts, ?5), body_ts = CASE WHEN ?10 = 1 THEN body_ts ELSE ?5 END, kind = ?6, media_json = ?7, \
+                         edit_payload_hash = ?8, edit_payload_ts = ?5, edit_keyed = CASE WHEN ?10 = 1 THEN edit_keyed ELSE ?9 END, \
                          media_from_edit = 1, media_legacy = 0 \
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                         params![
@@ -4304,6 +4311,7 @@ impl Store {
                             media_json,
                             delivery_payload_hash,
                             keyed,
+                            i64::from(msg.body.is_none()),
                         ],
                     )?;
                 } else {
