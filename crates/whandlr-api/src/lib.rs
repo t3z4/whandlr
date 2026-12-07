@@ -793,7 +793,7 @@ async fn openapi(State(state): State<ApiState>, req: axum::extract::Request) -> 
             "Cursor": { "name": "cursor", "in": "query", "schema": { "type": "string" }, "description": "the next_cursor value from the previous page" },
             "Query": { "name": "query", "in": "query", "schema": { "type": "string" }, "description": "name or JID substring filter" },
             "OnlyUnread": { "name": "only_unread", "in": "query", "schema": { "type": "boolean" } },
-            "KeepDir": { "name": "keep_dir", "in": "query", "schema": { "type": "boolean" }, "description": "on session removal, drop the registry row but leave the session directory on disk, with a .whandlr-retained record in it naming the removed session" },
+            "KeepDir": { "name": "keep_dir", "in": "query", "schema": { "type": "boolean" }, "description": "on session removal, drop the registry row but leave the session directory on disk, with a .whandlr-retained record left in it when the directory accepts one, naming the removed session" },
             "Chat": { "name": "chat", "in": "query", "schema": { "type": "string" }, "description": "chat JID" },
             "ChatRequired": { "name": "chat", "in": "query", "required": true, "schema": { "type": "string" }, "description": "chat JID" },
             "TimeoutSecs": { "name": "timeout_secs", "in": "query", "schema": { "type": "integer" }, "description": "max seconds to wait for a new message" },
@@ -1087,12 +1087,13 @@ async fn remove_session(
 
 /// `?keep_dir=true` on session removal: drop the registry row
 /// but leave the session directory on disk, with a
-/// `.whandlr-retained` record in it naming the removed session
-/// so the leftover credentials can be found for a full deletion
-/// retry. A failed add over a directory that pre-existed the run
-/// cleans up with this, so the directory, which may hold another
-/// session's credentials, survives. Without it removal deletes
-/// the directory too.
+/// `.whandlr-retained` record left in it when the directory
+/// accepts one, naming the removed session so the leftover
+/// credentials can be found for a full deletion retry. A failed
+/// add over a directory that pre-existed the run cleans up with
+/// this, so the directory, which may hold another session's
+/// credentials, survives. Without it removal deletes the
+/// directory too.
 #[derive(Debug, Deserialize)]
 struct RemoveQuery {
     keep_dir: Option<bool>,

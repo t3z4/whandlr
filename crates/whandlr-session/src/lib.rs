@@ -796,9 +796,11 @@ pub struct Daemon {
 /// memory and is never copied; the copy rebuilds it from the WAL
 /// on open. The copy lives in a fresh owner-only directory under
 /// the system temp dir, created exclusively with an unpredictable
-/// name, and is removed when the check returns; it briefly holds
-/// the same rows the data directory holds, for the same local
-/// user only.
+/// name, and is removed when the check returns; a snapshot left
+/// behind by a killed process is swept by the next check, which
+/// only removes directories whose owner pid is dead. It briefly
+/// holds the same rows the data directory holds, for the same
+/// local user only.
 /// Returns `None` when the copy cannot be built or opened, so the
 /// caller keeps refusing the start.
 fn required_session_in_recovered_copy(data_dir: &Path, required: &SessionId) -> Option<bool> {
@@ -845,6 +847,8 @@ impl Drop for RecoveryDir {
 /// local user before the copy lands in it.
 fn create_recovery_dir() -> Option<RecoveryDir> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    #[cfg(unix)]
+    sweep_stale_recovery_dirs();
     for _ in 0..16 {
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -880,6 +884,50 @@ fn create_recovery_dir() -> Option<RecoveryDir> {
     None
 }
 
+/// Remove recovery directories left behind by processes that are
+/// no longer running: an abrupt kill cannot run the Drop cleanup,
+/// so the next check sweeps snapshots whose owner pid is dead.
+/// Only entries that parse as a recovery directory of a dead pid
+/// and are real directories go: a live pid, an unparsable name,
+/// or a symlink is always left alone.
+#[cfg(unix)]
+fn sweep_stale_recovery_dirs() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("whandlr-required-session-") else {
+            continue;
+        };
+        let Some(pid_str) = rest.split('-').next() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<libc::pid_t>() else {
+            continue;
+        };
+        if pid <= 0 {
+            continue;
+        }
+        // A process that exists, or one owned by another user
+        // (EPERM), reads as alive: only a confirmed dead pid is
+        // swept, so a live check never loses its directory.
+        let dead = unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM);
+        if !dead {
+            continue;
+        }
+        let path = entry.path();
+        if !matches!(std::fs::symlink_metadata(&path), Ok(meta) if meta.is_dir()) {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(&path);
+    }
+}
+
 /// Whether `path` is a regular file, checked without blocking:
 /// opening a FIFO for reading would block forever, so the open
 /// uses O_NONBLOCK and the opened handle is verified regular,
@@ -912,7 +960,13 @@ fn is_regular_file_nonblocking(path: &Path) -> bool {
 /// deletion can find the orphaned directory and know which
 /// removed session it belonged to. A directory that was swapped
 /// for a symlink is never written through: the marker goes only
-/// into a real directory.
+/// into a real directory. The marker itself is created
+/// exclusively: a pre-planted entry at its path, including a
+/// symlink, is never opened or followed, and when one already
+/// exists the record stands as-is. Best effort throughout: a
+/// directory that cannot take the record still has its row
+/// dropped, so the marker is promised only when the directory
+/// accepts it.
 fn leave_retained_marker(dir: &Path, id: &SessionId) {
     let is_real_dir = matches!(std::fs::symlink_metadata(dir), Ok(meta) if meta.is_dir());
     if !is_real_dir {
@@ -922,13 +976,20 @@ fn leave_retained_marker(dir: &Path, id: &SessionId) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let _ = std::fs::write(
-        dir.join(".whandlr-retained"),
-        format!(
-            "session: {}\nretained_by: session_remove_keep_dir\nretained_unix: {retained_unix}\n",
-            id.as_str()
-        ),
+    let content = format!(
+        "session: {}\nretained_by: session_remove_keep_dir\nretained_unix: {retained_unix}\n",
+        id.as_str()
     );
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    if let Ok(mut file) = options.open(dir.join(".whandlr-retained")) {
+        let _ = std::io::Write::write_all(&mut file, content.as_bytes());
+    }
 }
 
 impl Daemon {
@@ -1756,10 +1817,11 @@ impl Daemon {
     /// pre-existed the run: only the registry row and in-memory
     /// state go, so a directory that may hold another session's
     /// credentials survives. A `.whandlr-retained` record is left
-    /// in the kept directory naming the removed session, so the
-    /// leftover credentials can be found again for a full
-    /// deletion retry. A caller that created the directory
-    /// itself must use `remove_session` instead.
+    /// in the kept directory when the directory accepts it, naming
+    /// the removed session, so the leftover credentials can be
+    /// found again for a full deletion retry. A caller that
+    /// created the directory itself must use `remove_session`
+    /// instead.
     pub async fn remove_session_keep_dir(
         &self,
         caller: &Caller,
