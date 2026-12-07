@@ -6782,9 +6782,7 @@ mod tests {
                 unsafe {
                     libc::close(read_fd);
                 }
-                return Err(
-                    "the prompt reader did not return within 5 seconds of SIGINT".into(),
-                );
+                return Err("the prompt reader did not return within 5 seconds of SIGINT".into());
             }
         };
         let _ = reader.join();
@@ -6855,9 +6853,7 @@ mod tests {
                 unsafe {
                     libc::close(read_fd);
                 }
-                return Err(
-                    "the prompt reader did not return within 5 seconds of SIGINT".into(),
-                );
+                return Err("the prompt reader did not return within 5 seconds of SIGINT".into());
             }
         };
         let _ = reader.join();
@@ -6922,8 +6918,9 @@ mod tests {
                 unsafe {
                     libc::close(read_fd);
                 }
-                return Err("the blocking prompt reader did not return within 5 seconds of SIGINT"
-                    .into());
+                return Err(
+                    "the blocking prompt reader did not return within 5 seconds of SIGINT".into(),
+                );
             }
         };
         let _ = reader.join();
