@@ -1196,22 +1196,31 @@ impl Rest {
             .is_ok()
     }
 
-    /// Probe daemon reachability, reporting a client build failure
-    /// distinctly from a down daemon: callers that fall back to the
-    /// local registry need to know whether the daemon is known to
-    /// be down or its state is unknown, and the outcome is computed
-    /// once so the fallback warning reports the error that selected
-    /// the fallback instead of retrying the build.
+    /// Probe daemon reachability, reporting a down daemon distinctly
+    /// from an unknown one: callers that fall back to the local
+    /// registry need to know whether the daemon is known to be down
+    /// or its state is unknown, and the outcome is computed once so
+    /// the fallback warning reports the error that selected the
+    /// fallback instead of retrying the build. Only a refused
+    /// connection means down; any other failure (a client that
+    /// could not be built, a TLS handshake against a running
+    /// daemon, a non-success status) leaves the state unknown.
     async fn health(&self) -> RestHealth {
-        match self.client() {
-            Err(err) => RestHealth::BuildFailed(err.message),
-            Ok(_) => {
-                if self.health_ok().await {
-                    RestHealth::Up
-                } else {
-                    RestHealth::Down
-                }
+        let client = match self.client() {
+            Ok(client) => client,
+            Err(err) => return RestHealth::Unknown(err.message),
+        };
+        let url = format!("{}/v1/health", self.base);
+        match client.get(&url).send().await {
+            Ok(response) if response.status().is_success() => RestHealth::Up,
+            Ok(response) => {
+                RestHealth::Unknown(format!("daemon returned {}", response.status()))
             }
+            Err(err) if connection_refused(&err) => RestHealth::Down,
+            Err(err) => RestHealth::Unknown(format!(
+                "cannot reach the daemon at {}: {err}",
+                self.base
+            )),
         }
     }
 
@@ -3264,22 +3273,42 @@ fn ensure_owner_set_session_exists(dir: &Path, sid: &SessionId) -> CliResult<()>
 }
 
 /// Outcome of a daemon reachability probe: the daemon answered,
-/// it did not answer, or the REST client itself could not be built
-/// (so no request was sent and the daemon state is unknown).
+/// nothing is listening (so the daemon is down), or the daemon
+/// state is unknown (the REST client could not be built, the
+/// request failed another way, or the daemon answered with a
+/// non-success status) with the reason why.
 enum RestHealth {
     Up,
     Down,
-    BuildFailed(String),
+    Unknown(String),
+}
+
+/// True when a request failed because nothing is listening on the
+/// other end: the daemon is down, not merely unreachable. Any
+/// other failure (a TLS handshake against a running daemon, a
+/// timeout) leaves the daemon state unknown.
+fn connection_refused(err: &reqwest::Error) -> bool {
+    use std::error::Error as _;
+    let mut source = err.source();
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if io.kind() == std::io::ErrorKind::ConnectionRefused {
+                return true;
+            }
+        }
+        source = cause.source();
+    }
+    false
 }
 
 /// Warn when a session command falls back to the local registry
-/// because the REST client could not be built: no health request
-/// was sent, so the daemon may still be running and the local
-/// answer is a fallback, not the daemon's. The caller passes the
-/// outcome of the probe that selected the fallback; the build is
-/// not retried here.
+/// because the daemon state could not be established: no health
+/// answer was received, so the daemon may still be running and
+/// the local answer is a fallback, not the daemon's. The caller
+/// passes the outcome of the probe that selected the fallback; the
+/// build is not retried here.
 fn warn_local_fallback(health: &RestHealth) {
-    if let RestHealth::BuildFailed(message) = health {
+    if let RestHealth::Unknown(message) = health {
         eprintln!(
             "warning: the daemon could not be checked over REST ({message}); showing the local registry instead"
         );
@@ -3370,9 +3399,9 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                         // With no local record and an unverified
                         // daemon, the lookup cannot say "not found":
                         // the daemon may hold the session. Report
-                        // the build error that left the daemon
-                        // unverified instead.
-                        if let RestHealth::BuildFailed(message) = &health {
+                        // the error that left the daemon unverified
+                        // instead.
+                        if let RestHealth::Unknown(message) = &health {
                             return Err(CliError::general(message.clone()));
                         }
                         Err(CliError::general(format!("session {sid} not found")))
