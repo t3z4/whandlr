@@ -3931,10 +3931,7 @@ impl Store {
         // already covers the new content, and a later redelivery
         // surfaces it.
         let mut seq = surviving_seq;
-        if !want_snapshot
-            && !pending
-            && pre_write.as_ref().map_or(false, |prior| prior != &after)
-        {
+        if !want_snapshot && !pending && pre_write.as_ref().map_or(false, |prior| prior != &after) {
             tx.execute(
                 "UPDATE messages SET pending_publish_seq = 0 \
                  WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
@@ -15519,9 +15516,7 @@ mod tests {
         // A refused replay of a losing caption must not
         // republish the acknowledged winner.
         let replay = msg("m1", &pn, &pn, 300, Some("v2"), false);
-        let (stored, snapshot, _seq) = store
-            .upsert_message_snapshot(&session, &replay)
-            .unwrap();
+        let (stored, snapshot, _seq) = store.upsert_message_snapshot(&session, &replay).unwrap();
         assert!(!stored, "the replay stores nothing new");
         assert!(
             snapshot.is_none(),
