@@ -17471,6 +17471,371 @@ mod tests {
     }
 
     #[test]
+    fn a_fallback_key_from_the_stanza_timestamp_identifies_the_target_writer() {
+        // CodeRabbit review 6223673454 on PR #55: a fallback
+        // edit without an edit timestamp writes A at key
+        // 200999 through alias e2 to m2. The literal row e2
+        // holds the same delivery too, so the retry must
+        // recover the target that accepted it, not the literal
+        // row. The bypass rejects the target because the
+        // fallback stores the keyed flag clear, even though the
+        // recorded key is a real stanza-derived key.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("B"), false);
+        store.upsert_message(&session, &second).unwrap();
+        // A fallback edit with no edit timestamp writes A at
+        // the stanza-derived key 200999 on literal e2.
+        let direct = msg("e2", &chat, &sender, 200, Some("A"), false);
+        assert!(
+            store.upsert_edited_message(&session, &direct, None).unwrap(),
+            "the direct fallback write must store"
+        );
+        // An edit of m2 addressed with e2 as its edit id makes
+        // e2 an alias for m2 and leaves m2 holding B at key 100.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // The same fallback delivery through the alias writes
+        // A at key 200999 on m2.
+        let through_alias = msg("e2", &chat, &sender, 200, Some("A"), false);
+        assert!(
+            store
+                .upsert_edited_message(&session, &through_alias, None)
+                .unwrap(),
+            "the fallback write through the alias must store"
+        );
+        // The target still owes the announcement of the
+        // delivery it accepted.
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET pending_publish = 1 \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm2'",
+                rusqlite::params![chat.as_str()],
+            )
+            .unwrap();
+        }
+        // The retry of that delivery recovers the target that
+        // accepted it, not the literal row holding the same
+        // content.
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_999),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the retry must recover the target that accepted it");
+        assert_eq!(
+            snapshot.id.0, "m2",
+            "the recovered snapshot names the target, not the literal row"
+        );
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn a_captionless_write_that_keeps_the_same_media_keeps_the_original_delivery_replayable() {
+        // CodeRabbit review 6223673454 on PR #55: literal e2
+        // accepts A/PNG at key 200000. A captionless fallback
+        // at key 300000 that supplies the same PNG preserves
+        // the caption and its writer but replaces the payload
+        // hash and key. Once e2 becomes an alias for m2, the
+        // original A/PNG at key 200000 retry fails the payload
+        // check and overwrites m2, even though the literal row
+        // still holds that delivery's body at its key with its
+        // media.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let png = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        };
+        let mut original = msg("e2", &chat, &sender, 100, Some("ordinary caption"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(png.clone());
+        store.upsert_message(&session, &original).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("B"), false);
+        store.upsert_message(&session, &second).unwrap();
+        // A media-bearing A at key 200000 on literal e2.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // A captionless fallback at key 300000 with the same
+        // PNG keeps the caption and the media.
+        let mut captionless = msg("e2", &chat, &sender, 200, None, false);
+        captionless.kind = MessageKind::Image;
+        captionless.media = Some(png.clone());
+        captionless.edit_timestamp_ms = Some(300_000);
+        assert!(
+            store
+                .upsert_edited_message(&session, &captionless, None)
+                .unwrap(),
+            "the captionless fallback write must store"
+        );
+        // An edit of m2 addressed with e2 as its edit id makes
+        // e2 an alias for m2 and leaves m2 holding B at key 100.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // The original media retry recovers the literal row
+        // that still holds it, instead of overwriting m2.
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Image,
+                Some(&png),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot =
+            snapshot.expect("the original media retry must recover the literal row");
+        assert_eq!(
+            snapshot.id.0, "e2",
+            "the recovered snapshot names the literal row, not the alias target"
+        );
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn a_keyless_caption_unchanged_edit_does_not_lend_its_address_an_explicit_zero_key() {
+        // CodeRabbit review 6223673454 on PR #55: on the
+        // unchanged-caption path, a keyless edit through an
+        // alias records its own address and stamps the body key
+        // to 0 while keeping the keyed flag from an earlier
+        // explicit-zero write. A later explicit A at key 0
+        // retry through the literal row then passes the
+        // target-written gate and recovers the alias target,
+        // clearing its mark while the literal row stays pending.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("B"), false);
+        store.upsert_message(&session, &second).unwrap();
+        // An explicit-zero A on m2 directly, still pending.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "A",
+                    None,
+                    Some(0),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // An explicit-zero A on literal e2 directly, still
+        // pending.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(0),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // An edit of m2 addressed with e2 as its edit id makes
+        // e2 an alias for m2; the body and key already match,
+        // so it replays as a duplicate.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "A",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(0),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Duplicate
+        );
+        // A keyless A through e2 lands on m2 with the caption
+        // unchanged.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    None,
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // An explicit A at key 0 through e2 must recover the
+        // literal row, not the target the keyless edit touched.
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(0),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the retry must recover the literal row");
+        assert_eq!(
+            snapshot.id.0, "e2",
+            "the recovered snapshot names the literal row, not the keyless target"
+        );
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn a_stale_retry_recovers_a_transferred_announcement_on_a_fallback_written_survivor() {
+        // CodeRabbit review 6223673454 on PR #55: a
+        // persist-only fallback stores the surviving row from
+        // the stanza time, with the keyed flag clear. A merge
+        // then transfers the pending announcement from the lid
+        // copy onto that survivor, but the exact lid retry
+        // takes the stale branch and the keyed guard refuses
+        // it, so nothing publishes and the mark stays set on
+        // repeated retries. A recorded stanza-derived key is a
+        // key: only a keyless write, with no recorded key at
+        // all, stays refused.
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let pn_copy = msg("m1", &pn, &pn, 100, Some("original wording"), false);
+        store.upsert_message(&session, &pn_copy).unwrap();
+        let lid_copy = msg("m1", &lid, &lid, 100, Some("original wording"), false);
+        store.upsert_message(&session, &lid_copy).unwrap();
+        // The phone number survivor holds A from the fallback,
+        // with its key from the stanza time, 200 seconds.
+        let mut survivor = msg("m1", &pn, &pn, 200, Some("A"), false);
+        survivor.edit_timestamp_ms = None;
+        assert!(
+            store.upsert_edited_message(&session, &survivor, None).unwrap(),
+            "the fallback write must store the survivor"
+        );
+        // The lid copy carries the same body at key 200000
+        // and still owes its announcement.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        // The exact lid retry at key 200000 must recover the
+        // merged survivor and publish its announcement.
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the stale retry must recover the merged survivor");
+        assert_eq!(snapshot.id.0, "m1");
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
     fn edit_snapshot_carries_the_canonical_row_id() {
         // CodeRabbit review 6216877804 on PR #55: the
         // acknowledgement must use the row the snapshot came
