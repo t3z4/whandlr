@@ -2862,10 +2862,11 @@ impl Store {
     /// Whether `id` is a stored session, checked without opening
     /// the store for writing: a read-only open that runs no
     /// migrations and creates nothing. `Some(false)` when the
-    /// database file is missing or the session row is absent,
-    /// `Some(true)` when the row is present, `None` when the
-    /// check cannot be made (the file exists but cannot be read
-    /// or queried), so the caller falls back to a full open.
+    /// database file is missing, when it holds no sessions table,
+    /// or when the session row is absent; `Some(true)` when the
+    /// row is present; `None` when the check cannot be made (the
+    /// file exists but cannot be read or queried, or it is not a
+    /// regular file), so the caller falls back to a full open.
     /// Callers must not treat `None` as absent: a WAL database
     /// whose shared memory is unavailable fails a read-only
     /// open, and its rows may still be there.
@@ -2897,6 +2898,21 @@ impl Store {
         }
         let conn =
             Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+        // A valid database with no sessions table cannot hold a
+        // session: say absent, not unjudgeable, or the caller
+        // would initialize the store before refusing a target
+        // that was never stored. A failure here means the file is
+        // not a readable database at all.
+        let has_sessions: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'sessions'",
+                params![],
+                |row| row.get(0),
+            )
+            .ok()?;
+        if has_sessions == 0 {
+            return Some(false);
+        }
         let count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sessions WHERE id = ?1",
