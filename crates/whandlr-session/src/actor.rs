@@ -1010,11 +1010,14 @@ impl SessionActor {
                     // What is published is the message as the
                     // store holds it, which the persist step
                     // returns.
-                    let mut published_row_id: Option<MessageId> = None;
-                    match persist_incoming_message(&self.store, &self.id, &message) {
+                    let published_row_id = match persist_incoming_message(
+                        &self.store,
+                        &self.id,
+                        &message,
+                    ) {
                         Ok(Some((stored, row_id))) => {
                             event.message = Some(stored);
-                            published_row_id = row_id;
+                            row_id
                         }
                         Ok(None) => return,
                         Err(err) => {
@@ -1032,7 +1035,7 @@ impl SessionActor {
                             );
                             return;
                         }
-                    }
+                    };
                     let chat_jid = self.store.canonical_chat(&self.id, &message.chat_jid);
                     let row_id = published_row_id.unwrap_or_else(|| {
                         message
