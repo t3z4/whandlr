@@ -16165,6 +16165,243 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_row_does_not_block_a_first_edit_at_key_zero_through_its_alias() {
+        // CodeRabbit review 6221571283 on PR #55: the literal
+        // match compares the body's key, and a plain row has
+        // no key, so body_ts 0 equals a delivery key of 0 and
+        // the plain row matches as a replay. A plain row never
+        // received an edit, so it cannot be the delivery's
+        // replay, and matching it suppresses a first edit that
+        // should apply through the alias.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let plain = msg("e2", &chat, &sender, 100, Some("A"), false);
+        store.upsert_message(&session, &plain).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("B"), false);
+        store.upsert_message(&session, &second).unwrap();
+        // m2 holds B from an edit at explicit key 0, addressed
+        // with e2 as its edit id, so e2 becomes an alias for m2.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(0),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(0),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let snapshot = snapshot.expect("the first edit through the alias must apply and return its row");
+        assert_eq!(
+            snapshot.id.0, "m2",
+            "the first edit applies to the alias target, it does not duplicate the plain row"
+        );
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn a_fallback_write_addressed_by_its_own_id_stores_no_distinct_writer() {
+        // CodeRabbit review 6221571283 on PR #55: the fallback
+        // stores the edit id it is given unchanged, while its
+        // own guards already read an id naming the address or
+        // the target as no distinct edit id. A fallback write
+        // addressed through alias e2 with edit id e2 then
+        // records a distinct writer on m2, so a same-id retry
+        // of that delivery cannot bypass literal recovery and
+        // collects the literal row instead of the pending
+        // target that accepted the delivery.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        // Literal e2 holds A at key 200 and still owes its
+        // announcement, before any alias exists.
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        let second = msg("m2", &chat, &sender, 100, Some("B"), false);
+        store.upsert_message(&session, &second).unwrap();
+        // An edit of m2 addressed with e2 as its edit id makes
+        // e2 an alias for m2 and leaves m2 holding B at key 100.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // The same delivery reaches m2 again through the
+        // fallback, addressed by its own id.
+        let fallback = msg("e2", &chat, &sender, 100, Some("A"), false);
+        let mut fallback = fallback;
+        fallback.edit_timestamp_ms = Some(200_000);
+        let (stored, snapshot) = store
+            .upsert_edited_message_snapshot(&session, &fallback, Some(&MessageId("e2".to_owned())))
+            .unwrap();
+        assert!(stored);
+        let snapshot = snapshot.expect("the fallback write must return its row");
+        assert_eq!(snapshot.id.0, "m2");
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+        // The retry of that delivery collects the target that
+        // accepted it, not the literal row the merge of
+        // addresses left holding the same content.
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the retry must recover the target that accepted the delivery");
+        assert_eq!(
+            snapshot.id.0, "m2",
+            "the recovered snapshot names the target, not the literal row"
+        );
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn a_retry_does_not_collect_a_target_written_with_a_different_body_at_the_same_key() {
+        // CodeRabbit review 6221571283 on PR #55: the bypass
+        // checks the target's address, body key, and writer id,
+        // but not its content, so a same-id edit at the same
+        // key with a different body writes the target and the
+        // retry of the literal row then collects that target's
+        // announcement while the literal row stays pending.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        // Literal e2 holds A at key 200 and still owes its
+        // announcement, before any alias exists.
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        let second = msg("m2", &chat, &sender, 100, Some("B"), false);
+        store.upsert_message(&session, &second).unwrap();
+        // An edit of m2 addressed with e2 as its edit id makes
+        // e2 an alias for m2 and leaves m2 holding B at key 100.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // A same-id edit at the same key with a different body
+        // applies through the alias and writes C on m2.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "C",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // The retry of A at key 200 recovers the literal row
+        // that still holds it, not the target holding C.
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the retry must recover the literal row that still holds it");
+        assert_eq!(
+            snapshot.id.0, "e2",
+            "the recovered snapshot names the literal row, not the target holding another body"
+        );
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
     fn edit_snapshot_carries_the_canonical_row_id() {
         // CodeRabbit review 6216877804 on PR #55: the
         // acknowledgement must use the row the snapshot came
