@@ -6541,6 +6541,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn set_owner_reconfirming_the_same_owner_keeps_the_stored_lid() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-reconfirm-keeps-lid").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        // The fake adapter's paired account is the bound owner after
+        // start; a rebind presenting its current LID records it.
+        let owner = jid("15550100001@s.whatsapp.net")?;
+        let current = jid("27170734866654@lid")?;
+        let retired = jid("11112222333344@lid")?;
+        daemon.store().bind_owner(&id, &owner, Some(&current))?;
+        // A retired LID for the same PN stays in history, so the
+        // lookup is ambiguous from here on.
+        daemon.store().record_lid_pn_pair(&id, &retired, &owner)?;
+        let (bound, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(bound, Some(owner.clone()));
+        assert_eq!(lid, Some(current.clone()));
+        // Re-confirming the same owner is a no-op for the principal,
+        // so it must not clear the stored LID.
+        daemon.set_owner(&Caller::Local, &id, &owner, &Confirmation::InteractiveLocal)?;
+        let (bound, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(bound, Some(owner.clone()));
+        assert_eq!(
+            lid,
+            Some(current.clone()),
+            "re-confirming the current owner must keep its stored lid"
+        );
+        assert!(daemon.owner_matches(&id, &current));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn set_owner_with_one_historical_lid_adopts_it() -> TestResult {
         let (daemon, cfg, id) = daemon_with_session("owner-change-single-lid").await?;
         daemon.start_session(&Caller::Local, &id).await?;
