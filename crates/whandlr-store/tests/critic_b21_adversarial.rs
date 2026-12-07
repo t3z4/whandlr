@@ -347,7 +347,10 @@ fn b42_edit_redelivery_publishes_a_merge_marked_survivor() {
     let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
     let lid = Jid::parse("27170734866654@lid").unwrap();
     store
-        .upsert_message(&session, &msg("m1", &lid, &lid, 100, Some("original"), false))
+        .upsert_message(
+            &session,
+            &msg("m1", &lid, &lid, 100, Some("original"), false),
+        )
         .unwrap();
     assert_eq!(
         store
@@ -439,7 +442,10 @@ fn b46_edit_redelivery_publishes_after_an_interrupted_publish() {
     let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
     let sender = chat.clone();
     store
-        .upsert_message(&session, &msg("m1", &chat, &sender, 100, Some("original"), false))
+        .upsert_message(
+            &session,
+            &msg("m1", &chat, &sender, 100, Some("original"), false),
+        )
         .unwrap();
     let (outcome, snapshot) = store
         .apply_edit_delivery_snapshot(
@@ -521,11 +527,7 @@ fn b46_fallback_edit_redelivery_publishes_after_an_interrupted_publish() {
     let mut fallback = msg("m1", &chat, &sender, 200, Some("edited wording"), false);
     fallback.edit_timestamp_ms = Some(200_000);
     let (stored, snapshot) = store
-        .upsert_edited_message_snapshot(
-            &session,
-            &fallback,
-            Some(&MessageId("edit-1".to_owned())),
-        )
+        .upsert_edited_message_snapshot(&session, &fallback, Some(&MessageId("edit-1".to_owned())))
         .unwrap();
     assert!(stored, "the fallback edit must land");
     assert_eq!(

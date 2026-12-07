@@ -3499,10 +3499,7 @@ mod tests {
             None,
             Some("m1"),
         ));
-        assert!(
-            rx.try_recv().is_err(),
-            "the bodyless edit must not publish"
-        );
+        assert!(rx.try_recv().is_err(), "the bodyless edit must not publish");
         let held = store
             .get_message(&id, &pn, &MessageId("m1".to_owned()))
             .unwrap()
@@ -3519,9 +3516,9 @@ mod tests {
             Some("m1"),
             200,
         ));
-        let published = rx.try_recv().expect(
-            "the merge-marked survivor must publish on the edit redelivery",
-        );
+        let published = rx
+            .try_recv()
+            .expect("the merge-marked survivor must publish on the edit redelivery");
         assert_eq!(
             published
                 .message
