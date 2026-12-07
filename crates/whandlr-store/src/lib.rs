@@ -18720,11 +18720,15 @@ mod tests {
         let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
         let lid = Jid::parse("27170734866654@lid").unwrap();
         let next = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
-        let other = Jid::parse("19998887776655@lid").unwrap();
+        // Two LIDs that map only to the new owner: one LID maps to
+        // exactly one PN, so the bound owner's LID cannot stand in
+        // for the new owner's history.
+        let other_a = Jid::parse("19998887776655@lid").unwrap();
+        let other_b = Jid::parse("12223334445566@lid").unwrap();
 
         store.bind_owner(&session, &pn, Some(&lid)).unwrap();
-        store.record_lid_pn_pair(&session, &lid, &next).unwrap();
-        store.record_lid_pn_pair(&session, &other, &next).unwrap();
+        store.record_lid_pn_pair(&session, &other_a, &next).unwrap();
+        store.record_lid_pn_pair(&session, &other_b, &next).unwrap();
         store.set_owner_deriving_lid(&session, &next).unwrap();
         assert_eq!(store.owner_jid(&session).unwrap(), Some(next));
         assert_eq!(
