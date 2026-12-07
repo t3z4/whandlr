@@ -3534,19 +3534,11 @@ impl OfflineOwnerChange {
                 "the trusted owner must be a phone number (user) JID".to_owned(),
             )
         })?;
-        if let Err(err) = Daemon::validate_confirmation(
-            &Caller::Local,
-            "owner_change",
-            confirmation,
-            pn.as_str(),
-        ) {
-            let entry = deny_audit_entry(
-                &Caller::Local,
-                id,
-                "owner_change",
-                &pn.masked(),
-                err.code(),
-            );
+        if let Err(err) =
+            Daemon::validate_confirmation(&Caller::Local, "owner_change", confirmation, pn.as_str())
+        {
+            let entry =
+                deny_audit_entry(&Caller::Local, id, "owner_change", &pn.masked(), err.code());
             if let Err(write_err) = self.store.append_audit(&entry) {
                 tracing::warn!("writing a deny audit entry failed: {write_err}");
             }
