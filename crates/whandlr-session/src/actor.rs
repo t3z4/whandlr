@@ -951,6 +951,11 @@ impl SessionActor {
         match event.kind {
             EventKind::MessageNew => {
                 let mut event = event;
+                // The stored row the published event describes,
+                // captured while the delivery is in scope: the
+                // edit's target when the delivery is an edit, and
+                // the delivery itself otherwise.
+                let mut published_row: Option<(Jid, MessageId)> = None;
                 if let Some(message) = event.message.clone() {
                     // Store first: an event whose message cannot
                     // be persisted is not published, so subscribers
@@ -981,38 +986,41 @@ impl SessionActor {
                             return;
                         }
                     }
+                    published_row = Some((
+                        message.chat_jid.clone(),
+                        message
+                            .edit_of
+                            .clone()
+                            .unwrap_or_else(|| message.id.clone()),
+                    ));
                 }
-                // The publication mark on the stored row is
-                // cleared only after the hub send: the store call
-                // above returns a snapshot as a promise to
-                // publish, and an interruption between the store
-                // commit and the send must leave the mark for a
-                // later redelivery to recover. The row is the
-                // edit's target when the delivery is an edit, and
-                // the delivery itself otherwise. A failed clear
-                // only republishes the current content on the next
-                // redelivery, so it warns instead of failing the
-                // event.
-                let row_id = message
-                    .edit_of
-                    .clone()
-                    .unwrap_or_else(|| message.id.clone());
                 self.publish(event);
-                if let Err(err) =
-                    self.store.clear_pending_publish(&self.id, &message.chat_jid, &row_id)
-                {
-                    let kind = match &err {
-                        whandlr_store::StoreError::Sqlite(_) => "sqlite",
-                        whandlr_store::StoreError::Json(_) => "json",
-                        whandlr_store::StoreError::NotFound(_) => "not_found",
-                        whandlr_store::StoreError::TooBroad(_) => "too_broad",
-                        whandlr_store::StoreError::InvalidPath(_) => "invalid_path",
-                    };
-                    tracing::warn!(
-                        session = %self.id,
-                        error_kind = kind,
-                        "failed to clear pending publish mark after publishing; a later redelivery will republish"
-                    );
+                // The publication mark on the stored row is cleared
+                // only after the hub send: the store call above
+                // returns a snapshot as a promise to publish, and
+                // an interruption between the store commit and the
+                // send must leave the mark for a later redelivery
+                // to recover. A failed clear only republishes the
+                // current content on the next redelivery, so it
+                // warns instead of failing the event.
+                if let Some((chat_jid, row_id)) = published_row {
+                    if let Err(err) =
+                        self.store
+                            .clear_pending_publish(&self.id, &chat_jid, &row_id)
+                    {
+                        let kind = match &err {
+                            whandlr_store::StoreError::Sqlite(_) => "sqlite",
+                            whandlr_store::StoreError::Json(_) => "json",
+                            whandlr_store::StoreError::NotFound(_) => "not_found",
+                            whandlr_store::StoreError::TooBroad(_) => "too_broad",
+                            whandlr_store::StoreError::InvalidPath(_) => "invalid_path",
+                        };
+                        tracing::warn!(
+                            session = %self.id,
+                            error_kind = kind,
+                            "failed to clear pending publish mark after publishing; a later redelivery will republish"
+                        );
+                    }
                 }
             }
             EventKind::Connection => {
