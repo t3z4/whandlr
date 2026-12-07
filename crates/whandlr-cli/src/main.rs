@@ -1895,6 +1895,45 @@ fn remove_pid_file_if_unchanged(dir: &std::path::Path, expected: &str) -> PidFil
     outcome
 }
 
+/// What a failed signal to the daemon established: the process
+/// is gone, the process is alive but the caller may not signal
+/// it, or the signal failed for another reason. Only absence
+/// proves the pid file is stale; any other failure keeps it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(unix)]
+enum SignalFailure {
+    Absent,
+    Denied,
+    Other(i32),
+}
+
+/// Whether a `kill` errno proves the target is gone, proves it is
+/// alive but unsignallable, or says neither: `ESRCH` is absence,
+/// `EPERM` is a live process the caller may not signal.
+#[cfg(unix)]
+fn signal_failure_for_errno(errno: i32) -> SignalFailure {
+    if errno == libc::ESRCH {
+        SignalFailure::Absent
+    } else if errno == libc::EPERM {
+        SignalFailure::Denied
+    } else {
+        SignalFailure::Other(errno)
+    }
+}
+
+/// Deliver `SIGTERM` to the daemon, classifying a failure by its
+/// errno: a process the caller cannot signal is still running.
+#[cfg(unix)]
+fn daemon_send_sigterm(pid: i32) -> Result<(), SignalFailure> {
+    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+    if rc == 0 {
+        return Ok(());
+    }
+    Err(signal_failure_for_errno(
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+    ))
+}
+
 fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
     let dir = data_dir(cli);
     let pid_path = dir.join("daemon.pid");
@@ -1902,26 +1941,32 @@ fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
         DaemonStopDecision::Signal(pid) => {
             #[cfg(unix)]
             {
-                let status = std::process::Command::new("kill")
-                    .arg(pid.to_string())
-                    .status()
-                    .map_err(|e| CliError::general(format!("running kill failed: {e}")))?;
-                if status.success() {
-                    println!("sent SIGTERM to the whandlr daemon (pid {pid})");
-                    return Ok(());
-                }
-                let removed = matches!(
-                    remove_pid_file_if_unchanged(&dir, &pid.to_string()),
-                    PidFileRemoval::Removed
-                );
-                Err(CliError::no_daemon(format!(
-                    "daemon process {pid} is not running{}",
-                    if removed {
-                        " (removed the stale pid file)"
-                    } else {
-                        ""
+                match daemon_send_sigterm(pid) {
+                    Ok(()) => {
+                        println!("sent SIGTERM to the whandlr daemon (pid {pid})");
+                        return Ok(());
                     }
-                )))
+                    Err(SignalFailure::Absent) => {
+                        let removed = matches!(
+                            remove_pid_file_if_unchanged(&dir, &pid.to_string()),
+                            PidFileRemoval::Removed
+                        );
+                        Err(CliError::no_daemon(format!(
+                            "daemon process {pid} is not running{}",
+                            if removed {
+                                " (removed the stale pid file)"
+                            } else {
+                                ""
+                            }
+                        )))
+                    }
+                    Err(SignalFailure::Denied) => Err(CliError::general(format!(
+                        "cannot signal the daemon (pid {pid}): permission denied; it is still running, stop it with Ctrl-C in its terminal"
+                    ))),
+                    Err(SignalFailure::Other(errno)) => Err(CliError::general(format!(
+                        "could not signal the daemon (pid {pid}): kill failed ({errno}); the pid file was kept"
+                    ))),
+                }
             }
             #[cfg(not(unix))]
             {
@@ -6717,6 +6762,43 @@ mod tests {
             PidFileRemoval::Missing
         );
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_failure_for_errno_names_absence_and_denial() {
+        assert_eq!(
+            signal_failure_for_errno(libc::ESRCH),
+            SignalFailure::Absent,
+            "ESRCH is the only errno that proves the process is gone"
+        );
+        assert_eq!(
+            signal_failure_for_errno(libc::EPERM),
+            SignalFailure::Denied,
+            "EPERM is a live process the caller may not signal"
+        );
+        assert_eq!(
+            signal_failure_for_errno(libc::EINVAL),
+            SignalFailure::Other(libc::EINVAL),
+            "other errnos keep the pid file without claiming absence"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_send_sigterm_delivers_and_reports_a_gone_pid() -> TestResult {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()?;
+        let pid = i32::try_from(child.id())?;
+        daemon_send_sigterm(pid)?;
+        child.wait()?;
+        assert_eq!(
+            daemon_send_sigterm(pid),
+            Err(SignalFailure::Absent),
+            "a dead pid must report absence, not a general failure"
+        );
         Ok(())
     }
 
