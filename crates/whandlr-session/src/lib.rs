@@ -5526,13 +5526,26 @@ mod tests {
         lock_file.try_lock_exclusive().unwrap();
         // Let go of the lock shortly after the start begins: without
         // the retry the first attempt fails at once, with it the
-        // start lands once the holder lets go.
+        // start lands once the holder lets go. The release is
+        // anchored to the startup worker itself, not to the test's
+        // own clock: the worker signals when it starts, the release
+        // thread then waits 50 ms, which covers runtime setup (a few
+        // milliseconds) while staying inside the retry window (20
+        // attempts 5 ms apart), so the first attempt certainly
+        // meets the held lock and a later attempt lands after the
+        // release. A fixed delay from the test start would do
+        // neither: a slow runtime setup could let the first attempt
+        // succeed with no contention at all, and a late release
+        // could let the attempts run out first.
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
         let release = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(30));
+            let _ = started_rx.recv();
+            std::thread::sleep(std::time::Duration::from_millis(50));
             drop(lock_file);
         });
         let data_dir = cfg.data_dir.clone();
         let outcome = run_bounded(move || {
+            let _ = started_tx.send(());
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
