@@ -3435,12 +3435,12 @@ impl Store {
         // leaves the caption equal, and a body only comparison
         // would report that delivery as stored when its media was
         // refused.
-        let (
-            surviving_body,
-            surviving_kind,
-            surviving_media_json,
-            surviving_pending,
-        ): (Option<String>, String, Option<String>, i64) = tx.query_row(
+        let (surviving_body, surviving_kind, surviving_media_json, surviving_pending): (
+            Option<String>,
+            String,
+            Option<String>,
+            i64,
+        ) = tx.query_row(
             "SELECT body, kind, media_json, pending_publish FROM messages \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
             params![session.as_str(), chat_jid.as_str(), msg.id.0],
@@ -3526,14 +3526,12 @@ impl Store {
         // surface the merged survivor, and the mark is cleared
         // below once the row is published.
         let pending = surviving_pending != 0;
-        let enriched = if want_snapshot
-            && !stored
-            && (prior_snapshot.as_ref() != Some(&after) || pending)
-        {
-            Some(after)
-        } else {
-            None
-        };
+        let enriched =
+            if want_snapshot && !stored && (prior_snapshot.as_ref() != Some(&after) || pending) {
+                Some(after)
+            } else {
+                None
+            };
         if want_snapshot && pending && (stored || enriched.is_some()) {
             tx.execute(
                 "UPDATE messages SET pending_publish = 0 \
@@ -4085,12 +4083,7 @@ impl Store {
                     "SELECT EXISTS (SELECT 1 FROM superseded_edits \
                      WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
                        AND edit_ts = ?4)",
-                    params![
-                        session.as_str(),
-                        chat_jid.as_str(),
-                        target_id,
-                        order_key
-                    ],
+                    params![session.as_str(), chat_jid.as_str(), target_id, order_key],
                     |row| row.get::<_, i64>(0),
                 )? != 0;
             // A replay must rest on an accepted edit: a
@@ -5181,19 +5174,25 @@ impl Store {
         // media only edit.
         if edit_id.is_none() {
             if let (Some(edit_ts), Some(_)) = (edit_ts, &media_update) {
+                // The comparison is against the payload the stored
+                // fields describe, not the recorded identity: a
+                // legacy row carries no identity, so comparing
+                // against it would refuse a delivery whose fields
+                // are the stored fields, a distinct payload that
+                // only shares the stored caption and media.
+                let stored_fields_hash = edit_payload_hash(
+                    stored_body.as_deref(),
+                    &stored_kind,
+                    stored_media_json.as_deref(),
+                );
                 if edit_ts == stored_edit_ts
                     && stored_body.as_deref() == Some(new_body)
-                    && delivery_payload_hash.as_deref() != stored_payload_hash.as_deref()
+                    && delivery_payload_hash.as_deref() != Some(stored_fields_hash.as_str())
                     && tx.query_row(
                         "SELECT EXISTS (SELECT 1 FROM superseded_edits \
                          WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
                            AND edit_ts = ?4)",
-                        params![
-                            session.as_str(),
-                            chat.as_str(),
-                            target.0,
-                            edit_ts
-                        ],
+                        params![session.as_str(), chat.as_str(), target.0, edit_ts],
                         |row| row.get::<_, i64>(0),
                     )? != 0
                 {
