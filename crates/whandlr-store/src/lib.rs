@@ -3156,7 +3156,12 @@ impl Store {
     // snapshot and the send, and a clear for stale content
     // would erase a newer merge's mark. The media is compared
     // as the stored JSON, serialized the same way every write
-    // serializes it.
+    // serializes it. The id is resolved through the alias table
+    // first: the publisher clears by the id the delivery names
+    // (message.edit_of), which for a chained edit is the
+    // previous edit's id, an alias of the canonical row, not
+    // the row id itself. An id with no alias is already
+    // canonical, so the resolve is a no-op for plain rows.
     pub fn clear_pending_publish(
         &self,
         session: &SessionId,
@@ -3171,6 +3176,8 @@ impl Store {
             None => None,
         };
         let conn = self.lock();
+        let canonical = resolve_alias(&conn, session, chat, id)?;
+        let target = canonical.as_ref().unwrap_or(id);
         conn.execute(
             "UPDATE messages SET pending_publish = 0 \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
@@ -3178,7 +3185,7 @@ impl Store {
             params![
                 session.as_str(),
                 chat.as_str(),
-                id.0,
+                target.0,
                 body,
                 kind_str(kind),
                 media_json.as_deref(),
