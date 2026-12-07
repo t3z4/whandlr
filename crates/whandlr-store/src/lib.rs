@@ -6006,13 +6006,14 @@ impl Store {
                 // did not survive stays silent, and a distinct-id
                 // stale edit keeps its silent refusal.
                 if edit_id.is_none() {
-                    let survivor: Option<(
+                    type SurvivorRow = (
                         Option<String>,
                         String,
                         Option<String>,
                         i64,
                         Option<i64>,
-                    )> = tx
+                    );
+                    let survivor: Option<SurvivorRow> = tx
                         .query_row(
                             "SELECT body, kind, media_json, pending_publish, edit_keyed FROM messages \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
@@ -17217,8 +17218,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(outcome, EditOutcome::Applied);
-        let snapshot =
-            snapshot.expect("the first edit through e2 must apply to the alias target");
+        let snapshot = snapshot.expect("the first edit through e2 must apply to the alias target");
         assert_eq!(snapshot.id.0, "m2");
         assert_eq!(snapshot.body.as_deref(), Some("A"));
         let fetched = store
@@ -17291,8 +17291,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(outcome, EditOutcome::Applied);
-        let snapshot =
-            snapshot.expect("the first edit through e2 must apply to the alias target");
+        let snapshot = snapshot.expect("the first edit through e2 must apply to the alias target");
         assert_eq!(snapshot.id.0, "m2");
         assert_eq!(snapshot.body.as_deref(), Some("A"));
     }
