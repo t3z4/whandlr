@@ -339,6 +339,10 @@ type LiteralRow = (
 /// accepted that payload: media a text edit left standing is
 /// inherited, not accepted, so the stored payload hash and the
 /// key it was written at must both agree with the delivery.
+/// One shape still proves it: a later write that kept the
+/// body and its media may have replaced the payload evidence,
+/// so a payload accepted on the row at a newer key than the
+/// body, with a recorded body key, still names the delivery.
 fn literal_row_matches_delivery(
     tx: &rusqlite::Connection,
     session: &SessionId,
@@ -409,13 +413,24 @@ fn literal_row_matches_delivery(
     // The payload hash and the key it was written at must
     // both agree, so a payload an earlier delivery left
     // standing at another key cannot stand in for this one.
+    // One shape still proves the delivery: a later write
+    // that kept the body and its media may have replaced the
+    // payload evidence, so a payload accepted on the row at
+    // a newer key than the body, with a recorded body key,
+    // still names this delivery's body at its key with its
+    // media. A payload the body was written with belongs to
+    // that body, and a row whose payload was never accepted
+    // has no hash to stand on.
     if let Some((kind, Some(media))) = media_update {
         let media_json = serde_json::to_string(media).ok();
         let delivery_hash =
             edit_payload_hash(Some(new_body), kind_str(*kind), media_json.as_deref());
-        if literal_payload_hash.as_deref() != Some(delivery_hash.as_str())
-            || literal_payload_ts != Some(edit_ts)
-        {
+        let accepted = literal_payload_hash.as_deref() == Some(delivery_hash.as_str())
+            && literal_payload_ts == Some(edit_ts);
+        let reaffirmed = literal_payload_hash.is_some()
+            && literal_payload_ts.is_some_and(|payload_ts| payload_ts > literal_body_ts)
+            && (key_known || literal_body_ts != 0);
+        if !accepted && !reaffirmed {
             return Ok(false);
         }
     }
@@ -5271,10 +5286,11 @@ impl Store {
                     // different body writes the target too. A
                     // same-id retry carries no distinct edit id,
                     // so the writer's edit id must be absent too.
-                    // The stored key must be explicit: a keyless
-                    // write stores 0 with the keyed flag clear,
-                    // and an explicit-zero retry must not claim
-                    // it.
+                    // The stored key must be a key: an explicit
+                    // flag counts, and so does a recorded nonzero
+                    // key, which a fallback derives from the
+                    // stanza time; only a keyless zero, with no
+                    // flag and no value, cannot stand for a key.
                     // The payload is the last proof: when the
                     // target's payload was written together with
                     // its body, at the same key, the retry must
@@ -5317,7 +5333,7 @@ impl Store {
                             )| {
                                 address.as_deref() == Some(original_id.0.as_str())
                                     && written_key == key
-                                    && written_keyed.unwrap_or(0) != 0
+                                    && (written_keyed.unwrap_or(0) != 0 || written_key != 0)
                                     && written_edit_id.is_none()
                                     && written_body.as_deref() == Some(new_body)
                                     && delivery_media_matches(
@@ -6002,14 +6018,25 @@ impl Store {
                 // so an explicit-zero retry is not its replay
                 // even when the stored zero and the body agree,
                 // and the literal row's own announcement must
-                // stand instead. An older delivery whose content
+                // stand instead. A recorded nonzero key counts
+                // even with the keyed flag clear, since a
+                // fallback derives its key from the stanza time;
+                // only a keyless zero, with no flag and no value,
+                // stays refused. An older delivery whose content
                 // did not survive stays silent, and a distinct-id
                 // stale edit keeps its silent refusal.
                 if edit_id.is_none() {
-                    type SurvivorRow = (Option<String>, String, Option<String>, i64, Option<i64>);
+                    type SurvivorRow = (
+                        Option<String>,
+                        String,
+                        Option<String>,
+                        i64,
+                        Option<i64>,
+                        i64,
+                    );
                     let survivor: Option<SurvivorRow> = tx
                         .query_row(
-                            "SELECT body, kind, media_json, pending_publish, edit_keyed FROM messages \
+                            "SELECT body, kind, media_json, pending_publish, edit_keyed, body_ts FROM messages \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                             params![session.as_str(), chat.as_str(), target.0],
                             |row| {
@@ -6019,15 +6046,22 @@ impl Store {
                                     row.get(2)?,
                                     row.get(3)?,
                                     row.get(4)?,
+                                    row.get(5)?,
                                 ))
                             },
                         )
                         .ok();
-                    if let Some((stored_body, stored_kind, stored_media, pending, stored_keyed)) =
-                        survivor
+                    if let Some((
+                        stored_body,
+                        stored_kind,
+                        stored_media,
+                        pending,
+                        stored_keyed,
+                        stored_body_ts,
+                    )) = survivor
                     {
                         if pending != 0
-                            && stored_keyed.unwrap_or(0) != 0
+                            && (stored_keyed.unwrap_or(0) != 0 || stored_body_ts != 0)
                             && stored_body.as_deref() == Some(new_body)
                             && delivery_media_matches(
                                 &stored_kind,
@@ -6183,12 +6217,18 @@ impl Store {
                 // content is still the accepted delivery's, and
                 // clearing its identity would disarm the raised
                 // key replay recording below. The identity is
-                // cleared only when the caption changes.
+                // cleared only when the caption changes. A keyless
+                // write preserves the body's key and writer too:
+                // it changed neither, so stamping its own absent
+                // key and address onto the row would let a later
+                // keyed retry claim a write it never made, while
+                // the keyed flag stays for the retained payload
+                // identity above.
                 if stored_body.as_deref() == Some(new_body) {
                     tx.execute(
-                        "UPDATE messages SET body = ?4, edited = 1, edit_ts = ?5, body_ts = ?6, \
+                        "UPDATE messages SET body = ?4, edited = 1, edit_ts = ?5, body_ts = CASE WHEN ?7 = 1 THEN ?6 ELSE body_ts END, \
                          edit_keyed = CASE WHEN ?7 = 1 THEN 1 ELSE edit_keyed END, \
-                         body_address = ?8, body_edit_id = ?9 \
+                         body_address = CASE WHEN ?7 = 1 THEN ?8 ELSE body_address END, body_edit_id = CASE WHEN ?7 = 1 THEN ?9 ELSE body_edit_id END \
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                         params![
                             session.as_str(),
@@ -17707,7 +17747,8 @@ mod tests {
         );
         // An edit of m2 addressed with e2 as its edit id makes
         // e2 an alias for m2; the body and key already match,
-        // so it replays as a duplicate.
+        // so it re-applies the same content and records the
+        // alias.
         assert_eq!(
             store
                 .apply_edit_delivery_snapshot(
@@ -17722,7 +17763,7 @@ mod tests {
                 )
                 .unwrap()
                 .0,
-            EditOutcome::Duplicate
+            EditOutcome::Applied
         );
         // A keyless A through e2 lands on m2 with the caption
         // unchanged.
