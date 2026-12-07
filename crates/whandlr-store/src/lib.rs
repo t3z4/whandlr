@@ -3873,6 +3873,19 @@ impl Store {
             stored_edit_ts = stored_ts;
             kept_body = stored_body.clone();
             let accepted_identity = stored_hash.map(|hash| (hash, stored_key));
+            // The stored media, parsed once for the alias and
+            // exact replay checks below: a media bearing delivery
+            // matches the stored row only when its kind and media
+            // are the stored ones.
+            let stored_media: Option<MediaMeta> = stored_media_json
+                .as_deref()
+                .and_then(|text| serde_json::from_str(text).ok());
+            let media_matches = match &msg.media {
+                Some(media) => {
+                    kind_parse(&stored_kind) == msg.kind && stored_media.as_ref() == Some(media)
+                }
+                None => true,
+            };
             // A bodyless delivery through a carried alias
             // stores no body, so it must not mark or confirm
             // the row either: the unknown row stays unknown.
@@ -3885,12 +3898,18 @@ impl Store {
             // The unproven carried alias falls through to here:
             // a delivery whose body already equals the stored
             // body changed nothing, so it reports not stored
-            // like the normal path's duplicate outcome. Its key
-            // still advances the watermark, as in the normal
-            // path: the stored body is this edit's body, and an
-            // unmoved watermark would let an older edit of the
-            // same row pass the guard later.
-            if carried_alias && stored_body == msg.body {
+            // like the normal path's duplicate outcome. A media
+            // bearing delivery must also match the stored media:
+            // a newer edit through the alias that supplies
+            // different media is a real change, not a no-op, and
+            // must reach the ordering and discard checks below
+            // instead of confirming the alias on a delivery the
+            // row does not hold. Its key still advances the
+            // watermark, as in the normal path: the stored body
+            // is this edit's body, and an unmoved watermark
+            // would let an older edit of the same row pass the
+            // guard later.
+            if carried_alias && stored_body == msg.body && media_matches {
                 if order_key > stored_edit_ts {
                     tx.execute(
                         "UPDATE messages SET edit_ts = ?4 \
@@ -3946,16 +3965,8 @@ impl Store {
             // a new change. The media must match too when the
             // delivery carries a media description: a media only
             // change at the same key is a distinct edit, not a
-            // replay.
-            let stored_media: Option<MediaMeta> = stored_media_json
-                .as_deref()
-                .and_then(|text| serde_json::from_str(text).ok());
-            let media_matches = match &msg.media {
-                Some(media) => {
-                    kind_parse(&stored_kind) == msg.kind && stored_media.as_ref() == Some(media)
-                }
-                None => true,
-            };
+            // replay. The stored media is parsed above, with the
+            // alias check, so this block uses the same binding.
             // A redelivery of a payload a later edit at the same
             // key, or a merge, discarded is likewise not a new
             // change, even though its body can match the stored
@@ -4844,14 +4855,28 @@ impl Store {
         // delivery whose body already equals the stored body is
         // a genuine no-op, reported as a duplicate, while a
         // different body continues to the ordering guard and the
-        // apply path below. The duplicate still advances the
-        // watermark to its key: the stored body is this edit's
-        // body, so its key is real ordering evidence, and
-        // leaving the watermark behind would let an older edit
-        // of the same row pass the guard below it later. The
-        // marker does not move: matching a body does not prove
-        // which delivery put it there.
-        if carried_alias && stored_body.as_deref() == Some(new_body) {
+        // apply path below. A media bearing delivery must also
+        // match the stored media: a newer edit through the alias
+        // that supplies different media is a real change, not a
+        // no-op, and must reach the ordering and discard checks
+        // below instead of confirming the alias on a delivery
+        // the row does not hold. The duplicate still advances
+        // the watermark to its key: the stored body is this
+        // edit's body, so its key is real ordering evidence,
+        // and leaving the watermark behind would let an older
+        // edit of the same row pass the guard below it later.
+        // The marker does not move: matching a body does not
+        // prove which delivery put it there.
+        let stored_media: Option<MediaMeta> = stored_media_json
+            .as_deref()
+            .and_then(|text| serde_json::from_str(text).ok());
+        let media_matches = match &media_update {
+            Some((kind, media)) => {
+                kind_parse(&stored_kind) == *kind && stored_media.as_ref() == media.as_ref()
+            }
+            None => true,
+        };
+        if carried_alias && stored_body.as_deref() == Some(new_body) && media_matches {
             if let Some(key) = edit_ts {
                 if key > stored_edit_ts {
                     tx.execute(
@@ -4916,9 +4941,6 @@ impl Store {
                 media_json.as_ref().and_then(|json| json.as_deref()),
             )
         });
-        let stored_media: Option<MediaMeta> = stored_media_json
-            .as_deref()
-            .and_then(|text| serde_json::from_str(text).ok());
         // A same id delivery (it carries no distinct edit id)
         // whose key and body both match what is already stored is
         // an exact replay of the edit that produced the current
