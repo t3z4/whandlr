@@ -6636,6 +6636,34 @@ mod tests {
     }
 
     #[test]
+    fn remove_pid_file_if_unchanged_keeps_the_record_when_the_lock_is_held() -> TestResult {
+        use fs2::FileExt;
+        // A live daemon holds daemon.lock: the reread and the
+        // unlink must not run against a record a daemon may be
+        // publishing, so a held lock keeps the file.
+        let dir = guard_temp_dir("remove-pid-lock-held");
+        std::fs::write(dir.join("daemon.pid"), "4242")?;
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("daemon.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        assert_eq!(
+            remove_pid_file_if_unchanged(&dir, "4242"),
+            PidFileRemoval::Replaced
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("daemon.pid"))?,
+            "4242",
+            "a held lock must keep the pid file"
+        );
+        let _ = lock_file.unlock();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn remove_pid_file_if_unchanged_only_removes_a_matching_record() -> TestResult {
         let dir = guard_temp_dir("remove-pid-unchanged");
         std::fs::write(dir.join("daemon.pid"), "4242")?;
@@ -6662,6 +6690,34 @@ mod tests {
             remove_pid_file_if_unchanged(&dir, "4242"),
             PidFileRemoval::Missing
         );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_stop_plan_refuses_when_the_lock_probe_fails() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+        // A lock file that cannot be opened for writing, a daemon
+        // whose lock file turned read-only, does not prove the lock
+        // is free: the plan must refuse and keep the pid file, not
+        // retire it as stale.
+        let dir = guard_temp_dir("stop-lock-unreadable");
+        let lock_path = dir.join("daemon.lock");
+        std::fs::write(&lock_path, "")?;
+        std::fs::write(dir.join("daemon.pid"), "4242")?;
+        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o444))?;
+        let decision = daemon_stop_plan(&dir);
+        assert_eq!(
+            decision,
+            DaemonStopDecision::CannotVerify,
+            "a failed lock probe must not retire the pid file"
+        );
+        assert!(
+            dir.join("daemon.pid").exists(),
+            "the pid file must be kept when the lock cannot be probed"
+        );
+        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600))?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
