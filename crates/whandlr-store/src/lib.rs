@@ -18572,6 +18572,38 @@ mod tests {
     }
 
     #[test]
+    fn set_owner_with_the_same_owner_and_no_lid_keeps_the_stored_lid() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let group = Jid::parse("120207012345678901@g.us").unwrap();
+
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        // Re-confirming the bound owner with no usable LID keeps
+        // the stored one: the caller could not say which
+        // historical LID is current, and the stored one is the
+        // live bind's.
+        store.set_owner(&session, &pn, None).unwrap();
+        assert_eq!(store.owner_jid(&session).unwrap(), Some(pn.clone()));
+        assert_eq!(
+            store.owner_lid(&session).unwrap(),
+            Some(lid.clone()),
+            "re-confirming the bound owner must keep its stored lid"
+        );
+        // A wrong kind value in the lid slot is still never
+        // persisted; it counts as no usable LID, so the genuine
+        // one still stands.
+        store.set_owner(&session, &pn, Some(&group)).unwrap();
+        assert_eq!(
+            store.owner_lid(&session).unwrap(),
+            Some(lid),
+            "a wrong kind lid must not clear the genuine owner lid"
+        );
+    }
+
+    #[test]
     fn bind_owner_after_owner_change_does_not_refill_previous_owner_lid() {
         let Some((store, session, _chat, _sender)) = fixtures() else {
             return;
