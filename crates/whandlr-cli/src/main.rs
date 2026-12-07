@@ -1859,11 +1859,28 @@ enum PidFileRemoval {
 /// Remove the pid file only if it still holds `expected`: a new
 /// daemon may have published its own pid there since the plan read
 /// it, and unlinking then would orphan the new daemon's record.
-/// Returns what happened, so the caller can tell a retired record
-/// from one that was kept.
+/// The reread and the unlink run under the daemon lock, so a
+/// daemon starting between them cannot publish a record that the
+/// unlink then destroys: it blocks on the lock until the removal
+/// is done, and its start retries briefly. If the lock cannot be
+/// held, the record is left in place. Returns what happened, so
+/// the caller can tell a retired record from one that was kept.
 fn remove_pid_file_if_unchanged(dir: &std::path::Path, expected: &str) -> PidFileRemoval {
+    use fs2::FileExt;
     let pid_path = dir.join("daemon.pid");
-    match read_file_guarded(&pid_path) {
+    let lock_file = match std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(dir.join("daemon.lock"))
+    {
+        Ok(file) => file,
+        Err(_) => return PidFileRemoval::Replaced,
+    };
+    if lock_file.try_lock_exclusive().is_err() {
+        return PidFileRemoval::Replaced;
+    }
+    let outcome = match read_file_guarded(&pid_path) {
         Ok(current) if current.trim() == expected.trim() => {
             if std::fs::remove_file(&pid_path).is_ok() {
                 PidFileRemoval::Removed
@@ -1873,7 +1890,9 @@ fn remove_pid_file_if_unchanged(dir: &std::path::Path, expected: &str) -> PidFil
         }
         Ok(_) => PidFileRemoval::Replaced,
         Err(_) => PidFileRemoval::Missing,
-    }
+    };
+    let _ = lock_file.unlock();
+    outcome
 }
 
 fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
