@@ -6396,6 +6396,18 @@ mod tests {
         assert!(daemon_args_are_daemon_serve(&equals.map(str::to_owned)));
         let json = ["whandlr", "--json", "daemon", "serve"];
         assert!(daemon_args_are_daemon_serve(&json.map(str::to_owned)));
+        // Global options are also accepted between daemon and serve.
+        let mid = ["whandlr", "daemon", "--data-dir", "/tmp/whandlr", "serve"];
+        assert!(daemon_args_are_daemon_serve(&mid.map(str::to_owned)));
+        let mid_alias = [
+            "whandlr",
+            "--json",
+            "daemon",
+            "--api-url",
+            "http://127.0.0.1:19876",
+            "start",
+        ];
+        assert!(daemon_args_are_daemon_serve(&mid_alias.map(str::to_owned)));
     }
 
     #[test]
@@ -6411,6 +6423,12 @@ mod tests {
         let only_binary = ["whandlr"];
         assert!(!daemon_args_are_daemon_serve(
             &only_binary.map(str::to_owned)
+        ));
+        // A serve-only option between daemon and serve is not a
+        // global option, so it does not count as a daemon serve.
+        let serve_opt = ["whandlr", "daemon", "--bind", "127.0.0.1:19876", "serve"];
+        assert!(!daemon_args_are_daemon_serve(
+            &serve_opt.map(str::to_owned)
         ));
     }
 
