@@ -860,12 +860,11 @@ impl Daemon {
                     result: "bound".to_owned(),
                     operation_id: None,
                 };
-                if let Err(err) = daemon.store.backfill_owner_audited(
-                    &record.id,
-                    &pn,
-                    lid.as_ref(),
-                    &entry,
-                ) {
+                if let Err(err) =
+                    daemon
+                        .store
+                        .backfill_owner_audited(&record.id, &pn, lid.as_ref(), &entry)
+                {
                     tracing::warn!(
                         session = %record.id,
                         "backfilling the owner principal failed: {err}"

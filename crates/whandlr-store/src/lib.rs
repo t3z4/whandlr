@@ -19082,10 +19082,7 @@ mod tests {
             "a failed bind must not persist the LID pairing"
         );
         assert!(
-            store
-                .list_audit(Some(&session), 100)
-                .unwrap()
-                .is_empty(),
+            store.list_audit(Some(&session), 100).unwrap().is_empty(),
             "a failed bind must leave no audit row"
         );
         // Once the audit table accepts rows again the next link
@@ -19133,11 +19130,7 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, OwnerBindOutcome::AlreadyBound);
         let rows = store.list_audit(Some(&session), 100).unwrap();
-        assert_eq!(
-            rows.len(),
-            1,
-            "only the first bind writes an audit row"
-        );
+        assert_eq!(rows.len(), 1, "only the first bind writes an audit row");
         assert_eq!(rows[0].action, "owner_bind");
     }
 
@@ -19159,10 +19152,7 @@ mod tests {
             "a failed backfill must not persist the owner number"
         );
         assert!(
-            store
-                .list_audit(Some(&session), 100)
-                .unwrap()
-                .is_empty(),
+            store.list_audit(Some(&session), 100).unwrap().is_empty(),
             "a failed backfill must leave no audit row"
         );
         {
