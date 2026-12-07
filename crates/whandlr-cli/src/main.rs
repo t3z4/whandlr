@@ -29,7 +29,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use whandlr_core::{Confirmation, Jid, JidKind, OperationId, OwnInfo, SessionId};
 use whandlr_policy::Caller;
-use whandlr_session::{AdapterMode, Daemon, DaemonConfig, OfflineOwnerChange, PairingMethod};
+use whandlr_session::{
+    audit_content_hash, AdapterMode, Daemon, DaemonConfig, OfflineOwnerChange, PairingMethod,
+};
 use whandlr_store::{hash_token, AuditEntry, PreviousOwnerRead, Store};
 
 mod menu;
@@ -3468,6 +3470,44 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
     }
 }
 
+/// Write the audit row for a token minted by `whandlr token create`.
+/// The mint runs through the local store directly (see cmd_token),
+/// so the row is written here in the exact shape of the daemon's
+/// `create_token` success row: caller `local`, the scope as the
+/// target, decision `allow`, result `done`, the session id as the
+/// row's session key for a session mint and empty for an admin mint,
+/// and the same keyed content hash the daemon computes. Best effort,
+/// like the daemon's own audit writes: a failed write is only
+/// reported and never fails a mint that already succeeded.
+fn audit_token_created(dir: &Path, store: &Store, sid: Option<&SessionId>, scope: &str) {
+    let ts_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    let hash = match audit_content_hash(dir, "token_create") {
+        Ok(hash) => hash,
+        Err(err) => {
+            eprintln!("warning: computing the token mint audit hash failed: {err}");
+            String::new()
+        }
+    };
+    let entry = AuditEntry {
+        id: 0,
+        ts_unix,
+        caller: Caller::Local.label(),
+        session: sid.map(|s| s.as_str().to_owned()).unwrap_or_default(),
+        action: "token_create".to_owned(),
+        target: scope.to_owned(),
+        content_hash: hash,
+        decision: "allow".to_owned(),
+        result: "done".to_owned(),
+        operation_id: None,
+    };
+    if let Err(err) = store.append_audit(&entry) {
+        eprintln!("warning: writing the token mint audit entry failed: {err}");
+    }
+}
+
 fn cmd_token(cli: &Cli, action: &TokenCommand) -> CliResult<()> {
     match action {
         TokenCommand::Create {
@@ -3500,6 +3540,10 @@ fn cmd_token(cli: &Cli, action: &TokenCommand) -> CliResult<()> {
             store
                 .save_token(&hash_token(&raw), &caller, sid.as_ref())
                 .map_err(|e| CliError::general(format!("saving the token failed: {e}")))?;
+            // A successful mint is a credential event: audit it in
+            // the same shape as the daemon's create_token row, so
+            // the CLI mint is covered by the same audit claim.
+            audit_token_created(&data_dir(cli), &store, sid.as_ref(), &caller);
             let saved_to = if *save_cli {
                 Some(write_cli_token_file(&data_dir(cli), &raw)?)
             } else {
@@ -5270,6 +5314,92 @@ mod tests {
         let raw = std::fs::read_to_string(&path);
         assert_eq!(raw.ok().as_deref(), Some("wh_second\n"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn token_create_audits_the_admin_mint() -> TestResult {
+        // `whandlr token create` mints through the local store, so
+        // the mint must still land a token_create audit row, in the
+        // same shape as the daemon's create_token success row.
+        let dir = guard_temp_dir("token-create-audit-admin");
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: None,
+            token: None,
+            command: None,
+        };
+        cmd_token(
+            &cli,
+            &TokenCommand::Create {
+                scope: TokenScope::Admin,
+                session: None,
+                save_cli: false,
+            },
+        )
+        .map_err(bx)?;
+        let store = Store::open(&dir.join("whandlr.db")).map_err(bx)?;
+        let row = store
+            .list_audit(None, 100)
+            .map_err(bx)?
+            .into_iter()
+            .find(|row| row.action == "token_create")
+            .ok_or("a CLI token mint must write a token_create audit row")?;
+        assert_eq!(row.caller, "local");
+        assert_eq!(row.session, "");
+        assert_eq!(row.target, "admin");
+        assert_eq!(row.decision, "allow");
+        assert_eq!(row.result, "done");
+        assert!(
+            !row.content_hash.is_empty(),
+            "the mint row must carry the keyed content hash, like the daemon's row"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn token_create_audits_the_session_mint() -> TestResult {
+        let dir = guard_temp_dir("token-create-audit-session");
+        let sid = SessionId::new("token-audit").map_err(bx)?;
+        {
+            let store = Store::open(&dir.join("whandlr.db")).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+        }
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: None,
+            token: None,
+            command: None,
+        };
+        cmd_token(
+            &cli,
+            &TokenCommand::Create {
+                scope: TokenScope::Session,
+                session: Some(sid.as_str().to_owned()),
+                save_cli: false,
+            },
+        )
+        .map_err(bx)?;
+        let store = Store::open(&dir.join("whandlr.db")).map_err(bx)?;
+        let row = store
+            .list_audit(Some(&sid), 100)
+            .map_err(bx)?
+            .into_iter()
+            .find(|row| row.action == "token_create")
+            .ok_or("a CLI session token mint must write a token_create audit row")?;
+        assert_eq!(row.caller, "local");
+        assert_eq!(row.session, sid.as_str());
+        assert_eq!(row.target, "session");
+        assert_eq!(row.decision, "allow");
+        assert_eq!(row.result, "done");
+        assert!(
+            !row.content_hash.is_empty(),
+            "the mint row must carry the keyed content hash, like the daemon's row"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[cfg(unix)]
