@@ -8413,6 +8413,200 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn owner_prompt_read_keeps_a_threshold_when_the_terminal_mode_changes_mid_line() -> TestResult {
+        // The terminal mode can change after the prompt has
+        // read part of a line: the operator types the digits
+        // and Ctrl-D, which delivers them without a newline,
+        // then the terminal switches to noncanonical mode
+        // with VMIN=7. A lone newline typed next must not
+        // complete the line: the merge-base blocking read
+        // waits for seven bytes in that read, so the prompt
+        // must switch to the blocking reader with the digits
+        // already collected, and only return once a full
+        // threshold arrives. A nonblocking read would take
+        // the newline at once and approve before the
+        // terminal would deliver the answer.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut ready = [0 as libc::c_int; 2];
+        assert_eq!(
+            unsafe { libc::pipe(ready.as_mut_ptr()) },
+            0,
+            "creating the readiness pipe failed"
+        );
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "forking the reader failed");
+        if child == 0 {
+            unsafe {
+                libc::setsid();
+                libc::ioctl(slave, libc::TIOCSCTTY, 0);
+                libc::close(ready[0]);
+                libc::close(master);
+                libc::dup2(slave, libc::STDIN_FILENO);
+            }
+            let mut name = [0 as libc::c_char; 1024];
+            if unsafe { libc::ttyname_r(slave, name.as_mut_ptr(), name.len()) } != 0 {
+                unsafe { libc::_exit(6) };
+            }
+            let read_fd = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+            if read_fd < 0 {
+                unsafe { libc::_exit(6) };
+            }
+            let guard = OwnerPromptSigintGuard::install();
+            unsafe {
+                let byte = [1u8];
+                libc::write(ready[1], byte.as_ptr().cast(), 1);
+                libc::close(ready[1]);
+            }
+            let outcome = guard.read_line(read_fd, true);
+            let code = match outcome {
+                Ok(Some(line)) => {
+                    if line == "1234567\n" {
+                        0
+                    } else {
+                        3
+                    }
+                }
+                Ok(None) => 5,
+                Err(_) => 4,
+            };
+            unsafe {
+                libc::_exit(code as libc::c_int);
+            }
+        }
+        unsafe {
+            libc::close(ready[1]);
+        }
+        let mut pollfd = libc::pollfd {
+            fd: ready[0],
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready_poll = unsafe { libc::poll(&mut pollfd, 1, 5000) };
+        let mut byte = [0u8; 1];
+        let read = if ready_poll > 0 && pollfd.revents & libc::POLLIN != 0 {
+            unsafe { libc::read(ready[0], byte.as_mut_ptr().cast(), 1) }
+        } else {
+            unsafe {
+                libc::kill(child, libc::SIGKILL);
+                libc::waitpid(child, std::ptr::null_mut(), 0);
+                libc::close(ready[0]);
+                libc::close(master);
+                libc::close(slave);
+            }
+            return Err("the reader did not signal readiness within 5 seconds".into());
+        };
+        unsafe {
+            libc::close(ready[0]);
+        }
+        assert_eq!(read, 1, "the reader did not signal readiness");
+        // Type the digits and Ctrl-D: canonical mode delivers
+        // them without a newline, so the prompt holds a
+        // partial line.
+        let digits = b"1234567";
+        assert_eq!(
+            unsafe { libc::write(master, digits.as_ptr().cast(), digits.len()) },
+            digits.len() as isize,
+            "writing the digits to the pty failed"
+        );
+        let ctrl_d = [0x04u8];
+        assert_eq!(
+            unsafe { libc::write(master, ctrl_d.as_ptr().cast(), 1) },
+            1,
+            "writing Ctrl-D to the pty failed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // Switch the terminal to noncanonical mode with a
+        // seven-byte threshold while the partial line waits.
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag &= !libc::ICANON;
+        termios.c_cc[libc::VMIN] = 7;
+        termios.c_cc[libc::VTIME] = 0;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        // A lone newline is below the new threshold: the
+        // reader must still be waiting after several poll
+        // timeouts.
+        let newline = b"\n";
+        assert_eq!(
+            unsafe { libc::write(master, newline.as_ptr().cast(), 1) },
+            1,
+            "writing the newline to the pty failed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let mut status = 0;
+        let waited = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
+        assert_eq!(
+            waited, 0,
+            "a lone newline below the new VMIN must not complete the line yet"
+        );
+        // Six more bytes make a full threshold with the
+        // newline: the blocking read returns, and the line
+        // completes at the newline.
+        let rest = b"890123";
+        assert_eq!(
+            unsafe { libc::write(master, rest.as_ptr().cast(), rest.len()) },
+            rest.len() as isize,
+            "writing the remaining bytes to the pty failed"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            let mut status = 0;
+            let waited = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
+            if waited == child {
+                break status;
+            }
+            if waited < 0 || std::time::Instant::now() >= deadline {
+                unsafe {
+                    libc::kill(child, libc::SIGKILL);
+                    libc::waitpid(child, std::ptr::null_mut(), 0);
+                    libc::close(master);
+                    libc::close(slave);
+                }
+                return Err(
+                    "the reader did not return after a full threshold within 5 seconds".into(),
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "a line completed only after a full threshold must return the typed digits and newline"
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn open_prompt_input_keeps_a_vmin_zero_terminal_on_the_blocking_read() -> TestResult {
         // A noncanonical terminal with VMIN=0 and VTIME=0
         // returns an empty line immediately when its queue is
