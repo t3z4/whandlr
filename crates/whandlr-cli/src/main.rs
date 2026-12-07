@@ -7395,6 +7395,57 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_read_treats_an_unreadable_stdin_as_eof() -> TestResult {
+        // A write-only terminal stdin cannot be read: the raw
+        // read fails with EBADF. Rust's stdin reader treats
+        // EBADF as EOF, so the prompt must return the empty line
+        // and let the mismatch path audit the denial, instead
+        // of failing the command with no audit row.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut name = [0 as libc::c_char; 1024];
+        assert_eq!(
+            unsafe { libc::ttyname_r(slave, name.as_mut_ptr(), name.len()) },
+            0,
+            "reading the pty slave name failed"
+        );
+        let write_only = unsafe { libc::open(name.as_ptr(), libc::O_WRONLY) };
+        assert!(write_only >= 0, "opening the pty slave write-only failed");
+        let guard = OwnerPromptSigintGuard::install();
+        let line = guard.read_line(write_only, false).map_err(bx)?;
+        assert_eq!(
+            line,
+            Some(String::new()),
+            "an unreadable stdin must read as an empty line, got {line:?}"
+        );
+        drop(guard);
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+            libc::close(write_only);
+        }
+        Ok(())
+    }
+
     fn guard_temp_dir(tag: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("whandlr-cli-guard-{}-{tag}", std::process::id()));

@@ -191,6 +191,23 @@ fn owner_set_interrupt_audits_through_the_cli() {
         if std::time::Instant::now() > deadline {
             break false;
         }
+        // Drain the master while waiting: the child writes its
+        // rejection before exiting, and unread output can block
+        // its exit (and be lost when the slave closes) on some
+        // platforms. Keep the post-exit drain for trailing bytes.
+        let mut pfd = libc::pollfd {
+            fd: child.master,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut pfd, 1, 0) } > 0 && pfd.revents & libc::POLLIN != 0 {
+            let read = unsafe { libc::read(child.master, chunk.as_mut_ptr().cast(), chunk.len()) };
+            if read > 0 {
+                if let Some(bytes) = chunk.get(..read as usize) {
+                    output.extend_from_slice(bytes);
+                }
+            }
+        }
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     if !waited {
