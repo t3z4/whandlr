@@ -3314,6 +3314,18 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 Ok(())
             } else {
                 let store = open_store(cli)?;
+                // An id with no session row is not a session waiting
+                // to be bound: error not-found, the same as offline
+                // `session status` and the online path, instead of
+                // reporting "not bound yet" for a session that was
+                // never registered.
+                if store
+                    .session(&sid)
+                    .map_err(|e| CliError::general(format!("reading session failed: {e}")))?
+                    .is_none()
+                {
+                    return Err(CliError::general(format!("session {sid} not found")));
+                }
                 let owner = store
                     .owner_jid(&sid)
                     .map_err(|e| CliError::general(format!("reading the owner failed: {e}")))?;
@@ -5388,6 +5400,84 @@ mod tests {
             "a confirmed owner change must not add a denial row"
         );
         drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    fn offline_cli(dir: &Path) -> Cli {
+        Cli {
+            json: false,
+            data_dir: Some(dir.to_path_buf()),
+            // A closed loopback port: no daemon answers, so the
+            // session commands take their offline store path.
+            api_url: Some("http://127.0.0.1:9".to_owned()),
+            token: None,
+            command: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn session_owner_offline_errors_for_unregistered_session() -> TestResult {
+        // An id with no session row is not a session waiting to be
+        // bound: offline `session owner` must error not-found, the
+        // same as offline `session status` and the online path,
+        // instead of reporting "not bound yet" with exit 0.
+        let dir = guard_temp_dir("owner-unregistered");
+        let cli = offline_cli(&dir);
+        let rest = Rest::new(&cli).map_err(bx)?;
+        assert!(
+            !rest.health_ok().await,
+            "the test port must stay unreachable so the offline path runs"
+        );
+        let err = match cmd_session(
+            &cli,
+            &rest,
+            &SessionCommand::Owner {
+                id: "ghost".to_owned(),
+            },
+        )
+        .await
+        {
+            Ok(()) => return Err("an unregistered session must not report an owner".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_GENERAL);
+        assert!(
+            err.message.contains("ghost"),
+            "the error must name the session: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("not found"),
+            "the error must say the session was not found: {}",
+            err.message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_owner_offline_reports_unbound_registered_session() -> TestResult {
+        // Control: a registered session with no owner bound yet
+        // still reports "not bound yet" with exit 0.
+        let dir = guard_temp_dir("owner-unbound");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-unbound").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+        }
+        let cli = offline_cli(&dir);
+        let rest = Rest::new(&cli).map_err(bx)?;
+        cmd_session(
+            &cli,
+            &rest,
+            &SessionCommand::Owner {
+                id: "owner-unbound".to_owned(),
+            },
+        )
+        .await
+        .map_err(bx)?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
