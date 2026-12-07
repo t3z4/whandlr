@@ -2922,10 +2922,11 @@ impl Store {
         let conn = if wal_has_content {
             Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?
         } else {
-            match path_as_immutable_uri(path) {
+            match Self::path_as_immutable_uri(path) {
                 Some(uri) => Connection::open_with_flags(
                     &uri,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_URI,
                 )
                 .ok()?,
                 None => Connection::open_with_flags(
