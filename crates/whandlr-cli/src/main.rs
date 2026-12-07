@@ -8422,20 +8422,17 @@ mod tests {
             let outcome = guard.read_line(slave, false);
             let _ = outcome_tx.send(outcome);
         });
+        let mut fixture = ReaderFixture::new(reader, master, slave);
         let outcome = outcome_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .map_err(|_| "the blocking read did not return the line within 5 seconds")?;
-        let _ = reader.join();
+        fixture.join();
         let line = outcome.map_err(bx)?;
         assert_eq!(
             line.as_deref(),
             Some(typed),
             "the blocking worker must return a short line on an EXTPROC terminal"
         );
-        unsafe {
-            libc::close(master);
-            libc::close(slave);
-        }
         Ok(())
     }
 
