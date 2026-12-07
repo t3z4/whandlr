@@ -5653,7 +5653,9 @@ mod tests {
         {
             let conn = rusqlite::Connection::open(&db_path)?;
             conn.execute_batch(
-                "CREATE TABLE sessions (id TEXT PRIMARY KEY); \
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, own_jid TEXT, \
+                 state TEXT NOT NULL DEFAULT 'created', autostart INTEGER NOT NULL DEFAULT 0, \
+                 writes_enabled INTEGER NOT NULL DEFAULT 0, created_unix INTEGER NOT NULL DEFAULT 0); \
                  INSERT INTO sessions (id) VALUES ('require-hot-journal');",
             )?;
         }
@@ -5719,8 +5721,11 @@ mod tests {
             .unwrap();
         for i in 0..2000 {
             let id = format!("beta-{i:04}{}", "x".repeat(200));
-            conn.execute("INSERT INTO sessions VALUES (?1)", rusqlite::params![id])
-                .unwrap();
+            conn.execute(
+                "INSERT INTO sessions (id) VALUES (?1)",
+                rusqlite::params![id],
+            )
+            .unwrap();
         }
         std::process::exit(1);
     }
