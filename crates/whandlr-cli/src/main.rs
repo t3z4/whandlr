@@ -4579,6 +4579,13 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    /// Serializes the tests that install a process-wide SIGINT
+    /// handler: one test restoring the default handler while
+    /// another is blocked in the guarded read would let a SIGINT
+    /// kill the test process.
+    #[cfg(unix)]
+    static SIGNAL_GUARD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn bx<E: std::fmt::Display>(e: E) -> Box<dyn std::error::Error> {
         e.to_string().into()
     }
@@ -5966,6 +5973,174 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_interruption_is_audited_and_changes_nothing() -> TestResult {
+        // The Ctrl-C path of the confirmation prompt must cancel
+        // exactly like a typed mismatch: the change does not happen,
+        // and the cancelled attempt still lands in the audit log as
+        // a denial.
+        let dir = guard_temp_dir("owner-set-interrupt");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-set-interrupt").map_err(bx)?;
+        let old = Jid::parse("15550100001@s.whatsapp.net").map_err(bx)?;
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+            store.set_owner(&sid, &old, None).map_err(bx)?;
+        }
+        let interrupted = owner_set_interrupted(&dir, &sid, &new_owner);
+        let err = match interrupted {
+            Ok(()) => return Err("an interrupted owner change must cancel the change".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert_eq!(err.message, "owner change cancelled: interrupted");
+        let store = Store::open(&db).map_err(bx)?;
+        assert_eq!(
+            store.owner_jid(&sid).map_err(bx)?,
+            Some(old),
+            "an interrupted owner change must not move the owner"
+        );
+        let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
+        let row = rows
+            .iter()
+            .find(|row| row.action == "owner_change" && row.decision == "deny")
+            .ok_or("the interrupted owner change must write a deny audit row")?;
+        assert_eq!(row.caller, "local");
+        assert_eq!(row.session, sid.as_str());
+        assert_eq!(
+            row.target,
+            format!("{} -> {}", old.masked(), new_owner.masked()),
+            "the denial row must name the bound owner and the proposed owner, each masked"
+        );
+        assert_eq!(row.result, "CONFIRMATION_REQUIRED");
+        assert!(row.content_hash.is_empty());
+        assert!(row.operation_id.is_none());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_sigint_guard_records_the_signal_and_restores_the_handler() {
+        // The guard only records the interruption: the handler does
+        // no I/O, and dropping the guard puts the previous handler
+        // back, so SIGINT outside the prompt window is untouched.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut before: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut before);
+        }
+        {
+            let guard = OwnerPromptSigintGuard::install();
+            assert!(
+                !OwnerPromptSigintGuard::interrupted(&OWNER_PROMPT_INTERRUPTED),
+                "installing the guard must clear a stale interruption"
+            );
+            unsafe {
+                libc::raise(libc::SIGINT);
+            }
+            assert!(
+                OwnerPromptSigintGuard::interrupted(&OWNER_PROMPT_INTERRUPTED),
+                "a SIGINT during the prompt window must be recorded"
+            );
+            drop(guard);
+        }
+        let mut after: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut after);
+        }
+        assert_eq!(
+            before.sa_sigaction, after.sa_sigaction,
+            "dropping the guard must restore the previous SIGINT handler"
+        );
+        assert_eq!(
+            before.sa_flags, after.sa_flags,
+            "dropping the guard must restore the previous SIGINT flags"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_read_returns_none_when_sigint_interrupts_it() -> TestResult {
+        // A real SIGINT delivered to the thread blocked in the
+        // prompt read must fail the read with EINTR and cancel the
+        // prompt, not resume blocking.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        use std::sync::mpsc::channel;
+        let mut fds = [0; 2];
+        assert_eq!(
+            unsafe { libc::pipe(fds.as_mut_ptr()) },
+            0,
+            "creating the test pipe failed"
+        );
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        let (ready_tx, ready_rx) = channel::<libc::pthread_t>();
+        let reader = std::thread::spawn(move || {
+            let _guard = OwnerPromptSigintGuard::install();
+            let me = unsafe { libc::pthread_self() };
+            ready_tx
+                .send(me)
+                .expect("sending the reader thread id failed");
+            read_owner_confirmation_line(read_fd, &OWNER_PROMPT_INTERRUPTED)
+        });
+        let reader_thread = ready_rx.recv().map_err(bx)?;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(
+            unsafe { libc::pthread_kill(reader_thread, libc::SIGINT) },
+            0,
+            "signalling the reader thread failed"
+        );
+        let outcome = reader
+            .join()
+            .map_err(|_| "the reader thread panicked")?;
+        unsafe {
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+        let line = outcome.map_err(bx)?;
+        assert!(
+            line.is_none(),
+            "a SIGINT during the prompt read must cancel the prompt, got {line:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_read_returns_a_typed_line_and_eof() -> TestResult {
+        // The guarded read still returns ordinary input unchanged:
+        // a typed line, and an empty line at EOF, so EOF keeps
+        // taking the mismatch path in `confirm_owner_set`.
+        use std::io::Write as _;
+        use std::os::unix::io::FromRawFd;
+        let mut fds = [0; 2];
+        assert_eq!(
+            unsafe { libc::pipe(fds.as_mut_ptr()) },
+            0,
+            "creating the test pipe failed"
+        );
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        let mut writer = unsafe { std::fs::File::from_raw_fd(write_fd) };
+        writer.write_all(b"15550100009\n").map_err(bx)?;
+        drop(writer);
+        let fresh = AtomicBool::new(false);
+        let line = read_owner_confirmation_line(read_fd, &fresh).map_err(bx)?;
+        assert_eq!(line.as_deref(), Some("15550100009\n"));
+        let eof = read_owner_confirmation_line(read_fd, &fresh).map_err(bx)?;
+        assert_eq!(eof.as_deref(), Some(""));
+        unsafe {
+            libc::close(read_fd);
+        }
         Ok(())
     }
 
