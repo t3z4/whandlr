@@ -543,11 +543,44 @@ pub(crate) fn open_lock_file_guarded(path: &Path) -> std::io::Result<std::fs::Fi
 
 #[cfg(not(unix))]
 pub(crate) fn open_lock_file_guarded(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
+    // The same discipline as the Unix open above: refuse a link
+    // or other reparse point before opening, and verify the opened
+    // handle is a regular file before the caller may lock it. The
+    // link count is not exposed by std on Windows, so it is not
+    // checked here.
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the path is a link or not a regular file",
+            ));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            // FILE_ATTRIBUTE_REPARSE_POINT: junctions and other
+            // reparse points are links too.
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "the path is a reparse point",
+                ));
+            }
+        }
+    }
+    let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(path)
+        .open(path)?;
+    let handle_meta = file.metadata()?;
+    if !handle_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the opened file is not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 /// Probe data dir writability for the doctor check without ever

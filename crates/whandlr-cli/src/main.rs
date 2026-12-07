@@ -2774,6 +2774,26 @@ fn hold_daemon_lock(dir: &std::path::Path) -> Option<std::fs::File> {
     }
     #[cfg(not(unix))]
     {
+        // The same discipline as the Unix open above: refuse a
+        // link or other reparse point before opening, and verify
+        // the opened handle is a regular file before locking it,
+        // or a link in the data directory would redirect the lock
+        // to another file. The link count is not exposed by std
+        // on Windows, so it is not checked here.
+        if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                // FILE_ATTRIBUTE_REPARSE_POINT: junctions and
+                // other reparse points are links too.
+                if meta.file_attributes() & 0x400 != 0 {
+                    return None;
+                }
+            }
+        }
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -2781,7 +2801,9 @@ fn hold_daemon_lock(dir: &std::path::Path) -> Option<std::fs::File> {
             .write(true)
             .open(lock_path)
             .ok()?;
-        if file.try_lock_exclusive().is_ok() {
+        if file.metadata().map(|meta| meta.is_file()).unwrap_or(false)
+            && file.try_lock_exclusive().is_ok()
+        {
             Some(file)
         } else {
             None
