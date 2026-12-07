@@ -13780,7 +13780,11 @@ mod tests {
         delivery.edit_timestamp_ms = Some(0);
         assert!(
             !store
-                .upsert_edited_message(&session, &delivery, Some(&MessageId("r2-edit-1".to_owned())))
+                .upsert_edited_message(
+                    &session,
+                    &delivery,
+                    Some(&MessageId("r2-edit-1".to_owned()))
+                )
                 .unwrap(),
             "a carried alias delivering a discarded payload must be refused on the fallback path"
         );
@@ -13828,7 +13832,6 @@ mod tests {
         };
         let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
         let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
-        let jpeg_json = serde_json::to_string(&media_meta("image/jpeg", 100)).unwrap();
         {
             let conn = store.lock();
             conn.execute(
@@ -13974,9 +13977,7 @@ mod tests {
         webp.edit_of = Some(MessageId("m1".to_owned()));
         webp.edit_timestamp_ms = Some(200);
         assert!(
-            store
-                .upsert_edited_message(&session, &webp, None)
-                .unwrap(),
+            store.upsert_edited_message(&session, &webp, None).unwrap(),
             "a first B/WebP at the settled key must apply on the fallback path"
         );
         let mut replay = msg("m1", &pn, &pn, 200, Some("b"), false);

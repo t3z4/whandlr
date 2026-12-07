@@ -1111,7 +1111,9 @@ impl SessionActor {
                 lock(&self.pairing_shared).code = event.text.clone();
                 self.publish(event);
             }
-            _ => self.publish(event),
+            _ => {
+                let _ = self.publish(event);
+            }
         }
     }
 
