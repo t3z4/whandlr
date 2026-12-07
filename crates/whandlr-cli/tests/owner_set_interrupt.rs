@@ -1,0 +1,174 @@
+//! End to end test for the `session owner-set` interruption audit:
+//! Ctrl-C at the confirmation prompt must exit rejected, leave the
+//! owner unchanged, and write exactly one denial audit row. This
+//! lives in tests/ (not a unit test) so the built CLI binary is
+//! available through `CARGO_BIN_EXE_whandlr`: the unit-test
+//! harness does not build it, so deriving its path from the test
+//! executable fails in CI.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::path::PathBuf;
+
+use whandlr_core::{Jid, SessionId};
+use whandlr_store::Store;
+
+fn temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "whandlr-cli-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+#[cfg(unix)]
+#[test]
+fn owner_set_interrupt_audits_through_the_cli() {
+    let dir = temp_dir("owner-set-pty-interrupt");
+    let db = dir.join("whandlr.db");
+    let sid = SessionId::new("owner-set-pty-interrupt").expect("session id");
+    let old = Jid::parse("15550100001@s.whatsapp.net").expect("old owner");
+    {
+        let store = Store::open(&db).expect("open store");
+        store.register_session(&sid, false).expect("register session");
+        store.set_owner(&sid, &old, None).expect("set owner");
+    }
+    let mut master = 0;
+    let mut slave = 0;
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        0,
+        "creating the test pty failed"
+    );
+    // Everything the child touches is built before the fork:
+    // only async-signal-safe calls may run between fork and
+    // exec, and the child must never return into test code.
+    let args: Vec<std::ffi::CString> = [
+        env!("CARGO_BIN_EXE_whandlr").to_string(),
+        "--data-dir".to_string(),
+        dir.to_string_lossy().into_owned(),
+        "session".to_string(),
+        "owner-set".to_string(),
+        sid.as_str().to_string(),
+        "15550100009".to_string(),
+    ]
+    .into_iter()
+    .map(|arg| std::ffi::CString::new(arg).expect("arg without a nul byte"))
+    .collect();
+    let mut argv: Vec<*const libc::c_char> = args.iter().map(|arg| arg.as_ptr()).collect();
+    argv.push(std::ptr::null_mut());
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "forking the test child failed");
+    if pid == 0 {
+        unsafe {
+            libc::setsid();
+            libc::dup2(slave, libc::STDIN_FILENO);
+            libc::dup2(slave, libc::STDOUT_FILENO);
+            libc::dup2(slave, libc::STDERR_FILENO);
+            libc::ioctl(slave, libc::TIOCSCTTY, 0);
+            libc::close(master);
+            libc::close(slave);
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = libc::SIG_DFL;
+            libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+            let Some(&prog) = argv.first() else {
+                libc::_exit(127);
+            };
+            libc::execv(prog, argv.as_ptr());
+            libc::_exit(127);
+        }
+    }
+    unsafe {
+        libc::close(slave);
+    }
+    let mut output: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 256];
+    let prompt = b"Type the new owner number to confirm:";
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !output.windows(prompt.len()).any(|w| w == prompt.as_slice()) {
+        assert!(
+            std::time::Instant::now() <= deadline,
+            "the prompt did not appear within 10 seconds"
+        );
+        let mut pfd = libc::pollfd {
+            fd: master,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
+        if ready > 0 && pfd.revents & libc::POLLIN != 0 {
+            let read = unsafe { libc::read(master, chunk.as_mut_ptr().cast(), chunk.len()) };
+            if read > 0 {
+                if let Some(bytes) = chunk.get(..read as usize) {
+                    output.extend_from_slice(bytes);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        unsafe { libc::kill(pid, libc::SIGINT) },
+        0,
+        "sending SIGINT to the test child failed"
+    );
+    let mut status = 0;
+    let waited = loop {
+        let done = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if done == pid {
+            break true;
+        }
+        if std::time::Instant::now() > deadline {
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    if !waited {
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+            libc::close(master);
+        }
+        panic!("the CLI did not exit within 10 seconds of SIGINT");
+    }
+    unsafe {
+        libc::close(master);
+    }
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 4,
+        "Ctrl-C at the prompt must exit rejected (4), got status {status}"
+    );
+    let store = Store::open(&db).expect("reopen store");
+    assert_eq!(
+        store.owner_jid(&sid).expect("read owner"),
+        Some(old),
+        "a cancelled owner change must not move the owner"
+    );
+    let rows = store.list_audit(Some(&sid), 100).expect("list audit");
+    let denials = rows
+        .iter()
+        .filter(|row| row.action == "owner_change" && row.decision == "deny")
+        .count();
+    assert_eq!(
+        denials, 1,
+        "Ctrl-C at the prompt must write exactly one denial row, wrote {denials}"
+    );
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
