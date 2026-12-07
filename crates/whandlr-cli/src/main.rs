@@ -3183,9 +3183,7 @@ impl PairBackend {
                 } else {
                     format!("/v1/sessions/{}", sid.as_str())
                 };
-                let _ = rest
-                    .delete_with_confirm_value(&path, sid.as_str())
-                    .await;
+                let _ = rest.delete_with_confirm_value(&path, sid.as_str()).await;
             }
             Self::Local(daemon) => {
                 if keep_dir {

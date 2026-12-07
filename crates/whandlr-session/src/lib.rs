@@ -813,9 +813,7 @@ fn required_session_in_recovered_copy(data_dir: &Path, required: &SessionId) -> 
     std::fs::copy(&db_path, &copy_db).ok()?;
     for suffix in ["db-journal", "db-wal"] {
         let sidecar = db_path.with_extension(suffix);
-        if sidecar.exists()
-            && std::fs::copy(&sidecar, copy_db.with_extension(suffix)).is_err()
-        {
+        if sidecar.exists() && std::fs::copy(&sidecar, copy_db.with_extension(suffix)).is_err() {
             let _ = std::fs::remove_dir_all(&dir);
             return None;
         }
@@ -5711,7 +5709,9 @@ mod tests {
     /// would leave the probe failing on its lock instead of on the
     /// journal.
     #[cfg(unix)]
-    fn hot_journal_cfg(tag: &str) -> TestResult<(DaemonConfig, PathBuf, SessionId)> {
+    fn hot_journal_cfg(
+        tag: &str,
+    ) -> Result<(DaemonConfig, PathBuf, SessionId), Box<dyn std::error::Error>> {
         let cfg = test_cfg(tag);
         std::fs::create_dir_all(&cfg.data_dir)?;
         let data_dir = cfg.data_dir.clone();
