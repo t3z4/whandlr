@@ -3222,30 +3222,57 @@ fn flush_prompt_output(
                 // denial, and publish a prompt nobody reads.
                 // Only start the write once stdout is writable,
                 // and abandon it if an interruption is recorded
-                // while waiting. A poll failure falls back to
-                // the direct write, as before.
-                loop {
-                    let mut out = libc::pollfd {
-                        fd: libc::STDOUT_FILENO,
-                        events: libc::POLLOUT,
-                        revents: 0,
-                    };
-                    let ready = unsafe { libc::poll(&mut out, 1, 100) };
-                    if ready > 0 && out.revents & libc::POLLOUT != 0 {
-                        break;
-                    }
-                    if ready < 0 {
-                        let err = std::io::Error::last_os_error();
-                        if err.kind() != std::io::ErrorKind::Interrupted {
+                // while waiting. A stdout the launcher already
+                // opened with O_NONBLOCK is not waited on: the
+                // merge-base flush returned the WouldBlock as a
+                // write error, and waiting would hang when the
+                // pipe never drains and SIGINT is ignored.
+                // A permanent failure (the pipe's last reader
+                // closed, or an invalid descriptor) is an output
+                // error, not a wait: polling again would spin
+                // without ever sending a result.
+                let stdout_nonblocking = {
+                    let flags = unsafe { libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFL) };
+                    flags >= 0 && flags & libc::O_NONBLOCK != 0
+                };
+                let mut failed: Option<std::io::Error> = None;
+                if !stdout_nonblocking {
+                    loop {
+                        let mut out = libc::pollfd {
+                            fd: libc::STDOUT_FILENO,
+                            events: libc::POLLOUT,
+                            revents: 0,
+                        };
+                        let ready = unsafe { libc::poll(&mut out, 1, 100) };
+                        if ready > 0 {
+                            if out.revents & libc::POLLOUT != 0 {
+                                break;
+                            }
+                            if out.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                                let code = if out.revents & libc::POLLNVAL != 0 {
+                                    libc::EBADF
+                                } else {
+                                    libc::EPIPE
+                                };
+                                failed = Some(std::io::Error::from_raw_os_error(code));
+                                break;
+                            }
+                        }
+                        if ready < 0 {
+                            let err = std::io::Error::last_os_error();
+                            if err.kind() != std::io::ErrorKind::Interrupted {
+                                break;
+                            }
+                        }
+                        if OwnerPromptSigintGuard::interrupted() {
                             break;
                         }
-                    }
-                    if OwnerPromptSigintGuard::interrupted() {
-                        break;
                     }
                 }
                 if OwnerPromptSigintGuard::interrupted() {
                     Ok(())
+                } else if let Some(err) = failed {
+                    Err(err)
                 } else {
                     let mut locked = std::io::stdout().lock();
                     locked
@@ -3492,9 +3519,12 @@ fn open_prompt_input_for(fd: libc::c_int) -> PromptInput {
     // apart. `/dev/tty0` is the same kind of alias for the
     // active virtual console: reopening it after a console
     // switch selects the new console, not the one stdin was
-    // opened on. Fall back to the inherited descriptor instead.
+    // opened on. `/dev/console` is the system console, which
+    // likewise selects the foreground virtual console at open
+    // time. Fall back to the inherited descriptor instead.
     if unsafe { libc::strcmp(name.as_ptr(), c"/dev/tty".as_ptr()) } == 0
         || unsafe { libc::strcmp(name.as_ptr(), c"/dev/tty0".as_ptr()) } == 0
+        || unsafe { libc::strcmp(name.as_ptr(), c"/dev/console".as_ptr()) } == 0
     {
         return PromptInput {
             file: None,
@@ -3674,6 +3704,14 @@ struct OwnerPromptSigintGuard {
     // tell the reader is in the read it intends to cancel
     // before delivering a signal.
     reader_blocked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    // Whether the blocking reader helper's read has returned
+    // data at least once: the helper sets this when a read
+    // returns bytes, so a test can wait until a first batch of
+    // input was consumed before sending the next batch.
+    // `reader_blocked` is set before the read, so it does not
+    // establish that a read started or completed.
+    #[cfg(test)]
+    reader_read_once: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(unix)]
@@ -3702,6 +3740,8 @@ impl OwnerPromptSigintGuard {
                 wake_write,
                 installed: false,
                 reader_blocked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                #[cfg(test)]
+                reader_read_once: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             };
         }
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -3723,6 +3763,8 @@ impl OwnerPromptSigintGuard {
             wake_write,
             installed: true,
             reader_blocked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            reader_read_once: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -3732,6 +3774,16 @@ impl OwnerPromptSigintGuard {
     #[cfg(test)]
     fn reader_is_blocked(&self) -> bool {
         self.reader_blocked
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether the blocking reader helper's read has returned
+    /// data at least once. Only the tests need to observe this,
+    /// to wait until a first batch of input was consumed before
+    /// sending the next batch.
+    #[cfg(test)]
+    fn reader_read_once(&self) -> bool {
+        self.reader_read_once
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
@@ -3923,6 +3975,8 @@ impl OwnerPromptSigintGuard {
         let helper_thread = Arc::new(AtomicUsize::new(0));
         let helper_thread_in = Arc::clone(&helper_thread);
         let reader_blocked = std::sync::Arc::clone(&self.reader_blocked);
+        #[cfg(test)]
+        let reader_read_once = std::sync::Arc::clone(&self.reader_read_once);
         let spawned = std::thread::Builder::new().spawn(move || {
             helper_thread_in.store(unsafe { libc::pthread_self() } as usize, Ordering::Release);
             let mut line: Vec<u8> = Vec::new();
@@ -3969,6 +4023,12 @@ impl OwnerPromptSigintGuard {
                     let _ = tx.send(Ok(line));
                     return;
                 }
+                // A read that returned bytes consumed a batch
+                // of input: record it so a test can wait until
+                // the first batch was consumed before sending
+                // the next one, instead of relying on a sleep.
+                #[cfg(test)]
+                reader_read_once.store(true, std::sync::atomic::Ordering::Release);
                 let Some(bytes) = chunk.get(..read as usize) else {
                     let _ = tx.send(Err(
                         "reading input failed: the prompt read returned an unexpected byte count"
@@ -4163,7 +4223,24 @@ fn warn_best_effort(message: &str) {
     }
     let mut bytes = message.as_bytes().to_vec();
     bytes.push(b'\n');
-    let _ = unsafe { libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len()) };
+    // Write on a helper thread and wait only briefly: stderr
+    // can be a pipe a reader left nearly full, and another
+    // writer can consume the space the readiness check just
+    // saw, so a direct blocking write would wait under the
+    // recording handler (a second Ctrl-C is recorded, not
+    // terminating) even after the store returned. The warning
+    // is best effort, so a stalled write is abandoned and the
+    // command exits instead of waiting on it.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .spawn(move || {
+            let _ = unsafe { libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len()) };
+            let _ = tx.send(());
+        })
+        .is_ok();
+    if spawned {
+        let _ = rx.recv_timeout(std::time::Duration::from_millis(100));
+    }
 }
 
 #[cfg(not(unix))]
@@ -8077,10 +8154,21 @@ mod tests {
             digits.len() as isize,
             "writing the digits to the pty failed"
         );
-        // Give the first read time to return the digits, so
-        // the newline arrives while the helper is already in
-        // its second read, not queued behind the digits.
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        // Wait until the helper's first read has consumed the
+        // digits, so the newline arrives while the helper is
+        // already in its second read, not queued behind the
+        // digits: a sleep alone cannot prove that, and a loaded
+        // runner could let both writes reach the pty before
+        // the first read, which would correctly return all
+        // eight bytes and fail the test.
+        let read_since = std::time::Instant::now();
+        while !guard.reader_read_once() {
+            assert!(
+                read_since.elapsed() <= std::time::Duration::from_secs(5),
+                "the blocking reader did not consume the digits within 5 seconds"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let newline = "\n";
         assert_eq!(
             unsafe { libc::write(master, newline.as_ptr().cast(), newline.len()) },
