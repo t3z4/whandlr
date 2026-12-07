@@ -94,7 +94,7 @@ fn critic_a4_overflow_merge_result_is_never_published_by_a_later_redelivery() {
     // A later normal redelivery of the same PNG is the only live chance
     // to surface the merged GIF. If it publishes nothing, the GIF was
     // committed silently and is unrecoverable through the live path.
-    let (stored2, enriched) = store.upsert_message_snapshot(&session, &delivery).unwrap();
+    let (stored2, enriched, _seq) = store.upsert_message_snapshot(&session, &delivery).unwrap();
     assert!(!stored2);
     assert!(
         enriched.is_some(),
@@ -142,7 +142,7 @@ fn critic_a1_metadata_fill_must_not_cross_outer_kinds() {
     let mut redelivery = msg("m1", &chat, &sender, 100, Some("caption b"), false);
     redelivery.kind = MessageKind::Document;
     redelivery.media = Some(conflicting);
-    let (_stored, _enriched) = store
+    let (_stored, _enriched, _seq) = store
         .upsert_message_snapshot(&session, &redelivery)
         .unwrap();
     let held = store
@@ -195,7 +195,7 @@ fn critic_a3_fallback_caption_discarded_by_merge_must_not_replay_over_winner() {
     fallback.kind = MessageKind::Image;
     fallback.edit_of = Some(MessageId("m1".to_owned()));
     fallback.edit_timestamp_ms = Some(0);
-    let (fallback_stored, _) = store
+    let (fallback_stored, _, _seq) = store
         .upsert_edited_message_snapshot(&session, &fallback, Some(&MessageId("e-d".to_owned())))
         .unwrap();
     assert!(fallback_stored, "the fallback edit D at key 0 must land");
@@ -245,7 +245,7 @@ fn critic_a3_fallback_caption_discarded_by_merge_must_not_replay_over_winner() {
     replay.media = Some(media_meta("image/png", 200));
     replay.edit_of = Some(MessageId("m1".to_owned()));
     replay.edit_timestamp_ms = Some(0);
-    let (replay_stored, _) = store
+    let (replay_stored, _, _seq) = store
         .upsert_edited_message_snapshot(&session, &replay, None)
         .unwrap();
     assert!(

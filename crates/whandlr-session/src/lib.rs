@@ -35,8 +35,7 @@ use whandlr_policy::{
     sensitivity_of, validate_allowlist, Caller, Decision, Policy, Sensitivity, WriteClass,
 };
 use whandlr_store::{
-    hash_token, AuditEntry, ClaimOutcome, OwnerBindOutcome, RegisterOutcome, Store, StoreError,
-    UnreadGroup,
+    hash_token, AuditEntry, ClaimOutcome, RegisterOutcome, Store, StoreError, UnreadGroup,
 };
 use whandlr_wa::FakeHandle;
 
@@ -429,6 +428,16 @@ fn content_hash(key: &[u8; 32], text: &str) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Keyed content hash for an audit row written outside the daemon
+/// (for example by the CLI): the HMAC-SHA256 of `text` under the
+/// data dir's audit key, exactly the value the daemon's audit
+/// writers store. Loading the key creates it when no daemon has
+/// run yet, the same file the daemon creates at start, mode 0600.
+pub fn audit_content_hash(dir: &Path, text: &str) -> Result<String, SessionError> {
+    let key = load_or_create_audit_key(dir)?;
+    Ok(content_hash(&key, text))
+}
+
 /// The phone number (PN) form of a user JID: the bare digits before
 /// any device suffix, on the phone number domain. Returns `None` for
 /// non-user JIDs and for a user part with no digits. Owner binding
@@ -669,53 +678,94 @@ fn read_audit_key_guarded(path: &Path) -> std::io::Result<String> {
     std::fs::read_to_string(path)
 }
 
+fn parse_audit_key(raw: &str) -> Result<[u8; 32], SessionError> {
+    let parsed: Option<Vec<u8>> = raw
+        .trim()
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            std::str::from_utf8(pair)
+                .ok()
+                .and_then(|text| u8::from_str_radix(text, 16).ok())
+        })
+        .collect();
+    match parsed {
+        Some(bytes) => <[u8; 32]>::try_from(bytes.as_slice())
+            .map_err(|_| SessionError::Locked("audit key file is malformed".to_owned())),
+        None => Err(SessionError::Locked(
+            "audit key file is malformed".to_owned(),
+        )),
+    }
+}
+
 fn load_or_create_audit_key(dir: &Path) -> Result<[u8; 32], SessionError> {
     let path = dir.join("audit.key");
     match read_audit_key_guarded(&path) {
-        Ok(raw) => {
-            let parsed: Option<Vec<u8>> = raw
-                .trim()
-                .as_bytes()
-                .chunks(2)
-                .map(|pair| {
-                    std::str::from_utf8(pair)
-                        .ok()
-                        .and_then(|text| u8::from_str_radix(text, 16).ok())
-                })
-                .collect();
-            match parsed {
-                Some(bytes) => <[u8; 32]>::try_from(bytes.as_slice())
-                    .map_err(|_| SessionError::Locked("audit key file is malformed".to_owned())),
-                None => Err(SessionError::Locked(
-                    "audit key file is malformed".to_owned(),
-                )),
-            }
-        }
+        Ok(raw) => parse_audit_key(&raw),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let mut raw_key = uuid::Uuid::new_v4().as_bytes().to_vec();
-            raw_key.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
-            let key = <[u8; 32]>::try_from(raw_key.as_slice())
-                .map_err(|_| SessionError::Locked("audit key generation failed".to_owned()))?;
-            let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options
-                .open(&path)
-                .map_err(|e| SessionError::Locked(format!("writing the audit key: {e}")))?;
-            use std::io::Write;
-            file.write_all(hex.as_bytes())
-                .map_err(|e| SessionError::Locked(format!("writing the audit key: {e}")))?;
-            Ok(key)
+            create_audit_key_locked(dir, &path)
         }
         Err(err) => Err(SessionError::Locked(format!(
             "reading the audit key: {err}"
         ))),
     }
+}
+
+/// Create the audit key under the creation lock: serialize first
+/// loads across processes, recheck the destination once the lock
+/// is held, then publish the complete key with an atomic rename.
+/// The rename keeps audit.key a single-link regular file at every
+/// moment, which the guarded reader requires; a publisher that
+/// dies mid-write leaves only a stale temporary file behind, and
+/// the next load retries the creation.
+fn create_audit_key_locked(dir: &Path, path: &Path) -> Result<[u8; 32], SessionError> {
+    let lock_file = open_lock_file_guarded(&dir.join(".audit.key.lock"))
+        .map_err(|e| SessionError::Locked(format!("audit key lock file: {e}")))?;
+    lock_file
+        .lock_exclusive()
+        .map_err(|e| SessionError::Locked(format!("audit key lock: {e}")))?;
+    // Recheck under the lock: another creator may have published
+    // while this process waited, and its key is the one to use.
+    match read_audit_key_guarded(path) {
+        Ok(raw) => return parse_audit_key(&raw),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(SessionError::Locked(format!(
+                "reading the audit key: {err}"
+            )));
+        }
+    }
+    let mut raw_key = uuid::Uuid::new_v4().as_bytes().to_vec();
+    raw_key.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+    let key = <[u8; 32]>::try_from(raw_key.as_slice())
+        .map_err(|_| SessionError::Locked("audit key generation failed".to_owned()))?;
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp_path = dir.join(format!(
+        ".audit.key.tmp-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp_path)
+        .map_err(|e| SessionError::Locked(format!("writing the audit key: {e}")))?;
+    use std::io::Write;
+    if let Err(err) = file.write_all(hex.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(SessionError::Locked(format!(
+            "writing the audit key: {err}"
+        )));
+    }
+    drop(file);
+    std::fs::rename(&tmp_path, path)
+        .map_err(|e| SessionError::Locked(format!("writing the audit key: {e}")))?;
+    Ok(key)
 }
 
 fn kind_from_extension(path: &Path) -> MessageKind {
@@ -1159,17 +1209,30 @@ impl Daemon {
                 _ => (None, None),
             };
             if let Some(pn) = pn {
-                if let Ok(OwnerBindOutcome::NewlyBound) =
-                    daemon.store.backfill_owner(&record.id, &pn, lid.as_ref())
+                // The backfill and its audit row commit in one
+                // transaction, so a failed audit write rolls the
+                // backfill back and the next daemon start retries
+                // it instead of leaving a bound owner with no row.
+                let entry = AuditEntry {
+                    id: 0,
+                    ts_unix: now_unix(),
+                    caller: Caller::Local.label(),
+                    session: record.id.as_str().to_owned(),
+                    action: "owner_bind".to_owned(),
+                    target: pn.masked(),
+                    content_hash: content_hash(&daemon.audit_key, "owner_bind"),
+                    decision: "allow".to_owned(),
+                    result: "bound".to_owned(),
+                    operation_id: None,
+                };
+                if let Err(err) =
+                    daemon
+                        .store
+                        .backfill_owner_audited(&record.id, &pn, lid.as_ref(), &entry)
                 {
-                    daemon.audit_target(
-                        &Caller::Local,
-                        &record.id,
-                        "owner_bind",
-                        &pn.masked(),
-                        &content_hash(&daemon.audit_key, "owner_bind"),
-                        "bound",
-                        None,
+                    tracing::warn!(
+                        session = %record.id,
+                        "backfilling the owner principal failed: {err}"
                     );
                 }
             }
@@ -1457,9 +1520,9 @@ impl Daemon {
     /// physical terminal step and is accepted only from local callers;
     /// ElicitedDouble attests that the calling layer already performed
     /// its two elicitations for a token caller; TypedExact must equal
-    /// the target identifier exactly.
+    /// the target identifier exactly. Takes no daemon state, so the
+    /// offline owner change can reuse it without a daemon.
     fn validate_confirmation(
-        &self,
         caller: &Caller,
         action: &str,
         confirmation: &Confirmation,
@@ -1501,7 +1564,7 @@ impl Daemon {
         target: &str,
         audit_target: &str,
     ) -> Result<(), SessionError> {
-        match self.validate_confirmation(caller, action, confirmation, target) {
+        match Self::validate_confirmation(caller, action, confirmation, target) {
             Ok(()) => Ok(()),
             Err(err) => {
                 self.audit_deny(caller, id, action, audit_target, err.code());
@@ -2872,18 +2935,7 @@ impl Daemon {
         target: &str,
         result: &str,
     ) {
-        let entry = AuditEntry {
-            id: 0,
-            ts_unix: now_unix(),
-            caller: caller.label(),
-            session: id.as_str().to_owned(),
-            action: action.to_owned(),
-            target: target.to_owned(),
-            content_hash: String::new(),
-            decision: "deny".to_owned(),
-            result: result.to_owned(),
-            operation_id: None,
-        };
+        let entry = deny_audit_entry(caller, id, action, target, result);
         if let Err(err) = self.store.append_audit(&entry) {
             tracing::warn!("writing a deny audit entry failed: {err}");
         }
@@ -3806,6 +3858,112 @@ impl Daemon {
             &pn.masked(),
         )?;
         let previous = self.store.owner_jid(id)?;
+        // The LID is derived from history inside the store
+        // transaction that writes the owner, so a live bind cannot
+        // rotate it between a lookup and the write and have the
+        // stale value written back over it. An unambiguous history
+        // adopts its one LID; an ambiguous one keeps the stored
+        // LID when the requested owner is already bound and stores
+        // none for a different owner.
+        self.store.set_owner_deriving_lid(id, &pn)?;
+        let hash = content_hash(&self.audit_key, "owner_change");
+        // The success row's target carries both owners, masked, old
+        // first, so an operator can reconstruct the change from the
+        // audit log alone. When there was no previous owner (or it
+        // did not change), the target is just the new owner masked,
+        // like the other single principal rows.
+        let target = match &previous {
+            Some(old) if *old != pn => format!("{} -> {}", old.masked(), pn.masked()),
+            _ => pn.masked(),
+        };
+        self.audit_target(caller, id, "owner_change", &target, &hash, "done", None);
+        Ok(())
+    }
+}
+
+/// A trusted owner change performed straight against the local
+/// store, without starting a daemon.
+///
+/// `session owner-set` used to start an in-process daemon and then
+/// call `Daemon::set_owner`, but daemon start backfills owners for
+/// every stored session and starts every autostart actor before the
+/// change runs, so a valid-target owner change for one session
+/// permanently bound other sessions' owners (and connected their
+/// autostart actors) as a side effect. The offline change does the
+/// same owner write `Daemon::set_owner` does, for one session only:
+/// it takes the daemon lock for the whole change, so a running
+/// daemon still refuses the command exactly as before, and it skips
+/// the backfill, the autostart starts, the transient state reset,
+/// and the in-progress sweep a daemon start performs.
+pub struct OfflineOwnerChange {
+    store: Store,
+    audit_key: [u8; 32],
+    daemon_lock_file: std::fs::File,
+}
+
+impl OfflineOwnerChange {
+    /// Take the daemon lock, open the local store, and load (or
+    /// create) the audit key, in the same order and with the same
+    /// guarded discipline `Daemon::start` uses, but without any of
+    /// the start's per-session work. Every failure here is a
+    /// `Daemon::start` failure, so the caller reports it as one.
+    /// The lock is held until this value is dropped.
+    pub fn begin(data_dir: &Path) -> Result<Self, SessionError> {
+        std::fs::create_dir_all(data_dir)
+            .map_err(|e| SessionError::Locked(format!("daemon data dir: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let lock_path = data_dir.join("daemon.lock");
+        let lock_file = open_lock_file_guarded(&lock_path)
+            .map_err(|e| SessionError::Locked(format!("daemon lock file: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = lock_file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        lock_file
+            .try_lock_exclusive()
+            .map_err(|_| SessionError::Locked("daemon".to_owned()))?;
+        let store = Store::open(&data_dir.join("whandlr.db"))?;
+        let audit_key = load_or_create_audit_key(data_dir)?;
+        Ok(Self {
+            store,
+            audit_key,
+            daemon_lock_file: lock_file,
+        })
+    }
+
+    /// Change the trusted owner of one session, with the exact
+    /// checks, LID derivation, store write, and audit row
+    /// `Daemon::set_owner` performs for that session, and no write
+    /// to any other session. The caller is always local: this runs
+    /// in-process from the CLI, never over REST or MCP.
+    pub fn set_owner(
+        &self,
+        id: &SessionId,
+        new_owner: &Jid,
+        confirmation: &Confirmation,
+    ) -> Result<(), SessionError> {
+        self.store.session(id)?.ok_or(SessionError::NotFound)?;
+        let pn = pn_form(new_owner).ok_or_else(|| {
+            SessionError::Validation(
+                "the trusted owner must be a phone number (user) JID".to_owned(),
+            )
+        })?;
+        if let Err(err) =
+            Daemon::validate_confirmation(&Caller::Local, "owner_change", confirmation, pn.as_str())
+        {
+            let entry =
+                deny_audit_entry(&Caller::Local, id, "owner_change", &pn.masked(), err.code());
+            if let Err(write_err) = self.store.append_audit(&entry) {
+                tracing::warn!("writing a deny audit entry failed: {write_err}");
+            }
+            return Err(err);
+        }
+        let previous = self.store.owner_jid(id)?;
         // Adopt a LID from history only when the mapping is
         // unambiguous; with several historical LIDs the new owner
         // starts with no LID and the next live bind presents the
@@ -3822,8 +3980,52 @@ impl Daemon {
             Some(old) if *old != pn => format!("{} -> {}", old.masked(), pn.masked()),
             _ => pn.masked(),
         };
-        self.audit_target(caller, id, "owner_change", &target, &hash, "done", None);
+        let entry = AuditEntry {
+            id: 0,
+            ts_unix: now_unix(),
+            caller: Caller::Local.label(),
+            session: id.as_str().to_owned(),
+            action: "owner_change".to_owned(),
+            target,
+            content_hash: hash,
+            decision: "allow".to_owned(),
+            result: "done".to_owned(),
+            operation_id: None,
+        };
+        let _ = self.store.append_audit(&entry);
         Ok(())
+    }
+}
+
+impl Drop for OfflineOwnerChange {
+    fn drop(&mut self) {
+        let _ = self.daemon_lock_file.unlock();
+    }
+}
+
+/// Build the deny audit row `Daemon::audit_deny` writes: `target`
+/// must already be masked when it names a principal. There is no
+/// content and no operation for a denied call, so the hash stays
+/// empty and the operation id stays `None`; `result` carries the
+/// denial error code.
+fn deny_audit_entry(
+    caller: &Caller,
+    id: &SessionId,
+    action: &str,
+    target: &str,
+    result: &str,
+) -> AuditEntry {
+    AuditEntry {
+        id: 0,
+        ts_unix: now_unix(),
+        caller: caller.label(),
+        session: id.as_str().to_owned(),
+        action: action.to_owned(),
+        target: target.to_owned(),
+        content_hash: String::new(),
+        decision: "deny".to_owned(),
+        result: result.to_owned(),
+        operation_id: None,
     }
 }
 
@@ -5689,6 +5891,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn audit_content_hash_is_stable_and_keyed_per_data_dir() {
+        let dir = audit_key_dir("content-hash");
+        let first = audit_content_hash(&dir, "token_create").unwrap();
+        assert!(!first.is_empty());
+        assert_eq!(first, audit_content_hash(&dir, "token_create").unwrap());
+        assert_eq!(
+            first,
+            content_hash(&load_or_create_audit_key(&dir).unwrap(), "token_create"),
+            "the helper must match the daemon's own hash for the same key"
+        );
+        let other = audit_key_dir("content-hash-other");
+        assert_ne!(
+            first,
+            audit_content_hash(&other, "token_create").unwrap(),
+            "different data dirs must hash under different keys"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn audit_key_concurrent_first_loads_agree_on_one_key() {
+        // A CLI mint and a daemon start can create the key at the
+        // same time; every concurrent first load must return the
+        // same key, never an error from the losing create. The
+        // handles are collected before any join, and a barrier
+        // releases all workers together, so the loads really
+        // compete instead of running one after another.
+        let dir = std::sync::Arc::new(audit_key_dir("concurrent"));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<std::thread::JoinHandle<Result<[u8; 32], SessionError>>> = (0..8)
+            .map(|_| {
+                let dir = std::sync::Arc::clone(&dir);
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    load_or_create_audit_key(&dir)
+                })
+            })
+            .collect();
+        let keys: Vec<[u8; 32]> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap().unwrap())
+            .collect();
+        let first = keys[0];
+        assert!(
+            keys.iter().all(|key| *key == first),
+            "concurrent first loads must agree on one key: {keys:?}"
+        );
+        assert_eq!(load_or_create_audit_key(&dir).unwrap(), first);
+        let _ = std::fs::remove_dir_all(&*dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn audit_key_symlink_is_refused() {
@@ -7354,6 +7610,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn set_owner_reconfirming_the_same_owner_keeps_the_stored_lid() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-reconfirm-keeps-lid").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        // The fake adapter's paired account is the bound owner after
+        // start; a rebind presenting its current LID records it.
+        let owner = jid("15550100001@s.whatsapp.net")?;
+        let current = jid("27170734866654@lid")?;
+        let retired = jid("11112222333344@lid")?;
+        daemon.store().bind_owner(&id, &owner, Some(&current))?;
+        // A retired LID for the same PN stays in history, so the
+        // lookup is ambiguous from here on.
+        daemon.store().record_lid_pn_pair(&id, &retired, &owner)?;
+        let (bound, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(bound, Some(owner.clone()));
+        assert_eq!(lid, Some(current.clone()));
+        // Re-confirming the same owner is a no-op for the principal,
+        // so it must not clear the stored LID.
+        daemon.set_owner(&Caller::Local, &id, &owner, &Confirmation::InteractiveLocal)?;
+        let (bound, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(bound, Some(owner.clone()));
+        assert_eq!(
+            lid,
+            Some(current.clone()),
+            "re-confirming the current owner must keep its stored lid"
+        );
+        assert!(daemon.owner_matches(&id, &current));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn set_owner_with_one_historical_lid_adopts_it() -> TestResult {
         let (daemon, cfg, id) = daemon_with_session("owner-change-single-lid").await?;
         daemon.start_session(&Caller::Local, &id).await?;
@@ -7370,6 +7658,107 @@ mod tests {
         );
         assert!(daemon.owner_matches(&id, &lid));
         daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_set_offline_changes_only_the_target_session() -> TestResult {
+        // B35: `session owner-set` for alpha used to start the daemon
+        // first, and daemon start backfills owners for every stored
+        // session and starts every autostart actor, so a valid-target
+        // owner change permanently bound beta's owner (and connected
+        // its autostart actor) as a side effect. The offline change
+        // must touch only the target session: alpha's owner moves and
+        // is audited, beta keeps its unbound owner, its persisted
+        // state, and no audit row.
+        let cfg = test_cfg("owner-set-offline-only-target");
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let alpha = sid("alpha")?;
+        let beta = sid("beta")?;
+        let beta_own = jid("15550100007@s.whatsapp.net")?;
+        let beta_lid = jid("27170734866655@lid")?;
+        {
+            let store = Store::open(&cfg.data_dir.join("whandlr.db"))?;
+            store.register_session(&alpha, false)?;
+            store.register_session(&beta, true)?;
+            store.set_session_state(&beta, "created", Some(&beta_own))?;
+            store.record_lid_pn_pair(&beta, &beta_lid, &beta_own)?;
+            assert_eq!(
+                store.owner_jid(&beta)?,
+                None,
+                "beta must start with no owner bound"
+            );
+        }
+        let next = jid("15550100009@s.whatsapp.net")?;
+        let change = OfflineOwnerChange::begin(&cfg.data_dir)?;
+        change.set_owner(&alpha, &next, &Confirmation::InteractiveLocal)?;
+        drop(change);
+        let store = Store::open(&cfg.data_dir.join("whandlr.db"))?;
+        assert_eq!(store.owner_jid(&alpha)?, Some(next.clone()));
+        assert_eq!(
+            store.owner_jid(&beta)?,
+            None,
+            "changing alpha's owner must not backfill beta's owner"
+        );
+        assert_eq!(
+            store.session(&beta)?.map(|record| record.state),
+            Some("created".to_owned()),
+            "changing alpha's owner must not start beta's autostart actor or reset its state"
+        );
+        let rows = store.list_audit(Some(&alpha), 100)?;
+        let row = rows
+            .iter()
+            .find(|row| row.action == "owner_change" && row.decision == "allow")
+            .ok_or("the owner change must write an allow audit row")?;
+        assert_eq!(row.target, next.masked());
+        assert_eq!(row.result, "done");
+        assert!(!row.content_hash.is_empty());
+        assert!(
+            store
+                .list_audit(Some(&beta), 100)?
+                .iter()
+                .all(|row| row.action != "owner_change"),
+            "beta must gain no owner change audit row"
+        );
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_set_offline_refuses_a_missing_session_and_a_held_lock() -> TestResult {
+        // The offline change keeps the old path's refusals: a missing
+        // target fails as not found before any write, and a held
+        // daemon lock (a running daemon) refuses a second change, so
+        // the operator gets the same stop-the-daemon-first outcome.
+        // The lock is released when the change is dropped, so a later
+        // change can begin.
+        let cfg = test_cfg("owner-set-offline-lock");
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let alpha = sid("alpha")?;
+        {
+            let store = Store::open(&cfg.data_dir.join("whandlr.db"))?;
+            store.register_session(&alpha, false)?;
+        }
+        let change = OfflineOwnerChange::begin(&cfg.data_dir)?;
+        let missing = sid("ghost")?;
+        let next = jid("15550100009@s.whatsapp.net")?;
+        assert!(
+            matches!(
+                change.set_owner(&missing, &next, &Confirmation::InteractiveLocal),
+                Err(SessionError::NotFound)
+            ),
+            "a missing target session must fail as not found"
+        );
+        assert!(
+            matches!(
+                OfflineOwnerChange::begin(&cfg.data_dir),
+                Err(SessionError::Locked(_))
+            ),
+            "a second change must refuse while the first holds the daemon lock"
+        );
+        drop(change);
+        let _again = OfflineOwnerChange::begin(&cfg.data_dir)?;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
     }

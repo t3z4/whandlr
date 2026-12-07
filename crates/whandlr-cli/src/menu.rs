@@ -144,12 +144,13 @@ pub trait MenuActions: Send + Sync {
     /// The last log lines for Doctor & logs.
     fn tail_logs(&self) -> Vec<String>;
     /// Stop the daemon. Returns 0 when the stop was delivered
-    /// (SIGTERM sent) or the daemon was not running, and non-zero
-    /// when the stop was refused and the daemon may still be
-    /// running, so the menu can tell the operator the stop did not
-    /// go through instead of exiting as if it worked. Zero here
-    /// means the request went out, not that shutdown has finished:
-    /// the daemon can still be winding down when the menu exits.
+    /// (SIGTERM sent) or the daemon was not running, and the stop
+    /// error's code when the stop was refused and the daemon may
+    /// still be running, so the menu can tell the operator the
+    /// stop did not go through instead of exiting as if it
+    /// worked. Zero here means the request went out, not that
+    /// shutdown has finished: the daemon can still be winding
+    /// down when the menu exits.
     fn stop_daemon(&self) -> i32;
 }
 
@@ -161,6 +162,9 @@ pub trait MenuActions: Send + Sync {
 pub struct FakeActions {
     calls: Mutex<Vec<String>>,
     logs: Vec<String>,
+    /// The exit code `stop_daemon` returns: 0 for a clean stop, the
+    /// stop error's code for a refusal (for example a daemon that is
+    /// running but whose recorded pid does not hold its lock).
     stop_code: i32,
 }
 
@@ -1290,6 +1294,16 @@ mod tests {
         (code, text, actions, data)
     }
 
+    async fn run_script_with_stop_code(script: &str, stop_code: i32) -> (i32, String, FakeActions) {
+        let data = FakeMenuData::new();
+        let actions = FakeActions::default().with_stop_code(stop_code);
+        let input = Cursor::new(script.as_bytes().to_vec());
+        let mut out: Cursor<Vec<u8>> = Cursor::new(Vec::new());
+        let code = run_menu(&data, input, &mut out, Style::plain(), &actions).await;
+        let text = String::from_utf8(out.get_ref().clone()).unwrap_or_default();
+        (code, text, actions)
+    }
+
     #[tokio::test]
     async fn menu_scripted_navigation_sessions_inspect_and_back() {
         let (code, text, _, _) = run_script("1\n1\nalpha\n0\n7\n\n").await;
@@ -1331,6 +1345,20 @@ mod tests {
 
         let (code, _, _, _) = run_script("7\nn\n").await;
         assert_eq!(code, 0, "a stop that succeeds still exits 0");
+    }
+
+    async fn menu_stop_refusal_is_not_a_clean_exit() {
+        // A refused stop reports the general error code (1), as a
+        // PidNotLockHolder daemon stop does: the menu must return
+        // that code instead of 0, so the operator is not told the
+        // daemon stopped when it is still running.
+        let (code, _, actions) = run_script_with_stop_code("7\nn\n", 1).await;
+        assert_eq!(actions.count("stop_daemon"), 1);
+        assert_eq!(code, 1, "a refused stop must not exit 0");
+
+        // A clean stop still exits 0.
+        let (code, _, _) = run_script_with_stop_code("7\nn\n", 0).await;
+        assert_eq!(code, 0);
     }
 
     #[test]
