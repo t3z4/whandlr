@@ -6781,6 +6781,62 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn owner_prompt_sigint_guard_keeps_an_ignored_sigint_ignored() {
+        // A launcher that deliberately ignores SIGINT keeps that
+        // policy during the prompt: installing a handler would
+        // turn an ignored signal into a cancellation the
+        // launcher never requested.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Restore the default disposition when the test ends,
+        // even on failure, so no later test inherits SIG_IGN.
+        struct RestoreSigint;
+        impl Drop for RestoreSigint {
+            fn drop(&mut self) {
+                let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+                action.sa_sigaction = libc::SIG_DFL;
+                unsafe {
+                    libc::sigemptyset(&mut action.sa_mask);
+                    libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+                }
+            }
+        }
+        let _restore = RestoreSigint;
+        let mut ignore: libc::sigaction = unsafe { std::mem::zeroed() };
+        ignore.sa_sigaction = libc::SIG_IGN;
+        unsafe {
+            libc::sigemptyset(&mut ignore.sa_mask);
+            assert_eq!(
+                libc::sigaction(libc::SIGINT, &ignore, std::ptr::null_mut()),
+                0,
+                "ignoring SIGINT for the test failed"
+            );
+        }
+        {
+            let guard = OwnerPromptSigintGuard::install();
+            let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+            unsafe {
+                libc::sigaction(libc::SIGINT, std::ptr::null(), &mut current);
+            }
+            assert_eq!(
+                current.sa_sigaction, libc::SIG_IGN,
+                "installing the guard must not replace an ignored SIGINT"
+            );
+            drop(guard);
+        }
+        let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut current);
+        }
+        assert_eq!(
+            current.sa_sigaction, libc::SIG_IGN,
+            "dropping the guard must leave an ignored SIGINT ignored"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn owner_prompt_read_returns_none_when_sigint_interrupts_it() -> TestResult {
         // A real SIGINT delivered to the thread blocked in the
         // prompt read must fail the read with EINTR and cancel the

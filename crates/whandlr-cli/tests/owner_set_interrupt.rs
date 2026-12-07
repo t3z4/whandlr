@@ -32,6 +32,43 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
+/// A forked test child and its PTY master, cleaned up on drop:
+/// the child is killed and reaped if it has not been already,
+/// so a failing assertion cannot leave a child or a master
+/// behind. A successful waitpid is recorded so cleanup cannot
+/// signal a reused PID.
+struct PtyChild {
+    pid: libc::pid_t,
+    master: libc::c_int,
+    reaped: bool,
+}
+
+impl PtyChild {
+    fn new(pid: libc::pid_t, master: libc::c_int) -> Self {
+        Self {
+            pid,
+            master,
+            reaped: false,
+        }
+    }
+
+    fn mark_reaped(&mut self) {
+        self.reaped = true;
+    }
+}
+
+impl Drop for PtyChild {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.master);
+            if !self.reaped {
+                libc::kill(self.pid, libc::SIGKILL);
+                libc::waitpid(self.pid, std::ptr::null_mut(), 0);
+            }
+        }
+    }
+}
+
 #[test]
 fn owner_set_interrupt_audits_through_the_cli() {
     let dir = temp_dir("owner-set-pty-interrupt");
@@ -107,6 +144,7 @@ fn owner_set_interrupt_audits_through_the_cli() {
     unsafe {
         libc::close(slave);
     }
+    let mut child = PtyChild::new(pid, master);
     let mut output: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 256];
     let prompt = b"Type the new owner number to confirm:";
@@ -117,13 +155,13 @@ fn owner_set_interrupt_audits_through_the_cli() {
             "the prompt did not appear within 10 seconds"
         );
         let mut pfd = libc::pollfd {
-            fd: master,
+            fd: child.master,
             events: libc::POLLIN,
             revents: 0,
         };
         let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
         if ready > 0 && pfd.revents & libc::POLLIN != 0 {
-            let read = unsafe { libc::read(master, chunk.as_mut_ptr().cast(), chunk.len()) };
+            let read = unsafe { libc::read(child.master, chunk.as_mut_ptr().cast(), chunk.len()) };
             if read > 0 {
                 if let Some(bytes) = chunk.get(..read as usize) {
                     output.extend_from_slice(bytes);
@@ -137,7 +175,7 @@ fn owner_set_interrupt_audits_through_the_cli() {
     // so this proves the terminal delivery path, not just
     // the signal handler.
     assert_eq!(
-        unsafe { libc::write(master, [0x03u8].as_ptr().cast(), 1) },
+        unsafe { libc::write(child.master, [0x03u8].as_ptr().cast(), 1) },
         1,
         "writing the interrupt character to the pty failed"
     );
@@ -146,8 +184,8 @@ fn owner_set_interrupt_audits_through_the_cli() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut status = 0;
     let waited = loop {
-        let done = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-        if done == pid {
+        let done = unsafe { libc::waitpid(child.pid, &mut status, libc::WNOHANG) };
+        if done == child.pid {
             break true;
         }
         if std::time::Instant::now() > deadline {
@@ -156,13 +194,10 @@ fn owner_set_interrupt_audits_through_the_cli() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     if !waited {
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-            libc::waitpid(pid, std::ptr::null_mut(), 0);
-            libc::close(master);
-        }
+        // The child guard kills and reaps the child on drop.
         panic!("the CLI did not exit within 10 seconds of SIGINT");
     }
+    child.mark_reaped();
     // Drain what the child printed after the prompt: the
     // rejection message proves the interruption path ran, not
     // the typed-mismatch path, which prints a different
@@ -170,7 +205,7 @@ fn owner_set_interrupt_audits_through_the_cli() {
     let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while std::time::Instant::now() <= drain_deadline {
         let mut pfd = libc::pollfd {
-            fd: master,
+            fd: child.master,
             events: libc::POLLIN,
             revents: 0,
         };
@@ -178,7 +213,7 @@ fn owner_set_interrupt_audits_through_the_cli() {
         if ready <= 0 || pfd.revents & libc::POLLIN == 0 {
             break;
         }
-        let read = unsafe { libc::read(master, chunk.as_mut_ptr().cast(), chunk.len()) };
+        let read = unsafe { libc::read(child.master, chunk.as_mut_ptr().cast(), chunk.len()) };
         if read <= 0 {
             break;
         }
@@ -191,9 +226,6 @@ fn owner_set_interrupt_audits_through_the_cli() {
         printed.contains("owner change cancelled: interrupted"),
         "the child must report the interruption, got: {printed}"
     );
-    unsafe {
-        libc::close(master);
-    }
     assert!(
         libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 4,
         "Ctrl-C at the prompt must exit rejected (4), got status {status}"
