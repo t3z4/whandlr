@@ -3562,7 +3562,21 @@ async fn cmd_pairing_wizard(cli: &Cli, id: &str, autostart: bool, is_add: bool) 
     // check is local only (daemon lock and pid file for this data
     // dir): an unrelated service answering on the API URL must not
     // switch the wizard onto the REST path.
-    let backend = if local_daemon_running(&data_dir(cli)) {
+    // An offline owner read holds daemon.lock briefly while it
+    // decides whether to mask the owner; that transient hold must
+    // not make the wizard choose the REST backend and then fail
+    // because no daemon answers. When the lock says running but
+    // no daemon answers, wait briefly and re-check: a real daemon
+    // still holds the lock then, a transient probe has released it.
+    let mut daemon_running = local_daemon_running(&data_dir(cli));
+    if daemon_running {
+        let rest = Rest::new(cli)?;
+        if !rest.health_ok().await {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            daemon_running = local_daemon_running(&data_dir(cli));
+        }
+    }
+    let backend = if daemon_running {
         let rest = Rest::new(cli)?;
         rest.require_daemon().await?;
         PairBackend::Rest(rest)
