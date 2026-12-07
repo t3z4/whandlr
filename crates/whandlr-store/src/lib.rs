@@ -2934,18 +2934,15 @@ impl Store {
             }
             Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?
         } else {
-            match Self::path_as_immutable_uri(path) {
-                Some(uri) => Connection::open_with_flags(
-                    &uri,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                        | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-                )
-                .ok()?,
-                // Without a URI the immutable open cannot be
-                // built: stay undecided rather than falling back
-                // to a read-only open that would create sidecars.
-                None => return None,
-            }
+            // Without a URI the immutable open cannot be built:
+            // stay undecided rather than falling back to a
+            // read-only open that would create sidecars.
+            let uri = Self::path_as_immutable_uri(path)?;
+            Connection::open_with_flags(
+                &uri,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+            )
+            .ok()?
         };
         // A valid database with no sessions table cannot hold a
         // session: say absent, not unjudgeable, or the caller
