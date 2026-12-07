@@ -3336,7 +3336,20 @@ fn prompt_owner_confirmation(
         Some(Ok(())) => {}
     };
     let input = open_prompt_input();
-    let outcome = guard.read_line(input.fd(), input.nonblocking);
+    // The terminal mode can change between selection and the
+    // read: if the reopened terminal now needs a blocking
+    // read, use the inherited-descriptor worker instead of
+    // the poll path, so a short line cannot return before
+    // the new VMIN threshold or inter-byte timer expires.
+    // No bytes were read yet, so the worker starts empty.
+    // Direct noncanonical poll fixtures call read_line
+    // themselves and keep the poll path; this rule is for
+    // production calls that went through the selector.
+    let outcome = if input.nonblocking && terminal_needs_blocking_read(input.fd()) {
+        guard.read_line_blocking(libc::STDIN_FILENO, Vec::new())
+    } else {
+        guard.read_line(input.fd(), input.nonblocking)
+    };
     drop(input);
     // The caller owns the guard and keeps SIGINT covered
     // through the audit that follows the prompt, so a second
