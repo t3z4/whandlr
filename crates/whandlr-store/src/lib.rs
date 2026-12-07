@@ -2785,6 +2785,22 @@ impl Store {
         canonical_chat_conn(&conn, session.as_str(), chat)
     }
 
+    /// Whether two chat JIDs name the same thread, judged under a
+    /// single connection lock: an exact match holds without
+    /// consulting the pairing map at all, and two different JIDs
+    /// are compared by their canonical forms as read in one view.
+    /// Comparing two separately locked canonical reads instead
+    /// could disagree when a pairing is learned between them, and
+    /// discard an event whose chat exactly matches its filter.
+    pub fn same_canonical_chat(&self, session: &SessionId, a: &Jid, b: &Jid) -> bool {
+        if a == b {
+            return true;
+        }
+        let conn = self.lock();
+        canonical_chat_conn(&conn, session.as_str(), a)
+            == canonical_chat_conn(&conn, session.as_str(), b)
+    }
+
     /// Every stored sender form that can denote the same contact as
     /// `sender`: the JID itself, its canonical form, and every LID
     /// that maps to that canonical form. Direct messages store the
