@@ -14341,6 +14341,130 @@ mod tests {
         );
     }
 
+    // CodeRabbit round 4, review 6215659391, actor.rs:1000: the
+    // actor clears pending_publish by the id the delivery names
+    // (message.edit_of), which for a chained edit is the previous
+    // edit's id, an alias of the canonical row, not the row id
+    // itself. The literal clear then matches no row and the mark
+    // stays set, so the next redelivery republishes the row. The
+    // clear must resolve the alias to the canonical id first,
+    // while the content guard above still refuses stale content.
+    #[test]
+    fn clear_pending_publish_resolves_a_chained_edit_alias() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let original = msg("m1", &chat, &sender, 100, Some("v1"), false);
+        store.upsert_message(&session, &original).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "v2",
+                    Some(&MessageId("e1".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // A chained edit names the previous edit's id as its
+        // target: e1 is an alias of m1, not a row of its own.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("e1".to_owned()),
+                    "v3",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(300_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        let stored = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the chained edit must land on the canonical row");
+        assert_eq!(stored.body.as_deref(), Some("v3"));
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET pending_publish = 1 \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![chat.as_str()],
+            )
+            .unwrap();
+        }
+        // The actor clears by message.edit_of, the alias id e1.
+        // A clear for stale content must still leave the mark.
+        store
+            .clear_pending_publish(
+                &session,
+                &chat,
+                &MessageId("e1".to_owned()),
+                Some("v2"),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        let pending: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![chat.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending, 1,
+            "a clear for stale content must leave the mark even through an alias"
+        );
+        store
+            .clear_pending_publish(
+                &session,
+                &chat,
+                &MessageId("e1".to_owned()),
+                Some("v3"),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        let pending: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![chat.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending, 0,
+            "a clear through the chained edit's alias id must clear the canonical row's mark"
+        );
+        // A redelivery of the stored content now publishes
+        // nothing: the mark is gone, so no spurious republication.
+        let redelivery = msg("m1", &chat, &sender, 300, Some("v3"), false);
+        let (stored, snapshot) = store
+            .upsert_message_snapshot(&session, &redelivery)
+            .unwrap();
+        assert!(stored, "the redelivery is the stored content");
+        assert!(
+            snapshot.is_none(),
+            "once the mark is cleared through the alias, a redelivery publishes nothing"
+        );
+    }
+
     // CodeRabbit round 43, review 6214627875, lib.rs:5199-5205:
     // the settled-key guard refuses a fresh media edit at a key
     // whose discard names another caption. The stored media here
