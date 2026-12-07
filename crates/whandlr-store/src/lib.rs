@@ -2929,11 +2929,10 @@ impl Store {
                         | rusqlite::OpenFlags::SQLITE_OPEN_URI,
                 )
                 .ok()?,
-                None => Connection::open_with_flags(
-                    path,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-                )
-                .ok()?,
+                None => {
+                    Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .ok()?
+                }
             }
         };
         // A valid database with no sessions table cannot hold a
