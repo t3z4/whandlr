@@ -254,13 +254,20 @@ fn owner_set_interrupt_audits_through_the_cli() {
         "a cancelled owner change must not move the owner"
     );
     let rows = store.list_audit(Some(&sid), 100).expect("list audit");
-    let denials = rows
+    let denials: Vec<_> = rows
         .iter()
         .filter(|row| row.action == "owner_change" && row.decision == "deny")
-        .count();
+        .collect();
     assert_eq!(
-        denials, 1,
-        "Ctrl-C at the prompt must write exactly one denial row, wrote {denials}"
+        denials.len(),
+        1,
+        "Ctrl-C at the prompt must write exactly one denial row, wrote {}",
+        denials.len()
+    );
+    assert_eq!(
+        denials[0].session,
+        sid.as_str(),
+        "the denial must name the seeded session"
     );
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);

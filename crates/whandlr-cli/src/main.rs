@@ -7461,6 +7461,7 @@ mod tests {
         // a closed writer.
         use std::sync::mpsc::channel;
         let (outcome_tx, outcome_rx) = channel();
+        let started = std::time::Instant::now();
         let reader = std::thread::spawn(move || {
             let guard = OwnerPromptSigintGuard::install();
             let outcome = guard.read_line(slave, false);
@@ -7475,6 +7476,97 @@ mod tests {
             line.as_deref(),
             Some(""),
             "a silent timed terminal must return an empty line after its VTIME elapses"
+        );
+        // The EOF must come from the VTIME timer (2 s), not
+        // from a premature read: a regression returning EOF
+        // after 100 ms would pass the value check alone. The
+        // 1 s lower bound leaves generous scheduling tolerance.
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(1),
+            "the timed EOF arrived after {:?}, before the VTIME could elapse",
+            started.elapsed()
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_prompt_input_keeps_a_vmin_zero_terminal_on_the_blocking_read() -> TestResult {
+        // A noncanonical terminal with VMIN=0 and VTIME=0
+        // returns an empty line immediately when its queue is
+        // empty, and the prompt must preserve that immediate
+        // EOF: an idle nonblocking read returns EAGAIN, so the
+        // poll path would wait forever instead of denying.
+        // Like a timed terminal, it must fall back to the
+        // inherited descriptor, read blocking.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag &= !libc::ICANON;
+        termios.c_cc[libc::VMIN] = 0;
+        termios.c_cc[libc::VTIME] = 0;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        let input = open_prompt_input_for(slave);
+        assert!(
+            input.file.is_none() && !input.nonblocking,
+            "a VMIN=0 terminal must fall back to the inherited descriptor, read blocking"
+        );
+        // The blocking worker returns the immediate EOF at
+        // once, with no input sent and the master kept open,
+        // so the EOF comes from the empty queue, not from a
+        // closed writer.
+        use std::sync::mpsc::channel;
+        let (outcome_tx, outcome_rx) = channel();
+        let started = std::time::Instant::now();
+        let reader = std::thread::spawn(move || {
+            let guard = OwnerPromptSigintGuard::install();
+            let outcome = guard.read_line(slave, false);
+            let _ = outcome_tx.send(outcome);
+        });
+        let outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the blocking read did not return an immediate EOF within 5 seconds")?;
+        let _ = reader.join();
+        let line = outcome.map_err(bx)?;
+        assert_eq!(
+            line.as_deref(),
+            Some(""),
+            "an empty VMIN=0 terminal must return an empty line at once"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "the immediate EOF took {:?}, longer than an empty-queue read",
+            started.elapsed()
         );
         unsafe {
             libc::close(master);
