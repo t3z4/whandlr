@@ -7340,6 +7340,113 @@ mod tests {
             Some(typed.as_str()),
             "a completed line below the VMIN threshold must still be returned"
         );
+        // A second, shorter line exercises the timeout-read
+        // branch itself: six bytes never reach VMIN=70, so no
+        // poll reports them as ready, and only the read attempt
+        // after a poll timeout can return the completed line.
+        // The first result is checked before this line is sent,
+        // so it cannot merge with the first one.
+        let short = "12345\n";
+        assert_eq!(
+            unsafe { libc::write(master, short.as_ptr().cast(), short.len()) },
+            short.len() as isize,
+            "writing the short line to the pty failed"
+        );
+        let (short_tx, short_rx) = channel();
+        let short_reader = std::thread::spawn(move || {
+            let guard = OwnerPromptSigintGuard::install();
+            let outcome = guard.read_line(slave, true);
+            let _ = short_tx.send(outcome);
+        });
+        let short_outcome = short_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the prompt read did not return a short line within 5 seconds")?;
+        let _ = short_reader.join();
+        let short_line = short_outcome.map_err(bx)?;
+        assert_eq!(
+            short_line.as_deref(),
+            Some(short),
+            "a completed line shorter than VMIN must still be returned"
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_prompt_input_keeps_a_timed_terminal_on_the_blocking_read() -> TestResult {
+        // A noncanonical terminal with a timed read (VMIN=0,
+        // VTIME=20) returns an empty line after two seconds of
+        // silence, and the prompt must preserve that timed EOF:
+        // a nonblocking read on it returns EAGAIN on Linux, so
+        // the EOF would never arrive, and zero on Darwin, so it
+        // would arrive after only 100 ms. The prompt input must
+        // therefore fall back to the inherited descriptor, read
+        // blocking in the cancellable worker, instead of opening
+        // a nonblocking handle for it.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag &= !libc::ICANON;
+        termios.c_cc[libc::VMIN] = 0;
+        termios.c_cc[libc::VTIME] = 20;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        let input = open_prompt_input_for(slave);
+        assert!(
+            input.file.is_none() && !input.nonblocking,
+            "a timed terminal must fall back to the inherited descriptor, read blocking"
+        );
+        // The blocking worker on such a terminal returns the
+        // timed EOF: an empty line after the VTIME elapses with
+        // no input, with no extra input sent and the master
+        // kept open, so the EOF comes from the timer, not from
+        // a closed writer.
+        use std::sync::mpsc::channel;
+        let (outcome_tx, outcome_rx) = channel();
+        let reader = std::thread::spawn(move || {
+            let guard = OwnerPromptSigintGuard::install();
+            let outcome = guard.read_line(slave, false);
+            let _ = outcome_tx.send(outcome);
+        });
+        let outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the blocking read did not return a timed EOF within 5 seconds")?;
+        let _ = reader.join();
+        let line = outcome.map_err(bx)?;
+        assert_eq!(
+            line.as_deref(),
+            Some(""),
+            "a silent timed terminal must return an empty line after its VTIME elapses"
+        );
         unsafe {
             libc::close(master);
             libc::close(slave);
