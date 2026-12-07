@@ -6916,6 +6916,30 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn remove_pid_file_if_unchanged_keeps_the_record_when_the_lock_is_a_link() -> TestResult {
+        // A daemon.lock replaced by a symlink must not lend its
+        // target's lock as authority to retire the pid record:
+        // the lock the cleanup holds must be the daemon's own.
+        let dir = guard_temp_dir("remove-pid-lock-link");
+        std::fs::write(dir.join("daemon.pid"), "4242")?;
+        let target = dir.join("target.lock");
+        std::fs::write(&target, "")?;
+        std::os::unix::fs::symlink(&target, dir.join("daemon.lock"))?;
+        assert_eq!(
+            remove_pid_file_if_unchanged(&dir, "4242"),
+            PidFileRemoval::Replaced
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("daemon.pid"))?,
+            "4242",
+            "a linked lock path must keep the pid file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[test]
     fn remove_pid_file_if_unchanged_keeps_the_record_when_the_lock_is_held() -> TestResult {
         use fs2::FileExt;
