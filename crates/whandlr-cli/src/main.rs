@@ -1849,6 +1849,10 @@ fn daemon_stop_plan_with(
 /// What removing the pid file did: it held `expected` and was
 /// removed, it was already gone, or it named a different pid by
 /// then, or the removal could not be carried out, and was kept.
+/// Only a confirmed absence reads as missing: any other read
+/// failure keeps the record, so a pid file replaced by a
+/// directory, or unreadable for another reason, is never
+/// reported as a removed stale record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PidFileRemoval {
     Removed,
@@ -1890,7 +1894,10 @@ fn remove_pid_file_if_unchanged(dir: &std::path::Path, expected: &str) -> PidFil
             }
         }
         Ok(_) => PidFileRemoval::Replaced,
-        Err(_) => PidFileRemoval::Missing,
+        Err(_) => match std::fs::symlink_metadata(&pid_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => PidFileRemoval::Missing,
+            _ => PidFileRemoval::Replaced,
+        },
     };
     let _ = lock_file.unlock();
     outcome
@@ -6914,6 +6921,17 @@ mod tests {
             "a pid file naming another pid must be kept"
         );
         let _ = std::fs::remove_file(dir.join("daemon.pid"));
+        std::fs::create_dir(dir.join("daemon.pid"))?;
+        assert_eq!(
+            remove_pid_file_if_unchanged(&dir, "4242"),
+            PidFileRemoval::Replaced,
+            "a pid path replaced by a directory is not a missing record"
+        );
+        assert!(
+            dir.join("daemon.pid").is_dir(),
+            "an unreadable pid record must be kept"
+        );
+        let _ = std::fs::remove_dir(dir.join("daemon.pid"));
         assert_eq!(
             remove_pid_file_if_unchanged(&dir, "4242"),
             PidFileRemoval::Missing
