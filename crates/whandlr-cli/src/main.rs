@@ -4235,9 +4235,25 @@ fn confirm_owner_set(
         return Ok(());
     }
     audit_owner_set_cancelled(dir, sid, new_owner);
-    Err(CliError::rejected(
-        "owner change cancelled: the typed number did not match",
-    ))
+    Err(mismatch_rejection())
+}
+
+/// The rejection for a typed mismatch: bounded when a SIGINT
+/// was recorded while the denial audit ran, so a stalled
+/// stderr cannot block the exit after the audit finished;
+/// synchronous otherwise, so the mismatch still explains
+/// itself before exiting. The audit already wrote the denial
+/// row, so no second denial is appended.
+fn mismatch_rejection() -> CliError {
+    #[cfg(unix)]
+    {
+        if OwnerPromptSigintGuard::interrupted() {
+            return CliError::rejected_bounded(
+                "owner change cancelled: the typed number did not match",
+            );
+        }
+    }
+    CliError::rejected("owner change cancelled: the typed number did not match")
 }
 
 /// Write a warning to stderr without blocking the command's
