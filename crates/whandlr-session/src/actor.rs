@@ -3449,6 +3449,163 @@ mod tests {
     }
 
     #[test]
+    fn b42_edit_redelivery_publishes_a_merge_marked_survivor() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let mut rx = actor.hub.subscribe();
+        // The original and its readable edit land under the LID
+        // thread and both publish.
+        actor.handle_event(message_event_ts(
+            &id,
+            &lid,
+            "m1",
+            Some("original wording"),
+            None,
+            100,
+        ));
+        actor.handle_event(message_event_ts(
+            &id,
+            &lid,
+            "edit-1",
+            Some("edited wording"),
+            Some("m1"),
+            200,
+        ));
+        assert!(rx.try_recv().is_ok(), "the original must publish");
+        assert!(rx.try_recv().is_ok(), "the applied edit must publish");
+        // A bodyless edit teaches the pairing: the merge moves the
+        // row and its alias to the phone number thread and marks
+        // the survivor pending. It publishes nothing itself.
+        actor.handle_event(r4_event_with_alt(
+            &id,
+            &lid,
+            Some(pn.clone()),
+            "edit-2",
+            None,
+            Some("m1"),
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "the bodyless edit must not publish"
+        );
+        let held = store
+            .get_message(&id, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged row must sit under the phone number thread");
+        assert_eq!(held.body.as_deref(), Some("edited wording"));
+        // The readable edit redelivers: it is a Duplicate, but the
+        // survivor still owes its announcement, so it must publish
+        // with the stored body.
+        actor.handle_event(message_event_ts(
+            &id,
+            &lid,
+            "edit-1",
+            Some("edited wording"),
+            Some("m1"),
+            200,
+        ));
+        let published = rx.try_recv().expect(
+            "the merge-marked survivor must publish on the edit redelivery",
+        );
+        assert_eq!(
+            published
+                .message
+                .as_ref()
+                .and_then(|message| message.body.as_deref()),
+            Some("edited wording"),
+            "the redelivery must announce the stored body"
+        );
+        // The publish cleared the mark: a further redelivery is a
+        // silent duplicate, not a republication.
+        actor.handle_event(message_event_ts(
+            &id,
+            &lid,
+            "edit-1",
+            Some("edited wording"),
+            Some("m1"),
+            200,
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "a cleared mark must not publish the survivor again"
+        );
+    }
+
+    #[test]
+    fn b46_edit_redelivery_publishes_after_an_interrupted_publish() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        // No hub subscriber yet: the actor's publishes fail, so the
+        // applied edit's announcement never reaches the hub and its
+        // mark stays set, exactly as an interruption between the
+        // store commit and the hub send leaves it.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "m1",
+            Some("original wording"),
+            None,
+            100,
+        ));
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-1",
+            Some("edited wording"),
+            Some("m1"),
+            200,
+        ));
+        let fetched = store
+            .get_message(&id, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("edited wording"));
+        // A subscriber arrives; the redelivery is the only live
+        // chance to surface the edit.
+        let mut rx = actor.hub.subscribe();
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-1",
+            Some("edited wording"),
+            Some("m1"),
+            200,
+        ));
+        let published = rx
+            .try_recv()
+            .expect("the interrupted edit must surface on redelivery");
+        assert_eq!(
+            published
+                .message
+                .as_ref()
+                .and_then(|message| message.body.as_deref()),
+            Some("edited wording"),
+            "the redelivery must announce the stored body"
+        );
+        // The publish cleared the mark: a further redelivery is a
+        // silent duplicate, not a republication.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-1",
+            Some("edited wording"),
+            Some("m1"),
+            200,
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "a cleared mark must not publish the edit again"
+        );
+    }
+
+    #[test]
     fn r7_stanza_edit_in_the_same_second_as_a_protocol_edit_applies() {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let id = SessionId::new("alpha").unwrap();
