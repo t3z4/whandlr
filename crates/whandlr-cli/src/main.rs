@@ -8297,6 +8297,235 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn open_prompt_input_keeps_an_extproc_terminal_on_the_blocking_read() -> TestResult {
+        // A canonical terminal with EXTPROC set is processed
+        // externally: the line discipline does not buffer
+        // lines, so VMIN applies and a blocking read returns
+        // data as it arrives, while the reopened nonblocking
+        // path would apply the VMIN threshold and strand a
+        // short line. It must fall back to the inherited
+        // descriptor, read blocking in the cancellable worker,
+        // like a noncanonical terminal.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag |= libc::ICANON | libc::EXTPROC;
+        termios.c_cc[libc::VMIN] = 70;
+        termios.c_cc[libc::VTIME] = 0;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        let input = open_prompt_input_for(slave);
+        assert!(
+            input.file.is_none() && !input.nonblocking,
+            "an EXTPROC terminal must fall back to the inherited descriptor, read blocking"
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_blocking_read_returns_a_line_on_an_extproc_terminal() -> TestResult {
+        // With EXTPROC set, a blocking read returns a short
+        // line as it arrives, without waiting for the VMIN
+        // threshold: the typed answer must reach confirmation,
+        // not strand below the threshold.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag |= libc::ICANON | libc::EXTPROC;
+        termios.c_cc[libc::VMIN] = 70;
+        termios.c_cc[libc::VTIME] = 0;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        let typed = "15550100009\n";
+        assert_eq!(
+            unsafe { libc::write(master, typed.as_ptr().cast(), typed.len()) },
+            typed.len() as isize,
+            "writing the typed line to the pty failed"
+        );
+        use std::sync::mpsc::channel;
+        let (outcome_tx, outcome_rx) = channel();
+        let reader = std::thread::spawn(move || {
+            let guard = OwnerPromptSigintGuard::install();
+            let outcome = guard.read_line(slave, false);
+            let _ = outcome_tx.send(outcome);
+        });
+        let outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the blocking read did not return the line within 5 seconds")?;
+        let _ = reader.join();
+        let line = outcome.map_err(bx)?;
+        assert_eq!(
+            line.as_deref(),
+            Some(typed),
+            "the blocking worker must return a short line on an EXTPROC terminal"
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_prompt_input_keeps_a_background_job_on_the_blocking_read() -> TestResult {
+        // A job started in the background must not poll for
+        // input: a read from the controlling terminal by a
+        // background process group triggers SIGTTIN and stops
+        // the job, which is how the shell reports that the job
+        // needs the terminal. Polling only checks for bytes and
+        // never triggers the stop, so the job would run until
+        // input arrives. The selector must fall back to the
+        // inherited descriptor, read blocking in the
+        // cancellable worker, when the terminal's foreground
+        // process group is not the command's own group.
+        // Fork twice: the first child becomes a session leader
+        // and takes the pty as its controlling terminal, so
+        // the pty's foreground group is the first child's
+        // group; the second child joins a new group, so it is
+        // a background group for that pty, and checks the
+        // selector there. The children only call syscalls and
+        // exit, so no locks or allocator state from the test
+        // process can be observed after the fork.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let first = unsafe { libc::fork() };
+        assert!(first >= 0, "forking the session leader failed");
+        if first == 0 {
+            // First child: a new session, with the pty as its
+            // controlling terminal. Its process group becomes
+            // the pty's foreground group.
+            unsafe {
+                libc::setsid();
+                libc::ioctl(slave, libc::TIOCSCTTY, 0);
+            }
+            let second = unsafe { libc::fork() };
+            if second == 0 {
+                // Second child: a new process group in the same
+                // session, so it is a background group for the
+                // pty. Check the selector and exit with the
+                // result; only syscalls, no allocation.
+                unsafe {
+                    libc::setpgid(0, 0);
+                }
+                let input = open_prompt_input_for(slave);
+                let fell_back = input.file.is_none() && !input.nonblocking;
+                unsafe {
+                    libc::_exit(if fell_back { 0 } else { 1 });
+                }
+            }
+            // First child: reap the second and forward its
+            // exit status.
+            let mut status = 0;
+            unsafe {
+                libc::waitpid(second, &mut status, 0);
+                libc::_exit(if libc::WIFEXITED(status) {
+                    libc::WEXITSTATUS(status)
+                } else {
+                    2
+                });
+            }
+        }
+        // Bound the wait: a child that never returns must fail
+        // the test instead of hanging the suite.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            let mut status = 0;
+            let waited = unsafe { libc::waitpid(first, &mut status, libc::WNOHANG) };
+            if waited == first {
+                break status;
+            }
+            assert!(
+                waited >= 0 && std::time::Instant::now() < deadline,
+                "the background-job check did not return within 5 seconds"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert!(
+            unsafe { libc::WIFEXITED(status) } && unsafe { libc::WEXITSTATUS(status) } == 0,
+            "a background job must fall back to the inherited descriptor, read blocking"
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn open_prompt_input_keeps_a_nonblocking_stdin_on_the_inherited_descriptor() -> TestResult {
         // A stdin the launcher already opened with O_NONBLOCK
         // must stay on the inherited-descriptor path: reopening
