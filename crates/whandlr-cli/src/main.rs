@@ -6881,7 +6881,10 @@ mod tests {
         // must not leave a new database with schema behind.
         let dir = guard_temp_dir("owner-set-precheck-missing");
         let sid = SessionId::new("no-such-session")?;
-        let err = ensure_owner_set_session_exists(&dir, &sid).unwrap_err();
+        let err = match ensure_owner_set_session_exists(&dir, &sid) {
+            Ok(()) => return Err("the pre-check must refuse a missing session".into()),
+            Err(err) => err,
+        };
         assert!(
             err.to_string().contains("session not found"),
             "the failure must say the session was not found: {err}"
