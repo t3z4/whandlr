@@ -7273,6 +7273,57 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn open_prompt_input_rejects_an_ioctl_only_terminal_stdin() -> TestResult {
+        // Access mode 3 is ioctl-only: the kernel grants it
+        // neither read nor write. It still passes isatty and
+        // ttyname_r resolves its path, so the reopen check must
+        // reject it like a write-only descriptor instead of
+        // turning it into a readable handle.
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut name = [0 as libc::c_char; 1024];
+        assert_eq!(
+            unsafe { libc::ttyname_r(slave, name.as_mut_ptr(), name.len()) },
+            0,
+            "reading the pty slave name failed"
+        );
+        let ioctl_only = unsafe { libc::open(name.as_ptr(), 3) };
+        assert!(
+            ioctl_only >= 0,
+            "opening the pty slave ioctl-only failed"
+        );
+        let input = open_prompt_input_for(ioctl_only);
+        assert!(
+            input.file.is_none(),
+            "an ioctl-only terminal stdin must not select a readable tty handle"
+        );
+        assert!(
+            !input.nonblocking,
+            "an ioctl-only terminal stdin must fall back to a blocking read"
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+            libc::close(ioctl_only);
+        }
+        Ok(())
+    }
+
     fn guard_temp_dir(tag: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("whandlr-cli-guard-{}-{tag}", std::process::id()));
