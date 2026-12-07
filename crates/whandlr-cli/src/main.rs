@@ -53,6 +53,13 @@ const PAIR_TIMEOUT_SECS: u64 = 120;
 struct CliError {
     code: i32,
     message: String,
+    // Whether the top-level error report must use a bounded
+    // stderr write: only the owner-set cancellation rejection
+    // needs it, because a stalled stderr must not block the
+    // command's exit after the denial audit. Other errors
+    // keep the synchronous write, so a validation failure
+    // still explains itself before exiting.
+    bounded: bool,
 }
 
 impl CliError {
@@ -60,6 +67,7 @@ impl CliError {
         Self {
             code,
             message: message.into(),
+            bounded: false,
         }
     }
     fn general(message: impl Into<String>) -> Self {
@@ -73,6 +81,16 @@ impl CliError {
     }
     fn rejected(message: impl Into<String>) -> Self {
         Self::new(EXIT_REJECTED, message)
+    }
+    /// A rejection whose top-level report uses a bounded
+    /// stderr write: the owner-set cancellation, where a
+    /// stalled stderr must not block the exit after the audit.
+    fn rejected_bounded(message: impl Into<String>) -> Self {
+        Self {
+            code: EXIT_REJECTED,
+            message: message.into(),
+            bounded: true,
+        }
     }
 }
 
@@ -3154,7 +3172,9 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
 /// row is written before the rejection returns.
 fn owner_set_interrupted(dir: &Path, sid: &SessionId, new_owner: &Jid) -> CliResult<()> {
     audit_owner_set_cancelled(dir, sid, new_owner);
-    Err(CliError::rejected("owner change cancelled: interrupted"))
+    Err(CliError::rejected_bounded(
+        "owner change cancelled: interrupted",
+    ))
 }
 
 /// Read the owner-set confirmation line with SIGINT covered: a
@@ -10218,14 +10238,23 @@ async fn main() -> anyhow::Result<()> {
                     })
                 );
             } else {
-                // A bounded write: stderr can be a pipe a
+                // A bounded write, only for the owner-set
+                // cancellation rejection: stderr can be a pipe a
                 // launcher stopped draining, and a synchronous
                 // write would wait indefinitely even after the
                 // work (and the audit) returned. The message is
                 // lost if stderr is stalled, but the exit code
-                // still reaches the launcher.
+                // still reaches the launcher. Other errors keep
+                // the synchronous write, so they still explain
+                // themselves before exiting.
                 #[cfg(unix)]
-                write_stderr_bounded(&format!("error: {}", err.message));
+                {
+                    if err.bounded {
+                        write_stderr_bounded(&format!("error: {}", err.message));
+                    } else {
+                        eprintln!("error: {}", err.message);
+                    }
+                }
                 #[cfg(not(unix))]
                 eprintln!("error: {}", err.message);
             }
