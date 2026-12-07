@@ -659,10 +659,9 @@ fn persist_incoming_message_impl(
                 // publishes nothing, so the value is discarded,
                 // and no row id is known to return with it.
                 return Ok(match snapshot {
-                    Some(stored) => Some((
-                        event_message(message, &stored),
-                        Some(stored.id.clone()),
-                    )),
+                    Some(stored) => {
+                        Some((event_message(message, &stored), Some(stored.id.clone())))
+                    }
                     None => Some((message.clone(), None)),
                 });
             }
