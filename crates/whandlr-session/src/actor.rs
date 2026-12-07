@@ -1004,9 +1004,9 @@ impl SessionActor {
                 // current content on the next redelivery, so it
                 // warns instead of failing the event.
                 if let Some((chat_jid, row_id)) = published_row {
-                    if let Err(err) =
-                        self.store
-                            .clear_pending_publish(&self.id, &chat_jid, &row_id)
+                    if let Err(err) = self
+                        .store
+                        .clear_pending_publish(&self.id, &chat_jid, &row_id)
                     {
                         let kind = match &err {
                             whandlr_store::StoreError::Sqlite(_) => "sqlite",
