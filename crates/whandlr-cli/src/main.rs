@@ -3730,6 +3730,14 @@ impl OwnerPromptSigintGuard {
                     // read ran: loop back and re-poll the wake pipe.
                     continue;
                 }
+                if err.raw_os_error() == Some(libc::EBADF) {
+                    // An unreadable descriptor reads as EOF, as
+                    // Rust's stdin reader does: the empty line
+                    // then reaches the mismatch path and its
+                    // denial audit instead of failing the command
+                    // with no audit row.
+                    break;
+                }
                 return Err(CliError::general(format!("reading input failed: {err}")));
             }
             if read == 0 {
@@ -3773,6 +3781,15 @@ impl OwnerPromptSigintGuard {
                     let err = std::io::Error::last_os_error();
                     if err.kind() == std::io::ErrorKind::Interrupted {
                         continue;
+                    }
+                    if err.raw_os_error() == Some(libc::EBADF) {
+                        // An unreadable descriptor reads as EOF,
+                        // as Rust's stdin reader does: the empty
+                        // line then reaches the mismatch path and
+                        // its denial audit instead of failing the
+                        // command with no audit row.
+                        let _ = tx.send(Ok(line));
+                        return;
                     }
                     let _ = tx.send(Err(format!("reading input failed: {err}")));
                     return;
