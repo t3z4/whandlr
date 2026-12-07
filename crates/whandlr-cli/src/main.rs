@@ -1945,7 +1945,7 @@ fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
                 match daemon_send_sigterm(pid) {
                     Ok(()) => {
                         println!("sent SIGTERM to the whandlr daemon (pid {pid})");
-                        return Ok(());
+                        Ok(())
                     }
                     Err(SignalFailure::Absent) => {
                         let removed = matches!(
@@ -6839,7 +6839,10 @@ mod tests {
     fn daemon_send_sigterm_delivers_and_reports_a_gone_pid() -> TestResult {
         let mut child = std::process::Command::new("sleep").arg("30").spawn()?;
         let pid = i32::try_from(child.id())?;
-        daemon_send_sigterm(pid).expect("the signal must reach the live sleep child");
+        assert!(
+            daemon_send_sigterm(pid).is_ok(),
+            "the signal must reach the live sleep child"
+        );
         child.wait()?;
         assert_eq!(
             daemon_send_sigterm(pid),
@@ -7090,6 +7093,9 @@ mod tests {
             Some(true),
             "the test process holds the lock file open"
         );
+        // The other file must exist for the descriptor check to
+        // answer at all: a missing target has no canonical path.
+        std::fs::write(&other_path, "")?;
         assert_eq!(
             daemon_pid_has_fd_for(i32::try_from(pid)?, &other_path),
             Some(false),
@@ -7146,9 +7152,13 @@ mod tests {
             "the lock holder must read as the daemon"
         );
         let _ = lock_file.unlock();
-        // A live process that holds no flock at all is not the
-        // daemon: a sleep child holds nothing, so locks held by
-        // other tests in this process cannot skew it.
+        // The lock file handle is dropped here: the test process
+        // must not keep the target file open, or the descriptor
+        // check below would read its own stale handle as the
+        // holder. A live process that holds no flock at all is not
+        // the daemon: a sleep child holds nothing, so locks held
+        // by other tests in this process cannot skew it.
+        drop(lock_file);
         let mut sleeper = std::process::Command::new("sleep").arg("30").spawn()?;
         let sleeper_pid = sleeper.id() as i32;
         assert_eq!(
@@ -7163,10 +7173,11 @@ mod tests {
         );
         let _ = sleeper.kill();
         let _ = sleeper.wait();
-        // A pid that holds a flock write on another file may be
-        // the daemon with a device mapping the table disagrees
-        // on, Btrfs subvolumes report one from stat and another
-        // from the lock table, so that is unknown, not a refusal.
+        // A pid that holds a flock write on another file is not
+        // the daemon: the daemon holds its flock through a
+        // descriptor for the lock file, and this pid has none.
+        // The descriptor check is what tells the two apart, so a
+        // flock elsewhere is a refusal, not an unknown.
         let other = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -7175,8 +7186,8 @@ mod tests {
         other.try_lock_exclusive()?;
         assert_eq!(
             daemon_pid_lock_identity(&dir, std::process::id() as i32),
-            DaemonIdentity::Unknown,
-            "a pid holding a flock elsewhere must not read as a mismatch"
+            DaemonIdentity::NotDaemon,
+            "a pid holding a flock elsewhere must not read as the daemon"
         );
         let _ = other.unlock();
         let missing = guard_temp_dir("lock-identity-missing");
@@ -7332,22 +7343,30 @@ mod tests {
 
     #[test]
     fn daemon_stop_plan_refuses_a_pid_that_is_not_the_daemon() -> TestResult {
-        use fs2::FileExt;
-        // The pid file names this live test process, which is not a
-        // daemon: a held lock alone must never authorize a signal
-        // to it, whatever process the stale pid was recycled to.
-        // On the lossy `ps` fallback the identity check cannot
-        // tell, so the plan refuses with CannotVerify and keeps
-        // the pid file instead of retiring it as stale.
+        // The pid file names a live process that is not a daemon:
+        // a held lock alone must never authorize a signal to it.
+        // The lock state is scripted held, so the plan reaches the
+        // identity check, and the identity is scripted too: on the
+        // lossy `ps` fallback it cannot tell, so the plan refuses
+        // with CannotVerify and keeps the pid file instead of
+        // retiring it as stale. The pid file removal runs under
+        // the real daemon lock, which nothing holds here, so a
+        // stale record is retired as before.
         let dir = guard_temp_dir("stop-not-daemon");
         std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
-        let lock_file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join("daemon.lock"))?;
-        lock_file.try_lock_exclusive()?;
-        let decision = daemon_stop_plan(&dir);
+        let identity = if cfg!(all(
+            unix,
+            not(any(target_os = "linux", target_os = "macos"))
+        )) {
+            DaemonIdentity::Unknown
+        } else {
+            DaemonIdentity::NotDaemon
+        };
+        let decision = daemon_stop_plan_with(
+            &dir,
+            |_| DaemonLockState::Held,
+            |_| identity,
+        );
         if cfg!(all(
             unix,
             not(any(target_os = "linux", target_os = "macos"))
@@ -7372,7 +7391,6 @@ mod tests {
                 "the stale pid file must be removed"
             );
         }
-        let _ = lock_file.unlock();
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
