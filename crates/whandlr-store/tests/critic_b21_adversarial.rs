@@ -332,3 +332,250 @@ fn critic_b3_superseded_legacy_photo_replay_must_not_replace_newer_edit() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// B42 (CodeRabbit review 6215659391, inline 4820908301): a merge-set
+/// pending_publish is not recovered by an edit redelivery; only a plain
+/// redelivery recovers it. The trigger: an edit lands under the LID
+/// thread, a bodyless edit teaches the pairing (here via
+/// learn_message_pairings, its store effect), the merge moves the row
+/// and its alias to the phone number thread and marks the survivor
+/// pending, and the readable edit redelivers as a Duplicate. The
+/// redelivery must publish the survivor.
+#[test]
+fn b42_edit_redelivery_publishes_a_merge_marked_survivor() {
+    let (store, session) = setup();
+    let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+    let lid = Jid::parse("27170734866654@lid").unwrap();
+    store
+        .upsert_message(&session, &msg("m1", &lid, &lid, 100, Some("original"), false))
+        .unwrap();
+    assert_eq!(
+        store
+            .apply_edit_delivery(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "edited wording",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap(),
+        EditOutcome::Applied
+    );
+    // The bodyless edit's store effect: teach the pairing, so the
+    // merge moves the edited row and its alias to the phone number
+    // thread and marks the survivor pending.
+    let mut pair = msg("m2", &lid, &pn, 300, Some("pair"), false);
+    pair.sender_alt = Some(lid.clone());
+    store.learn_message_pairings(&session, &pair).unwrap();
+    let held = store
+        .get_message(&session, &pn, &MessageId("m1".to_owned()))
+        .unwrap()
+        .expect("the merged row must sit under the phone number thread");
+    assert_eq!(held.body.as_deref(), Some("edited wording"));
+    // The readable edit redelivers under the LID thread; the alias
+    // moved with the merge, so it is a Duplicate. The marked
+    // survivor must publish with it, not stay silent.
+    let (outcome, snapshot) = store
+        .apply_edit_delivery_snapshot(
+            &session,
+            &lid,
+            &MessageId("m1".to_owned()),
+            "edited wording",
+            Some(&MessageId("edit-1".to_owned())),
+            Some(200_000),
+            MessageKind::Text,
+            None,
+        )
+        .unwrap();
+    assert_eq!(outcome, EditOutcome::Duplicate);
+    assert_eq!(
+        snapshot.as_ref().and_then(|snap| snap.body.as_deref()),
+        Some("edited wording"),
+        "the merge-marked survivor must publish on the edit redelivery"
+    );
+    // The publisher clears the mark after the hub send; a further
+    // redelivery is then a silent duplicate, not a republication.
+    store
+        .clear_pending_publish(
+            &session,
+            &pn,
+            &MessageId("m1".to_owned()),
+            Some("edited wording"),
+            MessageKind::Text,
+            None,
+        )
+        .unwrap();
+    let (outcome, snapshot) = store
+        .apply_edit_delivery_snapshot(
+            &session,
+            &lid,
+            &MessageId("m1".to_owned()),
+            "edited wording",
+            Some(&MessageId("edit-1".to_owned())),
+            Some(200_000),
+            MessageKind::Text,
+            None,
+        )
+        .unwrap();
+    assert_eq!(outcome, EditOutcome::Duplicate);
+    assert!(
+        snapshot.is_none(),
+        "a cleared mark must not publish the survivor again"
+    );
+}
+
+/// B46 (CodeRabbit review 6215659391, body-only): an edit commits
+/// content and alias and the actor publishes after; an interruption
+/// between the commit and the hub send leaves the repeat delivery a
+/// Duplicate with no event. The delivery route's own apply marks the
+/// row, so the redelivery surfaces the edit; clearing the mark (the
+/// publisher's job after the send) ends the recovery.
+#[test]
+fn b46_edit_redelivery_publishes_after_an_interrupted_publish() {
+    let (store, session) = setup();
+    let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+    let sender = chat.clone();
+    store
+        .upsert_message(&session, &msg("m1", &chat, &sender, 100, Some("original"), false))
+        .unwrap();
+    let (outcome, snapshot) = store
+        .apply_edit_delivery_snapshot(
+            &session,
+            &chat,
+            &MessageId("m1".to_owned()),
+            "edited wording",
+            Some(&MessageId("edit-1".to_owned())),
+            Some(200_000),
+            MessageKind::Text,
+            None,
+        )
+        .unwrap();
+    assert_eq!(outcome, EditOutcome::Applied);
+    assert_eq!(
+        snapshot.as_ref().and_then(|snap| snap.body.as_deref()),
+        Some("edited wording")
+    );
+    // No clear_pending_publish call: the publish never reached the
+    // hub, exactly as an interruption between the commit and the
+    // send leaves it.
+    let (outcome, snapshot) = store
+        .apply_edit_delivery_snapshot(
+            &session,
+            &chat,
+            &MessageId("m1".to_owned()),
+            "edited wording",
+            Some(&MessageId("edit-1".to_owned())),
+            Some(200_000),
+            MessageKind::Text,
+            None,
+        )
+        .unwrap();
+    assert_eq!(outcome, EditOutcome::Duplicate);
+    assert_eq!(
+        snapshot.as_ref().and_then(|snap| snap.body.as_deref()),
+        Some("edited wording"),
+        "the interrupted edit must surface on redelivery"
+    );
+    store
+        .clear_pending_publish(
+            &session,
+            &chat,
+            &MessageId("m1".to_owned()),
+            Some("edited wording"),
+            MessageKind::Text,
+            None,
+        )
+        .unwrap();
+    let (outcome, snapshot) = store
+        .apply_edit_delivery_snapshot(
+            &session,
+            &chat,
+            &MessageId("m1".to_owned()),
+            "edited wording",
+            Some(&MessageId("edit-1".to_owned())),
+            Some(200_000),
+            MessageKind::Text,
+            None,
+        )
+        .unwrap();
+    assert_eq!(outcome, EditOutcome::Duplicate);
+    assert!(
+        snapshot.is_none(),
+        "a cleared mark must not publish the edit again"
+    );
+}
+
+/// B46, fallback shape: the edit's target was never stored, so the
+/// actor stores the edited body under the target id (content plus
+/// alias, in one transaction) and publishes after; the same
+/// interruption leaves the repeat delivery a Duplicate with no event.
+/// The fallback commit marks the row too, so the redelivery surfaces it.
+#[test]
+fn b46_fallback_edit_redelivery_publishes_after_an_interrupted_publish() {
+    let (store, session) = setup();
+    let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+    let sender = chat.clone();
+    let mut fallback = msg("m1", &chat, &sender, 200, Some("edited wording"), false);
+    fallback.edit_timestamp_ms = Some(200_000);
+    let (stored, snapshot) = store
+        .upsert_edited_message_snapshot(
+            &session,
+            &fallback,
+            Some(&MessageId("edit-1".to_owned())),
+        )
+        .unwrap();
+    assert!(stored, "the fallback edit must land");
+    assert_eq!(
+        snapshot.as_ref().and_then(|snap| snap.body.as_deref()),
+        Some("edited wording")
+    );
+    // No clear_pending_publish call: the publish never reached the hub.
+    let (outcome, snapshot) = store
+        .apply_edit_delivery_snapshot(
+            &session,
+            &chat,
+            &MessageId("m1".to_owned()),
+            "edited wording",
+            Some(&MessageId("edit-1".to_owned())),
+            Some(200_000),
+            MessageKind::Text,
+            None,
+        )
+        .unwrap();
+    assert_eq!(outcome, EditOutcome::Duplicate);
+    assert_eq!(
+        snapshot.as_ref().and_then(|snap| snap.body.as_deref()),
+        Some("edited wording"),
+        "the interrupted fallback edit must surface on redelivery"
+    );
+    store
+        .clear_pending_publish(
+            &session,
+            &chat,
+            &MessageId("m1".to_owned()),
+            Some("edited wording"),
+            MessageKind::Text,
+            None,
+        )
+        .unwrap();
+    let (outcome, snapshot) = store
+        .apply_edit_delivery_snapshot(
+            &session,
+            &chat,
+            &MessageId("m1".to_owned()),
+            "edited wording",
+            Some(&MessageId("edit-1".to_owned())),
+            Some(200_000),
+            MessageKind::Text,
+            None,
+        )
+        .unwrap();
+    assert_eq!(outcome, EditOutcome::Duplicate);
+    assert!(
+        snapshot.is_none(),
+        "a cleared mark must not publish the fallback edit again"
+    );
+}
