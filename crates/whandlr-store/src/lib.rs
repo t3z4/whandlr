@@ -14801,39 +14801,29 @@ mod tests {
         );
         // A chained edit names the previous edit's id as its
         // target: e1 is an alias of m1, not a row of its own.
-        assert_eq!(
-            store
-                .apply_edit_delivery(
-                    &session,
-                    &chat,
-                    &MessageId("e1".to_owned()),
-                    "v3",
-                    Some(&MessageId("e2".to_owned())),
-                    Some(300_000),
-                    MessageKind::Text,
-                    None,
-                )
-                .unwrap(),
-            EditOutcome::Applied
-        );
+        // The second edit's snapshot marks the row for the ack
+        // that follows its send, and both clears below carry
+        // the sequence that snapshot returned.
+        let (outcome, _snapshot, seq) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e1".to_owned()),
+                "v3",
+                Some(&MessageId("e2".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
         let stored = store
             .get_message(&session, &chat, &MessageId("m1".to_owned()))
             .unwrap()
             .expect("the chained edit must land on the canonical row");
         assert_eq!(stored.body.as_deref(), Some("v3"));
-        {
-            let conn = store.lock();
-            conn.execute(
-                "UPDATE messages SET pending_publish = 1 \
-                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
-                rusqlite::params![chat.as_str()],
-            )
-            .unwrap();
-        }
         // The actor clears by message.edit_of, the alias id e1.
         // A clear for stale content must still leave the mark.
-        // The mark was set by direct SQL, not by a merge, so
-        // its sequence is still 0, which both clears below carry.
         store
             .clear_pending_publish(
                 &session,
@@ -14842,7 +14832,7 @@ mod tests {
                 Some("v2"),
                 MessageKind::Text,
                 None,
-                0,
+                seq,
             )
             .unwrap();
         let pending: i64 = {
@@ -14878,7 +14868,7 @@ mod tests {
                 Some("v3"),
                 MessageKind::Text,
                 None,
-                0,
+                seq,
             )
             .unwrap();
         let pending: i64 = {
@@ -15437,6 +15427,78 @@ mod tests {
         );
     }
 
+    // CodeRabbit review 6217964985, lib.rs:983: a provenance-only
+    // merge must not re-mark an acknowledged legacy winner: the
+    // row was published and acked before the upgrade, so the
+    // migration left its sequence at 0, and a sequence of 0
+    // alone must not create a new mark.
+    #[test]
+    fn provenance_only_merge_leaves_an_acknowledged_legacy_winner_unmarked() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // Identical unedited copies, the LID one stored first,
+        // both carrying the same caption, kind, and media.
+        let mut lid_copy = msg("m1", &lid, &lid, 100, Some("v3"), false);
+        lid_copy.kind = MessageKind::Image;
+        lid_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &lid_copy).unwrap();
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("v3"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &pn_copy).unwrap();
+        // The phone number row is an inferred winner the base
+        // version published and acked: no mark, and sequence 0,
+        // because the migration backfills only pending rows.
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = 2, winner_rowid = rowid, \
+                 pending_publish = 0, pending_publish_seq = 0 \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+            )
+            .unwrap();
+        }
+        // The pairing is learned: the merge runs the
+        // matching-caption step over the row, and the adoption
+        // is provenance-only.
+        let mut pair = msg("m2", &lid, &pn, 300, Some("pair"), false);
+        pair.sender_alt = Some(lid.clone());
+        store.learn_message_pairings(&session, &pair).unwrap();
+        let (pending_after_merge, seq_after_merge): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending_after_merge, 0,
+            "a provenance-only merge must not re-mark an acknowledged legacy winner"
+        );
+        assert_eq!(
+            seq_after_merge, 0,
+            "a provenance-only merge must not advance the sequence of an acknowledged legacy winner"
+        );
+        // A refused replay of a losing caption must not
+        // republish the acknowledged winner.
+        let replay = msg("m1", &pn, &pn, 300, Some("v2"), false);
+        let (stored, snapshot, _seq) = store
+            .upsert_message_snapshot(&session, &replay)
+            .unwrap();
+        assert!(!stored, "the replay stores nothing new");
+        assert!(
+            snapshot.is_none(),
+            "a refused replay must not republish the acknowledged winner"
+        );
+    }
+
     // The same step must still advance the sequence when it
     // does change published content, even when the mark was
     // already set: the old ack then belongs to the superseded
@@ -15666,6 +15728,93 @@ mod tests {
         );
     }
 
+    // CodeRabbit review 6217964985, nitpick: the same
+    // content-neutral adoption must also leave an in-flight ack
+    // valid when the mark is still pending through the merge:
+    // the adoption must not advance the sequence, so the
+    // original sequence still clears the mark.
+    #[test]
+    fn content_neutral_edit_adoption_with_a_pending_mark_keeps_the_ack_valid() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // The LID copy was edited from Y to A; the phone number
+        // copy already holds A.
+        let original = msg("m1", &lid, &lid, 100, Some("Y"), false);
+        store.upsert_message(&session, &original).unwrap();
+        assert!(store
+            .apply_edit(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "A",
+                Some(&MessageId("e1".to_owned())),
+            )
+            .unwrap());
+        // The phone number copy was published but not yet acked:
+        // issuing its snapshot marked it, and the mark stays
+        // pending through the merge.
+        let pn_copy = msg("m1", &pn, &pn, 100, Some("A"), false);
+        let (stored, _snapshot, seq) = store.upsert_message_snapshot(&session, &pn_copy).unwrap();
+        assert!(
+            stored,
+            "the phone number copy is stored and will be published"
+        );
+        assert_eq!(seq, 1, "issuing the snapshot marks the row at sequence 1");
+        // The pairing is learned: the merge adopts the LID edit
+        // onto the phone number row.
+        let mut pair = msg("m2", &lid, &pn, 300, Some("pair"), false);
+        pair.sender_alt = Some(lid.clone());
+        store.learn_message_pairings(&session, &pair).unwrap();
+        let (pending_after_merge, seq_after_merge): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending_after_merge, 1,
+            "a content-neutral adoption must not clear a pending mark"
+        );
+        assert_eq!(
+            seq_after_merge, 1,
+            "a content-neutral adoption must not advance the sequence while a mark is pending"
+        );
+        // The ack bound to the original sequence clears the
+        // mark: the adoption created no new obligation.
+        store
+            .clear_pending_publish(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                Some("A"),
+                MessageKind::Text,
+                None,
+                seq,
+            )
+            .unwrap();
+        let pending_after_clear: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending_after_clear, 0,
+            "the original sequence must still clear the mark after a content-neutral adoption"
+        );
+    }
+
     // CodeRabbit review 6217446632, lib.rs:828: a content-neutral
     // adoption must still mark a row that was never announced:
     // the phone number copy arrived through the overflow
@@ -15793,6 +15942,199 @@ mod tests {
             snapshot.as_ref().and_then(|snap| snap.body.as_deref()),
             Some("A"),
             "the refused replay must surface the never-announced winner"
+        );
+    }
+
+    // CodeRabbit review 6217964985, lib.rs:1389: a persist-only
+    // write that changes the published content must invalidate
+    // the prior publication state, so a later merge can mark
+    // the new content for announcement.
+    #[test]
+    fn persist_only_write_that_changes_content_invalidates_the_publication_state() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // The phone number image was published and acked: no
+        // mark, sequence 1.
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("A"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/jpeg", 100));
+        let (stored, _snapshot, seq) = store.upsert_message_snapshot(&session, &pn_copy).unwrap();
+        assert!(
+            stored,
+            "the phone number copy is stored and will be published"
+        );
+        store
+            .clear_pending_publish(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                Some("A"),
+                MessageKind::Image,
+                Some(&media_meta("image/jpeg", 100)),
+                seq,
+            )
+            .unwrap();
+        // An overflow delivery updates the image metadata
+        // without changing the caption and without publishing:
+        // the persist-only write must drop the sequence to 0.
+        let mut update = msg("m1", &pn, &pn, 100, Some("A"), false);
+        update.kind = MessageKind::Image;
+        update.media = Some(media_meta("image/png", 200));
+        store.upsert_message(&session, &update).unwrap();
+        let updated = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the row must still sit under pn");
+        assert_eq!(
+            updated.media,
+            Some(media_meta("image/png", 200)),
+            "the overflow delivery must update the stored media"
+        );
+        let seq_after_update: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            seq_after_update, 0,
+            "a persist-only write that changes the content must invalidate the publication state"
+        );
+        // The phone number copy wins the divergent merge, and
+        // the merge must mark the never-announced content.
+        let lid_copy = msg("m1", &lid, &lid, 100, Some("B"), false);
+        store.upsert_message(&session, &lid_copy).unwrap();
+        let mut pair = msg("m2", &lid, &pn, 300, Some("pair"), false);
+        pair.sender_alt = Some(lid.clone());
+        store.learn_message_pairings(&session, &pair).unwrap();
+        let survivor = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merge must keep the row under pn");
+        assert_eq!(survivor.body.as_deref(), Some("A"));
+        assert_eq!(
+            survivor.media,
+            Some(media_meta("image/png", 200)),
+            "the merge must keep the updated media"
+        );
+        let (pending_after_merge, seq_after_merge): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending_after_merge, 1,
+            "the merge must mark the content the persist-only write changed"
+        );
+        assert_eq!(
+            seq_after_merge, 1,
+            "the recovery mark must carry a nonzero sequence"
+        );
+        // A refused replay of the losing body surfaces the
+        // updated survivor while the mark stands.
+        let replay = msg("m1", &pn, &pn, 300, Some("B"), false);
+        let (stored, snapshot, _seq) = store.upsert_message_snapshot(&session, &replay).unwrap();
+        assert!(!stored, "the replay stores nothing new");
+        assert_eq!(
+            snapshot.as_ref().and_then(|snap| snap.body.as_deref()),
+            Some("A"),
+            "the refused replay must surface the updated survivor"
+        );
+        assert_eq!(
+            snapshot.as_ref().and_then(|snap| snap.media.as_ref()),
+            Some(&media_meta("image/png", 200)),
+            "the refused replay must surface the updated media"
+        );
+    }
+
+    // The same invalidation must not fire when a persist-only
+    // write changes nothing: an already-published row keeps
+    // its sequence, so a content-neutral merge does not
+    // reannounce it.
+    #[test]
+    fn persist_only_unchanged_write_preserves_the_publication_state() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // The phone number image was published and acked: no
+        // mark, sequence 1.
+        let mut pn_copy = msg("m1", &pn, &pn, 100, Some("A"), false);
+        pn_copy.kind = MessageKind::Image;
+        pn_copy.media = Some(media_meta("image/jpeg", 100));
+        let (stored, _snapshot, seq) = store.upsert_message_snapshot(&session, &pn_copy).unwrap();
+        assert!(
+            stored,
+            "the phone number copy is stored and will be published"
+        );
+        store
+            .clear_pending_publish(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                Some("A"),
+                MessageKind::Image,
+                Some(&media_meta("image/jpeg", 100)),
+                seq,
+            )
+            .unwrap();
+        // An overflow redelivery of the identical content
+        // changes nothing, so the sequence stays 1.
+        let mut redelivery = msg("m1", &pn, &pn, 100, Some("A"), false);
+        redelivery.kind = MessageKind::Image;
+        redelivery.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &redelivery).unwrap();
+        let seq_after_write: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            seq_after_write, 1,
+            "a persist-only write that changes nothing must preserve the sequence"
+        );
+        // The phone number copy wins the divergent merge, and
+        // the merge must not re-mark the published content.
+        let lid_copy = msg("m1", &lid, &lid, 100, Some("B"), false);
+        store.upsert_message(&session, &lid_copy).unwrap();
+        let mut pair = msg("m2", &lid, &pn, 300, Some("pair"), false);
+        pair.sender_alt = Some(lid.clone());
+        store.learn_message_pairings(&session, &pair).unwrap();
+        let (pending_after_merge, seq_after_merge): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending_after_merge, 0,
+            "a divergent merge that replaces nothing must not re-mark published content"
+        );
+        assert_eq!(
+            seq_after_merge, 1,
+            "a divergent merge that replaces nothing must not advance the sequence"
         );
     }
 
