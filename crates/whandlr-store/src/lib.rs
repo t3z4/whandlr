@@ -15708,6 +15708,387 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_row_does_not_block_a_first_edit_through_its_alias() {
+        // CodeRabbit review 6221061409 on PR #55: a plain row
+        // carries no recorded body key, so the unknown-key
+        // fallback matched it as the delivery's replay and the
+        // first edit addressed at it stayed silent instead of
+        // applying to the row the address now resolves to. The
+        // plain e2 row holds A, and e2 is an alias for m2 at
+        // B@100; the first same-id edit of e2 to A at key 200
+        // must apply to m2.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let ordinary = msg("e2", &chat, &sender, 100, Some("A"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("second original"), false);
+        store.upsert_message(&session, &second).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m2".to_owned()))
+            .unwrap()
+            .expect("the edit must land on the alias target");
+        assert_eq!(fetched.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn a_captionless_media_edit_keeps_the_caption_writer_address() {
+        // CodeRabbit review 6221061409 on PR #55: a captionless
+        // media edit through an alias replaced the target's
+        // body address with its own address while preserving
+        // the caption and its key, so the literal row's retry
+        // then bypassed literal recovery and collected the
+        // target instead. The e2 edit stays pending at A@200
+        // and m2 holds the same body from its own direct edit;
+        // a captionless media edit addressed at e2 updates
+        // m2's media at key 300, and the retry of the e2 edit
+        // must still recover e2.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("second original"), false);
+        store.upsert_message(&session, &second).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "A",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        let mut edit = msg("e2", &chat, &sender, 300, None, false);
+        edit.kind = MessageKind::Image;
+        edit.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        });
+        edit.edit_timestamp_ms = Some(300_000);
+        assert!(store
+            .upsert_edited_message(&session, &edit, None)
+            .unwrap());
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the literal retry must still recover its own row");
+        assert_eq!(
+            snapshot.id.0, "e2",
+            "the recovered snapshot names the literal row, not the media edited target"
+        );
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn a_distinct_edit_through_an_alias_does_not_let_a_same_id_retry_collect_its_target() {
+        // CodeRabbit review 6221061409 on PR #55: the target
+        // records only the address that wrote it, so a distinct
+        // edit addressed through e2 looks like the same-id
+        // delivery itself wrote the target. The e2 edit stays
+        // pending at A@200; a distinct edit e3 addressed
+        // through e2 writes the same body and key to m2. The
+        // retry of the e2 edit must recover e2, not m2: the
+        // distinct edit earned m2's announcement, not the retry.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("second original"), false);
+        store.upsert_message(&session, &second).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    Some(&MessageId("e3".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the retry must recover the literal row it addresses");
+        assert_eq!(
+            snapshot.id.0, "e2",
+            "the recovered snapshot names the literal row, not the distinct edit's target"
+        );
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn a_later_edit_through_an_alias_does_not_trap_an_earlier_retry_as_stale() {
+        // CodeRabbit review 6221061409 on PR #55: the bypass
+        // only checked the address that wrote the target, so a
+        // later edit through the same address trapped an
+        // earlier retry as stale against the newer body. The e2
+        // edit stays pending at A@200; a later same-id edit
+        // addressed at e2 writes C@300 to m2. The retry of the
+        // e2 edit at A@200 must recover e2, not stay silent as
+        // stale against a body its own delivery never wrote.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("second original"), false);
+        store.upsert_message(&session, &second).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "C",
+                    None,
+                    Some(300_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the earlier retry must recover the literal row");
+        assert_eq!(
+            snapshot.id.0, "e2",
+            "the recovered snapshot names the literal row, not the later edit's target"
+        );
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn a_same_id_retry_passed_as_its_own_id_recovers_the_literal_row() {
+        // CodeRabbit review 6221061409 on PR #55: a same-id
+        // retry passed as Some(original_id) skipped literal
+        // recovery, because the delivery-only normalization ran
+        // after the literal check. The e2 edit stays pending at
+        // A@200 and e2 is an alias for m2 at the same body and
+        // key; the retry addressed at e2 with its own id must
+        // recover e2, exactly as the None form does.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("second original"), false);
+        store.upsert_message(&session, &second).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "A",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                Some(&MessageId("e2".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the retry passed as its own id must recover the row");
+        assert_eq!(
+            snapshot.id.0, "e2",
+            "the recovered snapshot names the literal row, not the alias target"
+        );
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
     fn edit_snapshot_carries_the_canonical_row_id() {
         // CodeRabbit review 6216877804 on PR #55: the
         // acknowledgement must use the row the snapshot came
