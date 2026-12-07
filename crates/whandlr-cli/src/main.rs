@@ -7247,6 +7247,79 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn mismatch_rejection_is_bounded_when_sigint_arrives_during_the_audit() -> TestResult {
+        // A mistyped number whose denial audit is interrupted
+        // by Ctrl-C must still report through a bounded write:
+        // the audit already wrote the denial row, and a stalled
+        // stderr must not block the exit after it finished.
+        // Without the signal, the same mismatch keeps the
+        // synchronous write, so it still explains itself.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let dir = guard_temp_dir("owner-set-mismatch-sigint");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-set-mismatch-sigint").map_err(bx)?;
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+        }
+        // Without a signal, the mismatch rejection is
+        // synchronous.
+        let plain = confirm_owner_set(&dir, &sid, &new_owner, "15550100009", "15550100008");
+        let err = match plain {
+            Ok(()) => return Err("a mismatched typed number must cancel the change".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert_eq!(
+            err.message,
+            "owner change cancelled: the typed number did not match"
+        );
+        assert!(!err.bounded, "a mismatch without SIGINT keeps the synchronous write");
+        // With Ctrl-C recorded during the audit, the same
+        // mismatch rejection is bounded, and no second denial
+        // row is written.
+        let guard = OwnerPromptSigintGuard::install();
+        assert_eq!(
+            unsafe { libc::raise(libc::SIGINT) },
+            0,
+            "raising SIGINT for the test failed"
+        );
+        let interrupted = confirm_owner_set(&dir, &sid, &new_owner, "15550100009", "15550100008");
+        let err = match interrupted {
+            Ok(()) => return Err("a mismatched typed number must cancel the change".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert_eq!(
+            err.message,
+            "owner change cancelled: the typed number did not match"
+        );
+        assert!(
+            err.bounded,
+            "a mismatch interrupted during the audit must use a bounded write"
+        );
+        drop(guard);
+        let store = Store::open(&db).map_err(bx)?;
+        let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
+        let denies = rows
+            .iter()
+            .filter(|row| row.action == "owner_change" && row.decision == "deny")
+            .count();
+        assert_eq!(
+            denies, 2,
+            "the two mismatches write one denial row each, and no second row for the signal"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn owner_set_interruption_is_audited_and_changes_nothing() -> TestResult {
         // The Ctrl-C path of the confirmation prompt must cancel
         // exactly like a typed mismatch: the change does not happen,
@@ -8263,6 +8336,184 @@ mod tests {
         assert!(
             input.file.is_none() && !input.nonblocking,
             "a VMIN>0 terminal must fall back to the inherited descriptor, read blocking"
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_read_cancels_after_foregrounding_a_backgrounded_job() -> TestResult {
+        // The background branch must stay cancellable: once
+        // the job is foregrounded again, its blocking read
+        // waits for input, and a Ctrl-C recorded then must
+        // cancel the prompt without waiting for a typed line.
+        // A direct blocking read on the waiting thread would
+        // not notice the wake pipe, so the denial audit would
+        // wait for another input event. The setup mirrors the
+        // SIGTTIN test: the reader joins its own process group
+        // so the group is not orphaned, and the session leader
+        // moves it to the background while it runs.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        reset_job_control_signals();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut ready = [0 as libc::c_int; 2];
+        assert_eq!(
+            unsafe { libc::pipe(ready.as_mut_ptr()) },
+            0,
+            "creating the readiness pipe failed"
+        );
+        let first = unsafe { libc::fork() };
+        assert!(first >= 0, "forking the session leader failed");
+        if first == 0 {
+            unsafe {
+                libc::setsid();
+                libc::ioctl(slave, libc::TIOCSCTTY, 0);
+            }
+            reset_job_control_signals();
+            unsafe {
+                libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+            }
+            let second = unsafe { libc::fork() };
+            assert!(second >= 0, "forking the reader failed");
+            if second == 0 {
+                unsafe {
+                    libc::setpgid(0, 0);
+                    libc::close(ready[0]);
+                    libc::close(master);
+                }
+                reset_job_control_signals();
+                unsafe {
+                    libc::dup2(slave, libc::STDIN_FILENO);
+                }
+                let mut name = [0 as libc::c_char; 1024];
+                if unsafe { libc::ttyname_r(slave, name.as_mut_ptr(), name.len()) } != 0 {
+                    unsafe { libc::_exit(6) };
+                }
+                let read_fd = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+                if read_fd < 0 {
+                    unsafe { libc::_exit(6) };
+                }
+                let guard = OwnerPromptSigintGuard::install();
+                unsafe {
+                    let byte = [1u8];
+                    libc::write(ready[1], byte.as_ptr().cast(), 1);
+                    libc::close(ready[1]);
+                }
+                let outcome = guard.read_line(read_fd, true);
+                let code = match outcome {
+                    Ok(Some(line)) => {
+                        if line == "15550100009\n" {
+                            0
+                        } else {
+                            3
+                        }
+                    }
+                    Ok(None) => 5,
+                    Err(_) => 4,
+                };
+                unsafe {
+                    libc::_exit(code as libc::c_int);
+                }
+            }
+            unsafe {
+                libc::setpgid(second, second);
+                libc::tcsetpgrp(slave, second);
+                libc::close(ready[1]);
+            }
+            let mut byte = [0u8; 1];
+            let read = unsafe { libc::read(ready[0], byte.as_mut_ptr().cast(), 1) };
+            unsafe {
+                libc::close(ready[0]);
+            }
+            if read != 1 {
+                unsafe {
+                    libc::kill(second, libc::SIGKILL);
+                    libc::waitpid(second, std::ptr::null_mut(), 0);
+                    libc::_exit(1);
+                }
+            }
+            unsafe {
+                libc::tcsetpgrp(slave, libc::getpgrp());
+            }
+            if !wait_for_stop(second, libc::SIGTTIN, 5) {
+                unsafe {
+                    libc::kill(second, libc::SIGKILL);
+                    libc::waitpid(second, std::ptr::null_mut(), 0);
+                    libc::_exit(1);
+                }
+            }
+            // Foreground the reader again and resume it, then
+            // cancel it: the blocked read must notice the
+            // recorded SIGINT and return None without input.
+            unsafe {
+                libc::tcsetpgrp(slave, second);
+                libc::kill(second, libc::SIGCONT);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            unsafe {
+                libc::kill(second, libc::SIGINT);
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut status = 0;
+            let cancelled = loop {
+                let waited = unsafe { libc::waitpid(second, &mut status, libc::WNOHANG) };
+                if waited == second {
+                    break libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 5;
+                }
+                if waited < 0 || std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            unsafe {
+                if !cancelled {
+                    libc::kill(second, libc::SIGKILL);
+                    libc::waitpid(second, std::ptr::null_mut(), 0);
+                }
+                libc::_exit(if cancelled { 0 } else { 2 });
+            }
+        }
+        unsafe {
+            libc::close(ready[0]);
+            libc::close(ready[1]);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let status = loop {
+            let mut status = 0;
+            let waited = unsafe { libc::waitpid(first, &mut status, libc::WNOHANG) };
+            if waited == first {
+                break status;
+            }
+            assert!(
+                waited >= 0 && std::time::Instant::now() < deadline,
+                "the background-cancel check did not return within 10 seconds"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "a foregrounded backgrounded prompt must cancel on SIGINT without input"
         );
         unsafe {
             libc::close(master);
