@@ -1738,9 +1738,10 @@ enum DaemonStopDecision {
     /// report the situation and signal nothing.
     LockHeldWithoutUsablePid,
     /// The lock is held but the pid could not be verified as the
-    /// daemon or not: signal nothing and keep the pid file, so a
-    /// later stop can retry once process visibility is restored.
-    /// An unverified pid is not proof that the daemon is gone.
+    /// daemon or not, or the lock itself could not be judged:
+    /// signal nothing and keep the pid file, so a later stop can
+    /// retry once process visibility is restored. An unverified
+    /// pid is not proof that the daemon is gone.
     CannotVerify,
     /// The pid file named a different pid by the time stop went to
     /// remove it: a daemon may have started since, so the record
@@ -1786,11 +1787,11 @@ fn daemon_stop_decision(pid_raw: Option<&str>, lock_held: bool) -> DaemonStopDec
 /// Returns the decision; the caller only signals on
 /// [`DaemonStopDecision::Signal`].
 fn daemon_stop_plan(dir: &std::path::Path) -> DaemonStopDecision {
-    daemon_stop_plan_with(dir, daemon_lock_held, |pid| daemon_pid_identity(dir, pid))
+    daemon_stop_plan_with(dir, daemon_lock_state, |pid| daemon_pid_identity(dir, pid))
 }
 
 /// The stop plan with its two local observations injected, so tests
-/// can script them: whether the daemon lock is held, and what a pid
+/// can script them: the daemon lock state, and what a pid
 /// identifies as. A signal needs both: a lock that is still held a
 /// short delay later, which is how a display probe holding the lock
 /// for a moment is told apart from a daemon holding it for its
@@ -1799,21 +1800,27 @@ fn daemon_stop_plan(dir: &std::path::Path) -> DaemonStopDecision {
 /// dir, is told apart from the daemon itself. A pid that identifies
 /// as not the daemon retires the pid file; a pid that cannot be
 /// verified keeps it, so refusing an unverified signal and
-/// retiring the record stay separate decisions.
+/// retiring the record stay separate decisions. A lock that cannot
+/// be judged never proves the lock is free, so it refuses too.
 fn daemon_stop_plan_with(
     dir: &std::path::Path,
-    lock_held: impl for<'a> Fn(&'a std::path::Path) -> bool,
+    lock_state: impl for<'a> Fn(&'a std::path::Path) -> DaemonLockState,
     pid_identity: impl Fn(i32) -> DaemonIdentity,
 ) -> DaemonStopDecision {
     let pid_path = dir.join("daemon.pid");
     let raw = read_file_guarded(&pid_path).ok();
-    let held = if lock_held(dir) {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        lock_held(dir)
-    } else {
-        false
+    let state = match lock_state(dir) {
+        DaemonLockState::Held => {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            lock_state(dir)
+        }
+        other => other,
     };
-    let mut decision = daemon_stop_decision(raw.as_deref(), held);
+    let mut decision = match state {
+        DaemonLockState::Indeterminate => DaemonStopDecision::CannotVerify,
+        DaemonLockState::Held => daemon_stop_decision(raw.as_deref(), true),
+        DaemonLockState::Free => daemon_stop_decision(raw.as_deref(), false),
+    };
     if let DaemonStopDecision::Signal(pid) = decision {
         decision = match pid_identity(pid) {
             DaemonIdentity::IsDaemon => DaemonStopDecision::Signal(pid),
@@ -6617,7 +6624,7 @@ mod tests {
             &dir,
             |d| {
                 let _ = std::fs::write(d.join("daemon.pid"), "9999");
-                false
+                DaemonLockState::Free
             },
             |_| DaemonIdentity::NotDaemon,
         );
@@ -6749,7 +6756,13 @@ mod tests {
             &dir,
             {
                 let first = AtomicBool::new(true);
-                move |_| first.swap(false, Ordering::SeqCst)
+                move |_| {
+                    if first.swap(false, Ordering::SeqCst) {
+                        DaemonLockState::Held
+                    } else {
+                        DaemonLockState::Free
+                    }
+                }
             },
             |_| DaemonIdentity::IsDaemon,
         );
@@ -6770,7 +6783,8 @@ mod tests {
     fn daemon_stop_plan_still_signals_a_persistently_held_lock() -> TestResult {
         let dir = guard_temp_dir("stop-held-lock");
         std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
-        let decision = daemon_stop_plan_with(&dir, |_| true, |_| DaemonIdentity::IsDaemon);
+        let decision =
+            daemon_stop_plan_with(&dir, |_| DaemonLockState::Held, |_| DaemonIdentity::IsDaemon);
         assert!(
             matches!(decision, DaemonStopDecision::Signal(_)),
             "a lock held for the whole check still authorizes the signal, got {decision:?}"
@@ -6828,7 +6842,11 @@ mod tests {
         // later stop to retry.
         let dir = guard_temp_dir("stop-cannot-verify");
         std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
-        let decision = daemon_stop_plan_with(&dir, |_| true, |_| DaemonIdentity::Unknown);
+        let decision = daemon_stop_plan_with(
+            &dir,
+            |_| DaemonLockState::Held,
+            |_| DaemonIdentity::Unknown,
+        );
         assert_eq!(
             decision,
             DaemonStopDecision::CannotVerify,
