@@ -5659,7 +5659,7 @@ mod tests {
                 outcome,
                 Some(Err(SessionError::Store(StoreError::InvalidPath(_))))
             ),
-            "an undecided probe must refuse the start without opening the store, got {outcome:?}"
+            "an undecided probe must refuse the start without opening the store"
         );
         assert!(
             db_path.with_extension("db-journal").exists(),
