@@ -6677,6 +6677,64 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn open_prompt_input_selects_a_pty_stdin_handle() -> TestResult {
+        // The prompt must read a PTY stdin through its own tty
+        // handle, not stdin itself: only the separate handle
+        // carries the nonblocking flag without touching the
+        // shell's stdin flags. A pipe is not a terminal, so it
+        // must fall back to a blocking read of stdin itself.
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let input = open_prompt_input_for(slave);
+        assert!(
+            input.file.is_some(),
+            "a pty stdin must select its own tty handle"
+        );
+        assert!(
+            input.nonblocking,
+            "the tty handle must be read nonblocking"
+        );
+        drop(input);
+        let mut fds = [0; 2];
+        assert_eq!(
+            unsafe { libc::pipe(fds.as_mut_ptr()) },
+            0,
+            "creating the test pipe failed"
+        );
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        let pipe_input = open_prompt_input_for(read_fd);
+        assert!(
+            pipe_input.file.is_none(),
+            "a pipe stdin must not select a tty handle"
+        );
+        assert!(
+            !pipe_input.nonblocking,
+            "a pipe stdin must be read blocking"
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+        Ok(())
+    }
+
     fn guard_temp_dir(tag: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("whandlr-cli-guard-{}-{tag}", std::process::id()));
