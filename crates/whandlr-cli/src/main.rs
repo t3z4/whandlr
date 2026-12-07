@@ -1816,9 +1816,25 @@ fn daemon_stop_plan_with(
         };
     }
     if decision == DaemonStopDecision::StalePidFile {
-        let _ = std::fs::remove_file(&pid_path);
+        if let Some(raw) = raw.as_deref() {
+            remove_pid_file_if_unchanged(dir, raw);
+        }
     }
     decision
+}
+
+/// Remove the pid file only if it still holds `expected`: a new
+/// daemon may have published its own pid there since the plan read
+/// it, and unlinking then would orphan the new daemon's record.
+/// Returns whether the file was removed.
+fn remove_pid_file_if_unchanged(dir: &std::path::Path, expected: &str) -> bool {
+    let pid_path = dir.join("daemon.pid");
+    match read_file_guarded(&pid_path) {
+        Ok(current) if current.trim() == expected.trim() => {
+            std::fs::remove_file(&pid_path).is_ok()
+        }
+        _ => false,
+    }
 }
 
 fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
@@ -1836,9 +1852,14 @@ fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
                     println!("sent SIGTERM to the whandlr daemon (pid {pid})");
                     return Ok(());
                 }
-                let _ = std::fs::remove_file(&pid_path);
+                let removed = remove_pid_file_if_unchanged(&dir, &pid.to_string());
                 Err(CliError::no_daemon(format!(
-                    "daemon process {pid} is not running (removed the stale pid file)"
+                    "daemon process {pid} is not running{}",
+                    if removed {
+                        " (removed the stale pid file)"
+                    } else {
+                        ""
+                    }
                 )))
             }
             #[cfg(not(unix))]
@@ -6480,6 +6501,26 @@ mod tests {
             std::fs::read_to_string(dir.join("daemon.pid"))?,
             "9999",
             "a pid file replaced while the plan ran must be kept"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn remove_pid_file_if_unchanged_only_removes_a_matching_record() -> TestResult {
+        let dir = guard_temp_dir("remove-pid-unchanged");
+        std::fs::write(dir.join("daemon.pid"), "4242")?;
+        assert!(remove_pid_file_if_unchanged(&dir, "4242"));
+        assert!(
+            !dir.join("daemon.pid").exists(),
+            "a matching pid file must be removed"
+        );
+        std::fs::write(dir.join("daemon.pid"), "4242")?;
+        assert!(!remove_pid_file_if_unchanged(&dir, "9999"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("daemon.pid"))?,
+            "4242",
+            "a pid file naming another pid must be kept"
         );
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
