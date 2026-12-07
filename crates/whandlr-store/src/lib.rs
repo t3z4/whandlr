@@ -890,7 +890,24 @@ fn merge_lid_thread(
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
                AND dup.id = messages.id AND dup.body IS messages.body \
                AND dup.edited = 0 \
-             ORDER BY dup.rowid ASC LIMIT 1) \
+             ORDER BY dup.rowid ASC LIMIT 1), \
+             pending_publish = CASE WHEN (\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.id = messages.id AND dup.body IS messages.body \
+               AND dup.edited = 0 \
+             ORDER BY dup.rowid ASC LIMIT 1) IS NOT NULL AND ((\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.id = messages.id AND dup.body IS messages.body \
+               AND dup.edited = 0 \
+             ORDER BY dup.rowid ASC LIMIT 1) IS NOT messages.media_json OR (\
+             SELECT dup.kind FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.id = messages.id AND dup.body IS messages.body \
+               AND dup.edited = 0 \
+             ORDER BY dup.rowid ASC LIMIT 1) IS NOT messages.kind) \
+             THEN 1 ELSE messages.pending_publish END \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND messages.edited = 2 AND messages.winner_rowid > 0 \
            AND EXISTS (SELECT 1 FROM messages AS dup \
