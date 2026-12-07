@@ -29,7 +29,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use whandlr_core::{Confirmation, Jid, JidKind, OperationId, OwnInfo, SessionId};
 use whandlr_policy::Caller;
-use whandlr_session::{AdapterMode, Daemon, DaemonConfig, OfflineOwnerChange, PairingMethod};
+use whandlr_session::{audit_content_hash, AdapterMode, Daemon, DaemonConfig, OfflineOwnerChange, PairingMethod};
 use whandlr_store::{hash_token, AuditEntry, PreviousOwnerRead, Store};
 
 mod menu;
@@ -3404,6 +3404,44 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
     }
 }
 
+/// Write the audit row for a token minted by `whandlr token create`.
+/// The mint runs through the local store directly (see cmd_token),
+/// so the row is written here in the exact shape of the daemon's
+/// `create_token` success row: caller `local`, the scope as the
+/// target, decision `allow`, result `done`, the session id as the
+/// row's session key for a session mint and empty for an admin mint,
+/// and the same keyed content hash the daemon computes. Best effort,
+/// like the daemon's own audit writes: a failed write is only
+/// reported and never fails a mint that already succeeded.
+fn audit_token_created(dir: &Path, store: &Store, sid: Option<&SessionId>, scope: &str) {
+    let ts_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    let hash = match audit_content_hash(dir, "token_create") {
+        Ok(hash) => hash,
+        Err(err) => {
+            eprintln!("warning: computing the token mint audit hash failed: {err}");
+            String::new()
+        }
+    };
+    let entry = AuditEntry {
+        id: 0,
+        ts_unix,
+        caller: Caller::Local.label(),
+        session: sid.map(|s| s.as_str().to_owned()).unwrap_or_default(),
+        action: "token_create".to_owned(),
+        target: scope.to_owned(),
+        content_hash: hash,
+        decision: "allow".to_owned(),
+        result: "done".to_owned(),
+        operation_id: None,
+    };
+    if let Err(err) = store.append_audit(&entry) {
+        eprintln!("warning: writing the token mint audit entry failed: {err}");
+    }
+}
+
 fn cmd_token(cli: &Cli, action: &TokenCommand) -> CliResult<()> {
     match action {
         TokenCommand::Create {
@@ -3436,6 +3474,10 @@ fn cmd_token(cli: &Cli, action: &TokenCommand) -> CliResult<()> {
             store
                 .save_token(&hash_token(&raw), &caller, sid.as_ref())
                 .map_err(|e| CliError::general(format!("saving the token failed: {e}")))?;
+            // A successful mint is a credential event: audit it in
+            // the same shape as the daemon's create_token row, so
+            // the CLI mint is covered by the same audit claim.
+            audit_token_created(&data_dir(cli), &store, sid.as_ref(), &caller);
             let saved_to = if *save_cli {
                 Some(write_cli_token_file(&data_dir(cli), &raw)?)
             } else {

@@ -420,6 +420,16 @@ fn content_hash(key: &[u8; 32], text: &str) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Keyed content hash for an audit row written outside the daemon
+/// (for example by the CLI): the HMAC-SHA256 of `text` under the
+/// data dir's audit key, exactly the value the daemon's audit
+/// writers store. Loading the key creates it when no daemon has
+/// run yet, the same file the daemon creates at start, mode 0600.
+pub fn audit_content_hash(dir: &Path, text: &str) -> Result<String, SessionError> {
+    let key = load_or_create_audit_key(dir)?;
+    Ok(content_hash(&key, text))
+}
+
 /// The phone number (PN) form of a user JID: the bare digits before
 /// any device suffix, on the phone number domain. Returns `None` for
 /// non-user JIDs and for a user part with no digits. Owner binding
@@ -5481,6 +5491,27 @@ mod tests {
         let reloaded = load_or_create_audit_key(&dir).unwrap();
         assert_eq!(key, reloaded);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_content_hash_is_stable_and_keyed_per_data_dir() {
+        let dir = audit_key_dir("content-hash");
+        let first = audit_content_hash(&dir, "token_create").unwrap();
+        assert!(!first.is_empty());
+        assert_eq!(first, audit_content_hash(&dir, "token_create").unwrap());
+        assert_eq!(
+            first,
+            content_hash(&load_or_create_audit_key(&dir).unwrap(), "token_create"),
+            "the helper must match the daemon's own hash for the same key"
+        );
+        let other = audit_key_dir("content-hash-other");
+        assert_ne!(
+            first,
+            audit_content_hash(&other, "token_create").unwrap(),
+            "different data dirs must hash under different keys"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
     }
 
     #[cfg(unix)]
