@@ -4173,6 +4173,13 @@ impl Store {
             // watermark was raised past its acceptance, or the
             // stored media was only kept by a merge, a distinct
             // payload at the key is a fresh delivery, not a replay.
+            // The discard evidence must match this delivery: an
+            // exact replay of a discarded payload, a body-only
+            // discard of this caption, or a discard whose payload
+            // identity is unknown because no payload ledger entry
+            // exists at the key at all. When the ledger names a
+            // different payload at the key, this delivery is a
+            // fresh payload, not the discarded one.
             let settled_key_swap = msg.body.is_some()
                 && msg.body == stored_body
                 && msg.media.is_some()
@@ -4180,10 +4187,26 @@ impl Store {
                 && matches!(&accepted_identity, Some((_, Some(key))) if *key == stored_edit_ts)
                 && stored_media_from_edit == 1
                 && tx.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM superseded_edits \
+                    "SELECT EXISTS (SELECT 1 FROM superseded_edit_payloads \
                      WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
-                       AND edit_ts = ?4)",
-                    params![session.as_str(), chat_jid.as_str(), target_id, order_key],
+                       AND edit_ts = ?4 AND payload_hash = ?5) \
+                     OR EXISTS (SELECT 1 FROM superseded_edits \
+                     WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                       AND edit_ts = ?4 AND body_hash = ?6 AND media_form = 1) \
+                     OR (EXISTS (SELECT 1 FROM superseded_edits \
+                     WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                       AND edit_ts = ?4) \
+                     AND NOT EXISTS (SELECT 1 FROM superseded_edit_payloads \
+                     WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                       AND edit_ts = ?4))",
+                    params![
+                        session.as_str(),
+                        chat_jid.as_str(),
+                        target_id,
+                        order_key,
+                        delivery_payload_hash.as_deref(),
+                        hash_token(msg.body.as_deref().unwrap_or_default())
+                    ],
                     |row| row.get::<_, i64>(0),
                 )? != 0;
             // A replay must rest on an accepted edit: a
@@ -5325,7 +5348,13 @@ impl Store {
         // must also have arrived through an edit at this key: a
         // merge-kept media at a settled key takes a fresh media
         // edit, which is a different delivery, not a replay of
-        // the discarded one. When the watermark
+        // the discarded one. The discard evidence must match
+        // this delivery: an exact replay of a discarded payload,
+        // a body-only discard of this caption, or a discard whose
+        // payload identity is unknown because no payload ledger
+        // entry exists at the key at all. When the ledger names a
+        // different payload at the key, this delivery is a fresh
+        // payload, not the discarded one. When the watermark
         // was raised past the stored payload's acceptance, a
         // distinct payload at the raised key is a fresh delivery,
         // not a replay. A delivery with a distinct edit id still
@@ -5350,10 +5379,26 @@ impl Store {
                     && stored_media_from_edit == 1
                     && delivery_payload_hash.as_deref() != Some(stored_fields_hash.as_str())
                     && tx.query_row(
-                        "SELECT EXISTS (SELECT 1 FROM superseded_edits \
+                        "SELECT EXISTS (SELECT 1 FROM superseded_edit_payloads \
                          WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
-                           AND edit_ts = ?4)",
-                        params![session.as_str(), chat.as_str(), target.0, edit_ts],
+                           AND edit_ts = ?4 AND payload_hash = ?5) \
+                         OR EXISTS (SELECT 1 FROM superseded_edits \
+                         WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                           AND edit_ts = ?4 AND body_hash = ?6 AND media_form = 1) \
+                         OR (EXISTS (SELECT 1 FROM superseded_edits \
+                         WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                           AND edit_ts = ?4) \
+                         AND NOT EXISTS (SELECT 1 FROM superseded_edit_payloads \
+                         WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                           AND edit_ts = ?4))",
+                        params![
+                            session.as_str(),
+                            chat.as_str(),
+                            target.0,
+                            edit_ts,
+                            delivery_payload_hash.as_deref(),
+                            hash_token(new_body)
+                        ],
                         |row| row.get::<_, i64>(0),
                     )? != 0
                 {
