@@ -2208,8 +2208,12 @@ fn skip_global_options(args: &mut std::iter::Peekable<std::slice::Iter<'_, Strin
 }
 
 /// Parse a KERN_PROCARGS2 buffer into argument strings: a native
-/// endian int argc, then that many NUL terminated strings. The
-/// environment block follows the arguments and is ignored. Only
+/// endian int argc, then the saved executable path and its NUL
+/// padding, then that many NUL terminated argument strings. The
+/// environment block follows the arguments and is ignored. The
+/// path and padding are skipped exactly as Apple's `ps` does in
+/// `getproclline`: without that step the path and the padding
+/// read as arguments and a live daemon is not recognised. Only
 /// macOS fills such a buffer, but the parser stays ungated so its
 /// tests run on every platform.
 #[cfg(any(target_os = "macos", test))]
@@ -2219,8 +2223,14 @@ fn daemon_parse_procargs2(buffer: &[u8]) -> Option<Vec<String>> {
     if argc <= 0 {
         return None;
     }
-    let mut args = Vec::with_capacity(argc as usize);
     let mut rest = buffer.get(4..)?;
+    // Skip the saved executable path, up to and past its NUL.
+    let path_end = rest.iter().position(|byte| *byte == 0)?;
+    rest = rest.get(path_end + 1..)?;
+    // Skip the NUL padding between the path and argv.
+    let first_arg = rest.iter().position(|byte| *byte != 0)?;
+    rest = rest.get(first_arg..)?;
+    let mut args = Vec::with_capacity(argc as usize);
     for _ in 0..argc {
         let end = rest.iter().position(|byte| *byte == 0)?;
         args.push(String::from_utf8_lossy(rest.get(..end)?).into_owned());
@@ -2364,9 +2374,18 @@ fn daemon_pid_holds_lock(dir: &std::path::Path, pid: i32) -> bool {
 /// passes this check. On Unix without /proc the command line
 /// comes from KERN_PROCARGS2 on macOS, which keeps argument
 /// boundaries, and from `ps` elsewhere, which does not, so the
-/// check is the command line alone there. On other platforms there is no process to verify, and the stop
-/// command refuses to signal there anyway, so the check passes
-/// the pid through unchanged.
+/// check is the command line alone there. That leaves a narrow
+/// residual on non-Linux Unix: a stale pid naming a daemon serve
+/// for another data dir, paired with a display probe stalled
+/// while holding the lock, could still be signaled. Refusing to
+/// signal there would disable `daemon stop` on macOS entirely,
+/// and the only robust native holder check, enumerating the
+/// pid's open files, cannot be verified without a macOS runner,
+/// so the command-line check plus the persistent-lock re-check
+/// stand as the check on those targets. On other platforms there
+/// is no process to verify, and the stop command refuses to
+/// signal there anyway, so the check passes the pid through
+/// unchanged.
 #[cfg(unix)]
 fn daemon_pid_is_daemon(dir: &std::path::Path, pid: i32) -> bool {
     let args = match daemon_cmdline_args(pid) {
