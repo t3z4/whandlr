@@ -6797,6 +6797,21 @@ mod tests {
         Ok(())
     }
 
+    /// Install the default SIGINT disposition for a handler test:
+    /// the test binary may be launched with SIGINT ignored (a
+    /// backgrounded shell ignores it), and the guard only installs
+    /// its handler when SIGINT is not ignored, so a test that
+    /// delivers SIGINT must establish the default first.
+    #[cfg(unix)]
+    fn reset_sigint_to_default() {
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = libc::SIG_DFL;
+        unsafe {
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn owner_prompt_sigint_guard_records_the_signal_and_restores_the_handler() {
@@ -6806,6 +6821,7 @@ mod tests {
         let _signal_lock = SIGNAL_GUARD_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
         let mut before: libc::sigaction = unsafe { std::mem::zeroed() };
         unsafe {
             libc::sigaction(libc::SIGINT, std::ptr::null(), &mut before);
@@ -6914,6 +6930,7 @@ mod tests {
         let _signal_lock = SIGNAL_GUARD_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
         use std::sync::mpsc::channel;
         let mut fds = [0; 2];
         assert_eq!(
@@ -6986,6 +7003,7 @@ mod tests {
         let _signal_lock = SIGNAL_GUARD_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
         use std::sync::mpsc::channel;
         let mut fds = [0; 2];
         assert_eq!(
@@ -7057,6 +7075,7 @@ mod tests {
         let _signal_lock = SIGNAL_GUARD_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
         use std::sync::mpsc::channel;
         let mut fds = [0; 2];
         assert_eq!(
