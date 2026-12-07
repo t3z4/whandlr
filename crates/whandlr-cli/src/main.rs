@@ -3215,8 +3215,7 @@ fn dispatch_owner_set_prompt(
             other => other,
         }
     }
-    }
-
+}
 /// The same dispatch without a SIGINT guard: no prompt
 /// interruption is covered on this platform, so an
 /// interrupted prompt and a typed line take the same two
@@ -3413,12 +3412,14 @@ fn prompt_owner_confirmation(
 /// itself when no such handle names the same terminal. The shell's
 /// stdin flags are never changed: a forcibly terminated CLI must
 /// not leave the shell with nonblocking stdin.
+#[cfg(test)]
 #[cfg(unix)]
 struct PromptInput {
     file: Option<std::fs::File>,
     nonblocking: bool,
 }
 
+#[cfg(test)]
 #[cfg(unix)]
 impl PromptInput {
     fn fd(&self) -> std::os::unix::io::RawFd {
@@ -3440,6 +3441,7 @@ impl PromptInput {
 /// Linux can reuse PTY device numbers across independent devpts
 /// instances, so two different terminals can report the same
 /// number while living on different device nodes.
+#[cfg(test)]
 #[cfg(unix)]
 fn terminal_identity(fd: libc::c_int) -> Option<(libc::dev_t, libc::ino_t, libc::dev_t)> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -3453,6 +3455,7 @@ fn terminal_identity(fd: libc::c_int) -> Option<(libc::dev_t, libc::ino_t, libc:
     }
 }
 
+#[cfg(test)]
 #[cfg(unix)]
 fn open_prompt_input() -> PromptInput {
     open_prompt_input_for(libc::STDIN_FILENO)
@@ -3487,6 +3490,7 @@ fn open_prompt_input() -> PromptInput {
 /// the foreground group cannot be read (no controlling
 /// terminal), the check is skipped and the job is treated
 /// as foreground.
+#[cfg(test)]
 #[cfg(unix)]
 fn is_background_terminal(fd: libc::c_int) -> bool {
     let foreground = unsafe { libc::tcgetpgrp(fd) };
@@ -3506,6 +3510,7 @@ fn is_background_terminal(fd: libc::c_int) -> bool {
 /// noncanonical terminal with VMIN > 0 is not included: the
 /// poll path already preserves its delivery threshold, and a
 /// blocking read would wait for the same threshold.
+#[cfg(test)]
 fn terminal_has_zero_vmin(fd: libc::c_int) -> bool {
     let mut termios: libc::termios = unsafe { std::mem::zeroed() };
     if unsafe { libc::tcgetattr(fd, &mut termios) } != 0 {
@@ -3514,6 +3519,7 @@ fn terminal_has_zero_vmin(fd: libc::c_int) -> bool {
     termios.c_lflag & libc::ICANON == 0 && termios.c_cc[libc::VMIN] == 0
 }
 
+#[cfg(test)]
 #[cfg(unix)]
 fn terminal_needs_blocking_read(fd: libc::c_int) -> bool {
     let mut termios: libc::termios = unsafe { std::mem::zeroed() };
@@ -3535,12 +3541,14 @@ fn terminal_needs_blocking_read(fd: libc::c_int) -> bool {
 /// node outside /dev/ptmx and /dev/pts/ptmx is still caught.
 /// Linux-only: other Unix targets keep the path-spelling
 /// exclusion in the selector below.
+#[cfg(test)]
 #[cfg(target_os = "linux")]
 fn is_pty_master(fd: libc::c_int) -> bool {
     let mut ptn: libc::c_uint = 0;
     unsafe { libc::ioctl(fd, libc::TIOCGPTN, &mut ptn) == 0 }
 }
 
+#[cfg(test)]
 #[cfg(unix)]
 fn open_prompt_input_for(fd: libc::c_int) -> PromptInput {
     use std::os::unix::io::FromRawFd;
@@ -3794,12 +3802,14 @@ fn set_wake_pipe_flags(fd: libc::c_int) -> bool {
 /// after `poll` reported input could wait forever on a line that
 /// no longer exists; with O_NONBLOCK that read fails at once with
 /// EAGAIN and the loop re-polls the wake pipe instead.
+#[cfg(test)]
 #[cfg(unix)]
 struct FdNonblockGuard {
     fd: libc::c_int,
     flags: libc::c_int,
 }
 
+#[cfg(test)]
 #[cfg(unix)]
 impl FdNonblockGuard {
     fn set(fd: libc::c_int) -> Option<Self> {
@@ -3935,6 +3945,7 @@ impl OwnerPromptSigintGuard {
         self.wake_read
     }
 
+    #[cfg(test)]
     /// Read one line from `fd` for the owner-set prompt, returning
     /// `Ok(None)` when SIGINT interrupted the read. With
     /// `nonblocking` the descriptor is read through `poll` with
@@ -3962,6 +3973,7 @@ impl OwnerPromptSigintGuard {
         }
     }
 
+    #[cfg(test)]
     /// Read one line from `fd` with `O_NONBLOCK`, returning
     /// `Ok(None)` when SIGINT interrupted the read. Waits in `poll`
     /// on the input and on the guard's self-pipe, so a signal
