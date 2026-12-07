@@ -4694,9 +4694,18 @@ impl menu::MenuActions for CliMenuActions {
         }
     }
 
-    fn stop_daemon(&self) {
+    fn stop_daemon(&self) -> i32 {
         let cli = self.cli_like();
-        let _ = cmd_daemon_stop(&cli);
+        match cmd_daemon_stop(&cli) {
+            Ok(()) => 0,
+            // No daemon is running, so the operator's ask is met
+            // even though the stop itself reports nothing to stop.
+            Err(e) if e.code == EXIT_NO_DAEMON => 0,
+            Err(e) => {
+                eprintln!("error: {e}");
+                EXIT_GENERAL
+            }
+        }
     }
 }
 
