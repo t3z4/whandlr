@@ -17531,7 +17531,9 @@ mod tests {
         // the stanza-derived key 200999 on literal e2.
         let direct = msg("e2", &chat, &sender, 200, Some("A"), false);
         assert!(
-            store.upsert_edited_message(&session, &direct, None).unwrap(),
+            store
+                .upsert_edited_message(&session, &direct, None)
+                .unwrap(),
             "the direct fallback write must store"
         );
         // An edit of m2 addressed with e2 as its edit id makes
@@ -17684,8 +17686,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(outcome, EditOutcome::Duplicate);
-        let snapshot =
-            snapshot.expect("the original media retry must recover the literal row");
+        let snapshot = snapshot.expect("the original media retry must recover the literal row");
         assert_eq!(
             snapshot.id.0, "e2",
             "the recovered snapshot names the literal row, not the alias target"
@@ -17832,7 +17833,9 @@ mod tests {
         let mut survivor = msg("m1", &pn, &pn, 200, Some("A"), false);
         survivor.edit_timestamp_ms = None;
         assert!(
-            store.upsert_edited_message(&session, &survivor, None).unwrap(),
+            store
+                .upsert_edited_message(&session, &survivor, None)
+                .unwrap(),
             "the fallback write must store the survivor"
         );
         // The lid copy carries the same body at key 200000
