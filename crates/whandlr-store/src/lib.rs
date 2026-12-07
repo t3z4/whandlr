@@ -3157,11 +3157,14 @@ impl Store {
     // would erase a newer merge's mark. The media is compared
     // as the stored JSON, serialized the same way every write
     // serializes it. The id is resolved through the alias table
-    // first: the publisher clears by the id the delivery names
-    // (message.edit_of), which for a chained edit is the
-    // previous edit's id, an alias of the canonical row, not
-    // the row id itself. An id with no alias is already
-    // canonical, so the resolve is a no-op for plain rows.
+    // when no row carries it: the publisher clears by the id
+    // the delivery names (message.edit_of), which for a chained
+    // edit is the previous edit's id, an alias of the canonical
+    // row, not the row id itself. A literal row wins over an
+    // alias, the same precedence get_message uses: an ordinary
+    // message can share its id with an edit alias of another
+    // row, and clearing through the alias then would erase the
+    // other row's mark for an update that was never sent.
     pub fn clear_pending_publish(
         &self,
         session: &SessionId,
@@ -3176,7 +3179,17 @@ impl Store {
             None => None,
         };
         let conn = self.lock();
-        let canonical = resolve_alias(&conn, session, chat, id)?;
+        let literal: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages \
+             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3)",
+            params![session.as_str(), chat.as_str(), id.0],
+            |row| row.get(0),
+        )?;
+        let canonical = if literal {
+            None
+        } else {
+            resolve_alias(&conn, session, chat, id)?
+        };
         let target = canonical.as_ref().unwrap_or(id);
         conn.execute(
             "UPDATE messages SET pending_publish = 0 \
