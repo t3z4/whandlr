@@ -14608,7 +14608,10 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, EditOutcome::Duplicate);
         let snapshot = snapshot.expect("the exact retry must recover the still pending row");
-        assert_eq!(snapshot.id.0, "e2", "the recovered snapshot names the literal row");
+        assert_eq!(
+            snapshot.id.0, "e2",
+            "the recovered snapshot names the literal row"
+        );
         assert_eq!(snapshot.body.as_deref(), Some("edited ordinary"));
     }
 
