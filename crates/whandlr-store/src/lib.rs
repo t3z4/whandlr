@@ -14368,12 +14368,15 @@ mod tests {
     }
 
     #[test]
-    fn clear_pending_publish_resolves_an_alias_to_its_canonical_row() {
-        // CodeRabbit review 6216017011 on PR #55: the actor
-        // acknowledges a recovered announcement by the incoming
-        // edit target, which can be an alias for the canonical
-        // row. The clear must resolve that alias, or the mark
-        // stays set and every redelivery republishes.
+    fn clear_pending_publish_does_not_redirect_through_an_alias() {
+        // CodeRabbit review 6216124266 on PR #55: the store
+        // clear is literal. An ordinary row can share its id
+        // with an edit alias, so resolving the id inside the
+        // clear would redirect an ordinary row's
+        // acknowledgement to the alias target. The caller that
+        // knows it names an edit target resolves the alias
+        // before calling; the store itself clears exactly the
+        // row named.
         let Some((store, session, chat, sender)) = fixtures() else {
             return;
         };
@@ -14430,8 +14433,8 @@ mod tests {
             .unwrap()
         };
         assert_eq!(
-            pending, 0,
-            "a clear addressed to the alias must clear the canonical row"
+            pending, 1,
+            "a clear addressed to the alias must not clear the canonical row: the store clear names its row literally"
         );
     }
 

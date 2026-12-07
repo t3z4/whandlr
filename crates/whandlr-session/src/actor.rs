@@ -3682,6 +3682,117 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_row_acknowledgement_is_not_redirected_through_an_edit_alias() {
+        // CodeRabbit review 6216124266 on PR #55: an ordinary
+        // row can share its id with an edit alias, so an
+        // ordinary acknowledgement must name its own row, not
+        // resolve through the alias table. The ordinary row e2
+        // and the edit alias e2 (for the edit of m2) share the
+        // id; acknowledging the plain redelivery of e2 must
+        // clear e2's mark and leave m2's mark for the edit
+        // redelivery to recover.
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        // No hub subscriber yet: both edits fail to publish, so
+        // both rows keep their marks.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "e2",
+            Some("shared wording"),
+            None,
+            100,
+        ));
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "m2",
+            Some("second original"),
+            None,
+            100,
+        ));
+        // The edit of e2 itself lands first, while e2 names no
+        // alias yet, and marks the ordinary row.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-e2",
+            Some("shared wording"),
+            Some("e2"),
+            300,
+        ));
+        // The edit of m2 carries the same id as the ordinary
+        // row, so e2 becomes an alias for m2 as well.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "e2",
+            Some("shared wording"),
+            Some("m2"),
+            200,
+        ));
+        let mut rx = actor.hub.subscribe();
+        // The plain redelivery of the ordinary row publishes it
+        // and must clear only its own mark.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "e2",
+            Some("shared wording"),
+            None,
+            100,
+        ));
+        let published = rx.try_recv().expect("the ordinary row must publish");
+        assert_eq!(
+            published
+                .message
+                .as_ref()
+                .and_then(|message| message.body.as_deref()),
+            Some("shared wording"),
+            "the plain redelivery must announce the ordinary row"
+        );
+        // The edit of m2 still owes its announcement: its
+        // redelivery must publish it, not stay silent on a mark
+        // the ordinary acknowledgement stole.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "e2",
+            Some("shared wording"),
+            Some("m2"),
+            200,
+        ));
+        let recovered = rx
+            .try_recv()
+            .expect("the edit of m2 must still publish on redelivery");
+        assert_eq!(
+            recovered
+                .message
+                .as_ref()
+                .and_then(|message| message.body.as_deref()),
+            Some("shared wording"),
+            "the recovered edit must announce the stored body"
+        );
+        // Both marks are cleared now: a further plain redelivery
+        // of the ordinary row stays silent too.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "e2",
+            Some("shared wording"),
+            None,
+            100,
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "a further plain redelivery must stay silent"
+        );
+    }
+
+    #[test]
     fn r7_stanza_edit_in_the_same_second_as_a_protocol_edit_applies() {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let id = SessionId::new("alpha").unwrap();
