@@ -1856,8 +1856,20 @@ fn pid_holds_daemon_lock(dir: &std::path::Path, pid: i32) -> bool {
             Err(_) => return true,
         };
         for entry in fds.flatten() {
-            if let Ok(meta) = std::fs::metadata(entry.path()) {
-                if meta.dev() == lock_meta.dev() && meta.ino() == lock_meta.ino() {
+            match std::fs::metadata(entry.path()) {
+                Ok(meta) => {
+                    if meta.dev() == lock_meta.dev() && meta.ino() == lock_meta.ino() {
+                        return true;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    // The descriptor closed while we were scanning; it
+                    // cannot be the lock, so skip it.
+                }
+                Err(_) => {
+                    // An unreadable descriptor must not make a live
+                    // daemon look unlocked: fall back to the previous
+                    // behaviour instead of refusing the stop.
                     return true;
                 }
             }
@@ -1871,23 +1883,75 @@ fn pid_holds_daemon_lock(dir: &std::path::Path, pid: i32) -> bool {
     }
 }
 
+/// Hold the daemon lock for `dir` without blocking, so stale-record
+/// cleanup serializes with daemon startup: while stop holds the lock,
+/// a successor cannot take it and publish its pid. Returns the open
+/// file while the lock is held; dropping it releases the lock. A
+/// missing lock file is created, the way daemon startup creates it.
+/// Lock files that are links, multiply linked, or not regular files
+/// are refused, the way the guarded daemon open refuses them, so stop
+/// never flocks a foreign inode.
+fn hold_daemon_lock(dir: &std::path::Path) -> Option<std::fs::File> {
+    use fs2::FileExt;
+    let lock_path = dir.join("daemon.lock");
+    match std::fs::symlink_metadata(&lock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() > 1 {
+                    return None;
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .ok()?;
+    file.try_lock_exclusive().ok().map(|()| file)
+}
+
+/// Read the pid file and lock state for `dir` and decide, without
+/// removing anything: the pure decision plus the lock-holder check
+/// for a pid that would be signalled.
+fn daemon_stop_decision_for(dir: &std::path::Path) -> DaemonStopDecision {
+    let raw = read_file_guarded(&dir.join("daemon.pid")).ok();
+    match daemon_stop_decision(raw.as_deref(), daemon_lock_held(dir)) {
+        DaemonStopDecision::Signal(pid) if pid_holds_daemon_lock(dir, pid) => {
+            DaemonStopDecision::Signal(pid)
+        }
+        DaemonStopDecision::Signal(_) => DaemonStopDecision::PidNotLockHolder,
+        other => other,
+    }
+}
+
 /// Read the local daemon state for `dir` and apply the side effect the
 /// decision calls for before any signal: a stale pid file is removed.
-/// Returns the decision; the caller only signals on
+/// The removal holds the daemon lock across it, so a successor that
+/// takes the lock and publishes its pid in between cannot lose its
+/// record to this pathname removal; when the lock cannot be held, the
+/// state is re-read instead of deleting a record that may be the
+/// successor's. Returns the decision; the caller only signals on
 /// [`DaemonStopDecision::Signal`].
 fn daemon_stop_plan(dir: &std::path::Path) -> DaemonStopDecision {
-    let pid_path = dir.join("daemon.pid");
-    let raw = read_file_guarded(&pid_path).ok();
-    let decision = daemon_stop_decision(raw.as_deref(), daemon_lock_held(dir));
-    if decision == DaemonStopDecision::StalePidFile {
-        let _ = std::fs::remove_file(&pid_path);
+    let decision = daemon_stop_decision_for(dir);
+    if decision != DaemonStopDecision::StalePidFile {
+        return decision;
     }
-    if let DaemonStopDecision::Signal(pid) = decision {
-        if !pid_holds_daemon_lock(dir, pid) {
-            return DaemonStopDecision::PidNotLockHolder;
-        }
+    if let Some(_guard) = hold_daemon_lock(dir) {
+        let _ = std::fs::remove_file(dir.join("daemon.pid"));
+        return DaemonStopDecision::StalePidFile;
     }
-    decision
+    daemon_stop_decision_for(dir)
 }
 
 fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
@@ -1905,9 +1969,13 @@ fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
                     println!("sent SIGTERM to the whandlr daemon (pid {pid})");
                     return Ok(());
                 }
-                let _ = std::fs::remove_file(&pid_path);
+                // A failed signal is not authority to delete the
+                // current record: a successor may have published its
+                // own pid in between, and that record is not ours
+                // to delete. The stale file is cleaned by the next
+                // stop, which serializes its removal with startup.
                 Err(CliError::no_daemon(format!(
-                    "daemon process {pid} is not running (removed the stale pid file)"
+                    "daemon process {pid} is not running"
                 )))
             }
             #[cfg(not(unix))]
@@ -1919,7 +1987,7 @@ fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
             }
         }
         DaemonStopDecision::StalePidFile => Err(CliError::no_daemon(
-            "daemon is not running (removed the stale pid file)",
+            "daemon is not running (the pid file was stale)",
         )),
         DaemonStopDecision::NotRunning => Err(CliError::no_daemon(
             "daemon is not running (no pid file found; it may have been started outside `whandlr daemon serve`)",
