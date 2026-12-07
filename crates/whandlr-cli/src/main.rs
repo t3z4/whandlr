@@ -7279,7 +7279,10 @@ mod tests {
             err.message,
             "owner change cancelled: the typed number did not match"
         );
-        assert!(!err.bounded, "a mismatch without SIGINT keeps the synchronous write");
+        assert!(
+            !err.bounded,
+            "a mismatch without SIGINT keeps the synchronous write"
+        );
         // With Ctrl-C recorded during the audit, the same
         // mismatch rejection is bounded, and no second denial
         // row is written.
