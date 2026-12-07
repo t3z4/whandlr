@@ -7902,6 +7902,158 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn open_prompt_input_keeps_an_interbyte_timer_terminal_on_the_blocking_read() -> TestResult {
+        // A noncanonical terminal with both VMIN and VTIME
+        // nonzero waits for a full threshold or for the
+        // inter-byte timer to expire, and the prompt must
+        // preserve that: reopening it nonblocking would report
+        // readiness after one byte and accept a line before the
+        // timer expires. It must fall back to the inherited
+        // descriptor, read blocking in the cancellable worker.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag &= !libc::ICANON;
+        termios.c_cc[libc::VMIN] = 70;
+        termios.c_cc[libc::VTIME] = 20;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        let input = open_prompt_input_for(slave);
+        assert!(
+            input.file.is_none() && !input.nonblocking,
+            "a VMIN/VTIME terminal must fall back to the inherited descriptor, read blocking"
+        );
+        // The blocking worker returns the typed line after the
+        // inter-byte timer expires, not at once: the line is
+        // complete, but the terminal has not delivered a full
+        // threshold.
+        let typed = "15550100009\n";
+        assert_eq!(
+            unsafe { libc::write(master, typed.as_ptr().cast(), typed.len()) },
+            typed.len() as isize,
+            "writing the typed line to the pty failed"
+        );
+        use std::sync::mpsc::channel;
+        let (outcome_tx, outcome_rx) = channel();
+        let started = std::time::Instant::now();
+        let reader = std::thread::spawn(move || {
+            let guard = OwnerPromptSigintGuard::install();
+            let outcome = guard.read_line(slave, false);
+            let _ = outcome_tx.send(outcome);
+        });
+        let outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the blocking read did not return the line within 5 seconds")?;
+        let _ = reader.join();
+        let line = outcome.map_err(bx)?;
+        assert_eq!(
+            line.as_deref(),
+            Some(typed),
+            "the blocking worker must return the line after the inter-byte timer"
+        );
+        // The line must come from the inter-byte timer (2 s),
+        // not from an early nonblocking read: a return after
+        // 100 ms would pass the value check alone. The 1 s
+        // lower bound leaves generous scheduling tolerance.
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(1),
+            "the line arrived after {:?}, before the inter-byte timer could elapse",
+            started.elapsed()
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_prompt_input_keeps_a_nonblocking_stdin_on_the_inherited_descriptor() -> TestResult {
+        // A stdin the launcher already opened with O_NONBLOCK
+        // must stay on the inherited-descriptor path: reopening
+        // it would turn the merge-base immediate read error into
+        // a wait for input. The blocking worker returns the
+        // WouldBlock as a read error, as the merge base did, and
+        // a complete line already queued still reaches
+        // confirmation through the same read.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let flags = unsafe { libc::fcntl(slave, libc::F_GETFL) };
+        assert!(
+            flags >= 0,
+            "reading the pty flags failed"
+        );
+        assert_eq!(
+            unsafe { libc::fcntl(slave, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0,
+            "setting O_NONBLOCK on the pty failed"
+        );
+        let input = open_prompt_input_for(slave);
+        assert!(
+            input.file.is_none() && !input.nonblocking,
+            "an already-nonblocking stdin must fall back to the inherited descriptor"
+        );
+        // The worker returns the idle read as an error, not a
+        // wait and not a line.
+        let guard = OwnerPromptSigintGuard::install();
+        let outcome = guard.read_line(slave, false);
+        assert!(
+            outcome.is_err(),
+            "an idle nonblocking stdin must fail the prompt read"
+        );
+        drop(guard);
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn open_prompt_input_selects_a_pty_stdin_handle() -> TestResult {
         // The prompt must read a PTY stdin through its own tty
         // handle, not stdin itself: only the separate handle
