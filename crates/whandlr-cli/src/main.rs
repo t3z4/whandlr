@@ -6924,7 +6924,6 @@ mod tests {
         Ok(())
     }
 
-
     fn guard_temp_dir(tag: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("whandlr-cli-guard-{}-{tag}", std::process::id()));
