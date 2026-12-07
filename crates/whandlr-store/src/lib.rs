@@ -7719,6 +7719,61 @@ mod tests {
     }
 
     #[test]
+    fn session_exists_read_only_creates_no_sidecars_for_a_clean_wal_store() {
+        // A clean WAL-mode database with no sidecars: the probe
+        // must answer from the main file without creating -wal or
+        // -shm, or a refused owner-set would leave files behind
+        // in a data directory that had none.
+        let dir =
+            std::env::temp_dir().join(format!("whandlr-store-clean-wal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("whandlr.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL; \
+                 CREATE TABLE sessions (id TEXT PRIMARY KEY); \
+                 INSERT INTO sessions (id) VALUES ('alpha');",
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        let _ = std::fs::remove_file(dir.join("whandlr.db-wal"));
+        let _ = std::fs::remove_file(dir.join("whandlr.db-shm"));
+        let missing = SessionId::new("no-such-session").unwrap();
+        assert_eq!(
+            Store::session_exists_read_only(&path, &missing),
+            Some(false),
+            "a missing session is absent in a clean WAL store"
+        );
+        assert!(
+            !dir.join("whandlr.db-wal").exists(),
+            "the probe must not create a wal file"
+        );
+        assert!(
+            !dir.join("whandlr.db-shm").exists(),
+            "the probe must not create a shm file"
+        );
+        let present = SessionId::new("alpha").unwrap();
+        assert_eq!(
+            Store::session_exists_read_only(&path, &present),
+            Some(true),
+            "a committed row is found in a clean WAL store"
+        );
+        assert!(
+            !dir.join("whandlr.db-wal").exists(),
+            "the probe must not create a wal file for a present session either"
+        );
+        assert!(
+            !dir.join("whandlr.db-shm").exists(),
+            "the probe must not create a shm file for a present session either"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn session_exists_read_only_reads_without_writing() {
         let dir =
             std::env::temp_dir().join(format!("whandlr-store-read-only-{}", std::process::id()));
