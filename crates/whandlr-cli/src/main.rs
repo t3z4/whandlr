@@ -3074,19 +3074,45 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
         Err(e) => {
             // Check after dropping the guard: a signal recorded
             // while the guard is being dropped must still reach
-            // the audit instead of the output error.
+            // the audit instead of the output error. When the
+            // flag is already set, the audit runs under SIGINT
+            // coverage first; the drop waits for in-flight
+            // handlers, so a second read catches a Ctrl-C that
+            // arrived between the first read and the drop.
             #[cfg(unix)]
-            drop(guard);
-            #[cfg(unix)]
-            if OwnerPromptSigintGuard::interrupted() {
-                return owner_set_interrupted(&data_dir(cli), &sid, &new_owner);
+            {
+                if OwnerPromptSigintGuard::interrupted() {
+                    let result = owner_set_interrupted(&data_dir(cli), &sid, &new_owner);
+                    drop(guard);
+                    return result;
+                }
+                drop(guard);
+                if OwnerPromptSigintGuard::interrupted() {
+                    return owner_set_interrupted(&data_dir(cli), &sid, &new_owner);
+                }
             }
             return Err(e);
         }
     };
     let outcome = confirm_owner_set(&data_dir(cli), &sid, &new_owner, &digits, &line);
+    // A Ctrl-C recorded after the prompt's last flag check must
+    // cancel the change instead of letting a matching answer
+    // proceed: route it to the denial audit before the owner
+    // changes or the daemon starts. A mismatched answer already
+    // wrote its own denial row, so it keeps its outcome and the
+    // attempt still writes at most one row.
     #[cfg(unix)]
-    drop(guard);
+    {
+        if outcome.is_ok() && OwnerPromptSigintGuard::interrupted() {
+            let result = owner_set_interrupted(&data_dir(cli), &sid, &new_owner);
+            drop(guard);
+            return result;
+        }
+        drop(guard);
+        if outcome.is_ok() && OwnerPromptSigintGuard::interrupted() {
+            return owner_set_interrupted(&data_dir(cli), &sid, &new_owner);
+        }
+    }
     outcome?;
     ensure_owner_set_session_exists(&data_dir(cli), &sid)?;
     let daemon = Daemon::start(daemon_config(cli, Adapter::Upstream))
@@ -3317,12 +3343,15 @@ fn open_prompt_input() -> PromptInput {
 fn open_prompt_input_for(fd: libc::c_int) -> PromptInput {
     use std::os::unix::io::FromRawFd;
     // Preserve the inherited descriptor's access mode: a
-    // write-only terminal stdin cannot supply confirmation at
-    // the merge base, so reopening its path for reading would
-    // turn it into a source of approval the launcher never
-    // granted. Fall back to stdin itself in that case.
+    // write-only or ioctl-only terminal stdin cannot supply
+    // confirmation at the merge base, so reopening its path
+    // for reading would turn it into a source of approval the
+    // launcher never granted. Only a readable mode (read-only
+    // or read-write) may select a handle; anything else falls
+    // back to stdin itself.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 || flags & libc::O_ACCMODE == libc::O_WRONLY {
+    let access = flags & libc::O_ACCMODE;
+    if flags < 0 || (access != libc::O_RDONLY && access != libc::O_RDWR) {
         return PromptInput {
             file: None,
             nonblocking: false,
@@ -3871,6 +3900,34 @@ fn confirm_owner_set(
     ))
 }
 
+/// Write a warning to stderr without blocking the command's
+/// exit: when stderr is a stalled pipe, the write is skipped
+/// instead of waiting for it to drain. The warning is best
+/// effort; losing it never changes the cancellation outcome.
+/// A Ctrl-C recorded while the prompt handler is installed must
+/// not leave the command stuck behind a warning it cannot
+/// deliver.
+#[cfg(unix)]
+fn warn_best_effort(message: &str) {
+    let mut pfd = libc::pollfd {
+        fd: libc::STDERR_FILENO,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if ready <= 0 || pfd.revents & libc::POLLOUT == 0 {
+        return;
+    }
+    let mut bytes = message.as_bytes().to_vec();
+    bytes.push(b'\n');
+    let _ = unsafe { libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len()) };
+}
+
+#[cfg(not(unix))]
+fn warn_best_effort(message: &str) {
+    eprintln!("{message}");
+}
+
 /// Write the denial audit row for a cancelled `session owner-set`
 /// attempt. The cancellation happens before an in-process daemon
 /// can start, so the row is written through the local store
@@ -3918,9 +3975,11 @@ fn audit_owner_set_cancelled(dir: &Path, sid: &SessionId, new_owner: &Jid) {
                 // this command path never initializes a tracing
                 // subscriber (only daemon serve does), so a tracing
                 // warning here would never reach the operator.
-                eprintln!(
+                // Best effort: a stalled stderr must not block
+                // the command's exit behind this warning.
+                warn_best_effort(
                     "warning: reading the bound owner for the cancelled owner change \
-                     audit entry failed; the entry records the proposed owner alone"
+                     audit entry failed; the entry records the proposed owner alone",
                 );
                 Ok(())
             }
@@ -3929,7 +3988,9 @@ fn audit_owner_set_cancelled(dir: &Path, sid: &SessionId, new_owner: &Jid) {
         }
     });
     if let Err(err) = written {
-        eprintln!("warning: writing the cancelled owner change audit entry failed: {err}");
+        warn_best_effort(&format!(
+            "warning: writing the cancelled owner change audit entry failed: {err}"
+        ));
     }
 }
 
