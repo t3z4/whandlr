@@ -3976,6 +3976,38 @@ impl Store {
                 tx.commit()?;
                 return Ok((false, None));
             }
+            // A carried alias delivering a payload a merge or a
+            // later edit discarded at the stored key is a replay
+            // of that payload, not a fresh edit: the alias is
+            // unproven, so its distinct id proves nothing about
+            // the delivery, and the refusal does not confirm the
+            // alias. A fresh distinct id restores the content:
+            // it arrives without a carried alias, so this check
+            // never applies to it.
+            let carried_payload_discarded = carried_alias
+                && order_key == stored_edit_ts
+                && match &delivery_payload_hash {
+                    Some(delivery) => {
+                        tx.query_row(
+                            "SELECT EXISTS (SELECT 1 FROM superseded_edit_payloads \
+                             WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                               AND edit_ts = ?4 AND payload_hash = ?5)",
+                            params![
+                                session.as_str(),
+                                chat_jid.as_str(),
+                                target_id,
+                                order_key,
+                                delivery
+                            ],
+                            |row| row.get::<_, i64>(0),
+                        )? != 0
+                    }
+                    None => false,
+                };
+            if carried_payload_discarded {
+                tx.commit()?;
+                return Ok((false, None));
+            }
             // The same exact replay rules the normal edit path
             // applies: a delivery with no distinct edit id whose
             // key and body match what is already stored (or a body
@@ -5124,6 +5156,41 @@ impl Store {
                         |row| row.get::<_, i64>(0),
                     )? != 0;
                     if superseded {
+                        tx.commit()?;
+                        return Ok((EditOutcome::Duplicate, None));
+                    }
+                }
+            }
+        }
+        // A carried alias delivering a payload a merge or a
+        // later edit discarded at the stored key is a replay of
+        // that payload, not a fresh edit: the alias is unproven,
+        // so its distinct id proves nothing about the delivery,
+        // and the refusal does not confirm the alias. A fresh
+        // distinct id restores the content: it arrives without
+        // a carried alias, so this check never applies to it.
+        if carried_alias {
+            if let Some(edit_ts) = edit_ts {
+                if edit_ts == stored_edit_ts {
+                    let carried_payload_discarded = match &delivery_payload_hash {
+                        Some(delivery) => {
+                            tx.query_row(
+                                "SELECT EXISTS (SELECT 1 FROM superseded_edit_payloads \
+                                 WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                                   AND edit_ts = ?4 AND payload_hash = ?5)",
+                                params![
+                                    session.as_str(),
+                                    chat.as_str(),
+                                    target.0,
+                                    edit_ts,
+                                    delivery
+                                ],
+                                |row| row.get::<_, i64>(0),
+                            )? != 0
+                        }
+                        None => false,
+                    };
+                    if carried_payload_discarded {
                         tx.commit()?;
                         return Ok((EditOutcome::Duplicate, None));
                     }
