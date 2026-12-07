@@ -6368,6 +6368,7 @@ mod tests {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(dir.join("daemon.lock"))?;
         lock_file.try_lock_exclusive()?;
         assert!(
@@ -6403,6 +6404,7 @@ mod tests {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(dir.join("daemon.lock"))?;
         lock_file.try_lock_exclusive()?;
         let mut other = std::process::Command::new("sleep")
