@@ -2743,9 +2743,10 @@ fn daemon_pid_identity(_dir: &std::path::Path, _pid: i32) -> DaemonIdentity {
 /// swapped in between the two checks cannot slip through.
 /// Creating the file when it is missing is the same file the
 /// daemon itself creates, and an unlocked empty lock file reads
-/// as free everywhere. The hold covers only the read and the
-/// decision, never the output: a slow stdout must never delay a
-/// concurrent start, whose lock retries last only about a hundred
+/// as free everywhere. The hold covers only the decision, never
+/// the database read or the output: the owner is read before the
+/// hold is taken, and a slow stdout must never delay a concurrent
+/// start, whose lock retries last only about a hundred
 /// milliseconds. Returns `None` when the lock cannot be held,
 /// which callers treat as the daemon possibly running.
 fn hold_daemon_lock(dir: &std::path::Path) -> Option<std::fs::File> {
@@ -4089,23 +4090,27 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 Ok(())
             } else {
                 let store = open_store(cli)?;
-                // Hold the daemon lock while the owner is read and
-                // the display decision is made: a daemon starting
-                // in that window cannot take the lock, so it cannot
-                // be mid-startup with an unpublished pid file when
-                // the full owner is chosen. The lock is released
-                // before printing, so a slow stdout can never delay
-                // a concurrent start. Failing to hold it counts as
-                // the daemon possibly running: the lock may be held
-                // by a daemon, or it may be unjudgeable.
-                let dir = data_dir(cli);
-                let lock_guard = hold_daemon_lock(&dir);
+                // The owner is read before the daemon lock is
+                // taken: the lock is held only for the final
+                // stopped check, never across the database reads.
+                // A daemon starting in that window retries the
+                // lock for only about a hundred milliseconds, so a
+                // slow read under the lock could exhaust its
+                // retries and fail a start that should succeed.
+                // The full owner stays masked until that final
+                // check, under the guard, confirms the daemon for
+                // this data directory is stopped: a held lock, or
+                // a live pid, means it may be running. The lock is
+                // released before printing, so a slow stdout can
+                // never delay a concurrent start.
                 let owner = store
                     .owner_jid(&sid)
                     .map_err(|e| CliError::general(format!("reading the owner failed: {e}")))?;
                 let lid = store
                     .owner_lid(&sid)
                     .map_err(|e| CliError::general(format!("reading the owner lid failed: {e}")))?;
+                let dir = data_dir(cli);
+                let lock_guard = hold_daemon_lock(&dir);
                 let may_be_running = lock_guard.is_none() || daemon_pid_alive(&dir);
                 drop(lock_guard);
                 let owner = owner.as_ref().map(|j| {
