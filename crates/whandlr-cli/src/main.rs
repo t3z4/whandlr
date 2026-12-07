@@ -7261,12 +7261,15 @@ mod tests {
     async fn owner_set_reaches_its_own_gates_without_a_daemon_certificate() -> TestResult {
         // B41, the reported shape: `session owner-set` is local-only,
         // so with an HTTPS API URL and no daemon certificate it must
-        // reach its own gates (here the interactive-terminal gate,
-        // since a test has no terminal) instead of failing while
-        // building the REST client before dispatch.
+        // reach its own gates instead of failing while building the
+        // REST client before dispatch. The JSON gate is the first of
+        // its own gates, so the test uses it: it runs before the
+        // interactive-terminal check, which keeps the test
+        // independent of the test process stdin (a terminal run would
+        // otherwise reach the confirmation prompt and hang).
         let dir = guard_temp_dir("b41-owner-set");
         let cli = Cli {
-            json: false,
+            json: true,
             data_dir: Some(dir.clone()),
             api_url: Some("https://127.0.0.1:9741".to_owned()),
             token: None,
@@ -7279,7 +7282,7 @@ mod tests {
         };
         let err = match run(&cli).await {
             Ok(()) => {
-                return Err("owner-set must fail in a non-interactive test run".into());
+                return Err("owner-set must fail in JSON mode".into());
             }
             Err(err) => err,
         };
@@ -7289,8 +7292,8 @@ mod tests {
             err.message
         );
         assert!(
-            err.message.contains("interactive terminal"),
-            "owner-set must reach its interactive-terminal gate: {}",
+            err.message.contains("does not support --json"),
+            "owner-set must reach its JSON gate: {}",
             err.message
         );
         let _ = std::fs::remove_dir_all(&dir);
