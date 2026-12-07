@@ -8258,16 +8258,20 @@ mod tests {
     #[cfg(unix)]
     fn daemon_stop_plan_keeps_the_pid_file_when_the_lock_file_is_a_link() -> TestResult {
         // A linked lock file is refused by the guarded daemon open,
-        // so stop cannot serialize its cleanup against startup
-        // through it: it must not delete a record that may belong
-        // to a daemon starting through the link's target.
+        // so stop cannot judge the lock or serialize its cleanup
+        // against startup through it: the plan refuses as
+        // CannotVerify instead of reporting the daemon as not
+        // running, because the link's target was never the daemon's
+        // lock file and its unlocked state proves nothing about a
+        // daemon that may have started through the target. The pid
+        // file stays either way.
         let dir = guard_temp_dir("stop-lock-link");
         let target = dir.join("daemon.lock.target");
         std::fs::write(&target, b"")?;
         std::os::unix::fs::symlink(&target, dir.join("daemon.lock"))?;
         std::fs::write(dir.join("daemon.pid"), "999999")?;
         let decision = daemon_stop_plan(&dir);
-        assert_eq!(decision, DaemonStopDecision::StalePidFile);
+        assert_eq!(decision, DaemonStopDecision::CannotVerify);
         assert!(
             dir.join("daemon.pid").exists(),
             "without a hold on the lock, the pid file must stay"
