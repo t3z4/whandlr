@@ -7192,6 +7192,29 @@ mod tests {
     }
 
     #[test]
+    fn only_the_owner_set_cancellation_uses_a_bounded_stderr_write() -> TestResult {
+        // The bounded top-level stderr write exists only so a
+        // stalled stderr cannot block the owner-set cancellation
+        // exit after the denial audit. Every other error keeps
+        // the synchronous write, so a validation failure still
+        // explains itself before exiting even if the worker
+        // thread is slow to run.
+        let cancelled = CliError::rejected_bounded("owner change cancelled: interrupted");
+        assert_eq!(cancelled.code, EXIT_REJECTED);
+        assert!(cancelled.bounded);
+        let rejected = CliError::rejected("owner change cancelled: the typed number did not match");
+        assert_eq!(rejected.code, EXIT_REJECTED);
+        assert!(!rejected.bounded);
+        let validation = CliError::validation("bad number");
+        assert_eq!(validation.code, EXIT_VALIDATION);
+        assert!(!validation.bounded);
+        let general = CliError::general("something failed");
+        assert_eq!(general.code, EXIT_GENERAL);
+        assert!(!general.bounded);
+        Ok(())
+    }
+
+    #[test]
     fn owner_set_interruption_is_audited_and_changes_nothing() -> TestResult {
         // The Ctrl-C path of the confirmation prompt must cancel
         // exactly like a typed mismatch: the change does not happen,
