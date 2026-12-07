@@ -549,7 +549,11 @@ pub fn merge_seq(persisted: u64, memory: u64) -> u64 {
 /// the ordering key, so an edit that was made earlier cannot
 /// overwrite a later edit whichever path persists it first.
 /// Returns the message to publish, or `None` when nothing may be
-/// published (a bodyless edit, or a delivery the store refused).
+/// published (a bodyless edit, a delivery the store refused, or a
+/// duplicate whose row owes no announcement). A duplicate whose
+/// row still owes one publishes the stored row, so a redelivery
+/// surfaces an edit whose first publish never reached the hub,
+/// or a survivor a merge marked pending.
 /// For an applied edit the message to publish is the delivery
 /// with its body, kind, and media taken from the stored row, so
 /// subscribers receive the message as the store holds it: a text
@@ -651,12 +655,19 @@ fn persist_incoming_message_impl(
                     None => Some(message.clone()),
                 });
             }
-            // A stale or duplicate edit changed nothing in the
-            // store, so the delivery is not published either:
-            // subscribers must not see a body the store refused
-            // or already had.
+            // A stale edit changed nothing in the store, so the
+            // delivery is not published: subscribers must not see
+            // a body the store refused. A duplicate changed
+            // nothing either, but its row may still owe an
+            // announcement (a merge marked it, or the edit's own
+            // publish never reached the hub): the store returns
+            // the stored row with the outcome when that is so,
+            // and the redelivery publishes exactly that stored
+            // content, never the redelivered body.
             whandlr_store::EditOutcome::Stale => return Ok(None),
-            whandlr_store::EditOutcome::Duplicate => return Ok(None),
+            whandlr_store::EditOutcome::Duplicate => {
+                return Ok(snapshot.map(|stored| event_message(message, &stored)));
+            }
             whandlr_store::EditOutcome::Missing => {}
         }
         let mut fallback = message.clone();
