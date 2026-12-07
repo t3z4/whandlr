@@ -3348,7 +3348,7 @@ fn prompt_owner_confirmation(
     let outcome = if input.nonblocking && terminal_needs_blocking_read(input.fd()) {
         guard.read_line_blocking(libc::STDIN_FILENO, Vec::new())
     } else {
-        guard.read_line(input.fd(), input.nonblocking)
+        guard.read_line(input.fd(), input.nonblocking, true)
     };
     drop(input);
     // The caller owns the guard and keeps SIGINT covered
@@ -3897,13 +3897,21 @@ impl OwnerPromptSigintGuard {
     /// and the waiter watches the wake pipe, so a signal recorded
     /// while the read waits still cancels the prompt instead of
     /// leaving it blocked until the next keypress.
+    /// `production` is true only for the owner-set prompt
+    /// itself: the selector chose the poll path because the
+    /// terminal was canonical, so any terminal mode that now
+    /// needs a blocking read is a change and must give way to
+    /// the blocking reader. Direct test callers pass false:
+    /// they intentionally poll a noncanonical terminal, and
+    /// only a mode change after entry gives way there.
     fn read_line(
         &self,
         fd: std::os::unix::io::RawFd,
         nonblocking: bool,
+        production: bool,
     ) -> CliResult<Option<String>> {
         if nonblocking {
-            self.read_line_poll(fd)
+            self.read_line_poll(fd, production)
         } else {
             self.read_line_blocking(fd, Vec::new())
         }
@@ -3927,7 +3935,7 @@ impl OwnerPromptSigintGuard {
     /// read error, like `prompt_line`. Bytes after the newline in
     /// the same read are dropped: nothing else in this command
     /// reads stdin.
-    fn read_line_poll(&self, fd: std::os::unix::io::RawFd) -> CliResult<Option<String>> {
+    fn read_line_poll(&self, fd: std::os::unix::io::RawFd, production: bool) -> CliResult<Option<String>> {
         use std::io::ErrorKind;
         let _nonblock = FdNonblockGuard::set(fd);
         // Whether the terminal needed a blocking read when the
@@ -3987,16 +3995,23 @@ impl OwnerPromptSigintGuard {
                 )));
             }
             // The terminal mode can change while the prompt
-            // waits: if it now needs a blocking read when it
-            // did not at entry, a nonblocking read could
-            // complete a line below the new VMIN threshold
-            // (a lone newline after Ctrl-D digits, for
-            // example), so the poll path must give way to the
-            // blocking reader, carrying any bytes already
-            // read. This is checked after every poll, whether
-            // it reported input or timed out, so a mode change
-            // cannot slip in between readiness and the read.
-            if !blocking_at_entry && terminal_needs_blocking_read(fd) {
+            // waits: if it now needs a blocking read, a
+            // nonblocking read could complete a line below
+            // the new VMIN threshold (a lone newline after
+            // Ctrl-D digits, for example), so the poll path
+            // must give way to the blocking reader, carrying
+            // any bytes already read. For a production call
+            // the selector already chose the poll path for a
+            // canonical terminal, so any blocking mode now is
+            // a change, even one that landed after selection
+            // but before the entry snapshot. A direct caller
+            // that intentionally polls a noncanonical terminal
+            // keeps its threshold at entry, and only a mode
+            // change after entry gives way there. This is
+            // checked after every poll, whether it reported
+            // input or timed out, so a mode change cannot
+            // slip in between readiness and the read.
+            if (production || !blocking_at_entry) && terminal_needs_blocking_read(fd) {
                 return self.read_line_blocking(libc::STDIN_FILENO, line);
             }
             if ready > 0 {
@@ -7736,7 +7751,7 @@ mod tests {
             let outcome = if ready_tx.send(me).is_err() {
                 Err(CliError::general("sending the reader thread id failed"))
             } else {
-                guard.read_line(read_fd, true)
+                guard.read_line(read_fd, true, false)
             };
             let _ = outcome_tx.send(outcome);
         });
@@ -7808,7 +7823,7 @@ mod tests {
             let outcome = if ready_tx.send(()).is_err() {
                 Err(CliError::general("sending the reader ready signal failed"))
             } else {
-                guard.read_line(read_fd, true)
+                guard.read_line(read_fd, true, false)
             };
             let _ = outcome_tx.send(outcome);
         });
@@ -7880,7 +7895,7 @@ mod tests {
             let outcome = if ready_tx.send(()).is_err() {
                 Err(CliError::general("sending the reader ready signal failed"))
             } else {
-                guard.read_line(read_fd, false)
+                guard.read_line(read_fd, false, false)
             };
             let _ = outcome_tx.send(outcome);
         });
@@ -7948,9 +7963,9 @@ mod tests {
         writer.write_all(b"15550100009\n").map_err(bx)?;
         drop(writer);
         let guard = OwnerPromptSigintGuard::install();
-        let line = guard.read_line(read_fd, true).map_err(bx)?;
+        let line = guard.read_line(read_fd, true, false).map_err(bx)?;
         assert_eq!(line.as_deref(), Some("15550100009\n"));
-        let eof = guard.read_line(read_fd, true).map_err(bx)?;
+        let eof = guard.read_line(read_fd, true, false).map_err(bx)?;
         assert_eq!(eof.as_deref(), Some(""));
         drop(guard);
         unsafe {
@@ -8071,7 +8086,7 @@ mod tests {
         let (outcome_tx, outcome_rx) = channel();
         let reader = std::thread::spawn(move || {
             let guard = OwnerPromptSigintGuard::install();
-            let outcome = guard.read_line(slave, true);
+            let outcome = guard.read_line(slave, true, false);
             let _ = outcome_tx.send(outcome);
         });
         let mut fixture = ReaderFixture::new(reader, master, slave);
@@ -8148,7 +8163,7 @@ mod tests {
         let guard_in = Arc::clone(&guard);
         let (outcome_tx, outcome_rx) = channel();
         let reader = std::thread::spawn(move || {
-            let outcome = guard_in.read_line(slave, true);
+            let outcome = guard_in.read_line(slave, true, false);
             let _ = outcome_tx.send(outcome);
         });
         let mut fixture = ReaderFixture::new(reader, master, slave);
@@ -8238,7 +8253,7 @@ mod tests {
         let started = std::time::Instant::now();
         let reader = std::thread::spawn(move || {
             let guard = OwnerPromptSigintGuard::install();
-            let outcome = guard.read_line(slave, false);
+            let outcome = guard.read_line(slave, false, false);
             let _ = outcome_tx.send(outcome);
         });
         let mut fixture = ReaderFixture::new(reader, master, slave);
@@ -8327,7 +8342,7 @@ mod tests {
                 libc::write(ready[1], byte.as_ptr().cast(), 1);
                 libc::close(ready[1]);
             }
-            let outcome = guard.read_line(read_fd, true);
+            let outcome = guard.read_line(read_fd, true, false);
             let code = match outcome {
                 Ok(Some(line)) => {
                     if line.is_empty() {
@@ -8488,7 +8503,7 @@ mod tests {
                 libc::write(ready[1], byte.as_ptr().cast(), 1);
                 libc::close(ready[1]);
             }
-            let outcome = guard.read_line(read_fd, true);
+            let outcome = guard.read_line(read_fd, true, false);
             let code = match outcome {
                 Ok(Some(line)) => {
                     if line == "1234567\n" {
@@ -8618,6 +8633,7 @@ mod tests {
         Ok(())
     }
 
+
     #[cfg(unix)]
     #[test]
     fn open_prompt_input_keeps_a_vmin_zero_terminal_on_the_blocking_read() -> TestResult {
@@ -8675,7 +8691,7 @@ mod tests {
         let started = std::time::Instant::now();
         let reader = std::thread::spawn(move || {
             let guard = OwnerPromptSigintGuard::install();
-            let outcome = guard.read_line(slave, false);
+            let outcome = guard.read_line(slave, false, false);
             let _ = outcome_tx.send(outcome);
         });
         let mut fixture = ReaderFixture::new(reader, master, slave);
@@ -8738,7 +8754,7 @@ mod tests {
         let guard_in = Arc::clone(&guard);
         let (outcome_tx, outcome_rx) = channel();
         let reader = std::thread::spawn(move || {
-            let outcome = guard_in.read_line(slave, false);
+            let outcome = guard_in.read_line(slave, false, false);
             let _ = outcome_tx.send(outcome);
         });
         let mut fixture = ReaderFixture::new(reader, master, slave);
@@ -8928,7 +8944,7 @@ mod tests {
                     libc::write(ready[1], byte.as_ptr().cast(), 1);
                     libc::close(ready[1]);
                 }
-                let outcome = guard.read_line(read_fd, true);
+                let outcome = guard.read_line(read_fd, true, false);
                 let code = match outcome {
                     Ok(Some(line)) => {
                         if line == "15550100009\n" {
@@ -9103,7 +9119,7 @@ mod tests {
         let guard_in = Arc::clone(&guard);
         let (outcome_tx, outcome_rx) = channel();
         let reader = std::thread::spawn(move || {
-            let outcome = guard_in.read_line(slave, false);
+            let outcome = guard_in.read_line(slave, false, false);
             let _ = outcome_tx.send(outcome);
         });
         let mut fixture = ReaderFixture::new(reader, master, slave);
@@ -9229,7 +9245,7 @@ mod tests {
         let started = std::time::Instant::now();
         let reader = std::thread::spawn(move || {
             let guard = OwnerPromptSigintGuard::install();
-            let outcome = guard.read_line(slave, false);
+            let outcome = guard.read_line(slave, false, false);
             let _ = outcome_tx.send(outcome);
         });
         let mut fixture = ReaderFixture::new(reader, master, slave);
@@ -9366,7 +9382,7 @@ mod tests {
         let (outcome_tx, outcome_rx) = channel();
         let reader = std::thread::spawn(move || {
             let guard = OwnerPromptSigintGuard::install();
-            let outcome = guard.read_line(slave, false);
+            let outcome = guard.read_line(slave, false, false);
             let _ = outcome_tx.send(outcome);
         });
         let mut fixture = ReaderFixture::new(reader, master, slave);
@@ -9604,7 +9620,7 @@ mod tests {
                     libc::write(ready[1], byte.as_ptr().cast(), 1);
                     libc::close(ready[1]);
                 }
-                let outcome = guard.read_line(read_fd, true);
+                let outcome = guard.read_line(read_fd, true, false);
                 let code = match outcome {
                     Ok(Some(line)) => {
                         if line == "15550100009\n" {
@@ -9788,7 +9804,7 @@ mod tests {
         // The worker returns the idle read as an error, not a
         // wait and not a line.
         let guard = OwnerPromptSigintGuard::install();
-        let outcome = guard.read_line(slave, false);
+        let outcome = guard.read_line(slave, false, false);
         assert!(
             outcome.is_err(),
             "an idle nonblocking stdin must fail the prompt read"
@@ -10033,7 +10049,7 @@ mod tests {
         let write_only = unsafe { libc::open(name.as_ptr(), libc::O_WRONLY) };
         assert!(write_only >= 0, "opening the pty slave write-only failed");
         let guard = OwnerPromptSigintGuard::install();
-        let line = guard.read_line(write_only, false).map_err(bx)?;
+        let line = guard.read_line(write_only, false, false).map_err(bx)?;
         assert_eq!(
             line,
             Some(String::new()),
