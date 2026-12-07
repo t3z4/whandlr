@@ -3322,7 +3322,14 @@ impl PromptInput {
 /// cannot be read. Two descriptors for the same terminal share
 /// the number; a redirected stdin names a different one.
 #[cfg(unix)]
-fn terminal_device(fd: libc::c_int) -> Option<libc::dev_t> {
+/// The identity of the device node `fd` refers to: the
+/// filesystem and inode of the node itself plus the device
+/// number it names. The device number alone is not enough:
+/// Linux can reuse PTY device numbers across independent devpts
+/// instances, so two different terminals can report the same
+/// number while living on different device nodes.
+#[cfg(unix)]
+fn terminal_identity(fd: libc::c_int) -> Option<(libc::dev_t, libc::ino_t, libc::dev_t)> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd, &mut st) } != 0 {
         return None;
@@ -3330,7 +3337,7 @@ fn terminal_device(fd: libc::c_int) -> Option<libc::dev_t> {
     if st.st_rdev == 0 {
         None
     } else {
-        Some(st.st_rdev)
+        Some((st.st_dev, st.st_ino, st.st_rdev))
     }
 }
 
@@ -3348,9 +3355,10 @@ fn open_prompt_input() -> PromptInput {
 /// terminal. A PTY master reports the ptmx path: opening it
 /// would allocate a different master that never sees the typed
 /// line, so a master stdin is read directly instead. The
-/// reopened handle is only used when its device number matches
-/// stdin's, so it is the same terminal instance, not another
-/// terminal that happens to share the path.
+/// reopened handle is only used when its device node identity
+/// matches stdin's, so it is the same terminal instance, not
+/// another terminal that happens to share the path or the
+/// device number.
 /// Whether `fd` is a noncanonical terminal with no minimum
 /// read size (`VMIN=0`): a blocking read on it returns an empty
 /// line at once when its queue is empty, or after the VTIME
@@ -3437,7 +3445,7 @@ fn open_prompt_input_for(fd: libc::c_int) -> PromptInput {
         };
     }
     let file = unsafe { std::fs::File::from_raw_fd(tty) };
-    if unsafe { libc::isatty(tty) } != 1 || terminal_device(tty) != terminal_device(fd) {
+    if unsafe { libc::isatty(tty) } != 1 || terminal_identity(tty) != terminal_identity(fd) {
         // Not the same terminal after all: drop the handle and
         // fall back to stdin itself, without touching its flags.
         return PromptInput {
@@ -3805,13 +3813,22 @@ impl OwnerPromptSigintGuard {
     /// Read one line from `fd` without changing its flags, in a
     /// helper thread, so a SIGINT recorded while the read waits
     /// still cancels the prompt: the waiter polls the wake pipe
-    /// and abandons the blocked reader instead of waiting for
-    /// the next keypress. The reader is abandoned on
-    /// interruption; the command exits right after the prompt,
-    /// so it never outlives the process.
+    /// and stops the blocked reader instead of waiting for the
+    /// next keypress. The reader is signalled and joined before
+    /// the waiter returns, so a line typed while the command
+    /// audits the denial is not consumed and discarded by a
+    /// reader nobody waits for. The command exits right after
+    /// the prompt, so the reader never outlives the process.
     fn read_line_blocking(&self, fd: std::os::unix::io::RawFd) -> CliResult<Option<String>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
         let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
+        // The helper records its thread id here so the waiter
+        // can signal it out of a blocked read on cancellation.
+        let helper_thread = Arc::new(AtomicUsize::new(0));
+        let helper_thread_in = Arc::clone(&helper_thread);
         let spawned = std::thread::Builder::new().spawn(move || {
+            helper_thread_in.store(unsafe { libc::pthread_self() } as usize, Ordering::Release);
             let mut line: Vec<u8> = Vec::new();
             // Read in the same 8 KiB chunks as Rust's buffered
             // stdin read, for the same VMIN reason as the poll
@@ -3819,10 +3836,23 @@ impl OwnerPromptSigintGuard {
             // below a high VMIN threshold.
             let mut chunk = [0u8; 8192];
             loop {
+                // Do not start a read after an interruption was
+                // recorded: a signal that arrived before this
+                // read would otherwise block until input arrives.
+                if Self::interrupted() {
+                    return;
+                }
                 let read = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
                 if read < 0 {
                     let err = std::io::Error::last_os_error();
                     if err.kind() == std::io::ErrorKind::Interrupted {
+                        // A signal other than the recorded
+                        // interruption only retries the read;
+                        // once the interruption is recorded, the
+                        // reader stops instead of reading on.
+                        if Self::interrupted() {
+                            return;
+                        }
                         continue;
                     }
                     if err.raw_os_error() == Some(libc::EBADF) {
@@ -3866,13 +3896,19 @@ impl OwnerPromptSigintGuard {
         // the merge-base prompt read the same terminal directly,
         // so the command must report the failure instead of
         // crashing after the prompt is printed.
-        if let Err(e) = spawned {
-            return Err(CliError::general(format!(
-                "reading input failed: could not start the prompt reader thread ({e})"
-            )));
-        }
+        let mut helper = match spawned {
+            Ok(helper) => Some(helper),
+            Err(e) => {
+                return Err(CliError::general(format!(
+                    "reading input failed: could not start the prompt reader thread ({e})"
+                )));
+            }
+        };
         loop {
             if Self::interrupted() {
+                if let Some(helper) = helper.take() {
+                    Self::stop_blocking_reader(helper, &helper_thread);
+                }
                 return Ok(None);
             }
             if let Ok(result) = rx.try_recv() {
@@ -3899,8 +3935,41 @@ impl OwnerPromptSigintGuard {
                 continue;
             }
             if ready > 0 && wake.revents & libc::POLLIN != 0 {
+                if let Some(helper) = helper.take() {
+                    Self::stop_blocking_reader(helper, &helper_thread);
+                }
                 return Ok(None);
             }
+        }
+    }
+
+    /// Stop a blocking prompt reader after cancellation: signal
+    /// its thread so the blocked read ends, then wait for it to
+    /// finish, so a line typed while the command audits the
+    /// denial is not consumed and discarded. Bounded: if the
+    /// reader does not finish, the command still exits, and the
+    /// window ends with the process. The signal is the same
+    /// SIGINT the guard records, delivered to the helper thread
+    /// alone, so no other thread is disturbed.
+    fn stop_blocking_reader(
+        helper: std::thread::JoinHandle<()>,
+        thread: &std::sync::atomic::AtomicUsize,
+    ) {
+        use std::sync::atomic::Ordering;
+        // The helper records its thread id as its first action;
+        // wait briefly for it to appear before signalling.
+        let started = std::time::Instant::now();
+        let mut id = thread.load(Ordering::Acquire);
+        while id == 0 && started.elapsed() < std::time::Duration::from_millis(50) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            id = thread.load(Ordering::Acquire);
+        }
+        if id != 0 {
+            let _ = unsafe { libc::pthread_kill(id as libc::pthread_t, libc::SIGINT) };
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while !helper.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 
@@ -7652,7 +7721,7 @@ mod tests {
             typed.len(),
             "the queued line must be complete"
         );
-        assert_eq!(&buf[..typed.len()], typed.as_bytes());
+        assert_eq!(buf.get(..typed.len()), Some(typed.as_bytes()));
         unsafe {
             libc::close(master);
             libc::close(slave);
