@@ -13878,10 +13878,26 @@ mod tests {
         };
         let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
         let lid = Jid::parse("27170734866654@lid").unwrap();
-        let mut original = msg("m1", &lid, &lid, 100, Some("b"), false);
+        let mut original = msg("m1", &lid, &lid, 100, Some("x"), false);
         original.kind = MessageKind::Image;
         original.media = Some(media_meta("image/jpeg", 100));
         store.upsert_message(&session, &original).unwrap();
+        // Caption B accepted at key 100, so its own key is 100.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "b",
+                    Some(&MessageId("e-b".to_owned())),
+                    Some(100),
+                    MessageKind::Image,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
         let mut capless = msg("m1", &lid, &lid, 200, None, false);
         capless.kind = MessageKind::Image;
         capless.media = Some(media_meta("image/png", 200));
