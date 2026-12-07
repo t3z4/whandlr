@@ -3312,20 +3312,30 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 let lid = store
                     .owner_lid(&sid)
                     .map_err(|e| CliError::general(format!("reading the owner lid failed: {e}")))?;
+                // An unreachable daemon is not necessarily a stopped
+                // one: a daemon on a custom port (a wrong --api-url)
+                // fails the health check while its lock is still
+                // held. Only show the full owner when local state
+                // says no daemon is running; otherwise mask it
+                // exactly the way the online branch above does.
+                // The check is read only: it probes the lock and the
+                // pid file, and takes no lock itself.
+                let owner = owner.as_ref().map(|j| {
+                    if local_daemon_running(&data_dir(cli)) {
+                        j.masked()
+                    } else {
+                        j.as_str().to_owned()
+                    }
+                });
                 if cli.json {
-                    // This branch reads the store directly with the
-                    // daemon stopped, so it is genuinely local-only
-                    // and may show the full owner number to the
-                    // operator. The LID is masked even here, the
-                    // same way audit targets are, because the local
-                    // owner view has no use for it in full. When the
-                    // daemon is running, the branch above goes through
-                    // REST and the owner arrives already masked.
+                    // The LID is masked even here, the same way
+                    // audit targets are, because the local owner view
+                    // has no use for it in full.
                     let value = json!({
                         "ok": true,
                         "data": {
                             "session": sid.as_str(),
-                            "owner_jid": owner.as_ref().map(|j| j.as_str()),
+                            "owner_jid": owner,
                             "owner_lid": lid.as_ref().map(|j| j.masked()),
                         },
                     });
