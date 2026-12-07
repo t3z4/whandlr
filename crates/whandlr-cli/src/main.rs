@@ -2364,26 +2364,55 @@ fn daemon_cmdline_args(pid: i32) -> Option<Vec<String>> {
     }
 }
 
-/// Whether `pid` holds the exclusive flock on the daemon lock file
-/// for `dir`, read from /proc/locks: the lock holder for this data
-/// dir is the daemon for it, so a stale pid naming a daemon for
-/// another dir does not qualify. Returns `Some(true)` when a
-/// matching entry names it, `Some(false)` when the inspection ran
-/// and found none, and `None` when the inspection itself failed:
-/// an unreadable lock table is not a confirmed mismatch, so the
-/// caller must not retire the pid file on it.
+/// What the lock-holder inspection establishes for `pid` on
+/// Linux: the pid holds the exclusive flock on the daemon lock
+/// file for `dir` (IsDaemon), it holds no flock at all
+/// (NotDaemon), or the inspection could not tell (Unknown). The
+/// exact match compares device and inode from /proc/locks
+/// (device numbers there are hex, the inode decimal). When no
+/// entry matches yet the pid holds a flock write elsewhere, the
+/// device mapping itself may be off, Btrfs subvolumes report a
+/// different device from stat than the lock table does, so that
+/// is unknown, not a refusal: an unverified pid never retires
+/// the pid file.
 #[cfg(target_os = "linux")]
-fn daemon_pid_holds_lock(dir: &std::path::Path, pid: i32) -> Option<bool> {
+fn daemon_pid_lock_identity(dir: &std::path::Path, pid: i32) -> DaemonIdentity {
     use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(dir.join("daemon.lock")).ok()?;
-    let locks = std::fs::read_to_string("/proc/locks").ok()?;
-    Some(daemon_locks_hold_pid(
-        &locks,
-        pid,
-        u64::from(libc::major(meta.dev())),
-        u64::from(libc::minor(meta.dev())),
-        meta.ino(),
-    ))
+    let meta = match std::fs::metadata(dir.join("daemon.lock")) {
+        Ok(meta) => meta,
+        Err(_) => return DaemonIdentity::Unknown,
+    };
+    let locks = match std::fs::read_to_string("/proc/locks") {
+        Ok(locks) => locks,
+        Err(_) => return DaemonIdentity::Unknown,
+    };
+    let want_major = u64::from(libc::major(meta.dev()));
+    let want_minor = u64::from(libc::minor(meta.dev()));
+    let want_ino = meta.ino();
+    if daemon_locks_hold_pid(&locks, pid, want_major, want_minor, want_ino) {
+        DaemonIdentity::IsDaemon
+    } else if daemon_locks_pid_holds_flock(&locks, pid) {
+        DaemonIdentity::Unknown
+    } else {
+        DaemonIdentity::NotDaemon
+    }
+}
+
+/// Whether the lock table holds any FLOCK WRITE entry for `pid`,
+/// whatever file it is on. Pure, so the fallback is testable
+/// without a live lock holder.
+#[cfg(target_os = "linux")]
+fn daemon_locks_pid_holds_flock(locks: &str, pid: i32) -> bool {
+    locks.lines().any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.get(1) != Some(&"FLOCK") || fields.get(3) != Some(&"WRITE") {
+            return false;
+        }
+        matches!(
+            fields.get(4).and_then(|pid| pid.parse::<i32>().ok()),
+            Some(lock_pid) if lock_pid == pid
+        )
+    })
 }
 
 /// Whether the lock table holds a FLOCK WRITE entry for `pid` on
@@ -2436,16 +2465,17 @@ enum DaemonIdentity {
     Unknown,
 }
 
-/// What a lock-holder inspection establishes: a verified holder
-/// is the daemon, a verified non-holder is not, and a failed
-/// inspection is unknown, not a refusal: an unreadable lock table
-/// never proves the pid file is stale.
-#[cfg(target_os = "linux")]
-fn daemon_identity_for_holder(holder: Option<bool>) -> DaemonIdentity {
-    match holder {
-        Some(true) => DaemonIdentity::IsDaemon,
-        Some(false) => DaemonIdentity::NotDaemon,
-        None => DaemonIdentity::Unknown,
+/// What a command line that does not start a daemon serve
+/// establishes: on targets with exact argument boundaries it is
+/// a refusal, but where the command line is a lossy rendering,
+/// the `ps` fallback on Unix without /proc or KERN_PROCARGS2,
+/// it may be a daemon whose option value held a space, so it is
+/// unknown, not proof the pid file is stale.
+fn daemon_identity_for_unmatched_args(lossy_cmdline: bool) -> DaemonIdentity {
+    if lossy_cmdline {
+        DaemonIdentity::Unknown
+    } else {
+        DaemonIdentity::NotDaemon
     }
 }
 
@@ -2455,7 +2485,10 @@ fn daemon_identity_for_holder(holder: Option<bool>) -> DaemonIdentity {
 /// be read is unknown, not a refusal: the process may have died
 /// between the lock check and the read, or the reader may lack
 /// permission, and neither proves the pid file is stale. A lock
-/// inspection that cannot be read is unknown for the same reason. Lock
+/// inspection that cannot be read is unknown for the same reason,
+/// and so is a pid that holds a flock write on another file: the
+/// device mapping may disagree, as on Btrfs subvolumes, so a
+/// failed match there is not a refusal either. Lock
 /// contention alone never proves identity, and a stale pid file
 /// can name any process the pid was recycled to, so the stop path
 /// only signals a pid that passes this check. On Unix without
@@ -2480,11 +2513,14 @@ fn daemon_pid_identity(dir: &std::path::Path, pid: i32) -> DaemonIdentity {
         None => return DaemonIdentity::Unknown,
     };
     if !daemon_args_are_daemon_serve(&args) {
-        return DaemonIdentity::NotDaemon;
+        return daemon_identity_for_unmatched_args(cfg!(all(
+            unix,
+            not(any(target_os = "linux", target_os = "macos"))
+        )));
     }
     #[cfg(target_os = "linux")]
     {
-        daemon_identity_for_holder(daemon_pid_holds_lock(dir, pid))
+        daemon_pid_lock_identity(dir, pid)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -6636,6 +6672,20 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn daemon_identity_for_unmatched_args_keeps_a_lossy_parse_unknown() {
+        assert_eq!(
+            daemon_identity_for_unmatched_args(false),
+            DaemonIdentity::NotDaemon,
+            "exact boundaries make a non-match a refusal"
+        );
+        assert_eq!(
+            daemon_identity_for_unmatched_args(true),
+            DaemonIdentity::Unknown,
+            "a lossy rendering may hide a daemon behind a split option value"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn daemon_pid_identity_refuses_a_non_daemon_process() {
@@ -6735,9 +6785,9 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn daemon_pid_holds_lock_tracks_the_holder() -> TestResult {
+    fn daemon_pid_lock_identity_tracks_the_holder() -> TestResult {
         use fs2::FileExt;
-        let dir = guard_temp_dir("holds-lock");
+        let dir = guard_temp_dir("lock-identity");
         let lock_file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -6745,30 +6795,72 @@ mod tests {
             .open(dir.join("daemon.lock"))?;
         lock_file.try_lock_exclusive()?;
         assert_eq!(
-            daemon_pid_holds_lock(&dir, std::process::id() as i32),
-            Some(true),
-            "the lock holder must read as holding it"
+            daemon_pid_lock_identity(&dir, std::process::id() as i32),
+            DaemonIdentity::IsDaemon,
+            "the lock holder must read as the daemon"
         );
         let _ = lock_file.unlock();
+        // A live process that holds no flock at all is not the
+        // daemon: a sleep child holds nothing, so locks held by
+        // other tests in this process cannot skew it.
+        let mut sleeper = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()?;
+        let sleeper_pid = sleeper.id() as i32;
         assert_eq!(
-            daemon_pid_holds_lock(&dir, std::process::id() as i32),
-            Some(false),
+            daemon_pid_lock_identity(&dir, sleeper_pid),
+            DaemonIdentity::NotDaemon,
             "once released, no process holds the lock"
         );
         assert_eq!(
-            daemon_pid_holds_lock(&dir, 999999),
-            Some(false),
+            daemon_pid_lock_identity(&dir, 999999),
+            DaemonIdentity::NotDaemon,
             "a pid that never held the lock must not read as holding it"
         );
-        let missing = guard_temp_dir("holds-lock-missing");
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+        // A pid that holds a flock write on another file may be
+        // the daemon with a device mapping the table disagrees
+        // on, Btrfs subvolumes report one from stat and another
+        // from the lock table, so that is unknown, not a refusal.
+        let other = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("other.lock"))?;
+        other.try_lock_exclusive()?;
         assert_eq!(
-            daemon_pid_holds_lock(&missing, std::process::id() as i32),
-            None,
+            daemon_pid_lock_identity(&dir, std::process::id() as i32),
+            DaemonIdentity::Unknown,
+            "a pid holding a flock elsewhere must not read as a mismatch"
+        );
+        let _ = other.unlock();
+        let missing = guard_temp_dir("lock-identity-missing");
+        assert_eq!(
+            daemon_pid_lock_identity(&missing, std::process::id() as i32),
+            DaemonIdentity::Unknown,
             "an unreadable lock file must not read as a mismatch"
         );
         let _ = std::fs::remove_dir_all(&missing);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_locks_pid_holds_flock_matches_any_write_entry() {
+        let locks = "1: POSIX ADVISORY READ 111 00:01:2 0 EOF\n\
+                     38: FLOCK ADVISORY WRITE 4242 103:01:224166356 0 EOF\n\
+                     39: FLOCK ADVISORY READ 4242 103:01:224166356 0 EOF\n";
+        assert!(daemon_locks_pid_holds_flock(locks, 4242));
+        assert!(
+            !daemon_locks_pid_holds_flock(locks, 4243),
+            "another pid holding a flock is not this pid"
+        );
+        assert!(
+            !daemon_locks_pid_holds_flock(locks, 111),
+            "a read lock is not a write lock"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -6789,24 +6881,6 @@ mod tests {
         assert!(
             !daemon_locks_hold_pid(locks, 111, 0x103, 0x01, 224166356),
             "a POSIX lock is not a flock holder"
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn daemon_identity_for_holder_keeps_an_unreadable_inspection_unknown() {
-        assert_eq!(
-            daemon_identity_for_holder(Some(true)),
-            DaemonIdentity::IsDaemon
-        );
-        assert_eq!(
-            daemon_identity_for_holder(Some(false)),
-            DaemonIdentity::NotDaemon
-        );
-        assert_eq!(
-            daemon_identity_for_holder(None),
-            DaemonIdentity::Unknown,
-            "a failed lock inspection is not proof the pid is not the daemon"
         );
     }
 
