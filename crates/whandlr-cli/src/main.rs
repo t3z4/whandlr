@@ -2495,11 +2495,13 @@ fn daemon_cmdline_args(pid: i32) -> Option<Vec<String>> {
 /// entry matches yet the pid holds a flock write elsewhere, the
 /// device mapping itself may be off, Btrfs subvolumes report a
 /// different device from stat than the lock table does, so the
-/// holder's open descriptors are checked instead: a descriptor
-/// naming the lock file binds the holder to the target file in
-/// the same identity view on both sides. A flock elsewhere with
-/// no such descriptor is not the daemon, and an unreadable
-/// descriptor list stays unknown.
+/// holder's open descriptors are checked as well. Neither fact
+/// alone binds the holder: a stale pid naming another daemon can
+/// hold the target file open without locking it, while a
+/// different process holds the target flock. Only a flock entry
+/// naming this file's inode, on a descriptor that names this
+/// file, identifies the daemon; a flock elsewhere with no such
+/// descriptor is not the daemon, and anything else stays unknown.
 #[cfg(target_os = "linux")]
 fn daemon_pid_lock_identity(dir: &std::path::Path, pid: i32) -> DaemonIdentity {
     use std::os::unix::fs::MetadataExt;
@@ -2517,10 +2519,14 @@ fn daemon_pid_lock_identity(dir: &std::path::Path, pid: i32) -> DaemonIdentity {
     if daemon_locks_hold_pid(&locks, pid, want_major, want_minor, want_ino) {
         DaemonIdentity::IsDaemon
     } else if daemon_locks_pid_holds_flock(&locks, pid) {
-        match daemon_pid_has_fd_for(pid, &dir.join("daemon.lock")) {
-            Some(true) => DaemonIdentity::IsDaemon,
-            Some(false) => DaemonIdentity::NotDaemon,
-            None => DaemonIdentity::Unknown,
+        let flock_on_target = daemon_locks_pid_flock_ino(&locks, pid, want_ino);
+        match (
+            flock_on_target,
+            daemon_pid_has_fd_for(pid, &dir.join("daemon.lock")),
+        ) {
+            (true, Some(true)) => DaemonIdentity::IsDaemon,
+            (_, Some(false)) => DaemonIdentity::NotDaemon,
+            _ => DaemonIdentity::Unknown,
         }
     } else {
         DaemonIdentity::NotDaemon
@@ -2568,6 +2574,33 @@ fn daemon_locks_pid_holds_flock(locks: &str, pid: i32) -> bool {
             fields.get(4).and_then(|pid| pid.parse::<i32>().ok()),
             Some(lock_pid) if lock_pid == pid
         )
+    })
+}
+
+/// Whether the lock table holds a FLOCK WRITE entry for `pid`
+/// whose inode is `want_ino`, whatever device it reports. Pure,
+/// so the inode binding is testable without a live lock holder.
+/// The inode alone never identifies a file across devices, so
+/// callers pair it with the descriptor check.
+#[cfg(target_os = "linux")]
+fn daemon_locks_pid_flock_ino(locks: &str, pid: i32, want_ino: u64) -> bool {
+    locks.lines().any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.get(1) != Some(&"FLOCK") || fields.get(3) != Some(&"WRITE") {
+            return false;
+        }
+        let lock_pid = match fields.get(4).and_then(|pid| pid.parse::<i32>().ok()) {
+            Some(lock_pid) => lock_pid,
+            None => return false,
+        };
+        if lock_pid != pid {
+            return false;
+        }
+        let ino = fields
+            .get(5)
+            .and_then(|ids| ids.rsplit(':').next())
+            .and_then(|ino| ino.parse::<u64>().ok());
+        matches!(ino, Some(ino) if ino == want_ino)
     })
 }
 
@@ -7252,6 +7285,22 @@ mod tests {
             DaemonIdentity::NotDaemon,
             "a pid holding a flock elsewhere must not read as the daemon"
         );
+        // A flock elsewhere plus an unlocked descriptor for the
+        // target file proves neither: the descriptor may belong to
+        // another daemon for a different directory, while a third
+        // process holds the target flock. Only a flock entry naming
+        // this file's inode, on that descriptor, identifies the
+        // daemon, so this stays unknown.
+        let unlocked = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("daemon.lock"))?;
+        assert_eq!(
+            daemon_pid_lock_identity(&dir, std::process::id() as i32),
+            DaemonIdentity::Unknown,
+            "an unlocked descriptor plus a flock elsewhere must not read as the daemon"
+        );
+        drop(unlocked);
         let _ = other.unlock();
         let missing = guard_temp_dir("lock-identity-missing");
         assert_eq!(
@@ -7262,6 +7311,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&missing);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_locks_pid_flock_ino_matches_the_inode_not_the_device() {
+        let locks = "1: POSIX ADVISORY READ 111 00:01:2 0 EOF\n\
+                     38: FLOCK ADVISORY WRITE 4242 103:01:224166356 0 EOF\n\
+                     39: FLOCK ADVISORY WRITE 4242 99:99:777 0 EOF\n";
+        assert!(daemon_locks_pid_flock_ino(locks, 4242, 224166356));
+        assert!(daemon_locks_pid_flock_ino(locks, 4242, 777));
+        assert!(!daemon_locks_pid_flock_ino(locks, 4242, 123));
+        assert!(!daemon_locks_pid_flock_ino(locks, 111, 224166356));
     }
 
     #[cfg(target_os = "linux")]
