@@ -3431,8 +3431,13 @@ fn open_prompt_input_for(fd: libc::c_int) -> PromptInput {
     // a different terminal than the inherited descriptor when
     // the controlling terminal changed, and both report the
     // same device number, so the check below cannot tell them
-    // apart. Fall back to the inherited descriptor instead.
-    if unsafe { libc::strcmp(name.as_ptr(), c"/dev/tty".as_ptr()) } == 0 {
+    // apart. `/dev/tty0` is the same kind of alias for the
+    // active virtual console: reopening it after a console
+    // switch selects the new console, not the one stdin was
+    // opened on. Fall back to the inherited descriptor instead.
+    if unsafe { libc::strcmp(name.as_ptr(), c"/dev/tty".as_ptr()) } == 0
+        || unsafe { libc::strcmp(name.as_ptr(), c"/dev/tty0".as_ptr()) } == 0
+    {
         return PromptInput {
             file: None,
             nonblocking: false,
@@ -3779,6 +3784,15 @@ impl OwnerPromptSigintGuard {
                 if input.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) == 0 {
                     continue;
                 }
+            }
+            // A timeout with nothing read yet is not a stranded
+            // line: the terminal has not delivered a full
+            // threshold, so reading now would approve on bytes
+            // the inherited blocking read would not yet deliver.
+            // Only a line already partly read may be completed
+            // by a read after a timeout.
+            if ready == 0 && line.is_empty() {
+                continue;
             }
             // Recheck before reading: a signal that arrived after
             // poll reported input must cancel instead of blocking
