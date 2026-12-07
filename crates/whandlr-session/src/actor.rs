@@ -700,9 +700,14 @@ fn persist_incoming_message_impl(
             )
         };
         if stored {
+            // The chat is looked up after the edit's persist
+            // returns, as before: the edit entry points do not
+            // return the chat the persist saw, so the same
+            // window stays open for edits until they do.
+            let chat = store.canonical_chat(session, &message.chat_jid);
             return Ok(match snapshot {
-                Some(row) => Some((event_message(message, &row), seq)),
-                None => Some((message.clone(), seq)),
+                Some(row) => Some((event_message(message, &row), seq, chat)),
+                None => Some((message.clone(), seq, chat)),
             });
         }
         return Ok(None);
