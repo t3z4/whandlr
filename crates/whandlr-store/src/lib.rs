@@ -891,14 +891,16 @@ fn merge_lid_thread(
     // surviving content would depend on the order the pairings
     // were learned in while claiming the earliest copy's
     // provenance. The sequence advances only when the step
-    // changes published content or the row never carried an
-    // announcement obligation, on the same predicate that sets
+    // changes published content, on the same predicate that sets
     // the mark: a provenance-only adoption leaves an in-flight
     // ack valid, since the row was already published at that
-    // sequence and the merge created no new obligation, but a
-    // row whose sequence is still 0 was never announced, so
-    // the adoption must mark it. A content change advances it
-    // even when the mark was already set, so an ack for the
+    // sequence and the merge created no new obligation. A row
+    // whose sequence is still 0 is an acknowledged legacy
+    // winner here, not a never-announced row: the migration
+    // backfills only pending rows, so a published and acked
+    // winner keeps sequence 0, and marking it would republish
+    // acknowledged content. A content change advances it even
+    // when the mark was already set, so an ack for the
     // superseded content cannot clear the renewed mark.
     tx.execute(
         "UPDATE messages SET winner_rowid = (\
@@ -980,7 +982,7 @@ fn merge_lid_thread(
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
                AND dup.id = messages.id AND dup.body IS messages.body \
                AND dup.edited = 0 \
-             ORDER BY dup.rowid ASC LIMIT 1) IS NOT messages.kind OR messages.pending_publish_seq = 0) \
+             ORDER BY dup.rowid ASC LIMIT 1) IS NOT messages.kind) \
              THEN 1 ELSE messages.pending_publish END, \
              pending_publish_seq = CASE WHEN (\
              SELECT dup.media_json FROM messages AS dup \
@@ -997,7 +999,7 @@ fn merge_lid_thread(
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
                AND dup.id = messages.id AND dup.body IS messages.body \
                AND dup.edited = 0 \
-             ORDER BY dup.rowid ASC LIMIT 1) IS NOT messages.kind OR messages.pending_publish_seq = 0) \
+             ORDER BY dup.rowid ASC LIMIT 1) IS NOT messages.kind) \
              THEN pending_publish_seq + 1 ELSE pending_publish_seq END \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND messages.edited = 2 AND messages.winner_rowid > 0 \
@@ -3577,6 +3579,17 @@ impl Store {
                 |row| row.get(0),
             )
             .ok();
+        // The stored content before this delivery, read after
+        // the pending merges above and before the upsert rewrites
+        // it: a persist-only write that changes body, kind, or
+        // media invalidates the prior publication state below.
+        // The snapshot path does not need it: a call that
+        // publishes marks the row instead.
+        let pre_write = if want_snapshot {
+            None
+        } else {
+            edit_snapshot_opt(&tx, session.as_str(), chat_jid.as_str(), &msg.id.0)?
+        };
         let sender_jid = if chat_kind_of(&msg.chat_jid) == ChatKind::Dm {
             canonical_chat_conn(&tx, session.as_str(), &msg.sender_jid)
         } else {
@@ -3908,6 +3921,27 @@ impl Store {
         // it, so a merge that (re)marks the row after this call
         // cannot have its mark cleared by this call's ack.
         let pending = surviving_pending != 0;
+        // A persist-only write that changes the stored content
+        // invalidates the prior publication state: the content
+        // now stored was never published, so the sequence that
+        // says it was must drop to 0 and a later merge can mark
+        // it. An unchanged write preserves the sequence, so a
+        // content-neutral merge does not reannounce acknowledged
+        // content. A pending row keeps its sequence: the mark
+        // already covers the new content, and a later redelivery
+        // surfaces it.
+        let mut seq = surviving_seq;
+        if !want_snapshot
+            && !pending
+            && pre_write.as_ref().map_or(false, |prior| prior != &after)
+        {
+            tx.execute(
+                "UPDATE messages SET pending_publish_seq = 0 \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                params![session.as_str(), chat_jid.as_str(), msg.id.0],
+            )?;
+            seq = 0;
+        }
         let enriched =
             if want_snapshot && !stored && (prior_snapshot.as_ref() != Some(&after) || pending) {
                 Some(after)
@@ -3922,20 +3956,16 @@ impl Store {
         // fallback only persisted. A row already pending keeps
         // its mark and sequence: the call re-issues the same
         // obligation, and the in-flight ack must still clear it.
-        let seq = if want_snapshot && (stored || enriched.is_some()) {
+        if want_snapshot && (stored || enriched.is_some()) {
             let marked = tx.execute(
                 "UPDATE messages SET pending_publish = 1, pending_publish_seq = pending_publish_seq + 1 \
                  WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 AND pending_publish = 0",
                 params![session.as_str(), chat_jid.as_str(), msg.id.0],
             )? > 0;
             if marked {
-                surviving_seq + 1
-            } else {
-                surviving_seq
+                seq += 1;
             }
-        } else {
-            surviving_seq
-        };
+        }
         tx.commit()?;
         Ok((stored, enriched, seq))
     }
