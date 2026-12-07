@@ -788,6 +788,46 @@ pub struct Daemon {
     started_unix: i64,
 }
 
+/// Check a required session in a throwaway recovered copy of the
+/// store, without touching the original: the copy is opened
+/// read-write, so a hot journal or a WAL without its index is
+/// recovered there, and the original keeps its journal when the
+/// session turns out absent. The -shm index is process-shared
+/// memory and is never copied; the copy rebuilds it from the WAL
+/// on open. The copy lives under the system temp dir and is
+/// removed right after the check; it briefly holds the same rows
+/// the data directory holds, for the same local user only.
+/// Returns `None` when the copy cannot be built or opened, so the
+/// caller keeps refusing the start.
+fn required_session_in_recovered_copy(data_dir: &Path, required: &SessionId) -> Option<bool> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "whandlr-required-session-{}-{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).ok()?;
+    let db_path = data_dir.join("whandlr.db");
+    let copy_db = dir.join("whandlr.db");
+    std::fs::copy(&db_path, &copy_db).ok()?;
+    for suffix in ["db-journal", "db-wal"] {
+        let sidecar = db_path.with_extension(suffix);
+        if sidecar.exists()
+            && std::fs::copy(&sidecar, copy_db.with_extension(suffix)).is_err()
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+    }
+    let found = Store::open(&copy_db)
+        .ok()
+        .and_then(|store| store.session(required).ok())
+        .map(|row| row.is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+    found
+}
+
 impl Daemon {
     pub async fn new_fake(data_dir: &Path) -> Result<Arc<Self>, SessionError> {
         Self::start(DaemonConfig {
@@ -845,20 +885,27 @@ impl Daemon {
         // initialization: a read-only existence check runs first,
         // and only a conclusive absence refuses here. When the
         // check cannot tell, a rollback-mode database with a hot
-        // journal, an unreadable WAL, a corrupt file, the request
-        // is refused without opening the store at all: the open
-        // would roll back the journal and run the migrations for
-        // a request that may still be refused. A normal start,
-        // with no required session, still recovers the store.
+        // journal or an unreadable WAL, the session is checked in
+        // a throwaway recovered copy instead: a confirmed target
+        // stays usable, while an absent target is still refused
+        // without the original store ever being opened. A corrupt
+        // file, which no copy can open either, is refused as
+        // before. A normal start, with no required session, still
+        // recovers the store.
         if let Some(required) = &cfg.require_session {
             match Store::session_exists_read_only(&cfg.data_dir.join("whandlr.db"), required) {
                 Some(false) => return Err(SessionError::NotFound),
                 Some(true) => {}
-                None => {
-                    return Err(SessionError::Store(StoreError::InvalidPath(
-                        "the store could not be read before the required-session check".to_owned(),
-                    )));
-                }
+                None => match required_session_in_recovered_copy(&cfg.data_dir, required) {
+                    Some(true) => {}
+                    Some(false) => return Err(SessionError::NotFound),
+                    None => {
+                        return Err(SessionError::Store(StoreError::InvalidPath(
+                            "the store could not be read before the required-session check"
+                                .to_owned(),
+                        )));
+                    }
+                },
             }
         }
         let store = Arc::new(Store::open(&cfg.data_dir.join("whandlr.db"))?);
@@ -5650,27 +5697,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
+    /// Build a rollback-mode database with a hot journal left by
+    /// an exited writer subprocess, and return the daemon config
+    /// for its data directory, the journal path, and the committed
+    /// session id. A copy of the fixture is opened writable first,
+    /// to prove the fixture is a recoverable hot journal and not a
+    /// corrupt database: the committed row reads back there. The
+    /// hot journal is made by a writer subprocess, this test binary
+    /// re-run with the database path in its environment, that writes
+    /// enough to spill its page cache and then exits without closing
+    /// the connection: a small write would stay in cache and leave
+    /// the database file clean, and a writer that is still alive
+    /// would leave the probe failing on its lock instead of on the
+    /// journal.
     #[cfg(unix)]
-    #[test]
-    fn daemon_start_with_an_unreadable_required_store_refuses_without_recovery() -> TestResult {
-        // A rollback-mode database with a hot journal cannot be
-        // read through a read-only connection, so the probe cannot
-        // tell whether the required session is there. The start
-        // must refuse the request without opening the store: the
-        // open would roll back the journal and run the migrations
-        // for a request that may still be refused. The journal
-        // file still being there afterwards proves no recovery ran.
-        // The hot journal is made by a writer subprocess, this
-        // test binary re-run with the database path in its
-        // environment, that writes enough to spill its page cache
-        // and then exits without closing the connection: a small
-        // write would stay in cache and leave the database file
-        // clean, and a writer that is still alive would leave the
-        // probe failing on its lock instead of on the journal.
-        // A copy of the fixture is opened writable first, to prove
-        // the fixture is a recoverable hot journal and not a
-        // corrupt database: the committed row reads back there.
-        let mut cfg = test_cfg("require-hot-journal");
+    fn hot_journal_cfg(tag: &str) -> TestResult<(DaemonConfig, PathBuf, SessionId)> {
+        let cfg = test_cfg(tag);
         std::fs::create_dir_all(&cfg.data_dir)?;
         let data_dir = cfg.data_dir.clone();
         let db_path = data_dir.join("whandlr.db");
@@ -5712,14 +5754,59 @@ mod tests {
             None,
             "a hot journal must leave the probe undecided"
         );
-        cfg.require_session = Some(sid);
+        Ok((cfg, journal_path, sid))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_start_with_a_recoverable_required_store_starts() -> TestResult {
+        // A rollback-mode database with a hot journal cannot be
+        // read through a read-only connection, so the probe cannot
+        // tell whether the required session is there. The session
+        // is checked in a throwaway recovered copy instead: the
+        // committed row reads back there, so the start proceeds
+        // and the original store is recovered by the real open.
+        // The journal file being gone afterwards proves the
+        // recovery ran on the original once the session was
+        // confirmed present.
+        let (mut cfg, journal_path, sid) = hot_journal_cfg("require-hot-journal")?;
+        let data_dir = cfg.data_dir.clone();
+        cfg.require_session = Some(sid.clone());
+        let outcome = start_daemon_bounded(cfg);
+        let daemon = match outcome {
+            Some(Ok(daemon)) => daemon,
+            Some(Err(e)) => panic!("a recoverable required store must start, got error: {e}"),
+            None => panic!("a recoverable required store must start, got no outcome"),
+        };
+        assert!(
+            daemon.store().session(&sid)?.is_some(),
+            "the required session must read back after the start"
+        );
+        assert!(
+            !journal_path.exists(),
+            "the start must recover the original journal once the session is confirmed"
+        );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&data_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_start_with_a_missing_required_session_in_a_hot_journal_refuses_without_recovery(
+    ) -> TestResult {
+        // The same undecidable store, but the required session is
+        // not the committed row: the recovered copy says absent,
+        // so the start refuses with NotFound and the original
+        // journal is left untouched, the same refusal a missing
+        // target gets on a readable store.
+        let (mut cfg, journal_path, _) = hot_journal_cfg("require-hot-journal-missing")?;
+        let data_dir = cfg.data_dir.clone();
+        cfg.require_session = Some(SessionId::new("require-missing-typo")?);
         let outcome = start_daemon_bounded(cfg);
         assert!(
-            matches!(
-                outcome,
-                Some(Err(SessionError::Store(StoreError::InvalidPath(_))))
-            ),
-            "an undecided probe must refuse the start without opening the store"
+            matches!(outcome, Some(Err(SessionError::NotFound))),
+            "an absent session in an undecidable store must refuse as not found"
         );
         assert!(
             journal_path.exists(),
