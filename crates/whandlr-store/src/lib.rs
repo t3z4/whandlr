@@ -15575,10 +15575,11 @@ mod tests {
         // cleared the mark, so its sequence is 1 and it carries
         // no mark.
         let pn_copy = msg("m1", &pn, &pn, 100, Some("A"), false);
-        let (stored, snapshot, seq) = store
-            .upsert_message_snapshot(&session, &pn_copy)
-            .unwrap();
-        assert!(stored, "the phone number copy is stored and will be published");
+        let (stored, snapshot, seq) = store.upsert_message_snapshot(&session, &pn_copy).unwrap();
+        assert!(
+            stored,
+            "the phone number copy is stored and will be published"
+        );
         assert!(
             snapshot.is_none(),
             "a fresh delivery publishes itself, with no enriched snapshot"
@@ -15722,9 +15723,7 @@ mod tests {
         // A refused replay of the pre-edit body surfaces the
         // merged survivor while the mark stands.
         let replay = msg("m1", &pn, &pn, 300, Some("Y"), false);
-        let (stored, snapshot, _seq) = store
-            .upsert_message_snapshot(&session, &replay)
-            .unwrap();
+        let (stored, snapshot, _seq) = store.upsert_message_snapshot(&session, &replay).unwrap();
         assert!(!stored, "the replay stores nothing new");
         assert_eq!(
             snapshot.as_ref().and_then(|snap| snap.body.as_deref()),
@@ -15783,9 +15782,7 @@ mod tests {
         // A refused replay of the losing body surfaces the
         // never-announced winner while the mark stands.
         let replay = msg("m1", &pn, &pn, 300, Some("B"), false);
-        let (stored, snapshot, _seq) = store
-            .upsert_message_snapshot(&session, &replay)
-            .unwrap();
+        let (stored, snapshot, _seq) = store.upsert_message_snapshot(&session, &replay).unwrap();
         assert!(!stored, "the replay stores nothing new");
         assert_eq!(
             snapshot.as_ref().and_then(|snap| snap.body.as_deref()),
@@ -15804,9 +15801,7 @@ mod tests {
             return;
         };
         let delivery = msg("m1", &chat, &sender, 100, Some("hello"), false);
-        let (stored, snapshot, seq) = store
-            .upsert_message_snapshot(&session, &delivery)
-            .unwrap();
+        let (stored, snapshot, seq) = store.upsert_message_snapshot(&session, &delivery).unwrap();
         assert!(stored, "the delivery is stored and will be published");
         assert!(
             snapshot.is_none(),
@@ -15891,10 +15886,7 @@ mod tests {
             )
             .unwrap()
         };
-        assert_eq!(
-            pending, 1,
-            "issuing the edit snapshot must mark the row"
-        );
+        assert_eq!(pending, 1, "issuing the edit snapshot must mark the row");
         assert_eq!(row_seq, 1, "the mark must carry a nonzero sequence");
     }
 
@@ -15913,10 +15905,7 @@ mod tests {
             .upsert_edited_message_snapshot(&session, &fallback, None)
             .unwrap();
         assert!(stored, "the fallback edit is stored");
-        assert!(
-            snapshot.is_some(),
-            "a stored fallback edit returns its row"
-        );
+        assert!(snapshot.is_some(), "a stored fallback edit returns its row");
         assert_eq!(
             seq, 1,
             "issuing the fallback snapshot must advance the mark sequence"
