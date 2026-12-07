@@ -6196,14 +6196,14 @@ mod tests {
         {
             let guard = OwnerPromptSigintGuard::install();
             assert!(
-                !OwnerPromptSigintGuard::interrupted(&OWNER_PROMPT_INTERRUPTED),
+                !OwnerPromptSigintGuard::interrupted(),
                 "installing the guard must clear a stale interruption"
             );
             unsafe {
                 libc::raise(libc::SIGINT);
             }
             assert!(
-                OwnerPromptSigintGuard::interrupted(&OWNER_PROMPT_INTERRUPTED),
+                OwnerPromptSigintGuard::interrupted(),
                 "a SIGINT during the prompt window must be recorded"
             );
             drop(guard);
@@ -6216,8 +6216,16 @@ mod tests {
             before.sa_sigaction, after.sa_sigaction,
             "dropping the guard must restore the previous SIGINT handler"
         );
+        // glibc adds the kernel-supplied SA_RESTORER bit when a
+        // handler is installed, so the flags word can differ even
+        // when the restore is correct; compare with that bit
+        // masked out. The libc crate does not expose it on Linux,
+        // so it is named here (0x04000000, asm-generic signal.h,
+        // the same value on every Linux architecture).
+        const SA_RESTORER_BIT: libc::c_int = 0x04000000;
         assert_eq!(
-            before.sa_flags, after.sa_flags,
+            before.sa_flags & !SA_RESTORER_BIT,
+            after.sa_flags & !SA_RESTORER_BIT,
             "dropping the guard must restore the previous SIGINT flags"
         );
     }
@@ -6241,12 +6249,12 @@ mod tests {
         let (read_fd, write_fd) = (fds[0], fds[1]);
         let (ready_tx, ready_rx) = channel::<libc::pthread_t>();
         let reader = std::thread::spawn(move || {
-            let _guard = OwnerPromptSigintGuard::install();
+            let guard = OwnerPromptSigintGuard::install();
             let me = unsafe { libc::pthread_self() };
             if ready_tx.send(me).is_err() {
                 return Err(CliError::general("sending the reader thread id failed"));
             }
-            read_owner_confirmation_line(read_fd, &OWNER_PROMPT_INTERRUPTED)
+            guard.read_line(read_fd)
         });
         let reader_thread = ready_rx.recv().map_err(bx)?;
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -6270,10 +6278,60 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn owner_prompt_read_returns_none_when_sigint_arrives_on_another_thread() -> TestResult {
+        // The self-pipe must wake the prompt reader even when
+        // SIGINT is handled on a different thread: the handler
+        // writes a byte to the pipe, and the reader's poll sees it.
+        // A flag alone would leave the reader blocked until more
+        // input arrives.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        use std::sync::mpsc::channel;
+        let mut fds = [0; 2];
+        assert_eq!(
+            unsafe { libc::pipe(fds.as_mut_ptr()) },
+            0,
+            "creating the test pipe failed"
+        );
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        let (ready_tx, ready_rx) = channel::<()>();
+        let reader = std::thread::spawn(move || {
+            let guard = OwnerPromptSigintGuard::install();
+            if ready_tx.send(()).is_err() {
+                return Err(CliError::general("sending the reader ready signal failed"));
+            }
+            guard.read_line(read_fd)
+        });
+        ready_rx.recv().map_err(bx)?;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // Raise on this thread, not the reader: the handler runs
+        // here, and only the self-pipe wakes the blocked reader.
+        unsafe {
+            libc::raise(libc::SIGINT);
+        }
+        let outcome = reader.join().map_err(|_| "the reader thread panicked")?;
+        unsafe {
+            libc::close(read_fd);
+            libc::close(write_fd);
+        }
+        let line = outcome.map_err(bx)?;
+        assert!(
+            line.is_none(),
+            "a SIGINT handled on another thread must still cancel the prompt, got {line:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn owner_prompt_read_returns_a_typed_line_and_eof() -> TestResult {
         // The guarded read still returns ordinary input unchanged:
         // a typed line, and an empty line at EOF, so EOF keeps
         // taking the mismatch path in `confirm_owner_set`.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         use std::io::Write as _;
         use std::os::unix::io::FromRawFd;
         let mut fds = [0; 2];
@@ -6286,11 +6344,12 @@ mod tests {
         let mut writer = unsafe { std::fs::File::from_raw_fd(write_fd) };
         writer.write_all(b"15550100009\n").map_err(bx)?;
         drop(writer);
-        let fresh = AtomicBool::new(false);
-        let line = read_owner_confirmation_line(read_fd, &fresh).map_err(bx)?;
+        let guard = OwnerPromptSigintGuard::install();
+        let line = guard.read_line(read_fd).map_err(bx)?;
         assert_eq!(line.as_deref(), Some("15550100009\n"));
-        let eof = read_owner_confirmation_line(read_fd, &fresh).map_err(bx)?;
+        let eof = guard.read_line(read_fd).map_err(bx)?;
         assert_eq!(eof.as_deref(), Some(""));
+        drop(guard);
         unsafe {
             libc::close(read_fd);
         }
