@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ fix a message wait taking the store lock for chats that cannot match through a pairing: two different non-linked-id chats now compare false without locking, so a wait examining a non-matching event never blocks on the store connection while a merge holds it
 + fix a linked id filtered message wait discarding an event whose chat exactly matches its filter: the waiter now judges both chats under one store view, so a pairing learned between two separate reads cannot split the match, and an exact match holds without consulting the pairing map at all
 + fix a linked id filtered message wait timing out after the pairing was learned: the waiter now compares canonical chat identities on each arrival, so a wait on the linked id matches an event published under the phone number chat, including a wait that started before the pairing was learned
 + fix a merge losing a pending edit announcement when both copies carry a confirmed edit to the same body: the pending mark now moves onto the surviving phone number row before the duplicate lid row is deleted, so an exact retry of the lid edit recovers the survivor instead of staying silent, while two clear copies stay clear

@@ -2792,9 +2792,16 @@ impl Store {
     /// Comparing two separately locked canonical reads instead
     /// could disagree when a pairing is learned between them, and
     /// discard an event whose chat exactly matches its filter.
+    /// Two chats that are not linked ids cannot match through a
+    /// pairing, so they compare false without taking the lock:
+    /// a waiter examining a non-matching event must not block on
+    /// the store connection while a merge holds it.
     pub fn same_canonical_chat(&self, session: &SessionId, a: &Jid, b: &Jid) -> bool {
         if a == b {
             return true;
+        }
+        if a.kind() != JidKind::Lid && b.kind() != JidKind::Lid {
+            return false;
         }
         let conn = self.lock();
         canonical_chat_conn(&conn, session.as_str(), a)
