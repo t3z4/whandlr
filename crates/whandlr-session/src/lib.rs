@@ -55,6 +55,14 @@ pub struct DaemonConfig {
     pub max_sessions: usize,
     pub adapter_mode: AdapterMode,
     pub owner: OwnerConfig,
+    /// A session that must exist for the start to proceed, checked
+    /// after the daemon lock is acquired and before any
+    /// initialization. `session owner-set` sets this to its target:
+    /// the pre-check runs before the lock is held, so without the
+    /// recheck a display probe holding the lock at pre-check time
+    /// would let a missing target start the daemon first, backfill
+    /// other sessions, and only then fail on the missing target.
+    pub require_session: Option<SessionId>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -737,6 +745,7 @@ impl Daemon {
             max_sessions: whandlr_core::DEFAULT_MAX_SESSIONS,
             adapter_mode: AdapterMode::Fake,
             owner: OwnerConfig::NotConfigured,
+            require_session: None,
         })
         .await
     }
@@ -782,6 +791,15 @@ impl Daemon {
             return Err(SessionError::Locked("daemon".to_owned()));
         }
         let store = Arc::new(Store::open(&cfg.data_dir.join("whandlr.db"))?);
+        // A required session is rechecked here, after the lock is
+        // held and before any initialization: the caller pre-check
+        // runs before the lock is held, so a missing target must
+        // fail before reconciliation, owner backfill, or autostart.
+        if let Some(required) = &cfg.require_session {
+            if store.session(required)?.is_none() {
+                return Err(SessionError::NotFound);
+            }
+        }
         let audit_key = load_or_create_audit_key(&cfg.data_dir)?;
         // No actor can be running yet at daemon start: the daemon
         // lock above guarantees a single daemon, and actors are only
@@ -5304,6 +5322,7 @@ mod tests {
             max_sessions: 20,
             adapter_mode: AdapterMode::Fake,
             owner: OwnerConfig::NotConfigured,
+            require_session: None,
         }
     }
 
@@ -5519,6 +5538,81 @@ mod tests {
             "a daemon start must survive a lock held only briefly"
         );
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_start_with_a_missing_required_session_fails_before_side_effects() -> TestResult {
+        // The owner-set pre-check runs before the daemon lock is
+        // held, so it defers when a display probe holds the lock.
+        // The start must recheck its required target after
+        // acquiring the lock and before any initialization, or a
+        // mistyped target would backfill other sessions first and
+        // only then fail.
+        let mut cfg = test_cfg("require-missing");
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let data_dir = cfg.data_dir.clone();
+        let other = SessionId::new("require-missing-other")?;
+        let own_pn = Jid::parse("15550100007@s.whatsapp.net")?;
+        let own_lid = Jid::parse("27170734866655@lid")?;
+        {
+            let store = Store::open(&cfg.data_dir.join("whandlr.db"))?;
+            store.register_session(&other, false)?;
+            store.set_session_state(&other, "created", Some(&own_pn))?;
+            store.record_lid_pn_pair(&other, &own_lid, &own_pn)?;
+            assert_eq!(
+                store.owner_jid(&other)?,
+                None,
+                "the other session must start with no owner bound"
+            );
+        }
+        cfg.require_session = Some(SessionId::new("require-missing-typo")?);
+        let outcome = start_daemon_bounded(cfg);
+        assert!(
+            matches!(outcome, Some(Err(SessionError::NotFound))),
+            "a missing required session must fail the start"
+        );
+        let store = Store::open(&data_dir.join("whandlr.db"))?;
+        assert_eq!(
+            store.owner_jid(&other)?,
+            None,
+            "the failed start must not bind the other session's owner"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_start_with_an_existing_required_session_starts() -> TestResult {
+        let mut cfg = test_cfg("require-existing");
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let data_dir = cfg.data_dir.clone();
+        let other = SessionId::new("require-existing-other")?;
+        {
+            let store = Store::open(&cfg.data_dir.join("whandlr.db"))?;
+            store.register_session(&other, false)?;
+        }
+        cfg.require_session = Some(other);
+        let outcome = run_bounded(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let daemon = Daemon::start(cfg).await;
+                if let Ok(daemon) = &daemon {
+                    daemon.shutdown().await;
+                }
+                daemon.map(|_| ())
+            })
+        });
+        assert!(
+            matches!(outcome, Some(Ok(()))),
+            "an existing required session must not block the start"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+        Ok(())
     }
 
     #[cfg(unix)]

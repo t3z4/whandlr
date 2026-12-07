@@ -1568,6 +1568,7 @@ fn daemon_config(cli: &Cli, adapter: Adapter) -> DaemonConfig {
         owner: whandlr_core::OwnerConfig::from_env_value(
             std::env::var("WHANDLR_OWNER_JID").ok().as_deref(),
         ),
+        require_session: None,
     }
 }
 
@@ -3391,15 +3392,23 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
     let line = prompt_line("Type the new owner number to confirm: ")?;
     confirm_owner_set(&data_dir(cli), &sid, &new_owner, &digits, &line)?;
     ensure_owner_set_session_exists(&data_dir(cli), &sid)?;
-    let daemon = Daemon::start(daemon_config(cli, Adapter::Upstream))
-        .await
-        .map_err(|e| {
-            CliError::rejected(format!(
-                "could not start an in-process daemon ({e}). If the main daemon is \
-                 already running it holds the session lock; stop it first, then \
-                 run this command again."
-            ))
-        })?;
+    // The start rechecks the target after acquiring the lock, so
+    // a missing session fails before initialization even when a
+    // display probe held the lock at pre-check time. A missing
+    // target surfaces with the pre-check's exact error, not a
+    // start failure.
+    let mut daemon_cfg = daemon_config(cli, Adapter::Upstream);
+    daemon_cfg.require_session = Some(sid.clone());
+    let daemon = Daemon::start(daemon_cfg).await.map_err(|e| {
+        if matches!(&e, whandlr_session::SessionError::NotFound) {
+            return CliError::general("changing the trusted owner failed: session not found");
+        }
+        CliError::rejected(format!(
+            "could not start an in-process daemon ({e}). If the main daemon is \
+             already running it holds the session lock; stop it first, then \
+             run this command again."
+        ))
+    })?;
     let result = daemon.set_owner(
         &Caller::Local,
         &sid,
