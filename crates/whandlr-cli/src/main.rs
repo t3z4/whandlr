@@ -7362,11 +7362,7 @@ mod tests {
         } else {
             DaemonIdentity::NotDaemon
         };
-        let decision = daemon_stop_plan_with(
-            &dir,
-            |_| DaemonLockState::Held,
-            |_| identity,
-        );
+        let decision = daemon_stop_plan_with(&dir, |_| DaemonLockState::Held, |_| identity);
         if cfg!(all(
             unix,
             not(any(target_os = "linux", target_os = "macos"))
