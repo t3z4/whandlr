@@ -6356,6 +6356,83 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pid_holds_daemon_lock_matches_only_the_lock_holder() -> TestResult {
+        // This process holds the lock, so its own pid matches; an
+        // unrelated live process never does, even while the lock is
+        // held.
+        use fs2::FileExt;
+        let dir = guard_temp_dir("stop-lock-holder");
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(dir.join("daemon.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        assert!(
+            pid_holds_daemon_lock(&dir, std::process::id() as i32),
+            "the process holding the lock must be recognised as its holder"
+        );
+        let mut other = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .map_err(bx)?;
+        let other_pid = other.id() as i32;
+        assert!(
+            !pid_holds_daemon_lock(&dir, other_pid),
+            "an unrelated live process must not count as the lock holder"
+        );
+        let _ = other.kill();
+        let _ = other.wait();
+        drop(lock_file);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn daemon_stop_plan_refuses_a_recorded_pid_that_does_not_hold_the_lock() -> TestResult {
+        // A replacement daemon holds the lock but has not published
+        // its pid yet, while the pid file still names the previous
+        // daemon's pid, now recycled to an unrelated process: stop
+        // must signal nothing and must not remove the pid file.
+        use fs2::FileExt;
+        let dir = guard_temp_dir("stop-not-holder");
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(dir.join("daemon.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        let mut other = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .map_err(bx)?;
+        let other_pid = other.id() as i32;
+        std::fs::write(dir.join("daemon.pid"), other_pid.to_string())?;
+        let decision = daemon_stop_plan(&dir);
+        assert_eq!(decision, DaemonStopDecision::PidNotLockHolder);
+        assert!(
+            dir.join("daemon.pid").exists(),
+            "the pid file must stay while a daemon is running"
+        );
+        // The same plan signals the pid that does hold the lock.
+        std::fs::write(
+            dir.join("daemon.pid"),
+            (std::process::id() as i32).to_string(),
+        )?;
+        assert_eq!(
+            daemon_stop_plan(&dir),
+            DaemonStopDecision::Signal(std::process::id() as i32)
+        );
+        let _ = other.kill();
+        let _ = other.wait();
+        drop(lock_file);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn rest_pair_backend_drives_the_daemon_pairing_endpoints() -> TestResult {
         let fake = Arc::new(FakeRest::new(None, "pairing"));
