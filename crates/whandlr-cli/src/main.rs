@@ -6685,6 +6685,63 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn owner_prompt_blocking_read_returns_none_on_sigint() -> TestResult {
+        // A terminal that cannot be reopened is read blocking,
+        // with no flags changed: the read runs in a helper thread
+        // and the waiter watches the wake pipe, so a SIGINT
+        // recorded while the read waits still cancels the prompt
+        // instead of leaving it blocked until the next keypress.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        use std::sync::mpsc::channel;
+        let mut fds = [0; 2];
+        assert_eq!(
+            unsafe { libc::pipe(fds.as_mut_ptr()) },
+            0,
+            "creating the test pipe failed"
+        );
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        let (ready_tx, ready_rx) = channel::<()>();
+        let (outcome_tx, outcome_rx) = channel();
+        let reader = std::thread::spawn(move || {
+            let guard = OwnerPromptSigintGuard::install();
+            let outcome = if ready_tx.send(()).is_err() {
+                Err(CliError::general("sending the reader ready signal failed"))
+            } else {
+                guard.read_line(read_fd, false)
+            };
+            let _ = outcome_tx.send(outcome);
+        });
+        ready_rx.recv().map_err(bx)?;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        unsafe {
+            libc::raise(libc::SIGINT);
+        }
+        let outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the blocking prompt reader did not return within 5 seconds of SIGINT")?;
+        let _ = reader.join();
+        let line = outcome.map_err(bx)?;
+        assert!(
+            line.is_none(),
+            "a SIGINT during a blocking prompt read must still cancel the prompt, got {line:?}"
+        );
+        // Closing the write end lets the abandoned helper
+        // thread's read reach EOF and exit before the read end
+        // is closed.
+        unsafe {
+            libc::close(write_fd);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        unsafe {
+            libc::close(read_fd);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn owner_prompt_read_returns_a_typed_line_and_eof() -> TestResult {
         // The guarded read still returns ordinary input unchanged:
         // a typed line, and an empty line at EOF, so EOF keeps
