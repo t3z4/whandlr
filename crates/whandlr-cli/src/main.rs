@@ -7915,6 +7915,171 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn open_prompt_input_keeps_a_vmin_positive_terminal_on_the_blocking_read() -> TestResult {
+        // A noncanonical terminal with VMIN>0 and no timer
+        // also preserves its read threshold: a blocking read
+        // waits for a full threshold, while the reopened
+        // nonblocking path can accept a line early. After the
+        // first read returns a full threshold of digits, the
+        // timeout read would return a lone newline below the
+        // threshold and complete the line, although the
+        // inherited read would keep waiting for more bytes. It
+        // must fall back to the inherited descriptor, read
+        // blocking in the cancellable worker.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag &= !libc::ICANON;
+        termios.c_cc[libc::VMIN] = 7;
+        termios.c_cc[libc::VTIME] = 0;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        let input = open_prompt_input_for(slave);
+        assert!(
+            input.file.is_none() && !input.nonblocking,
+            "a VMIN>0 terminal must fall back to the inherited descriptor, read blocking"
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_blocking_read_waits_for_a_full_threshold_after_a_partial_line() -> TestResult {
+        // A noncanonical terminal with VMIN=7 keeps its read
+        // threshold across reads: after the first read returns
+        // the seven digits, a newline typed later is one byte,
+        // below the threshold, so the blocking read keeps
+        // waiting for more bytes instead of completing the
+        // line. Send the digits and the newline in separate
+        // batches, with a pause between them so the first read
+        // has already returned the digits; then assert the
+        // newline alone does not complete the read within a
+        // bounded wait, and cancel it with SIGINT.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag &= !libc::ICANON;
+        termios.c_cc[libc::VMIN] = 7;
+        termios.c_cc[libc::VTIME] = 0;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        use std::sync::mpsc::channel;
+        use std::sync::Arc;
+        let guard = Arc::new(OwnerPromptSigintGuard::install());
+        let guard_in = Arc::clone(&guard);
+        let (outcome_tx, outcome_rx) = channel();
+        let reader = std::thread::spawn(move || {
+            let outcome = guard_in.read_line(slave, false);
+            let _ = outcome_tx.send(outcome);
+        });
+        let blocked_since = std::time::Instant::now();
+        while !guard.reader_is_blocked() {
+            assert!(
+                blocked_since.elapsed() <= std::time::Duration::from_secs(5),
+                "the blocking reader did not block in its read within 5 seconds"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let digits = "1555010";
+        assert_eq!(
+            unsafe { libc::write(master, digits.as_ptr().cast(), digits.len()) },
+            digits.len() as isize,
+            "writing the digits to the pty failed"
+        );
+        // Give the first read time to return the digits, so
+        // the newline arrives while the helper is already in
+        // its second read, not queued behind the digits.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let newline = "\n";
+        assert_eq!(
+            unsafe { libc::write(master, newline.as_ptr().cast(), newline.len()) },
+            newline.len() as isize,
+            "writing the newline to the pty failed"
+        );
+        // The newline alone is below the threshold, so the
+        // read must not complete: a bounded wait that returns
+        // an outcome means the line was accepted early.
+        assert!(
+            matches!(
+                outcome_rx.recv_timeout(std::time::Duration::from_millis(500)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "a lone newline below the threshold must not complete the read"
+        );
+        assert_eq!(
+            unsafe { libc::raise(libc::SIGINT) },
+            0,
+            "raising SIGINT failed"
+        );
+        let outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the prompt read did not return after SIGINT within 5 seconds")?;
+        let _ = reader.join();
+        let line = outcome.map_err(bx)?;
+        assert_eq!(line, None, "SIGINT must cancel the blocking read");
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn open_prompt_input_keeps_an_interbyte_timer_terminal_on_the_blocking_read() -> TestResult {
         // A noncanonical terminal with both VMIN and VTIME
         // nonzero waits for a full threshold or for the
