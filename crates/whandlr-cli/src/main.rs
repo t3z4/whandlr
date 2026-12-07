@@ -3140,14 +3140,114 @@ static OWNER_PROMPT_INTERRUPTED: std::sync::atomic::AtomicBool =
 static OWNER_PROMPT_WAKE_WRITE: std::sync::atomic::AtomicI32 =
     std::sync::atomic::AtomicI32::new(-1);
 
+/// Handlers currently running: the handler increments this before
+/// touching the wake descriptor and decrements it when done, so the
+/// guard's teardown can wait until no handler holds the descriptor
+/// before closing it. Without the wait, a handler preempted between
+/// loading the descriptor and writing could write its byte into a
+/// descriptor the prompt already closed and another file reopened.
+#[cfg(unix)]
+static OWNER_PROMPT_HANDLER_IN_FLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 #[cfg(unix)]
 extern "C" fn owner_prompt_sigint_handler(_signal: libc::c_int) {
+    OWNER_PROMPT_HANDLER_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     OWNER_PROMPT_INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
     let fd = OWNER_PROMPT_WAKE_WRITE.load(std::sync::atomic::Ordering::SeqCst);
     if fd >= 0 {
         let byte = [1u8; 1];
         unsafe {
             libc::write(fd, byte.as_ptr().cast(), byte.len());
+        }
+    }
+    OWNER_PROMPT_HANDLER_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Create the guard's self-pipe: `pipe2` where libc declares it,
+/// plain `pipe` with the flags set by hand on Apple targets, where
+/// the locked libc does not declare `pipe2` and the release matrix
+/// still builds the CLI. Returns `None` when the pipe cannot be
+/// created, and the prompt falls back to the flag alone.
+#[cfg(unix)]
+fn create_wake_pipe() -> Option<(libc::c_int, libc::c_int)> {
+    let mut fds = [-1; 2];
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return None;
+        }
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        for fd in &fds {
+            if !set_wake_pipe_flags(*fd) {
+                for fd in &fds {
+                    unsafe {
+                        libc::close(*fd);
+                    }
+                }
+                return None;
+            }
+        }
+    }
+    let [read, write] = fds;
+    Some((read, write))
+}
+
+/// Set O_NONBLOCK and FD_CLOEXEC on one wake pipe descriptor.
+/// Apple-only: the other platforms get both atomically from
+/// `pipe2`.
+#[cfg(target_vendor = "apple")]
+fn set_wake_pipe_flags(fd: libc::c_int) -> bool {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return false;
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return false;
+    }
+    let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if fd_flags < 0 {
+        return false;
+    }
+    (unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) }) >= 0
+}
+
+/// RAII guard that sets O_NONBLOCK on `fd` for the prompt read
+/// and restores its flags on drop. The terminal flushes the unread
+/// line when Ctrl-C generates SIGINT, so a blocking read started
+/// after `poll` reported input could wait forever on a line that
+/// no longer exists; with O_NONBLOCK that read fails at once with
+/// EAGAIN and the loop re-polls the wake pipe instead.
+#[cfg(unix)]
+struct FdNonblockGuard {
+    fd: libc::c_int,
+    flags: libc::c_int,
+}
+
+#[cfg(unix)]
+impl FdNonblockGuard {
+    fn set(fd: libc::c_int) -> Option<Self> {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return None;
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return None;
+        }
+        Some(Self { fd, flags })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FdNonblockGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::fcntl(self.fd, libc::F_SETFL, self.flags);
         }
     }
 }
@@ -3169,12 +3269,11 @@ struct OwnerPromptSigintGuard {
 impl OwnerPromptSigintGuard {
     fn install() -> Self {
         OWNER_PROMPT_INTERRUPTED.store(false, std::sync::atomic::Ordering::SeqCst);
-        let mut fds = [-1; 2];
         let mut wake_read = -1;
         let mut wake_write = -1;
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } == 0 {
-            wake_read = fds[0];
-            wake_write = fds[1];
+        if let Some((read, write)) = create_wake_pipe() {
+            wake_read = read;
+            wake_write = write;
             OWNER_PROMPT_WAKE_WRITE.store(wake_write, std::sync::atomic::Ordering::SeqCst);
         }
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -3206,17 +3305,22 @@ impl OwnerPromptSigintGuard {
     /// on the input and on the guard's self-pipe, so a signal
     /// recorded on any thread wakes the wait at once; the pipe
     /// byte is what covers a signal that arrives after the flag
-    /// check but before the wait blocks. Reads through libc
-    /// directly: `std::io::Stdin::read_line` retries after EINTR,
-    /// so it would resume blocking after the signal instead of
-    /// noticing the interruption. A completed line is only
-    /// returned when no interruption was recorded, so Ctrl-C always
-    /// wins over a line typed at the same moment. Invalid UTF-8 is
-    /// an ordinary read error, like `prompt_line`. Bytes after the
-    /// newline in the same read are dropped: nothing else in this
-    /// command reads stdin.
+    /// check but before the wait blocks. The flag is rechecked
+    /// after `poll` reports input and the read runs nonblocking,
+    /// so a line the terminal flushed on Ctrl-C cannot leave the
+    /// read blocked: it fails with EAGAIN and the loop re-polls
+    /// the wake pipe instead. Reads through libc directly:
+    /// `std::io::Stdin::read_line` retries after EINTR, so it
+    /// would resume blocking after the signal instead of noticing
+    /// the interruption. A completed line is only returned when no
+    /// interruption was recorded, so Ctrl-C always wins over a line
+    /// typed at the same moment. Invalid UTF-8 is an ordinary read
+    /// error, like `prompt_line`. Bytes after the newline in the
+    /// same read are dropped: nothing else in this command reads
+    /// stdin.
     fn read_line(&self, fd: std::os::unix::io::RawFd) -> CliResult<Option<String>> {
         use std::io::ErrorKind;
+        let _nonblock = FdNonblockGuard::set(fd);
         let mut line: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 64];
         loop {
@@ -3255,6 +3359,12 @@ impl OwnerPromptSigintGuard {
             if input.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) == 0 {
                 continue;
             }
+            // Recheck before reading: a signal that arrived after
+            // poll reported input must cancel instead of blocking
+            // on a line the terminal may already have flushed.
+            if Self::interrupted() {
+                return Ok(None);
+            }
             let read = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
             if read < 0 {
                 let err = std::io::Error::last_os_error();
@@ -3262,6 +3372,11 @@ impl OwnerPromptSigintGuard {
                     if Self::interrupted() {
                         return Ok(None);
                     }
+                    continue;
+                }
+                if err.kind() == ErrorKind::WouldBlock {
+                    // The line poll reported was flushed before the
+                    // read ran: loop back and re-poll the wake pipe.
                     continue;
                 }
                 return Err(CliError::general(format!("reading input failed: {err}")));
@@ -3305,6 +3420,13 @@ impl Drop for OwnerPromptSigintGuard {
             libc::sigaction(libc::SIGINT, &self.previous, std::ptr::null_mut());
         }
         OWNER_PROMPT_WAKE_WRITE.store(-1, std::sync::atomic::Ordering::SeqCst);
+        // Wait until no handler holds the wake descriptor: a
+        // handler preempted between loading it and writing must
+        // finish its write into the still-open pipe before the
+        // descriptor can be closed and its number reused.
+        while OWNER_PROMPT_HANDLER_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            std::hint::spin_loop();
+        }
         if self.wake_read >= 0 {
             unsafe {
                 libc::close(self.wake_read);
