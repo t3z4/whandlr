@@ -2892,14 +2892,17 @@ impl Store {
         // is the same exposure Store::open already carries.
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NONBLOCK)
                 .open(path)
                 .ok()?;
             let meta = file.metadata().ok()?;
-            if !meta.is_file() {
+            // A multiply linked database is refused by Store::open,
+            // so the probe defers rather than reporting the session
+            // missing for a path the startup would refuse.
+            if !meta.is_file() || meta.nlink() > 1 {
                 return None;
             }
         }
@@ -2915,11 +2918,20 @@ impl Store {
         // behind in a writable data directory. With WAL content
         // the rows live in the WAL too, so only a normal read-only
         // open sees them; a WAL-blind read must never stand in
-        // for it.
-        let wal_has_content = std::fs::metadata(path.with_extension("db-wal"))
-            .map(|meta| meta.len() > 0)
-            .unwrap_or(false);
+        // for it. A WAL whose index is missing would have its
+        // sidecar created by that open, so the probe stays
+        // undecided instead of writing one. Inspection failures
+        // are undecidable too: only a confirmed absence, or empty
+        // content, selects the immutable path.
+        let wal_has_content = match std::fs::metadata(path.with_extension("db-wal")) {
+            Ok(meta) => meta.len() > 0,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return None,
+        };
         let conn = if wal_has_content {
+            if !path.with_extension("db-shm").exists() {
+                return None;
+            }
             Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?
         } else {
             match Self::path_as_immutable_uri(path) {
@@ -2929,10 +2941,10 @@ impl Store {
                         | rusqlite::OpenFlags::SQLITE_OPEN_URI,
                 )
                 .ok()?,
-                None => {
-                    Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                        .ok()?
-                }
+                // Without a URI the immutable open cannot be
+                // built: stay undecided rather than falling back
+                // to a read-only open that would create sidecars.
+                None => return None,
             }
         };
         // A valid database with no sessions table cannot hold a
@@ -7767,6 +7779,79 @@ mod tests {
             Store::session_exists_read_only(&path, &missing),
             Some(false),
             "a store without a sessions table holds no session"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_exists_read_only_defers_for_a_hard_linked_store() {
+        // Store::open refuses a database with more than one hard
+        // link, so the probe must defer rather than report the
+        // session missing for a path the startup would refuse.
+        let dir =
+            std::env::temp_dir().join(format!("whandlr-store-hardlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("whandlr.db");
+        {
+            let store = Store::open(&path).unwrap();
+            store
+                .register_session(&SessionId::new("alpha").unwrap(), false)
+                .unwrap();
+        }
+        std::fs::hard_link(&path, dir.join("whandlr-other.db")).unwrap();
+        let missing = SessionId::new("no-such-session").unwrap();
+        assert_eq!(
+            Store::session_exists_read_only(&path, &missing),
+            None,
+            "a hard-linked store path is unjudgeable, not absent"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_exists_read_only_returns_none_for_wal_content_without_an_index() {
+        // A WAL file with content but no -shm index cannot be read
+        // without creating the index: the probe stays undecided
+        // instead of writing a sidecar. The fixture copies the
+        // database and its WAL while the writer is still open, so
+        // the copy keeps un-checkpointed content without an index.
+        let dir =
+            std::env::temp_dir().join(format!("whandlr-store-wal-no-shm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("source.db");
+        let path = dir.join("whandlr.db");
+        let wal_path = dir.join("whandlr.db-wal");
+        {
+            let conn = Connection::open(&src).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL; \
+                 CREATE TABLE sessions (id TEXT PRIMARY KEY); \
+                 INSERT INTO sessions (id) VALUES ('alpha');",
+            )
+            .unwrap();
+            std::fs::copy(&src, &path).unwrap();
+            std::fs::copy(dir.join("source.db-wal"), &wal_path).unwrap();
+        }
+        assert!(
+            wal_path.exists() && wal_path.metadata().unwrap().len() > 0,
+            "the fixture must leave WAL content behind"
+        );
+        assert!(
+            !dir.join("whandlr.db-shm").exists(),
+            "the fixture must leave no index behind"
+        );
+        let present = SessionId::new("alpha").unwrap();
+        assert_eq!(
+            Store::session_exists_read_only(&path, &present),
+            None,
+            "WAL content without an index is unjudgeable"
+        );
+        assert!(
+            !dir.join("whandlr.db-shm").exists(),
+            "the probe must not create the index"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
