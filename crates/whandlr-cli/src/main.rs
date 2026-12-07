@@ -1769,31 +1769,41 @@ fn daemon_stop_decision(pid_raw: Option<&str>, lock_held: bool) -> DaemonStopDec
     }
 }
 
-/// Whether the daemon lock is held by a persistent holder. Display
-/// probes such as `session owner` briefly take the lock to tell a
-/// running daemon from a stopped one, so a single observation can
-/// catch a probe mid-flight and mistake it for a running daemon.
-/// A probe lets go within microseconds; a running daemon holds the
-/// lock for its lifetime, so a second look after a short delay
-/// tells them apart.
-fn daemon_lock_held_persistently(dir: &std::path::Path) -> bool {
-    if !daemon_lock_held(dir) {
-        return false;
-    }
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    daemon_lock_held(dir)
-}
-
 /// Read the local daemon state for `dir` and apply the side effect the
 /// decision calls for before any signal: a stale pid file is removed.
-/// The lock observation is the persistent one above, so a display
-/// probe holding the lock for a moment can never authorize a signal.
 /// Returns the decision; the caller only signals on
 /// [`DaemonStopDecision::Signal`].
 fn daemon_stop_plan(dir: &std::path::Path) -> DaemonStopDecision {
+    daemon_stop_plan_with(dir, daemon_lock_held, daemon_pid_is_daemon)
+}
+
+/// The stop plan with its two local observations injected, so tests
+/// can script them: whether the daemon lock is held, and whether a
+/// pid identifies the running daemon. A signal needs both: a lock
+/// that is still held a short delay later, which is how a display
+/// probe holding the lock for a moment is told apart from a daemon
+/// holding it for its lifetime, and a pid whose command line starts
+/// a daemon serve, which is how a stale pid file naming a recycled
+/// pid is told apart from the daemon itself.
+fn daemon_stop_plan_with(
+    dir: &std::path::Path,
+    lock_held: impl Fn(&std::path::Path) -> bool,
+    pid_is_daemon: impl Fn(i32) -> bool,
+) -> DaemonStopDecision {
     let pid_path = dir.join("daemon.pid");
     let raw = read_file_guarded(&pid_path).ok();
-    let decision = daemon_stop_decision(raw.as_deref(), daemon_lock_held_persistently(dir));
+    let held = if lock_held(dir) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        lock_held(dir)
+    } else {
+        false
+    };
+    let mut decision = daemon_stop_decision(raw.as_deref(), held);
+    if let DaemonStopDecision::Signal(pid) = decision {
+        if !pid_is_daemon(pid) {
+            decision = DaemonStopDecision::StalePidFile;
+        }
+    }
     if decision == DaemonStopDecision::StalePidFile {
         let _ = std::fs::remove_file(&pid_path);
     }
@@ -2135,6 +2145,36 @@ fn daemon_pid_alive(dir: &std::path::Path) -> bool {
         let _ = pid;
         false
     }
+}
+
+/// Whether the process named by `pid` identifies itself as a
+/// running whandlr daemon: its command line starts a daemon serve.
+/// Lock contention alone never proves that, and a stale pid file
+/// can name any process the pid was recycled to, so the stop path
+/// only signals a pid that passes this check. On Unix the command
+/// line comes from /proc; a process that cannot be read, a zombie
+/// with an empty command line, and anything that is not a daemon
+/// serve all fail the check. On other platforms there is no
+/// process to verify, and the stop command refuses to signal
+/// there anyway, so the check passes the pid through unchanged.
+#[cfg(unix)]
+fn daemon_pid_is_daemon(pid: i32) -> bool {
+    let cmdline = match std::fs::read(format!("/proc/{pid}/cmdline")) {
+        Ok(cmdline) => cmdline,
+        Err(_) => return false,
+    };
+    let args: Vec<String> = cmdline
+        .split(|byte| *byte == 0)
+        .filter(|arg| !arg.is_empty())
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    args.get(1).is_some_and(|arg| arg == "daemon")
+        && args.get(2).is_some_and(|arg| arg == "serve")
+}
+
+#[cfg(not(unix))]
+fn daemon_pid_is_daemon(_pid: i32) -> bool {
+    true
 }
 
 /// Whether a daemon for this machine's data dir is running, judged
@@ -6148,40 +6188,21 @@ mod tests {
 
     #[test]
     fn daemon_stop_plan_ignores_a_lock_held_only_briefly() -> TestResult {
-        use fs2::FileExt;
         let dir = guard_temp_dir("stop-brief-lock");
-        // A pid file naming this live process: without the re-check
-        // the decision would be to signal it.
         std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        let lock_path = dir.join("daemon.lock");
-        let holder = std::thread::spawn(move || -> Result<(), String> {
-            let lock_file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&lock_path)
-                .map_err(|err| err.to_string())?;
-            lock_file
-                .try_lock_exclusive()
-                .map_err(|err| err.to_string())?;
-            let _ = tx.send(());
-            // A display probe holds the lock for microseconds; 5 ms
-            // is already far longer than any probe, yet far shorter
-            // than the re-check delay.
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            drop(lock_file);
-            Ok(())
-        });
-        // Wait until the holder owns the lock, so the first look
-        // inside the plan lands while it is held.
-        rx.recv_timeout(std::time::Duration::from_secs(5))
-            .map_err(bx)?;
-        let decision = daemon_stop_plan(&dir);
-        holder
-            .join()
-            .map_err(|_| bx("lock holder thread panicked"))?
-            .map_err(bx)?;
+        // The lock reads as held once, then free: a display probe
+        // holding it for a moment, not a daemon. The observations
+        // are scripted, so no thread timing is involved.
+        let first = std::cell::Cell::new(true);
+        let lock_held = |_| {
+            if first.get() {
+                first.set(false);
+                true
+            } else {
+                false
+            }
+        };
+        let decision = daemon_stop_plan_with(&dir, lock_held, |_| true);
         assert_eq!(
             decision,
             DaemonStopDecision::StalePidFile,
@@ -6197,16 +6218,9 @@ mod tests {
 
     #[test]
     fn daemon_stop_plan_still_signals_a_persistently_held_lock() -> TestResult {
-        use fs2::FileExt;
         let dir = guard_temp_dir("stop-held-lock");
         std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
-        let lock_file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join("daemon.lock"))?;
-        lock_file.try_lock_exclusive()?;
-        let decision = daemon_stop_plan(&dir);
+        let decision = daemon_stop_plan_with(&dir, |_| true, |_| true);
         assert!(
             matches!(decision, DaemonStopDecision::Signal(_)),
             "a lock held for the whole check still authorizes the signal, got {decision:?}"
@@ -6215,9 +6229,17 @@ mod tests {
             dir.join("daemon.pid").exists(),
             "a signalled pid file is kept"
         );
-        let _ = lock_file.unlock();
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_pid_is_daemon_refuses_a_non_daemon_process() {
+        assert!(
+            !daemon_pid_is_daemon(std::process::id()),
+            "the test process is not a daemon serve"
+        );
     }
 
     #[test]
