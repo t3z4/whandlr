@@ -5487,6 +5487,7 @@ mod tests {
         std::fs::create_dir_all(&cfg.data_dir).unwrap();
         let lock_file = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .write(true)
             .open(cfg.data_dir.join("daemon.lock"))
             .unwrap();
