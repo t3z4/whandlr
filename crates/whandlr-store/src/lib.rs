@@ -16385,7 +16385,10 @@ mod tests {
             pending2, 1,
             "the second merge must mark the never-published repair: the row holds media no subscriber received"
         );
-        assert_eq!(seq2, 2, "the recovery mark must advance past the kept sequence");
+        assert_eq!(
+            seq2, 2,
+            "the recovery mark must advance past the kept sequence"
+        );
         assert!(
             snapshot.is_some(),
             "the redelivery must surface the merged survivor while the mark stands"
@@ -17243,12 +17246,18 @@ mod tests {
         fill.media = Some(media_meta("image/jpeg", 100));
         let (stored_fill, snapshot_fill, seq_fill) =
             store.upsert_message_snapshot(&session, &fill).unwrap();
-        assert!(!stored_fill, "control: the losing caption stores nothing new");
+        assert!(
+            !stored_fill,
+            "control: the losing caption stores nothing new"
+        );
         assert!(
             snapshot_fill.is_some(),
             "control: the fill returns the filled survivor as a snapshot"
         );
-        assert_eq!(seq_fill, 1, "control: the first snapshot carries sequence 1");
+        assert_eq!(
+            seq_fill, 1,
+            "control: the first snapshot carries sequence 1"
+        );
         let (pending_f, seq_f, media_from_edit): (i64, i64, i64) = {
             let conn = store.lock();
             conn.query_row(
@@ -17271,9 +17280,11 @@ mod tests {
         // A second redelivery of the same losing caption surfaces
         // the survivor again, so a second ack for sequence 1 is
         // outstanding.
-        let (stored_b, snapshot_b, seq_b) =
-            store.upsert_message_snapshot(&session, &fill).unwrap();
-        assert!(!stored_b, "control: the second redelivery stores nothing new");
+        let (stored_b, snapshot_b, seq_b) = store.upsert_message_snapshot(&session, &fill).unwrap();
+        assert!(
+            !stored_b,
+            "control: the second redelivery stores nothing new"
+        );
         assert!(
             snapshot_b.is_some(),
             "control: the second redelivery surfaces the survivor"
