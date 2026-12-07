@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ fix a recovered edit after a thread merge publishing under the old chat: the published event now names the canonical thread the row lives in, the same thread the acknowledgement uses, so a subscriber waiting on that thread matches the event instead of the update staying invisible until the history is reloaded
 + fix an exact edit retry staying silent when its address later became an alias for another row: the recovery now recognises the retry through the edit id's own alias, which names the literal row the delivery addresses, and recovers that row instead of the row the address now resolves to, while a redelivery whose alias names a different row than its address stays silent
 + fix a duplicate edit recovery publishing another row's pending content when the edit alias names a different row than the delivery targets: the recovery is granted only when the alias evidence identifies the same row, so the mismatched redelivery stays a silent duplicate
 + fix a published chained edit republishing on every redelivery: the edit snapshot now carries its canonical row id, resolved inside the apply transaction, and the actor acknowledges exactly that row, so the mark clears after the first publish and a further redelivery stays silent, while an ordinary message acknowledgement still names its own row

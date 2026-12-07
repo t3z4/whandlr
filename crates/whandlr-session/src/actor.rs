@@ -1040,6 +1040,24 @@ impl SessionActor {
                             .clone()
                             .unwrap_or_else(|| message.id.clone())
                     });
+                    // The published event names the same thread as
+                    // the acknowledgement below: the canonical
+                    // chat, the thread the row lives in. A
+                    // delivery can arrive under the pre-merge
+                    // form of the chat while the row already sits
+                    // under the canonical form, and the event
+                    // keeps the delivery's chat unless it is
+                    // rewritten here. A subscriber waiting on the
+                    // canonical thread would then never match the
+                    // event, and the mark still clears under the
+                    // canonical chat after the send, so the update
+                    // would stay invisible until the history was
+                    // reloaded. The pre-merge thread no longer
+                    // exists once the threads merge, so no
+                    // subscriber waits on it.
+                    if let Some(stored) = event.message.as_mut() {
+                        stored.chat_jid = chat_jid.clone();
+                    }
                     published_row = Some((chat_jid, row_id));
                 }
                 // The published content, captured before the send
