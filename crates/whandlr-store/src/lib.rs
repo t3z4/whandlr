@@ -4740,13 +4740,15 @@ impl Store {
                 )?;
             }
         }
-        // A delivery-route edit owes its announcement until the
+        // A publishing-route edit owes its announcement until the
         // actor publishes it, exactly as on the normal edit path:
         // mark the row, so an interruption between this commit and
         // the hub send leaves the mark for a later redelivery to
-        // recover through the Duplicate path. A stale refusal
-        // stores nothing new, so it marks nothing.
-        if !stale_edit {
+        // recover through the Duplicate path. Only the snapshot
+        // variant marks: the snapshot is the promise to publish.
+        // A stale refusal stores nothing new, so it marks
+        // nothing.
+        if !stale_edit && want_snapshot {
             tx.execute(
                 "UPDATE messages SET pending_publish = 1 \
                  WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
@@ -5662,14 +5664,18 @@ impl Store {
         if changed == 0 {
             return Ok((EditOutcome::Missing, None));
         }
-        // A delivery-route edit owes its announcement until the
-        // actor publishes it: mark the row, so an interruption
-        // between this commit and the hub send leaves the mark
-        // for a later redelivery to recover through the Duplicate
-        // path above. Body only callers (the daemon's own edit
-        // receipt) announce nothing through this path, so they
-        // mark nothing.
-        if delivery_aware {
+        // A publishing-route edit owes its announcement until
+        // the actor publishes it: mark the row, so an
+        // interruption between this commit and the hub send
+        // leaves the mark for a later redelivery to recover
+        // through the Duplicate path above. Only the snapshot
+        // variant marks: the snapshot is the promise to
+        // publish, and the publisher clears the mark after the
+        // hub send. Persist only callers (the overflow sink,
+        // body only edits) announce nothing through this path,
+        // so they mark nothing and an unchanged plain replay
+        // of their rows stays silent.
+        if delivery_aware && want_snapshot {
             tx.execute(
                 "UPDATE messages SET pending_publish = 1 \
                  WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
