@@ -7072,8 +7072,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn rest_client_refuses_https_without_a_daemon_certificate() -> TestResult {
+    #[tokio::test]
+    async fn rest_client_refuses_https_without_a_daemon_certificate() -> TestResult {
         let dir = guard_temp_dir("https-cert");
         let cli_for = |api_url: &str| Cli {
             json: false,
@@ -7082,23 +7082,154 @@ mod tests {
             token: None,
             command: None,
         };
-        let err = match Rest::new(&cli_for("https://127.0.0.1:9741")) {
-            Ok(_) => {
-                return Err("an HTTPS client was built without a daemon certificate".into());
-            }
-            Err(err) => err,
-        };
+        // Construction is lazy now: building the Rest value must not
+        // refuse, so a local-only command can dispatch first. The
+        // refusal moves to the first REST use, with the same error.
+        let rest = Rest::new(&cli_for("https://127.0.0.1:9741")).map_err(bx)?;
+        let err = rest
+            .require_daemon()
+            .await
+            .expect_err("an HTTPS client without a daemon certificate must refuse");
         assert!(
             err.message.contains("no daemon certificate was found"),
             "the refusal must name the missing certificate: {}",
             err.message
         );
-        // Plain HTTP loopback never needs a certificate.
-        let _ = Rest::new(&cli_for("http://127.0.0.1:9741")).map_err(bx)?;
+        // Plain HTTP loopback never needs a certificate, so its first
+        // REST use reaches the daemon check instead.
+        let http = Rest::new(&cli_for("http://127.0.0.1:9741")).map_err(bx)?;
+        let err = http
+            .require_daemon()
+            .await
+            .expect_err("no daemon answers on plain HTTP either");
+        assert!(
+            err.message.contains("daemon is not running"),
+            "plain HTTP must fail on the absent daemon, not the certificate: {}",
+            err.message
+        );
         // Once the daemon certificate exists, the HTTPS client builds
-        // and pins it as its trust root.
+        // and pins it as its trust root, so its first REST use also
+        // reaches the daemon check.
         let _ = tls::ensure_tls_material(&dir, "127.0.0.1:9741").map_err(bx)?;
-        let _ = Rest::new(&cli_for("https://127.0.0.1:9741")).map_err(bx)?;
+        let rest = Rest::new(&cli_for("https://127.0.0.1:9741")).map_err(bx)?;
+        let err = rest
+            .require_daemon()
+            .await
+            .expect_err("no daemon answers on HTTPS either");
+        assert!(
+            err.message.contains("daemon is not running"),
+            "with a certificate the failure must be the absent daemon: {}",
+            err.message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_only_token_create_skips_the_rest_client_build() -> TestResult {
+        // B41: with an HTTPS API URL and no daemon certificate in the
+        // data dir, building the REST client refuses. A local-only
+        // command must never build it, so token creation completes.
+        let dir = guard_temp_dir("b41-token-create");
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: Some(Command::Token {
+                action: TokenCommand::Create {
+                    scope: TokenScope::Admin,
+                    session: None,
+                    save_cli: false,
+                },
+            }),
+        };
+        run(&cli).await.map_err(bx)?;
+        assert!(
+            dir.join("whandlr.db").exists(),
+            "token creation must reach the local store"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_set_reaches_its_own_gates_without_a_daemon_certificate() -> TestResult {
+        // B41, the reported shape: `session owner-set` is local-only,
+        // so with an HTTPS API URL and no daemon certificate it must
+        // reach its own gates (here the interactive-terminal gate,
+        // since a test has no terminal) instead of failing while
+        // building the REST client before dispatch.
+        let dir = guard_temp_dir("b41-owner-set");
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: Some(Command::Session {
+                action: SessionCommand::OwnerSet {
+                    id: "main".to_owned(),
+                    phone: "15550100009".to_owned(),
+                },
+            }),
+        };
+        let err = run(&cli)
+            .await
+            .expect_err("owner-set must fail in a non-interactive test run");
+        assert!(
+            !err.message.contains("no daemon certificate was found"),
+            "owner-set must not fail building the REST client: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("interactive terminal"),
+            "owner-set must reach its interactive-terminal gate: {}",
+            err.message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_commands_still_refuse_https_without_a_daemon_certificate() -> TestResult {
+        // Control for B41: a command that needs the daemon must keep
+        // the exact certificate refusal, at its first REST use.
+        let dir = guard_temp_dir("b41-rest-control");
+        let cli_for = |command: Command| Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: Some(command),
+        };
+        let err = run(&cli_for(Command::Session {
+            action: SessionCommand::Start {
+                id: "main".to_owned(),
+            },
+        }))
+        .await
+        .expect_err("session start must fail without a daemon certificate");
+        assert!(
+            err.message.contains("no daemon certificate was found"),
+            "session start must keep the certificate refusal: {}",
+            err.message
+        );
+        let err = run(&cli_for(Command::Chats {
+            action: ChatsCommand::List {
+                session: "main".to_owned(),
+                only_unread: false,
+                query: None,
+                limit: 100,
+                cursor: None,
+            },
+        }))
+        .await
+        .expect_err("chats list must fail without a daemon certificate");
+        assert!(
+            err.message.contains("no daemon certificate was found"),
+            "chats list must keep the certificate refusal: {}",
+            err.message
+        );
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
