@@ -1120,35 +1120,35 @@ fn state_name(value: &Value) -> Option<String> {
 
 #[derive(Clone)]
 struct Rest {
-    http: reqwest::Client,
+    http: std::sync::Arc<std::sync::OnceLock<Result<reqwest::Client, String>>>,
     base: String,
     token: Option<String>,
+    api_url: String,
+    data_dir: PathBuf,
 }
 
 /// Build the HTTP client for the configured API URL. For an `https://`
 /// URL the daemon self-signed certificate from the data dir is added as
 /// the only extra trust root; when that file is missing the client
 /// refuses with guidance instead of silently trusting any certificate.
-fn build_http_client(cli: &Cli) -> CliResult<reqwest::Client> {
+fn build_http_client_for(api_url: &str, dir: &Path) -> CliResult<reqwest::Client> {
     let mut builder = reqwest::Client::builder();
-    if configured_api_url(cli).starts_with("https://") {
-        let dir = data_dir(cli);
-        match tls::load_cert_pem(&dir) {
+    if api_url.starts_with("https://") {
+        match tls::load_cert_pem(dir) {
             Some(pem) => {
                 let cert = reqwest::Certificate::from_pem(pem.as_bytes()).map_err(|e| {
                     CliError::general(format!(
                         "parsing the daemon TLS certificate at {} failed: {e}",
-                        tls::cert_path(&dir).display()
+                        tls::cert_path(dir).display()
                     ))
                 })?;
                 builder = builder.add_root_certificate(cert);
             }
             None => {
                 return Err(CliError::general(format!(
-                    "the API URL {} uses HTTPS but no daemon certificate was found at {}; \
+                    "the API URL {api_url} uses HTTPS but no daemon certificate was found at {}; \
                      start the daemon in LAN mode first so it creates one, or check --data-dir",
-                    configured_api_url(cli),
-                    tls::cert_path(&dir).display()
+                    tls::cert_path(dir).display()
                 )));
             }
         }
@@ -1159,12 +1159,33 @@ fn build_http_client(cli: &Cli) -> CliResult<reqwest::Client> {
 }
 
 impl Rest {
+    /// Build a REST handle. Construction never touches the network or
+    /// the TLS material: the HTTP client is built lazily on the first
+    /// REST use (see `client`) and the outcome is cached, so a
+    /// local-only command dispatches without it and a REST command
+    /// still gets the exact build refusal at its first use. The
+    /// `CliResult` return is kept so existing call sites do not
+    /// change; it always succeeds.
     fn new(cli: &Cli) -> CliResult<Self> {
         Ok(Self {
-            http: build_http_client(cli)?,
+            http: std::sync::Arc::new(std::sync::OnceLock::new()),
             base: configured_api_url(cli).trim_end_matches('/').to_owned(),
             token: cli_token(cli),
+            api_url: configured_api_url(cli).to_owned(),
+            data_dir: data_dir(cli),
         })
+    }
+
+    /// The HTTP client, built on first use and cached after that (a
+    /// build failure is cached too, so a command reports the same
+    /// refusal on every attempt instead of retrying the build).
+    fn client(&self) -> CliResult<&reqwest::Client> {
+        let built = self.http.get_or_init(|| {
+            build_http_client_for(&self.api_url, &self.data_dir).map_err(|err| err.message)
+        });
+        built
+            .as_ref()
+            .map_err(|message| CliError::general(message.clone()))
     }
 
     async fn health_ok(&self) -> bool {
@@ -1174,6 +1195,11 @@ impl Rest {
     }
 
     async fn require_daemon(&self) -> CliResult<()> {
+        // Surface a client build failure (for example a missing
+        // daemon certificate for an HTTPS URL) with its own error,
+        // instead of reporting the daemon as down: the daemon may be
+        // up, only the client cannot be built.
+        self.client()?;
         if self.health_ok().await {
             Ok(())
         } else {
@@ -1209,7 +1235,7 @@ impl Rest {
         confirm_value: Option<&str>,
     ) -> CliResult<Value> {
         let url = format!("{}{path}", self.base);
-        let mut builder = self.http.request(method, &url);
+        let mut builder = self.client()?.request(method, &url);
         if let Some(token) = &self.token {
             builder = builder.header("authorization", format!("Bearer {token}"));
         }
@@ -1828,6 +1854,10 @@ fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
 }
 
 async fn cmd_daemon_status(cli: &Cli, rest: &Rest) -> CliResult<()> {
+    // Keep the client build refusal: `daemon status` reports on the
+    // daemon over REST, so a missing daemon certificate is its error,
+    // not a "daemon is not running" line.
+    rest.client()?;
     match rest.get("/v1/health").await {
         Ok(value) => {
             if cli.json {
@@ -4962,9 +4992,11 @@ mod tests {
 
     fn rest_at(base: String) -> Rest {
         Rest {
-            http: reqwest::Client::new(),
-            base,
+            http: std::sync::Arc::new(std::sync::OnceLock::from(Ok(reqwest::Client::new()))),
+            base: base.clone(),
             token: None,
+            api_url: base,
+            data_dir: PathBuf::new(),
         }
     }
 
