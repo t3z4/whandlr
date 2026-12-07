@@ -18773,6 +18773,7 @@ mod tests {
                 let store = Arc::clone(&store);
                 let session = session.clone();
                 let pn = pn.clone();
+                let lid_new = lid_new.clone();
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     barrier.wait();
