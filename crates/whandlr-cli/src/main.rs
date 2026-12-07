@@ -2281,6 +2281,24 @@ fn daemon_cmdline_args_macos(pid: i32) -> Option<Vec<String>> {
     daemon_parse_procargs2(&buffer)
 }
 
+/// Split a Linux /proc/<pid>/cmdline buffer into argument
+/// strings: the kernel NUL-terminates every argument including
+/// the last, so only that trailing terminator is dropped and
+/// interior empty arguments keep their positions. An explicit
+/// empty option value such as `--token ""` must still read as a
+/// value, or the daemon serve after it is not recognised.
+#[cfg(target_os = "linux")]
+fn daemon_parse_cmdline(cmdline: &[u8]) -> Vec<String> {
+    let bytes: &[u8] = cmdline.strip_suffix(&[0]).unwrap_or(cmdline);
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    bytes
+        .split(|byte| *byte == 0)
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect()
+}
+
 /// The command line of `pid`, as argument strings. On Linux it
 /// comes from /proc, where arguments are NUL separated and exact;
 /// on macOS it comes from KERN_PROCARGS2, which also keeps
@@ -2293,13 +2311,7 @@ fn daemon_cmdline_args(pid: i32) -> Option<Vec<String>> {
     #[cfg(target_os = "linux")]
     {
         let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-        Some(
-            cmdline
-                .split(|byte| *byte == 0)
-                .filter(|arg| !arg.is_empty())
-                .map(|arg| String::from_utf8_lossy(arg).into_owned())
-                .collect(),
-        )
+        Some(daemon_parse_cmdline(&cmdline))
     }
     #[cfg(target_os = "macos")]
     {
@@ -6504,7 +6516,9 @@ mod tests {
         // An explicit empty option value keeps its position, so
         // the daemon after it is still recognised.
         let empty_value = ["whandlr", "--token", "", "daemon", "serve"];
-        assert!(daemon_args_are_daemon_serve(&empty_value.map(str::to_owned)));
+        assert!(daemon_args_are_daemon_serve(
+            &empty_value.map(str::to_owned)
+        ));
         // Global options are also accepted between daemon and serve.
         let mid = ["whandlr", "daemon", "--data-dir", "/tmp/whandlr", "serve"];
         assert!(daemon_args_are_daemon_serve(&mid.map(str::to_owned)));
@@ -6587,6 +6601,23 @@ mod tests {
             "an interior empty argument must keep its position"
         );
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_parse_cmdline_drops_only_the_trailing_terminator() {
+        assert_eq!(
+            daemon_parse_cmdline(b"whandlr\0--token\0\0daemon\0serve\0"),
+            ["whandlr", "--token", "", "daemon", "serve"]
+                .map(str::to_owned)
+                .to_vec()
+        );
+        assert_eq!(
+            daemon_parse_cmdline(b"whandlr\0"),
+            ["whandlr"].map(str::to_owned).to_vec()
+        );
+        assert!(daemon_parse_cmdline(b"").is_empty());
+        assert!(daemon_parse_cmdline(b"\0").is_empty());
     }
 
     #[test]
