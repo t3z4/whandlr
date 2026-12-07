@@ -13386,14 +13386,12 @@ mod tests {
             Some(media_meta("image/jpeg", 100)),
             "the provenance arm must have replaced the media"
         );
-        // A later snapshot redelivery must surface the JPEG
-        // survivor: the persist-only merge marked it pending.
-        let mut redelivery = msg("m1", &pn, &pn, 150, Some("caption a"), false);
-        redelivery.kind = MessageKind::Image;
-        redelivery.media = Some(media_meta("image/jpeg", 100));
-        redelivery.sender_alt = Some(lid.clone());
+        // A later snapshot redelivery of the pre-merge content
+        // must surface the JPEG survivor: the persist-only merge
+        // marked it pending, and the redelivery differs from the
+        // stored row, so the pending snapshot is returned.
         let (stored, snapshot) = store
-            .upsert_message_snapshot(&session, &redelivery)
+            .upsert_message_snapshot(&session, &pn_copy)
             .unwrap();
         assert!(!stored, "the redelivery stores nothing new");
         assert_eq!(
