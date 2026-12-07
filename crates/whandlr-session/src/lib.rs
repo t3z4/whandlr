@@ -674,7 +674,9 @@ fn load_or_create_audit_key(dir: &Path) -> Result<[u8; 32], SessionError> {
             use std::io::Write;
             if let Err(err) = file.write_all(hex.as_bytes()) {
                 let _ = std::fs::remove_file(&tmp_path);
-                return Err(SessionError::Locked(format!("writing the audit key: {err}")));
+                return Err(SessionError::Locked(format!(
+                    "writing the audit key: {err}"
+                )));
             }
             drop(file);
             match std::fs::hard_link(&tmp_path, &path) {
@@ -686,14 +688,15 @@ fn load_or_create_audit_key(dir: &Path) -> Result<[u8; 32], SessionError> {
                     let _ = std::fs::remove_file(&tmp_path);
                     // The winner's key is already published; read it
                     // back so both processes use the same key.
-                    let raw = read_audit_key_guarded(&path).map_err(|e| {
-                        SessionError::Locked(format!("reading the audit key: {e}"))
-                    })?;
+                    let raw = read_audit_key_guarded(&path)
+                        .map_err(|e| SessionError::Locked(format!("reading the audit key: {e}")))?;
                     parse_audit_key(&raw)
                 }
                 Err(err) => {
                     let _ = std::fs::remove_file(&tmp_path);
-                    Err(SessionError::Locked(format!("writing the audit key: {err}")))
+                    Err(SessionError::Locked(format!(
+                        "writing the audit key: {err}"
+                    )))
                 }
             }
         }
