@@ -7359,11 +7359,7 @@ impl Store {
     /// unambiguous history adopts its one LID, an ambiguous one
     /// keeps the stored LID for the bound owner and stores none
     /// for a different owner.
-    pub fn set_owner_deriving_lid(
-        &self,
-        session: &SessionId,
-        pn: &Jid,
-    ) -> Result<(), StoreError> {
+    pub fn set_owner_deriving_lid(&self, session: &SessionId, pn: &Jid) -> Result<(), StoreError> {
         let conn = self.lock();
         let tx = conn.unchecked_transaction()?;
         let lid = Self::lid_for_pn_unambiguous_tx(&tx, session, pn)?;
@@ -18740,8 +18736,8 @@ mod tests {
 
     #[test]
     fn set_owner_deriving_lid_never_restores_a_retired_lid_under_concurrent_binds() {
-        use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
         let Some((store, session, _chat, _sender)) = fixtures() else {
             return;
         };
