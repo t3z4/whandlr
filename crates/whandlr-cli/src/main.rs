@@ -3936,11 +3936,7 @@ impl OwnerPromptSigintGuard {
             if Self::interrupted() {
                 return Ok(None);
             }
-            let read_fd = if background {
-                libc::STDIN_FILENO
-            } else {
-                fd
-            };
+            let read_fd = if background { libc::STDIN_FILENO } else { fd };
             let read = unsafe { libc::read(read_fd, chunk.as_mut_ptr().cast(), chunk.len()) };
             if read < 0 {
                 let err = std::io::Error::last_os_error();
@@ -7295,12 +7291,7 @@ mod tests {
     /// child.
     #[cfg(unix)]
     fn reset_job_control_signals() {
-        for sig in [
-            libc::SIGTSTP,
-            libc::SIGTTIN,
-            libc::SIGTTOU,
-            libc::SIGCONT,
-        ] {
+        for sig in [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU, libc::SIGCONT] {
             unsafe {
                 libc::signal(sig, libc::SIG_DFL);
             }
@@ -7308,12 +7299,7 @@ mod tests {
         let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
         unsafe {
             libc::sigemptyset(&mut set);
-            for sig in [
-                libc::SIGTSTP,
-                libc::SIGTTIN,
-                libc::SIGTTOU,
-                libc::SIGCONT,
-            ] {
+            for sig in [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU, libc::SIGCONT] {
                 libc::sigaddset(&mut set, sig);
             }
             libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
@@ -8800,8 +8786,7 @@ mod tests {
                 if unsafe { libc::ttyname_r(slave, name.as_mut_ptr(), name.len()) } != 0 {
                     unsafe { libc::_exit(6) };
                 }
-                let read_fd =
-                    unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+                let read_fd = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
                 if read_fd < 0 {
                     unsafe { libc::_exit(6) };
                 }
