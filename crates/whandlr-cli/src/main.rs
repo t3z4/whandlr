@@ -7334,14 +7334,15 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn open_prompt_input_rejects_an_ioctl_only_terminal_stdin() -> TestResult {
         // Access mode 3 is ioctl-only: the kernel grants it
         // neither read nor write. It still passes isatty and
         // ttyname_r resolves its path, so the reopen check must
         // reject it like a write-only descriptor instead of
-        // turning it into a readable handle.
+        // turning it into a readable handle. Linux only: Darwin
+        // rejects an open with access mode 3 outright.
         let mut master = 0;
         let mut slave = 0;
         assert_eq!(
