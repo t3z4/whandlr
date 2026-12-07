@@ -7667,6 +7667,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn session_exists_read_only_treats_a_dangling_symlink_as_unjudgeable() {
+        // A dangling symlink is not a missing database: the target
+        // path is invalid, and reporting absence would turn a path
+        // error into a session-not-found. The caller must fall back
+        // to the full open, which reports the path error.
+        let dir =
+            std::env::temp_dir().join(format!("whandlr-store-dangling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("whandlr.db");
+        std::os::unix::fs::symlink(dir.join("no-such-target"), &path).unwrap();
+        let missing = SessionId::new("no-such-session").unwrap();
+        assert_eq!(
+            Store::session_exists_read_only(&path, &missing),
+            None,
+            "a dangling symlink store path is unjudgeable, not absent"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn session_exists_read_only_treats_an_uninitialized_store_as_absent() {
         // A valid database with no sessions table cannot hold a
