@@ -6650,17 +6650,22 @@ mod tests {
         // /proc/<pid>/cmdline NUL-terminates every argument, so an
         // explicit empty value is a real argument: dropping it
         // shifts the list and the daemon after it is not
-        // recognised. Spawn a process with an empty argument and
-        // read its command line back through the production path.
-        let mut child = std::process::Command::new("sleep")
-            .args(["", "30"])
+        // recognised. Spawn a shell that sleeps with an empty
+        // argument among its ignored operands, and read its command
+        // line back through the production path. A plain `sleep`
+        // with an empty operand exits at once, which would race
+        // the read against a zombie's empty command line.
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "sleep 5", "sh", "", "extra"])
             .spawn()?;
         let args = daemon_cmdline_args(child.id() as i32).unwrap_or_default();
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(
             args,
-            ["sleep", "", "30"].map(str::to_owned).to_vec(),
+            ["sh", "-c", "sleep 5", "sh", "", "extra"]
+                .map(str::to_owned)
+                .to_vec(),
             "an interior empty argument must keep its position"
         );
         Ok(())
