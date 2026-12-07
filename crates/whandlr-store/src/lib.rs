@@ -6006,13 +6006,7 @@ impl Store {
                 // did not survive stays silent, and a distinct-id
                 // stale edit keeps its silent refusal.
                 if edit_id.is_none() {
-                    type SurvivorRow = (
-                        Option<String>,
-                        String,
-                        Option<String>,
-                        i64,
-                        Option<i64>,
-                    );
+                    type SurvivorRow = (Option<String>, String, Option<String>, i64, Option<i64>);
                     let survivor: Option<SurvivorRow> = tx
                         .query_row(
                             "SELECT body, kind, media_json, pending_publish, edit_keyed FROM messages \
