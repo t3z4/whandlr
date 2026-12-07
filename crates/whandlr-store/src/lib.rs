@@ -4092,14 +4092,17 @@ impl Store {
             // of a displaced payload even when the displacement
             // record is missing, when a merge recorded a discarded
             // body at this key. The stored payload must have been
-            // accepted at this key too: when the watermark was
-            // raised past its acceptance, a distinct payload at
-            // the raised key is a fresh delivery, not a replay.
+            // accepted at this key too, and its media must have
+            // arrived through an edit at this key: when the
+            // watermark was raised past its acceptance, or the
+            // stored media was only kept by a merge, a distinct
+            // payload at the key is a fresh delivery, not a replay.
             let settled_key_swap = msg.body.is_some()
                 && msg.body == stored_body
                 && msg.media.is_some()
                 && !media_matches
                 && matches!(&accepted_identity, Some((_, Some(key))) if *key == stored_edit_ts)
+                && stored_media_from_edit == 1
                 && tx.query_row(
                     "SELECT EXISTS (SELECT 1 FROM superseded_edits \
                      WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
@@ -5190,7 +5193,11 @@ impl Store {
         // at this key too: a merge recorded a discarded body at
         // this key, so the key's adjudication is done, and a media
         // swap that carries no edit id to prove it is a fresh edit
-        // is refused as that displaced payload. When the watermark
+        // is refused as that displaced payload. The stored media
+        // must also have arrived through an edit at this key: a
+        // merge-kept media at a settled key takes a fresh media
+        // edit, which is a different delivery, not a replay of
+        // the discarded one. When the watermark
         // was raised past the stored payload's acceptance, a
         // distinct payload at the raised key is a fresh delivery,
         // not a replay. A delivery with a distinct edit id still
@@ -5212,6 +5219,7 @@ impl Store {
                 if edit_ts == stored_edit_ts
                     && stored_body.as_deref() == Some(new_body)
                     && stored_payload_ts == Some(stored_edit_ts)
+                    && stored_media_from_edit == 1
                     && delivery_payload_hash.as_deref() != Some(stored_fields_hash.as_str())
                     && tx.query_row(
                         "SELECT EXISTS (SELECT 1 FROM superseded_edits \
