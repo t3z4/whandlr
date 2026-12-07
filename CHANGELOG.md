@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ fix a duplicate edit recovery publishing another row's pending content when the edit alias names a different row than the delivery targets: the recovery is granted only when the alias evidence identifies the same row, so the mismatched redelivery stays a silent duplicate
 + fix a published chained edit republishing on every redelivery: the actor now resolves an edit target alias to its canonical row before acknowledging the publish, while an ordinary message acknowledgement still names its own row, so a row whose id collides with an edit alias keeps its own acknowledgement and the mark clears after the first publish
 + fix an edit redelivery staying silent when the edited row still owed its announcement: a merge-marked survivor now publishes on the edit redelivery, and a delivery-route edit marks its row until the actor publishes it, so an interruption between the store commit and the hub send surfaces the edit on redelivery instead of leaving subscribers on the pre-edit content; the mark clears after a successful publish, so a further redelivery stays silent
 + fix a bound owner losing its audit row when the audit write failed: the bind and its owner_bind row now commit in one transaction, so a failed audit write leaves the owner unbound and the next link retries the bind

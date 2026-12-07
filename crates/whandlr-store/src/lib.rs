@@ -4919,7 +4919,8 @@ impl Store {
         // or a stale refusal, whose key the watermark already
         // covers), and an alias pointing at a different row
         // than the target says nothing about this row either
-        // way.
+        // way, so its redelivery grants no recovery here even
+        // while it stays a duplicate.
         let mut carried_alias = false;
         if let Some(edit_id) = edit_id {
             if edit_id != original_id {
@@ -4951,10 +4952,20 @@ impl Store {
                             None => false,
                         };
                     if !unproven {
-                        return Ok((
-                            EditOutcome::Duplicate,
-                            duplicate_recovery(&tx, session, chat, target, want_snapshot)?,
-                        ));
+                        // The duplicate evidence must identify
+                        // the same row the delivery targets: an
+                        // alias pointing at another row proves
+                        // the edit landed there, not here, so a
+                        // redelivery addressed at this target
+                        // stays a silent duplicate instead of
+                        // publishing this row's pending content
+                        // under the unrelated edit id.
+                        let recovery = if alias_target == target.0 {
+                            duplicate_recovery(&tx, session, chat, target, want_snapshot)?
+                        } else {
+                            None
+                        };
+                        return Ok((EditOutcome::Duplicate, recovery));
                     }
                     carried_alias = true;
                 }
