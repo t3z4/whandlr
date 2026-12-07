@@ -2871,9 +2871,13 @@ impl Store {
     /// whose shared memory is unavailable fails a read-only
     /// open, and its rows may still be there.
     pub fn session_exists_read_only(path: &std::path::Path, id: &SessionId) -> Option<bool> {
-        match path.try_exists() {
-            Ok(false) => return Some(false),
-            Ok(true) => {}
+        // A symlink is not a missing database: a dangling link
+        // reports a path error, not an absent session. Only a
+        // confirmed absence reads as missing.
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => return None,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
             Err(_) => return None,
         }
         // Open the file without blocking first: a FIFO at this path
