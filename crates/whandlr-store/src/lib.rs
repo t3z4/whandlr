@@ -7417,7 +7417,7 @@ impl Store {
                     params![session.as_str(), lid.as_str(), pn.as_str()],
                 )?;
                 if inserted > 0 {
-                    merge_lid_thread(&tx, session.as_str(), lid.as_str(), pn.as_str())?;
+                    merge_lid_thread(tx, session.as_str(), lid.as_str(), pn.as_str())?;
                 }
                 tx.execute(
                     "INSERT INTO session_meta (session, key, value) VALUES (?1, 'owner_lid', ?2) \
