@@ -13360,9 +13360,7 @@ mod tests {
         // identical redelivery reports stored and returns no
         // snapshot, and the publisher clears the mark after the
         // hub send, which the test performs here in its place.
-        let (stored, published) = store
-            .upsert_message_snapshot(&session, &pn_copy)
-            .unwrap();
+        let (stored, published) = store.upsert_message_snapshot(&session, &pn_copy).unwrap();
         assert!(stored, "the redelivery is the stored content");
         assert!(
             published.is_none(),
@@ -13405,9 +13403,7 @@ mod tests {
         // must surface the JPEG survivor: the persist-only merge
         // marked it pending, and the redelivery differs from the
         // stored row, so the pending snapshot is returned.
-        let (stored, snapshot) = store
-            .upsert_message_snapshot(&session, &pn_copy)
-            .unwrap();
+        let (stored, snapshot) = store.upsert_message_snapshot(&session, &pn_copy).unwrap();
         assert!(!stored, "the redelivery stores nothing new");
         assert_eq!(
             snapshot.as_ref().and_then(|snap| snap.media.as_ref()),
@@ -13637,9 +13633,7 @@ mod tests {
         fresh.edit_of = Some(MessageId("m1".to_owned()));
         fresh.edit_timestamp_ms = Some(200);
         assert!(
-            store
-                .upsert_edited_message(&session, &fresh, None)
-                .unwrap(),
+            store.upsert_edited_message(&session, &fresh, None).unwrap(),
             "a fresh media edit at a settled key must apply on the fallback path"
         );
         let mut replay = msg("m1", &pn, &pn, 200, Some("b"), false);
@@ -13697,11 +13691,7 @@ mod tests {
         capless.edit_timestamp_ms = Some(200);
         assert!(
             store
-                .upsert_edited_message(
-                    &session,
-                    &capless,
-                    Some(&MessageId("e-png".to_owned()))
-                )
+                .upsert_edited_message(&session, &capless, Some(&MessageId("e-png".to_owned())))
                 .unwrap(),
             "the captionless media edit must land"
         );
@@ -13928,9 +13918,7 @@ mod tests {
         noid.edit_of = Some(MessageId("m1".to_owned()));
         noid.edit_timestamp_ms = Some(200);
         assert!(
-            !store
-                .upsert_edited_message(&session, &noid, None)
-                .unwrap(),
+            !store.upsert_edited_message(&session, &noid, None).unwrap(),
             "a delivery with no id at all stays refused on the discarded caption"
         );
         let mut fresh = msg("m1", &pn, &pn, 200, Some("b"), false);
@@ -13940,11 +13928,7 @@ mod tests {
         fresh.edit_timestamp_ms = Some(200);
         assert!(
             store
-                .upsert_edited_message(
-                    &session,
-                    &fresh,
-                    Some(&MessageId("m1".to_owned()))
-                )
+                .upsert_edited_message(&session, &fresh, Some(&MessageId("m1".to_owned())))
                 .unwrap(),
             "a same-ID B/GIF edit must apply past a B/PNG media_form 0 discard"
         );
@@ -14087,11 +14071,7 @@ mod tests {
         second.edit_timestamp_ms = Some(0);
         assert!(
             store
-                .upsert_edited_message(
-                    &session,
-                    &second,
-                    Some(&MessageId("e-b2".to_owned()))
-                )
+                .upsert_edited_message(&session, &second, Some(&MessageId("e-b2".to_owned())))
                 .unwrap(),
             "the distinct-ID B at explicit key 0 must land through the fallback"
         );
