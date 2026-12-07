@@ -6722,9 +6722,12 @@ mod tests {
         // argument among its ignored operands, and read its command
         // line back through the production path. A plain `sleep`
         // with an empty operand exits at once, which would race
-        // the read against a zombie's empty command line.
+        // the read against a zombie's empty command line, and a
+        // shell whose only command is the sleep may replace itself
+        // with it, losing its own arguments: `; wait` keeps the
+        // shell itself alive while its arguments are inspected.
         let mut child = std::process::Command::new("sh")
-            .args(["-c", "sleep 5", "sh", "", "extra"])
+            .args(["-c", "sleep 5; wait", "sh", "", "extra"])
             .spawn()?;
         // Spawn returns before the child has exec'd, and its
         // command line reads empty until it has, so poll briefly
@@ -6741,7 +6744,7 @@ mod tests {
         let _ = child.wait();
         assert_eq!(
             args,
-            ["sh", "-c", "sleep 5", "sh", "", "extra"]
+            ["sh", "-c", "sleep 5; wait", "sh", "", "extra"]
                 .map(str::to_owned)
                 .to_vec(),
             "an interior empty argument must keep its position"
