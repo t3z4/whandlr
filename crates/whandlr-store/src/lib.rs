@@ -1630,7 +1630,11 @@ fn merge_lid_thread(
     // over the first stored body. The copies are identical, so
     // nothing but the read state (unioned first, as for every
     // duplicate) and the arrival order depends on which row
-    // survives, and the pair stays unmarked. Edited copies are
+    // survives. The LID copy is unmarked, but the phone number
+    // copy may carry a pending mark from an earlier merge, so
+    // its sequence is advanced past the deleted row's below
+    // before the delete, or a stale ack for the deleted row
+    // would match the replacement row. Edited copies are
     // excluded: the copy step above already moved an edited LID
     // body onto the phone number row, whose own timestamp and
     // read state are the ones that must survive.
@@ -1638,6 +1642,28 @@ fn merge_lid_thread(
         "UPDATE messages SET read_flag = MAX(read_flag, (\
              SELECT dup.read_flag FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?3 AND dup.id = messages.id)) \
+         WHERE session = ?1 AND chat_jid = ?2 \
+           AND EXISTS (SELECT 1 FROM messages AS dup \
+                       WHERE dup.session = ?1 AND dup.chat_jid = ?3 \
+                         AND dup.id = messages.id \
+                         AND dup.rowid > messages.rowid \
+                         AND dup.body IS messages.body \
+                         AND dup.edited = 0 \
+                         AND messages.edited = 0)",
+        params![session, lid, pn],
+    )?;
+    // Before the delete below removes the phone number copy,
+    // advance the LID copy's sequence past it. The move below
+    // carries the LID row into the phone number thread with a
+    // fresh pending mark, and the replacement row must not
+    // inherit a sequence a stale ack for the deleted row
+    // carries: the LID copy is unmarked (sequence 0), so
+    // without this the moved row would take sequence 1, exactly
+    // the sequence of a phone number row marked once.
+    tx.execute(
+        "UPDATE messages SET pending_publish_seq = MAX(pending_publish_seq, (\
+             SELECT dup.pending_publish_seq FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?3 AND dup.id = messages.id)) + 1 \
          WHERE session = ?1 AND chat_jid = ?2 \
            AND EXISTS (SELECT 1 FROM messages AS dup \
                        WHERE dup.session = ?1 AND dup.chat_jid = ?3 \
@@ -2257,12 +2283,29 @@ impl Store {
         // the mark instance its snapshot observed: every merge
         // write that (re)marks a row advances it, so an ack
         // carrying a pre-merge sequence cannot clear a merge's
-        // mark. Rows written before this column existed keep
-        // sequence 0, the same value a fresh row carries.
-        let _ = conn.execute(
-            "ALTER TABLE messages ADD COLUMN pending_publish_seq INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
+        // mark. A row whose mark predates the column backfills
+        // to sequence 1 when the column first appears, distinct
+        // from the 0 a fresh row carries: a sequence-0 ack bound
+        // to a fresh snapshot must not erase a pre-upgrade mark
+        // through an alias collision. The column and the
+        // backfill commit in one transaction, like the marker
+        // migration, so an interrupted upgrade leaves the column
+        // absent and the next open retries the whole migration.
+        let migration = conn.unchecked_transaction()?;
+        if migration
+            .execute(
+                "ALTER TABLE messages ADD COLUMN pending_publish_seq INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .is_ok()
+        {
+            migration.execute(
+                "UPDATE messages SET pending_publish_seq = 1 \
+                 WHERE pending_publish = 1",
+                [],
+            )?;
+        }
+        migration.commit()?;
         // Same for the media form flag on the discarded body
         // ledger: records that already exist were all written
         // before the payload ledger existed, so every one of
