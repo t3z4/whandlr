@@ -3141,7 +3141,7 @@ impl OwnerPromptSigintGuard {
     fn install() -> Self {
         OWNER_PROMPT_INTERRUPTED.store(false, std::sync::atomic::Ordering::SeqCst);
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-        action.sa_sigaction = owner_prompt_sigint_handler as libc::sighandler_t;
+        action.sa_sigaction = owner_prompt_sigint_handler as *const () as libc::sighandler_t;
         // No SA_RESTART: a SIGINT arriving while the prompt read
         // blocks must fail the read with EINTR so the interruption
         // is noticed instead of the read resuming.
