@@ -2754,6 +2754,24 @@ impl Store {
         canonical_chat_conn(&conn, session.as_str(), chat)
     }
 
+    /// The canonical message id an edit target names, when the
+    /// target is an edit alias for a stored row: a chained edit
+    /// targets the previous edit's id, and the row lives under
+    /// its own id. Returns `None` when the id names no alias, so
+    /// the caller keeps the id itself. An ordinary message id
+    /// must never be passed here: an ordinary row can share its
+    /// id with an edit alias, and resolving it would redirect
+    /// the row's own acknowledgement to the alias target.
+    pub fn resolve_message_alias(
+        &self,
+        session: &SessionId,
+        chat: &Jid,
+        id: &MessageId,
+    ) -> Result<Option<MessageId>, StoreError> {
+        let conn = self.lock();
+        resolve_alias(&conn, session, chat, id)
+    }
+
     /// Every stored sender form that can denote the same contact as
     /// `sender`: the JID itself, its canonical form, and every LID
     /// that maps to that canonical form. Direct messages store the
@@ -3200,9 +3218,10 @@ impl Store {
     // snapshot and the send, and a clear for stale content
     // would erase a newer merge's mark. The media is compared
     // as the stored JSON, serialized the same way every write
-    // serializes it. The id may name the row through an alias
-    // (a chained edit's target is the previous edit's id), so
-    // it is resolved to the canonical row before the clear.
+    // serializes it. The id names its row literally: an edit
+    // target that is an alias for the canonical row is resolved
+    // by the caller before this call, and an ordinary row keeps
+    // its own id even when that id is also an edit alias.
     pub fn clear_pending_publish(
         &self,
         session: &SessionId,
@@ -3217,16 +3236,6 @@ impl Store {
             None => None,
         };
         let conn = self.lock();
-        // The acknowledgement names the delivery's edit target,
-        // which can be an alias for the canonical row (a chained
-        // edit targets the previous edit's id). Resolve it, or
-        // the clear matches no row and the mark stays set, so
-        // every redelivery republishes an announcement the hub
-        // already received. An id with no alias resolves to
-        // itself. The body, kind, and media comparison below
-        // still guards the clear: a row that changed after the
-        // publish keeps its mark.
-        let row_id = resolve_alias(&conn, session, chat, id)?.unwrap_or_else(|| id.clone());
         conn.execute(
             "UPDATE messages SET pending_publish = 0 \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
@@ -3234,7 +3243,7 @@ impl Store {
             params![
                 session.as_str(),
                 chat.as_str(),
-                row_id.0,
+                id.0,
                 body,
                 kind_str(kind),
                 media_json.as_deref(),

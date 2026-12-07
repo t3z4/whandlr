@@ -974,7 +974,16 @@ impl SessionActor {
                 // known: a LID delivery that teaches a pairing
                 // moves the row to the phone number thread, so
                 // clearing under the delivery chat would match
-                // no row.
+                // no row. An edit target can name the row through
+                // an alias (a chained edit targets the previous
+                // edit's id), so it is resolved to the canonical
+                // row here, where the path is known to be an edit:
+                // an ordinary message id must never be resolved,
+                // because it can share its id with an edit alias
+                // for another row. A resolution failure falls back
+                // to the literal target, so the acknowledgement
+                // may miss and republish instead of clearing the
+                // wrong row.
                 let mut published_row: Option<(Jid, MessageId)> = None;
                 if let Some(message) = event.message.clone() {
                     // Store first: an event whose message cannot
@@ -1006,13 +1015,18 @@ impl SessionActor {
                             return;
                         }
                     }
-                    published_row = Some((
-                        self.store.canonical_chat(&self.id, &message.chat_jid),
-                        message
-                            .edit_of
-                            .clone()
-                            .unwrap_or_else(|| message.id.clone()),
-                    ));
+                    let chat_jid =
+                        self.store.canonical_chat(&self.id, &message.chat_jid);
+                    let row_id = match &message.edit_of {
+                        Some(target) => self
+                            .store
+                            .resolve_message_alias(&self.id, &chat_jid, target)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| target.clone()),
+                        None => message.id.clone(),
+                    };
+                    published_row = Some((chat_jid, row_id));
                 }
                 // The published content, captured before the send
                 // consumes the event: the event message carries
