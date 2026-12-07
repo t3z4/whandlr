@@ -2679,26 +2679,37 @@ fn daemon_pid_identity(_dir: &std::path::Path, _pid: i32) -> DaemonIdentity {
     DaemonIdentity::IsDaemon
 }
 
+/// Hold the daemon lock, released when the returned file is
+/// dropped: while it is held no daemon can be starting, so a
+/// decision taken under it cannot be undone by a daemon that
+/// publishes its pid file after the decision. Creating the file
+/// when it is missing is the same file the daemon itself creates,
+/// and an unlocked empty lock file reads as free everywhere. The
+/// hold covers only the read and the decision, never the output:
+/// a slow stdout must never delay a concurrent start, whose lock
+/// retries last only about a hundred milliseconds. Returns `None`
+/// when the lock cannot be held, which callers treat as the
+/// daemon possibly running.
+fn hold_daemon_lock(dir: &std::path::Path) -> Option<std::fs::File> {
+    use fs2::FileExt;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(dir.join("daemon.lock"))
+        .ok()?;
+    if file.try_lock_exclusive().is_ok() {
+        Some(file)
+    } else {
+        None
+    }
+}
+
 /// Whether a daemon for this machine's data dir is running, judged
 /// purely from local state: the daemon lock is held, or the pid file
 /// names a live process.
 fn local_daemon_running(dir: &std::path::Path) -> bool {
     daemon_lock_held(dir) || daemon_pid_alive(dir)
-}
-
-/// Whether the daemon may be running, for decisions that must not
-/// act as if it were stopped: only a lock that probes free, with no
-/// live pid, counts as stopped. A lock that cannot be judged
-/// (indeterminate) never proves the daemon stopped, so callers that
-/// would reveal something a running daemon owns must treat it as
-/// running. The wizard backend choice above keeps the plain
-/// `local_daemon_running` read: there an indeterminate lock makes
-/// the in-process start fail with a clear error either way.
-fn local_daemon_may_be_running(dir: &std::path::Path) -> bool {
-    match daemon_lock_state(dir) {
-        DaemonLockState::Held | DaemonLockState::Indeterminate => true,
-        DaemonLockState::Free => daemon_pid_alive(dir),
-    }
 }
 
 /// The phone number the local wizard presents as the paired
@@ -3888,25 +3899,27 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 Ok(())
             } else {
                 let store = open_store(cli)?;
+                // Hold the daemon lock while the owner is read and
+                // the display decision is made: a daemon starting
+                // in that window cannot take the lock, so it cannot
+                // be mid-startup with an unpublished pid file when
+                // the full owner is chosen. The lock is released
+                // before printing, so a slow stdout can never delay
+                // a concurrent start. Failing to hold it counts as
+                // the daemon possibly running: the lock may be held
+                // by a daemon, or it may be unjudgeable.
+                let dir = data_dir(cli);
+                let lock_guard = hold_daemon_lock(&dir);
                 let owner = store
                     .owner_jid(&sid)
                     .map_err(|e| CliError::general(format!("reading the owner failed: {e}")))?;
                 let lid = store
                     .owner_lid(&sid)
                     .map_err(|e| CliError::general(format!("reading the owner lid failed: {e}")))?;
-                // An unreachable daemon is not necessarily a stopped
-                // one: a daemon on a custom port (a wrong --api-url)
-                // fails the health check while its lock is still
-                // held. Only show the full owner when local state
-                // says the daemon is stopped; otherwise mask it
-                // exactly the way the online branch above does. A
-                // lock that cannot be judged counts as running
-                // here: an indeterminate lock never proves the
-                // daemon stopped. The check is read only: it probes
-                // the lock and the pid file, and takes no lock
-                // itself.
+                let may_be_running = lock_guard.is_none() || daemon_pid_alive(&dir);
+                drop(lock_guard);
                 let owner = owner.as_ref().map(|j| {
-                    if local_daemon_may_be_running(&data_dir(cli)) {
+                    if may_be_running {
                         j.masked()
                     } else {
                         j.as_str().to_owned()
@@ -7088,6 +7101,30 @@ mod tests {
             "a missing process has no readable descriptor list"
         );
         let _ = lock_file.unlock();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn hold_daemon_lock_blocks_a_second_holder_until_released() -> TestResult {
+        use fs2::FileExt;
+        let dir = guard_temp_dir("hold-daemon-lock");
+        let guard = hold_daemon_lock(&dir);
+        assert!(guard.is_some(), "the lock must be held on a free dir");
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("daemon.lock"))?;
+        assert!(
+            probe.try_lock_exclusive().is_err(),
+            "a second holder must not take the lock while it is held"
+        );
+        drop(guard);
+        assert!(
+            probe.try_lock_exclusive().is_ok(),
+            "releasing the guard must free the lock"
+        );
+        let _ = probe.unlock();
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
