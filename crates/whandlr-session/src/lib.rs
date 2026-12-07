@@ -1142,9 +1142,9 @@ impl Daemon {
     /// physical terminal step and is accepted only from local callers;
     /// ElicitedDouble attests that the calling layer already performed
     /// its two elicitations for a token caller; TypedExact must equal
-    /// the target identifier exactly.
+    /// the target identifier exactly. Takes no daemon state, so the
+    /// offline owner change can reuse it without a daemon.
     fn validate_confirmation(
-        &self,
         caller: &Caller,
         action: &str,
         confirmation: &Confirmation,
@@ -1186,7 +1186,7 @@ impl Daemon {
         target: &str,
         audit_target: &str,
     ) -> Result<(), SessionError> {
-        match self.validate_confirmation(caller, action, confirmation, target) {
+        match Self::validate_confirmation(caller, action, confirmation, target) {
             Ok(()) => Ok(()),
             Err(err) => {
                 self.audit_deny(caller, id, action, audit_target, err.code());
@@ -2518,18 +2518,7 @@ impl Daemon {
         target: &str,
         result: &str,
     ) {
-        let entry = AuditEntry {
-            id: 0,
-            ts_unix: now_unix(),
-            caller: caller.label(),
-            session: id.as_str().to_owned(),
-            action: action.to_owned(),
-            target: target.to_owned(),
-            content_hash: String::new(),
-            decision: "deny".to_owned(),
-            result: result.to_owned(),
-            operation_id: None,
-        };
+        let entry = deny_audit_entry(caller, id, action, target, result);
         if let Err(err) = self.store.append_audit(&entry) {
             tracing::warn!("writing a deny audit entry failed: {err}");
         }
@@ -3470,6 +3459,162 @@ impl Daemon {
         };
         self.audit_target(caller, id, "owner_change", &target, &hash, "done", None);
         Ok(())
+    }
+}
+
+/// A trusted owner change performed straight against the local
+/// store, without starting a daemon.
+///
+/// `session owner-set` used to start an in-process daemon and then
+/// call `Daemon::set_owner`, but daemon start backfills owners for
+/// every stored session and starts every autostart actor before the
+/// change runs, so a valid-target owner change for one session
+/// permanently bound other sessions' owners (and connected their
+/// autostart actors) as a side effect. The offline change does the
+/// same owner write `Daemon::set_owner` does, for one session only:
+/// it takes the daemon lock for the whole change, so a running
+/// daemon still refuses the command exactly as before, and it skips
+/// the backfill, the autostart starts, the transient state reset,
+/// and the in-progress sweep a daemon start performs.
+pub struct OfflineOwnerChange {
+    store: Store,
+    audit_key: [u8; 32],
+    daemon_lock_file: std::fs::File,
+}
+
+impl OfflineOwnerChange {
+    /// Take the daemon lock, open the local store, and load (or
+    /// create) the audit key, in the same order and with the same
+    /// guarded discipline `Daemon::start` uses, but without any of
+    /// the start's per-session work. Every failure here is a
+    /// `Daemon::start` failure, so the caller reports it as one.
+    /// The lock is held until this value is dropped.
+    pub fn begin(data_dir: &Path) -> Result<Self, SessionError> {
+        std::fs::create_dir_all(data_dir)
+            .map_err(|e| SessionError::Locked(format!("daemon data dir: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let lock_path = data_dir.join("daemon.lock");
+        let lock_file = open_lock_file_guarded(&lock_path)
+            .map_err(|e| SessionError::Locked(format!("daemon lock file: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = lock_file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        lock_file
+            .try_lock_exclusive()
+            .map_err(|_| SessionError::Locked("daemon".to_owned()))?;
+        let store = Store::open(&data_dir.join("whandlr.db"))?;
+        let audit_key = load_or_create_audit_key(data_dir)?;
+        Ok(Self {
+            store,
+            audit_key,
+            daemon_lock_file: lock_file,
+        })
+    }
+
+    /// Change the trusted owner of one session, with the exact
+    /// checks, LID derivation, store write, and audit row
+    /// `Daemon::set_owner` performs for that session, and no write
+    /// to any other session. The caller is always local: this runs
+    /// in-process from the CLI, never over REST or MCP.
+    pub fn set_owner(
+        &self,
+        id: &SessionId,
+        new_owner: &Jid,
+        confirmation: &Confirmation,
+    ) -> Result<(), SessionError> {
+        self.store.session(id)?.ok_or(SessionError::NotFound)?;
+        let pn = pn_form(new_owner).ok_or_else(|| {
+            SessionError::Validation(
+                "the trusted owner must be a phone number (user) JID".to_owned(),
+            )
+        })?;
+        if let Err(err) = Daemon::validate_confirmation(
+            &Caller::Local,
+            "owner_change",
+            confirmation,
+            pn.as_str(),
+        ) {
+            let entry = deny_audit_entry(
+                &Caller::Local,
+                id,
+                "owner_change",
+                &pn.masked(),
+                err.code(),
+            );
+            if let Err(write_err) = self.store.append_audit(&entry) {
+                tracing::warn!("writing a deny audit entry failed: {write_err}");
+            }
+            return Err(err);
+        }
+        let previous = self.store.owner_jid(id)?;
+        // Adopt a LID from history only when the mapping is
+        // unambiguous; with several historical LIDs the new owner
+        // starts with no LID and the next live bind presents the
+        // current one.
+        let lid = self.store.lid_for_pn_unambiguous(id, &pn)?;
+        self.store.set_owner(id, &pn, lid.as_ref())?;
+        let hash = content_hash(&self.audit_key, "owner_change");
+        // The success row's target carries both owners, masked, old
+        // first, so an operator can reconstruct the change from the
+        // audit log alone. When there was no previous owner (or it
+        // did not change), the target is just the new owner masked,
+        // like the other single principal rows.
+        let target = match &previous {
+            Some(old) if *old != pn => format!("{} -> {}", old.masked(), pn.masked()),
+            _ => pn.masked(),
+        };
+        let entry = AuditEntry {
+            id: 0,
+            ts_unix: now_unix(),
+            caller: Caller::Local.label(),
+            session: id.as_str().to_owned(),
+            action: "owner_change".to_owned(),
+            target,
+            content_hash: hash,
+            decision: "allow".to_owned(),
+            result: "done".to_owned(),
+            operation_id: None,
+        };
+        let _ = self.store.append_audit(&entry);
+        Ok(())
+    }
+}
+
+impl Drop for OfflineOwnerChange {
+    fn drop(&mut self) {
+        let _ = self.daemon_lock_file.unlock();
+    }
+}
+
+/// Build the deny audit row `Daemon::audit_deny` writes: `target`
+/// must already be masked when it names a principal. There is no
+/// content and no operation for a denied call, so the hash stays
+/// empty and the operation id stays `None`; `result` carries the
+/// denial error code.
+fn deny_audit_entry(
+    caller: &Caller,
+    id: &SessionId,
+    action: &str,
+    target: &str,
+    result: &str,
+) -> AuditEntry {
+    AuditEntry {
+        id: 0,
+        ts_unix: now_unix(),
+        caller: caller.label(),
+        session: id.as_str().to_owned(),
+        action: action.to_owned(),
+        target: target.to_owned(),
+        content_hash: String::new(),
+        decision: "deny".to_owned(),
+        result: result.to_owned(),
+        operation_id: None,
     }
 }
 
