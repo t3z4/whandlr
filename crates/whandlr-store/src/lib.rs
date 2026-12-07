@@ -13357,8 +13357,9 @@ mod tests {
             "the first merge must keep the PN media"
         );
         // Publish the first merge's result, clearing its mark: an
-        // identical redelivery reports stored and clears the mark
-        // through that branch, even though it returns no snapshot.
+        // identical redelivery reports stored and returns no
+        // snapshot, and the publisher clears the mark after the
+        // hub send, which the test performs here in its place.
         let (stored, published) = store
             .upsert_message_snapshot(&session, &pn_copy)
             .unwrap();
@@ -13367,6 +13368,9 @@ mod tests {
             published.is_none(),
             "an identical redelivery returns no snapshot"
         );
+        store
+            .clear_pending_publish(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap();
         let pending: i64 = {
             let conn = store.lock();
             conn.query_row(
@@ -13427,6 +13431,24 @@ mod tests {
         original.kind = MessageKind::Image;
         original.media = Some(media_meta("image/jpeg", 100));
         store.upsert_message(&session, &original).unwrap();
+        // An edit marks the row edited, so a later plain
+        // redelivery of different media is refused by the stored
+        // row instead of overwriting it.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    Some(&MessageId("e-gif".to_owned())),
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&media_meta("image/gif", 300)),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
         {
             let conn = store.lock();
             conn.execute(
@@ -13436,10 +13458,10 @@ mod tests {
             )
             .unwrap();
         }
-        // An older redelivery of different media is refused by
-        // the stored row, so the pending mark is what publishes
-        // the survivor.
-        let mut redelivery = msg("m1", &chat, &sender, 100, Some("caption a"), false);
+        // A redelivery of different media is refused by the
+        // stored row, so the pending mark is what publishes the
+        // survivor.
+        let mut redelivery = msg("m1", &chat, &sender, 300, Some("caption a"), false);
         redelivery.kind = MessageKind::Image;
         redelivery.media = Some(media_meta("image/png", 200));
         let (stored, snapshot) = store
@@ -13448,7 +13470,7 @@ mod tests {
         assert!(!stored, "the redelivery stores nothing new");
         assert_eq!(
             snapshot.as_ref().and_then(|snap| snap.media.as_ref()),
-            Some(&media_meta("image/jpeg", 100)),
+            Some(&media_meta("image/gif", 300)),
             "the pending survivor must publish on the redelivery"
         );
         let pending: i64 = {
