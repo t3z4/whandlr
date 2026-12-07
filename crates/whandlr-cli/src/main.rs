@@ -3170,20 +3170,36 @@ impl PairBackend {
         }
     }
 
-    async fn remove(&self, sid: &SessionId) {
+    async fn remove(&self, sid: &SessionId, keep_dir: bool) {
         match self {
             Self::Rest(rest) => {
+                // A failed add over a pre-existing directory cleans
+                // up with keep_dir, so the remote removal drops
+                // only the registry row: the directory may be the
+                // same one this machine keeps, and must survive.
+                let path = if keep_dir {
+                    format!("/v1/sessions/{}?keep_dir=true", sid.as_str())
+                } else {
+                    format!("/v1/sessions/{}", sid.as_str())
+                };
                 let _ = rest
-                    .delete_with_confirm_value(
-                        &format!("/v1/sessions/{}", sid.as_str()),
-                        sid.as_str(),
-                    )
+                    .delete_with_confirm_value(&path, sid.as_str())
                     .await;
             }
             Self::Local(daemon) => {
-                let _ = daemon
-                    .remove_session(&Caller::Local, sid, Confirmation::InteractiveLocal)
-                    .await;
+                if keep_dir {
+                    let _ = daemon
+                        .remove_session_keep_dir(
+                            &Caller::Local,
+                            sid,
+                            Confirmation::InteractiveLocal,
+                        )
+                        .await;
+                } else {
+                    let _ = daemon
+                        .remove_session(&Caller::Local, sid, Confirmation::InteractiveLocal)
+                        .await;
+                }
             }
         }
     }
@@ -3502,7 +3518,14 @@ fn take_wizard_cleanup(state: &WizardCleanupState) -> Option<WizardCleanup> {
 
 async fn run_wizard_cleanup(cleanup: WizardCleanup) {
     cleanup.backend.stop(&cleanup.sid).await;
-    cleanup.backend.remove(&cleanup.sid).await;
+    // A pre-existing directory survives the cleanup: only the
+    // registry row the run created goes, through keep_dir on
+    // both backends, and the explicit removal below is skipped
+    // for it as well.
+    cleanup
+        .backend
+        .remove(&cleanup.sid, cleanup.session_dir_preexisted)
+        .await;
     if !cleanup.session_dir_preexisted {
         let _ = std::fs::remove_dir_all(&cleanup.session_dir);
     }
@@ -3602,7 +3625,11 @@ async fn pairing_wizard_inner(
     if result.is_err() {
         backend.stop(sid).await;
         if is_add {
-            backend.remove(sid).await;
+            // The cleanup removes only what the run created: a
+            // pre-existing directory survives, through keep_dir
+            // on both backends, and the explicit removal below
+            // is skipped for it as well.
+            backend.remove(sid, session_dir_preexisted).await;
             if !session_dir_preexisted {
                 let _ = std::fs::remove_dir_all(session_dir_path(cli, sid));
             }

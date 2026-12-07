@@ -1597,18 +1597,39 @@ impl Daemon {
         confirmation: Confirmation,
     ) -> Result<(), SessionError> {
         let _guard = self.lifecycle.lock().await;
-        self.remove_session_locked(caller, id, confirmation).await
+        self.remove_session_locked(caller, id, confirmation, false)
+            .await
+    }
+
+    /// Remove a session but leave its directory on disk. This is
+    /// the failed-add cleanup for a session directory that
+    /// pre-existed the run: only the registry row and in-memory
+    /// state go, so a directory that may hold another session's
+    /// credentials survives. A caller that created the directory
+    /// itself must use `remove_session` instead.
+    pub async fn remove_session_keep_dir(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        confirmation: Confirmation,
+    ) -> Result<(), SessionError> {
+        let _guard = self.lifecycle.lock().await;
+        self.remove_session_locked(caller, id, confirmation, true)
+            .await
     }
 
     /// Body of `remove_session`; the caller must hold the lifecycle
     /// lock for the whole stop, directory deletion, and store
     /// deletion sequence, so no start or pair can respawn the actor
-    /// (or recreate the session directory) in between.
+    /// (or recreate the session directory) in between. With
+    /// `keep_dir` the directory deletion is skipped and only the
+    /// registry row and in-memory state are removed.
     async fn remove_session_locked(
         &self,
         caller: &Caller,
         id: &SessionId,
         confirmation: Confirmation,
+        keep_dir: bool,
     ) -> Result<(), SessionError> {
         if !matches!(caller, Caller::Admin | Caller::Local) {
             return Err(self.forbidden(caller, id, "session_remove", ""));
@@ -1638,18 +1659,22 @@ impl Daemon {
         // itself, never followed: remove_dir_all would leave the
         // link target's contents in place either way, and stating
         // the rule keeps removal from ever recursing through a link.
-        let session_dir = self.session_dir(id);
-        let removal = match std::fs::symlink_metadata(&session_dir) {
-            Ok(meta) if meta.file_type().is_symlink() => std::fs::remove_file(&session_dir),
-            _ => std::fs::remove_dir_all(&session_dir),
-        };
-        match removal {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(SessionError::Validation(format!(
-                    "session dir removal: {err}"
-                )))
+        // A keep-dir removal skips this whole segment: the
+        // directory pre-existed the caller and stays on disk.
+        if !keep_dir {
+            let session_dir = self.session_dir(id);
+            let removal = match std::fs::symlink_metadata(&session_dir) {
+                Ok(meta) if meta.file_type().is_symlink() => std::fs::remove_file(&session_dir),
+                _ => std::fs::remove_dir_all(&session_dir),
+            };
+            match removal {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(SessionError::Validation(format!(
+                        "session dir removal: {err}"
+                    )))
+                }
             }
         }
         self.store.remove_session(id)?;
@@ -10090,6 +10115,38 @@ mod tests {
             !dir.exists(),
             "session dir must be deleted with the session: {}",
             dir.display()
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_remove_keep_dir_keeps_a_pre_existing_directory() -> TestResult {
+        // A failed add over a directory that pre-existed the run
+        // must drop the registry row but leave the directory and
+        // its contents on disk: the directory may hold another
+        // session's credentials, and the cleanup must not delete
+        // what it did not create.
+        let (daemon, cfg, id) = daemon_with_session("remove-keep-dir").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        assert!(dir.is_dir(), "session dir exists while the session lives");
+        std::fs::write(dir.join("keep.txt"), "pre-existing")?;
+        daemon
+            .remove_session_keep_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        assert!(
+            dir.join("keep.txt").exists(),
+            "a keep-dir removal must leave the directory and its contents"
+        );
+        assert!(
+            daemon.store().session(&id)?.is_none(),
+            "a keep-dir removal must still drop the registry row"
         );
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
