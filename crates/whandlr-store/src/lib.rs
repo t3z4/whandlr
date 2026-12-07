@@ -4436,14 +4436,16 @@ impl Store {
                     if body == kept_body.as_deref() {
                         tx.execute(
                             "UPDATE messages SET body = ?4, edited = 1, \
-                             edit_ts = MAX(edit_ts, ?5), body_ts = ?5 \
+                             edit_ts = MAX(edit_ts, ?5), body_ts = ?5, \
+                             edit_keyed = CASE WHEN ?6 = 1 THEN 1 ELSE edit_keyed END \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                             params![
                                 session.as_str(),
                                 chat_jid.as_str(),
                                 target_id,
                                 body,
-                                order_key
+                                order_key,
+                                keyed
                             ],
                         )?;
                     } else {
@@ -5421,7 +5423,8 @@ impl Store {
                 // cleared only when the caption changes.
                 if stored_body.as_deref() == Some(new_body) {
                     tx.execute(
-                        "UPDATE messages SET body = ?4, edited = 1, edit_ts = ?5, body_ts = ?6 \
+                        "UPDATE messages SET body = ?4, edited = 1, edit_ts = ?5, body_ts = ?6, \
+                         edit_keyed = CASE WHEN ?7 = 1 THEN 1 ELSE edit_keyed END \
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                         params![
                             session.as_str(),
@@ -5429,7 +5432,8 @@ impl Store {
                             target.0,
                             new_body,
                             applied_edit_ts,
-                            edit_ts.unwrap_or(0)
+                            edit_ts.unwrap_or(0),
+                            i64::from(edit_ts.is_some())
                         ],
                     )?
                 } else {
