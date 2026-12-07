@@ -1807,11 +1807,27 @@ async fn mcp_session_view_masks_the_changed_owner_for_a_session_token() {
     ] {
         let body = call_tool(app.clone(), &session_token, &mcp_session, tool, args).await;
         assert_eq!(body["result"]["isError"], json!(false), "{tool}: {body}");
-        let text = body.to_string();
-        assert!(
-            text.contains(&masked),
-            "{tool} must carry the masked owner {masked}: {text}"
+        let structured = &body["result"]["structuredContent"];
+        // The masked owner must sit in the owner_jid field itself,
+        // not just somewhere in the response text.
+        let owner_jid = match tool {
+            "session_list" => structured["sessions"]
+                .as_array()
+                .and_then(|sessions| {
+                    sessions
+                        .iter()
+                        .find(|entry| entry["account_id"] == ACCOUNT)
+                })
+                .map(|entry| entry["owner_jid"].clone()),
+            "session_get_health" => Some(structured["session"]["owner_jid"].clone()),
+            _ => Some(structured["owner_jid"].clone()),
+        };
+        assert_eq!(
+            owner_jid.as_ref().and_then(Value::as_str),
+            Some(masked.as_str()),
+            "{tool} must carry the masked owner as owner_jid: {body}"
         );
+        let text = body.to_string();
         assert!(
             !text.contains("15550100009"),
             "{tool} must not disclose the changed owner in full: {text}"
