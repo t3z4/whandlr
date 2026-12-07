@@ -3351,6 +3351,22 @@ fn open_prompt_input() -> PromptInput {
 /// reopened handle is only used when its device number matches
 /// stdin's, so it is the same terminal instance, not another
 /// terminal that happens to share the path.
+/// Whether `fd` is a noncanonical terminal with a timed read
+/// (`VMIN=0`, `VTIME>0`): a blocking read on it returns an empty
+/// line after the VTIME elapses with no input. A descriptor that
+/// is not a terminal, or whose termios cannot be read, is not
+/// timed.
+#[cfg(unix)]
+fn terminal_has_timed_read(fd: libc::c_int) -> bool {
+    let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(fd, &mut termios) } != 0 {
+        return false;
+    }
+    termios.c_lflag & libc::ICANON == 0
+        && termios.c_cc[libc::VMIN] == 0
+        && termios.c_cc[libc::VTIME] > 0
+}
+
 #[cfg(unix)]
 fn open_prompt_input_for(fd: libc::c_int) -> PromptInput {
     use std::os::unix::io::FromRawFd;
@@ -3364,6 +3380,19 @@ fn open_prompt_input_for(fd: libc::c_int) -> PromptInput {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     let access = flags & libc::O_ACCMODE;
     if flags < 0 || (access != libc::O_RDONLY && access != libc::O_RDWR) {
+        return PromptInput {
+            file: None,
+            nonblocking: false,
+        };
+    }
+    // A timed noncanonical terminal (VMIN=0, VTIME>0) returns an
+    // empty line after the VTIME elapses with no input, and the
+    // prompt must preserve that timed EOF: a nonblocking read on
+    // it returns EAGAIN on Linux, so the EOF would never arrive,
+    // and zero on Darwin, so it would arrive after only 100 ms.
+    // Fall back to the inherited descriptor, read blocking in
+    // the cancellable worker, without setting O_NONBLOCK on it.
+    if terminal_has_timed_read(fd) {
         return PromptInput {
             file: None,
             nonblocking: false,
