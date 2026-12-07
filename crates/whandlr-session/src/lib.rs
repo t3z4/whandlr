@@ -5628,16 +5628,23 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn daemon_start_with_an_unreadable_required_store_refuses_without_recovery() -> TestResult {
-        // A store that cannot be read through a read-only
-        // connection leaves the probe undecided, so the start must
-        // refuse the request without opening the store: the open
-        // would roll back the journal and run the migrations for
-        // a request that may still be refused. The fixture is a
-        // writer that spills its page cache, then never commits:
-        // the database file holds uncommitted pages behind a hot
-        // journal, and the read-only probe cannot recover them.
-        // The writer connection is leaked for the test, so no host
-        // tool is needed to make the store unreadable.
+        // A rollback-mode database with a hot journal cannot be
+        // read through a read-only connection, so the probe cannot
+        // tell whether the required session is there. The start
+        // must refuse the request without opening the store: the
+        // open would roll back the journal and run the migrations
+        // for a request that may still be refused. The journal
+        // file still being there afterwards proves no recovery ran.
+        // The hot journal is made by a writer subprocess, this
+        // test binary re-run with the database path in its
+        // environment, that writes enough to spill its page cache
+        // and then exits without closing the connection: a small
+        // write would stay in cache and leave the database file
+        // clean, and a writer that is still alive would leave the
+        // probe failing on its lock instead of on the journal.
+        // A copy of the fixture is opened writable first, to prove
+        // the fixture is a recoverable hot journal and not a
+        // corrupt database: the committed row reads back there.
         let mut cfg = test_cfg("require-hot-journal");
         std::fs::create_dir_all(&cfg.data_dir)?;
         let data_dir = cfg.data_dir.clone();
@@ -5650,17 +5657,32 @@ mod tests {
                  INSERT INTO sessions (id) VALUES ('require-hot-journal');",
             )?;
         }
-        let writer = rusqlite::Connection::open(&db_path)?;
-        writer.execute_batch("PRAGMA cache_size=1; BEGIN IMMEDIATE;")?;
-        for i in 0..2000 {
-            let id = format!("beta-{i:04}{}", "x".repeat(200));
-            writer.execute("INSERT INTO sessions VALUES (?1)", rusqlite::params![id])?;
-        }
-        std::mem::forget(writer);
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "tests::hot_journal_writer"])
+            .env("WHANDLR_HOT_JOURNAL_DB", &db_path)
+            .output()?;
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "the writer must die uncommitted"
+        );
+        let journal_path = db_path.with_extension("db-journal");
         assert!(
-            db_path.with_extension("db-journal").exists(),
+            journal_path.exists(),
             "the writer must leave a hot journal"
         );
+        let copy_dir = data_dir.join("copy");
+        std::fs::create_dir_all(&copy_dir)?;
+        let copy_db = copy_dir.join("whandlr.db");
+        std::fs::copy(&db_path, &copy_db)?;
+        std::fs::copy(&journal_path, copy_db.with_extension("db-journal"))?;
+        {
+            let store = Store::open(&copy_db)?;
+            assert!(
+                store.session(&sid)?.is_some(),
+                "a writable open must recover the journal and read the committed row"
+            );
+        }
         assert_eq!(
             Store::session_exists_read_only(&db_path, &sid),
             None,
@@ -5676,11 +5698,34 @@ mod tests {
             "an undecided probe must refuse the start without opening the store"
         );
         assert!(
-            db_path.with_extension("db-journal").exists(),
+            journal_path.exists(),
             "the refused start must not roll back the journal"
         );
         let _ = std::fs::remove_dir_all(&data_dir);
         Ok(())
+    }
+
+    /// Helper for the hot-journal test above, run only as a
+    /// subprocess: when `WHANDLR_HOT_JOURNAL_DB` is set, it opens
+    /// that database, spills its page cache inside a transaction,
+    /// and exits without closing the connection, leaving a hot
+    /// journal behind. Without the variable it does nothing, so
+    /// the ordinary test run passes it by.
+    #[cfg(unix)]
+    #[test]
+    fn hot_journal_writer() {
+        let Ok(db) = std::env::var("WHANDLR_HOT_JOURNAL_DB") else {
+            return;
+        };
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA cache_size=1; BEGIN IMMEDIATE;")
+            .unwrap();
+        for i in 0..2000 {
+            let id = format!("beta-{i:04}{}", "x".repeat(200));
+            conn.execute("INSERT INTO sessions VALUES (?1)", rusqlite::params![id])
+                .unwrap();
+        }
+        std::process::exit(1);
     }
 
     #[cfg(unix)]
