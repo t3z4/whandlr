@@ -4058,18 +4058,32 @@ impl Store {
             // discarded delivery, not a new edit. A body only
             // redelivery of an already stored caption is still
             // a no-op, not a discard.
+            // The body check refuses a delivery that names the
+            // discarded caption at its key. A media bearing
+            // delivery that carries a distinct edit id follows
+            // the normal path's media form rule: a discard the
+            // losing copy recorded while it held media refuses
+            // only the media-less form, so the same caption with
+            // a different media still applies. A no-id delivery
+            // cannot be told apart from a replay of the discarded
+            // caption, so it stays refused on the body alone:
+            // that is the A3 invariant, and the no-id form is the
+            // only one that can reach this check as a replay.
             let body_discarded = msg.body.is_some()
                 && (stored_body != msg.body || msg.media.is_some())
                 && tx.query_row(
                     "SELECT EXISTS (SELECT 1 FROM superseded_edits \
                      WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
-                       AND edit_ts = ?4 AND body_hash = ?5)",
+                       AND edit_ts = ?4 AND body_hash = ?5 \
+                       AND (?6 = 0 OR ?7 = 1 OR media_form = 1))",
                     params![
                         session.as_str(),
                         chat_jid.as_str(),
                         target_id,
                         order_key,
-                        hash_token(msg.body.as_deref().unwrap_or_default())
+                        hash_token(msg.body.as_deref().unwrap_or_default()),
+                        i64::from(msg.media.is_some()),
+                        i64::from(edit_id.is_none()),
                     ],
                     |row| row.get::<_, i64>(0),
                 )? != 0;
