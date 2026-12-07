@@ -3925,14 +3925,20 @@ impl OwnerPromptSigintGuard {
             // stop, so the job would run until input arrives.
             // Recheck foreground ownership on every idle
             // timeout and, once backgrounded, read the
-            // inherited stdin directly: it is blocking, so the
-            // read triggers the normal terminal-input stop;
-            // when the job is foregrounded again the read
-            // restarts. Queued input is still read by the poll
-            // path, matching the merge-base blocking read,
-            // which also returns queued bytes without a stop.
-            let background = ready == 0 && line.is_empty() && is_background_terminal(fd);
-            if ready == 0 && line.is_empty() && !background {
+            // inherited stdin through the cancellable blocking
+            // reader: the read still triggers the normal
+            // terminal-input stop, but a SIGINT recorded while
+            // the job is foregrounded again cancels the prompt
+            // instead of waiting for input. A direct blocking
+            // read here would not notice the wake pipe, so the
+            // denial audit would wait for another input event.
+            // Queued input is still read by the poll path,
+            // matching the merge-base blocking read, which
+            // also returns queued bytes without a stop.
+            if ready == 0 && line.is_empty() && is_background_terminal(fd) {
+                return self.read_line_blocking(libc::STDIN_FILENO);
+            }
+            if ready == 0 && line.is_empty() {
                 continue;
             }
             // Recheck before reading: a signal that arrived after
@@ -3941,8 +3947,7 @@ impl OwnerPromptSigintGuard {
             if Self::interrupted() {
                 return Ok(None);
             }
-            let read_fd = if background { libc::STDIN_FILENO } else { fd };
-            let read = unsafe { libc::read(read_fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+            let read = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
             if read < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == ErrorKind::Interrupted {
