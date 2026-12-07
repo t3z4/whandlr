@@ -3214,10 +3214,44 @@ fn flush_prompt_output(
             let result = if OwnerPromptSigintGuard::interrupted() {
                 Ok(())
             } else {
-                let mut locked = std::io::stdout().lock();
-                locked
-                    .write_all(worker_prompt.as_bytes())
-                    .and_then(|_| locked.flush())
+                // Wait for stdout to accept the prompt before
+                // starting the write, rechecking the flag while
+                // it is stalled: a write that starts while
+                // stdout is full can block, then resume after
+                // the cancellation while the command audits the
+                // denial, and publish a prompt nobody reads.
+                // Only start the write once stdout is writable,
+                // and abandon it if an interruption is recorded
+                // while waiting. A poll failure falls back to
+                // the direct write, as before.
+                loop {
+                    let mut out = libc::pollfd {
+                        fd: libc::STDOUT_FILENO,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    };
+                    let ready = unsafe { libc::poll(&mut out, 1, 100) };
+                    if ready > 0 && out.revents & libc::POLLOUT != 0 {
+                        break;
+                    }
+                    if ready < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() != std::io::ErrorKind::Interrupted {
+                            break;
+                        }
+                    }
+                    if OwnerPromptSigintGuard::interrupted() {
+                        break;
+                    }
+                }
+                if OwnerPromptSigintGuard::interrupted() {
+                    Ok(())
+                } else {
+                    let mut locked = std::io::stdout().lock();
+                    locked
+                        .write_all(worker_prompt.as_bytes())
+                        .and_then(|_| locked.flush())
+                }
             };
             let _ = tx.send(result);
         })
@@ -3360,13 +3394,14 @@ fn open_prompt_input() -> PromptInput {
 /// another terminal that happens to share the path or the
 /// device number.
 /// Whether `fd` is a noncanonical terminal whose read timing
-/// must be preserved: no minimum read size (`VMIN=0`), so a
-/// blocking read returns an empty line at once when its queue
-/// is empty or after the VTIME elapses when one is set, or a
-/// set inter-byte timer (`VTIME>0` with `VMIN>0`), so a
-/// blocking read waits for a full threshold or for the timer to
-/// expire. A descriptor that is not a terminal, or whose
-/// termios cannot be read, does not need the blocking read.
+/// must be preserved: a blocking read waits for the VMIN
+/// threshold, and for the inter-byte timer to expire when VTIME
+/// is set, while the reopened nonblocking path can return a
+/// partial line early. A descriptor that is not a terminal, or
+/// whose termios cannot be read, does not need the blocking
+/// read. Canonical terminals need no special handling: the line
+/// discipline delivers complete lines, and VMIN/VTIME do not
+/// apply to them.
 #[cfg(unix)]
 fn terminal_needs_blocking_read(fd: libc::c_int) -> bool {
     let mut termios: libc::termios = unsafe { std::mem::zeroed() };
@@ -3374,7 +3409,6 @@ fn terminal_needs_blocking_read(fd: libc::c_int) -> bool {
         return false;
     }
     termios.c_lflag & libc::ICANON == 0
-        && (termios.c_cc[libc::VMIN] == 0 || termios.c_cc[libc::VTIME] > 0)
 }
 
 #[cfg(unix)]
@@ -3409,19 +3443,22 @@ fn open_prompt_input_for(fd: libc::c_int) -> PromptInput {
             nonblocking: false,
         };
     }
-    // A noncanonical terminal with VMIN=0 returns an empty
-    // line from a blocking read at once when its queue is
-    // empty, or after the VTIME elapses when one is set, and a
-    // terminal with VTIME set waits for a full threshold or
-    // for the inter-byte timer to expire; the prompt must
-    // preserve both. An idle nonblocking read returns EAGAIN
-    // on Linux, so the EOF would never arrive, and zero on
-    // Darwin, so a timed EOF would arrive after only 100 ms,
-    // while poll reports readiness after one byte when VTIME
-    // is set, so a line would be accepted before the timer
-    // expires. Fall back to the inherited descriptor, read
-    // blocking in the cancellable worker, without setting
-    // O_NONBLOCK on it.
+    // A noncanonical terminal must keep its read timing: a
+    // blocking read waits for the VMIN threshold, and for the
+    // inter-byte timer to expire when VTIME is set, while a
+    // reopened nonblocking read can return a partial line
+    // early, whether the threshold is VMIN=0 (an idle
+    // nonblocking read returns EAGAIN on Linux, so the EOF
+    // would never arrive, and zero on Darwin, so a timed EOF
+    // would arrive after only 100 ms), VTIME set (poll reports
+    // readiness after one byte, so a line would be accepted
+    // before the timer expires), or VMIN>0 with no timer (a
+    // lone newline below the threshold would complete a partly
+    // read line, although the inherited read keeps waiting).
+    // Fall back to the inherited descriptor, read blocking in
+    // the cancellable worker, without setting O_NONBLOCK on
+    // it. Canonical terminals need no special handling: the
+    // line discipline delivers complete lines.
     if terminal_needs_blocking_read(fd) {
         return PromptInput {
             file: None,

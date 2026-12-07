@@ -19,17 +19,47 @@ use std::path::PathBuf;
 use whandlr_core::{Jid, SessionId};
 use whandlr_store::Store;
 
-fn temp_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "whandlr-cli-{label}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default()
-    ));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
+/// A test temporary directory, removed on drop, so an
+/// assertion failure mid-test cannot leave the seeded
+/// database behind. Created exclusively: the directory must
+/// not exist yet, so a stale fixture from an earlier run is
+/// never reused.
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn path(&self) -> &PathBuf {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn temp_dir(label: &str) -> TempDir {
+    // A unique suffix per attempt: the process id plus the
+    // clock, retried a few times on collision.
+    let base = std::env::temp_dir();
+    for attempt in 0..10 {
+        let dir = base.join(format!(
+            "whandlr-cli-{label}-{}-{}-{attempt}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return TempDir { path: dir },
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create temp dir {dir:?} failed: {e}"),
+        }
+    }
+    panic!("could not create a unique temp dir for {label}");
 }
 
 /// A forked test child and its PTY master, cleaned up on drop:
@@ -72,7 +102,7 @@ impl Drop for PtyChild {
 #[test]
 fn owner_set_interrupt_audits_through_the_cli() {
     let dir = temp_dir("owner-set-pty-interrupt");
-    let db = dir.join("whandlr.db");
+    let db = dir.path().join("whandlr.db");
     let sid = SessionId::new("owner-set-pty-interrupt").expect("session id");
     let old = Jid::parse("15550100001@s.whatsapp.net").expect("old owner");
     {
@@ -103,7 +133,7 @@ fn owner_set_interrupt_audits_through_the_cli() {
     let args: Vec<std::ffi::CString> = [
         env!("CARGO_BIN_EXE_whandlr").to_string(),
         "--data-dir".to_string(),
-        dir.to_string_lossy().into_owned(),
+        dir.path().to_string_lossy().into_owned(),
         "session".to_string(),
         "owner-set".to_string(),
         sid.as_str().to_string(),
@@ -270,5 +300,4 @@ fn owner_set_interrupt_audits_through_the_cli() {
         "the denial must name the seeded session"
     );
     drop(store);
-    let _ = std::fs::remove_dir_all(&dir);
 }
