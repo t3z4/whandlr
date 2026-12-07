@@ -7697,7 +7697,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn owner_prompt_blocking_read_keeps_a_vmin_positive_terminal_on_the_blocking_read() -> TestResult {
+    fn owner_prompt_blocking_read_keeps_a_vmin_positive_terminal_on_the_blocking_read() -> TestResult
+    {
         // A noncanonical terminal with VMIN>0 and no timer
         // also preserves its read threshold: a blocking read
         // waits for a full threshold, while the reopened
@@ -8595,7 +8596,9 @@ mod tests {
         let write_only = unsafe { libc::open(name.as_ptr(), libc::O_WRONLY) };
         assert!(write_only >= 0, "opening the pty slave write-only failed");
         let guard = OwnerPromptSigintGuard::install();
-        let line = guard.read_line_blocking(write_only, Vec::new()).map_err(bx)?;
+        let line = guard
+            .read_line_blocking(write_only, Vec::new())
+            .map_err(bx)?;
         assert_eq!(
             line,
             Some(String::new()),
