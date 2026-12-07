@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ fix a stale ack for an adopted copy's mark clearing a fresh repair mark a thread merge sets: the confirmed-edit, matching-caption, and divergent-copy steps now advance the mark sequence past the adopted copy's sequence, so an ack bound to the copy's mark cannot clear the merge's mark even when the content is byte-identical, while a merge that changes only provenance still leaves an in-flight ack valid
 + fix a persist-only media repair staying unpublished when a later provenance-only merge adopts an identical-media copy: the repair now sets a flag the sequence alone cannot carry, the matching-caption step marks an unmarked row that carries it, and the ack clears the flag with the mark, while an acknowledged legacy winner without the flag stays unmarked
 + fix clearing a published edit's publication mark failing when the edit edited another edit: the clear now resolves the previous edit's id to the stored message, so a redelivery does not republish the edit
 + fix a thread merge's fresh publication mark being erased by a chained edit's ack when the merge commits between the edit's snapshot and the ack: the clear is now bound to the mark instance the snapshot observed, so a stale ack leaves the merge's mark and a later redelivery still surfaces the merged state

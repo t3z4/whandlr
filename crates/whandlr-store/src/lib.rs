@@ -743,7 +743,11 @@ fn merge_lid_thread(
     // persist-only copy is never announced at all. The mark
     // follows the same predicate, so a content-neutral adoption
     // of already-published content sets no mark and a pending
-    // mark never carries sequence 0.
+    // mark never carries sequence 0. The advance goes past
+    // the adopted copy's sequence as well: the copy can carry
+    // an in-flight ack of its own, and a mark renewed from
+    // sequence 0 would land on exactly that sequence, letting
+    // the copy's ack clear the new mark.
     tx.execute(
         "UPDATE messages SET body = (\
              SELECT dup.body FROM messages AS dup \
@@ -861,7 +865,9 @@ fn merge_lid_thread(
              messages.media_json IS NULL) AND (\
              SELECT dup.media_json FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT messages.media_json OR messages.pending_publish_seq = 0) \
-             THEN pending_publish_seq + 1 ELSE pending_publish_seq END \
+             THEN MAX(pending_publish_seq, (\
+             SELECT dup.pending_publish_seq FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id)) + 1 ELSE pending_publish_seq END \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND EXISTS (SELECT 1 FROM messages AS dup \
                        WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
@@ -911,7 +917,11 @@ fn merge_lid_thread(
     // keeps its ack valid: the flag is cleared when that mark
     // is acked, not by this step. A content change advances it
     // even when the mark was already set, so an ack for the
-    // superseded content cannot clear the renewed mark.
+    // superseded content cannot clear the renewed mark. The
+    // advance goes past the adopted copy's sequence as well:
+    // the copy can carry an in-flight ack of its own, and a
+    // mark renewed from sequence 0 would land on exactly that
+    // sequence, letting the copy's ack clear the new mark.
     tx.execute(
         "UPDATE messages SET winner_rowid = (\
              SELECT MIN(dup.rowid) FROM messages AS dup \
@@ -1010,7 +1020,12 @@ fn merge_lid_thread(
                AND dup.id = messages.id AND dup.body IS messages.body \
                AND dup.edited = 0 \
              ORDER BY dup.rowid ASC LIMIT 1) IS NOT messages.kind) OR (messages.pending_publish_repair = 1 AND messages.pending_publish = 0)) \
-             THEN pending_publish_seq + 1 ELSE pending_publish_seq END \
+             THEN MAX(pending_publish_seq, (\
+             SELECT dup.pending_publish_seq FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.id = messages.id AND dup.body IS messages.body \
+               AND dup.edited = 0 \
+             ORDER BY dup.rowid ASC LIMIT 1)) + 1 ELSE pending_publish_seq END \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND messages.edited = 2 AND messages.winner_rowid > 0 \
            AND EXISTS (SELECT 1 FROM messages AS dup \
@@ -1069,7 +1084,11 @@ fn merge_lid_thread(
     // announced at all. The mark follows the same predicate,
     // so a merge that replaces nothing in already-published
     // content sets no mark and a pending mark never carries
-    // sequence 0.
+    // sequence 0. The advance goes past the winning copy's
+    // sequence as well: the copy can carry an in-flight ack
+    // of its own, and a mark renewed from sequence 0 would
+    // land on exactly that sequence, letting the copy's ack
+    // clear the new mark.
     tx.execute(
         "UPDATE messages SET body = (\
              SELECT cand.body FROM messages AS cand \
@@ -1471,7 +1490,21 @@ fn merge_lid_thread(
              ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
                            THEN cand.winner_rowid ELSE cand.rowid END ASC \
              LIMIT 1) IS NOT messages.media_json OR messages.pending_publish_seq = 0) \
-             THEN pending_publish_seq + 1 ELSE pending_publish_seq END \
+             THEN MAX(pending_publish_seq, (\
+             SELECT cand.pending_publish_seq FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1)) + 1 ELSE pending_publish_seq END \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND messages.edited IN (0, 2) \
            AND EXISTS (SELECT 1 FROM messages AS dup \
@@ -16290,6 +16323,403 @@ mod tests {
             "the second merge must mark the never-published repair: the row holds media no subscriber received"
         );
         assert_eq!(seq2, 1, "the recovery mark must carry a nonzero sequence");
+        assert!(
+            snapshot.is_some(),
+            "the redelivery must surface the merged survivor while the mark stands"
+        );
+    }
+
+    // A stale ack bound to an adopted copy's mark instance must
+    // not clear the fresh repair mark a provenance-only merge
+    // sets: the merge advances the repair mark from sequence 0
+    // to 1, exactly the sequence the adopted copy's own ack
+    // carries, so the ack erases the mark even though it
+    // belongs to the copy's mark, not the repair's. The
+    // repair mark must advance past the adopted copy's
+    // sequence, so only an ack bound to the repair mark
+    // itself can clear it.
+    #[test]
+    fn stale_lid_ack_must_not_clear_a_fresh_provenance_repair_mark() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid1 = Jid::parse("11111111111111@lid").unwrap();
+        let lid2 = Jid::parse("22222222222222@lid").unwrap();
+        // Lid1 holds caption a with the repaired media, stored
+        // first through the publishing route, so its row carries
+        // an in-flight mark at sequence 1.
+        let mut copy1 = msg("m1", &lid1, &lid1, 100, Some("caption a"), false);
+        copy1.kind = MessageKind::Image;
+        copy1.media = Some(media_meta("image/jpeg", 100));
+        let (stored1, _, seq_lid) = store.upsert_message_snapshot(&session, &copy1).unwrap();
+        assert!(stored1, "control: the lid1 copy stores");
+        assert_eq!(
+            seq_lid, 1,
+            "control: the lid1 copy carries a mark at sequence 1"
+        );
+        let copy2 = msg("m1", &lid2, &lid2, 100, Some("caption a"), false);
+        store.upsert_message(&session, &copy2).unwrap();
+        let copy3 = msg("m1", &pn, &pn, 100, Some("caption b"), false);
+        store.upsert_message(&session, &copy3).unwrap();
+        // Lid2 merges first: caption a wins, the row becomes an
+        // inferred winner with no media.
+        let mut trigger2 = msg("in2", &lid2, &lid2, 300, Some("trigger body"), false);
+        trigger2.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger2).unwrap();
+        // Publish it: the actor's ack clears the mark.
+        store
+            .clear_pending_publish(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                Some("caption a"),
+                MessageKind::Text,
+                None,
+                1,
+            )
+            .unwrap();
+        // Persist-only repair: the same caption arrives with the
+        // media the lid1 copy holds. The write changes content,
+        // so the sequence drops to 0 while pending stays 0.
+        let mut repair = msg("m1", &pn, &pn, 200, Some("caption a"), false);
+        repair.kind = MessageKind::Image;
+        repair.media = Some(media_meta("image/jpeg", 100));
+        assert!(
+            store.upsert_message(&session, &repair).unwrap(),
+            "control: the repair stores"
+        );
+        // Lid1 merges next: its copy is the earliest, and its
+        // media is identical to the repaired media, so the
+        // provenance-only step marks the repair.
+        let mut trigger1 = msg("in1", &lid1, &lid1, 300, Some("trigger body"), false);
+        trigger1.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger1).unwrap();
+        let (pending2, _seq2): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending2, 1,
+            "control: the second merge marks the never-published repair"
+        );
+        // The stale ack for the lid1 copy's own mark arrives
+        // after the merge: it names the adopted copy's sequence
+        // and content, which are identical to the repair mark's.
+        store
+            .clear_pending_publish(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                Some("caption a"),
+                MessageKind::Image,
+                Some(&media_meta("image/jpeg", 100)),
+                seq_lid,
+            )
+            .unwrap();
+        let (pending_after_ack, seq_after_ack): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending_after_ack, 1,
+            "a stale lid ack must not clear the fresh repair mark: the ack belongs to the adopted copy's mark, not the repair's"
+        );
+        assert_eq!(
+            seq_after_ack,
+            seq_lid + 1,
+            "the repair mark must advance past the adopted copy's sequence"
+        );
+        // A refused replay of the losing caption must still
+        // surface the merged survivor while the mark stands.
+        let losing = msg("m1", &pn, &pn, 300, Some("caption b"), false);
+        let (stored, snapshot, _) = store.upsert_message_snapshot(&session, &losing).unwrap();
+        assert!(!stored, "control: the losing caption stores nothing new");
+        assert!(
+            snapshot.is_some(),
+            "the redelivery must surface the merged survivor while the mark stands"
+        );
+    }
+
+    // The same collision through the divergent-copy step: a
+    // stale ack bound to the winning copy's mark instance must
+    // not clear the fresh mark a divergent merge sets on a
+    // repaired row, since the merge advances it from sequence
+    // 0 to exactly the winning copy's sequence.
+    #[test]
+    fn stale_lid_ack_must_not_clear_a_fresh_divergent_repair_mark() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // The lid copy wins the divergence: stored first
+        // through the publishing route, so its row carries an
+        // in-flight mark at sequence 1.
+        let mut lid_copy = msg("m1", &lid, &lid, 100, Some("caption x"), false);
+        lid_copy.kind = MessageKind::Image;
+        lid_copy.media = Some(media_meta("image/jpeg", 100));
+        let (stored_lid, _, seq_lid) = store.upsert_message_snapshot(&session, &lid_copy).unwrap();
+        assert!(stored_lid, "control: the lid copy stores");
+        assert_eq!(
+            seq_lid, 1,
+            "control: the lid copy carries a mark at sequence 1"
+        );
+        // The phone number copy holds a different caption,
+        // published and acked at sequence 1.
+        let pn_copy = msg("m1", &pn, &pn, 100, Some("caption y"), false);
+        let (stored_pn, _, seq_pn) = store.upsert_message_snapshot(&session, &pn_copy).unwrap();
+        assert!(stored_pn, "control: the phone number copy stores");
+        store
+            .clear_pending_publish(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                Some("caption y"),
+                MessageKind::Text,
+                None,
+                seq_pn,
+            )
+            .unwrap();
+        // Persist-only repair: the phone number copy gains
+        // media. The write changes content, so the sequence
+        // drops to 0 while pending stays 0.
+        let mut repair = msg("m1", &pn, &pn, 200, Some("caption y"), false);
+        repair.kind = MessageKind::Image;
+        repair.media = Some(media_meta("image/png", 200));
+        assert!(
+            store.upsert_message(&session, &repair).unwrap(),
+            "control: the repair stores"
+        );
+        let (pending_rep, seq_rep): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending_rep, 0,
+            "control: a persist-only write leaves pending at 0"
+        );
+        assert_eq!(
+            seq_rep, 0,
+            "control: a persist-only content change drops the sequence to 0"
+        );
+        // The pairing is learned: the divergent step takes the
+        // first stored copy, the lid copy, and marks the row.
+        let mut trigger = msg("in1", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let merged = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must still be stored under pn");
+        assert_eq!(
+            merged.body.as_deref(),
+            Some("caption x"),
+            "control: the merge takes the first stored copy's caption"
+        );
+        let (pending2, _seq2): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending2, 1,
+            "control: the divergent merge marks the repaired row"
+        );
+        // The stale ack for the lid copy's own mark arrives
+        // after the merge: it names the winning copy's sequence
+        // and content, which are identical to the repair mark's.
+        store
+            .clear_pending_publish(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                Some("caption x"),
+                MessageKind::Image,
+                Some(&media_meta("image/jpeg", 100)),
+                seq_lid,
+            )
+            .unwrap();
+        let (pending_after_ack, seq_after_ack): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending_after_ack, 1,
+            "a stale lid ack must not clear the fresh repair mark: the ack belongs to the winning copy's mark, not the repair's"
+        );
+        assert_eq!(
+            seq_after_ack,
+            seq_lid + 1,
+            "the repair mark must advance past the winning copy's sequence"
+        );
+        // A refused replay of the losing caption must still
+        // surface the merged survivor while the mark stands.
+        let losing = msg("m1", &pn, &pn, 300, Some("caption y"), false);
+        let (stored, snapshot, _) = store.upsert_message_snapshot(&session, &losing).unwrap();
+        assert!(!stored, "control: the losing caption stores nothing new");
+        assert!(
+            snapshot.is_some(),
+            "the redelivery must surface the merged survivor while the mark stands"
+        );
+    }
+
+    // The same collision through the confirmed-edit step: a
+    // stale ack bound to the edited copy's mark instance must
+    // not clear the fresh mark the adoption sets on a repaired
+    // row, since the merge advances it from sequence 0 to
+    // exactly the edited copy's sequence.
+    #[test]
+    fn stale_lid_ack_must_not_clear_a_fresh_confirmed_edit_repair_mark() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // The lid copy is edited before the pairing is learned,
+        // so it stands unmerged with the edit's mark at
+        // sequence 1.
+        let original = msg("m1", &lid, &lid, 100, Some("caption a"), false);
+        store.upsert_message(&session, &original).unwrap();
+        let (outcome, _snapshot, seq_lid) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "caption a",
+                None,
+                Some(200),
+                MessageKind::Image,
+                Some(&media_meta("image/jpeg", 100)),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        assert_eq!(
+            seq_lid, 1,
+            "control: the edited lid copy carries a mark at sequence 1"
+        );
+        // The phone number copy holds a different caption,
+        // published and acked at sequence 1.
+        let pn_copy = msg("m1", &pn, &pn, 100, Some("caption b"), false);
+        let (stored_pn, _, seq_pn) = store.upsert_message_snapshot(&session, &pn_copy).unwrap();
+        assert!(stored_pn, "control: the phone number copy stores");
+        store
+            .clear_pending_publish(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                Some("caption b"),
+                MessageKind::Text,
+                None,
+                seq_pn,
+            )
+            .unwrap();
+        // Persist-only repair: the phone number copy gains
+        // media. The write changes content, so the sequence
+        // drops to 0 while pending stays 0.
+        let mut repair = msg("m1", &pn, &pn, 200, Some("caption b"), false);
+        repair.kind = MessageKind::Image;
+        repair.media = Some(media_meta("image/png", 200));
+        assert!(
+            store.upsert_message(&session, &repair).unwrap(),
+            "control: the repair stores"
+        );
+        // The pairing is learned: the confirmed-edit step
+        // adopts the edited lid copy and marks the row.
+        let mut trigger = msg("in1", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let merged = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must still be stored under pn");
+        assert_eq!(
+            merged.body.as_deref(),
+            Some("caption a"),
+            "control: the merge adopts the edited lid copy's caption"
+        );
+        let (pending2, _seq2): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending2, 1,
+            "control: the confirmed-edit merge marks the repaired row"
+        );
+        // The stale ack for the edited lid copy's own mark
+        // arrives after the merge: it names the edited copy's
+        // sequence and content, which are identical to the
+        // repair mark's.
+        store
+            .clear_pending_publish(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                Some("caption a"),
+                MessageKind::Image,
+                Some(&media_meta("image/jpeg", 100)),
+                seq_lid,
+            )
+            .unwrap();
+        let (pending_after_ack, seq_after_ack): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending_after_ack, 1,
+            "a stale lid ack must not clear the fresh repair mark: the ack belongs to the edited copy's mark, not the repair's"
+        );
+        assert_eq!(
+            seq_after_ack,
+            seq_lid + 1,
+            "the repair mark must advance past the edited copy's sequence"
+        );
+        // A refused replay of the losing caption must still
+        // surface the merged survivor while the mark stands.
+        let losing = msg("m1", &pn, &pn, 300, Some("caption b"), false);
+        let (stored, snapshot, _) = store.upsert_message_snapshot(&session, &losing).unwrap();
+        assert!(!stored, "control: the losing caption stores nothing new");
         assert!(
             snapshot.is_some(),
             "the redelivery must surface the merged survivor while the mark stands"
