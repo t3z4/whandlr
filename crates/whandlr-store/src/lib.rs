@@ -736,6 +736,9 @@ fn merge_lid_thread(
     // only when the adoption changes published content: an edit
     // that lands on the same body, kind, and media the phone
     // number row already holds leaves an in-flight ack valid.
+    // The mark follows the same predicate, so a content-neutral
+    // adoption sets no mark and a pending mark never carries
+    // sequence 0.
     tx.execute(
         "UPDATE messages SET body = (\
              SELECT dup.body FROM messages AS dup \
@@ -822,7 +825,22 @@ fn merge_lid_thread(
              edit_ts = MAX(edit_ts, (\
              SELECT dup.edit_ts FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id)), \
-             edited = 1, winner_rowid = 0, pending_publish = 1, \
+             edited = 1, winner_rowid = 0, pending_publish = CASE WHEN (\
+             SELECT dup.body FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT messages.body OR (((\
+             SELECT dup.media_from_edit FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 OR (\
+             messages.media_json IS NULL AND (\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT NULL)) AND (\
+             SELECT dup.kind FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT messages.kind) OR (((\
+             SELECT dup.media_from_edit FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 OR \
+             messages.media_json IS NULL) AND (\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT messages.media_json) \
+             THEN 1 ELSE messages.pending_publish END, \
              pending_publish_seq = CASE WHEN (\
              SELECT dup.body FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT messages.body OR (((\
@@ -1026,7 +1044,9 @@ fn merge_lid_thread(
     // surviving payload as discarded. The sequence advances only
     // when the winner's body, kind, or media differs from the
     // row's: when the phone number row itself wins, an
-    // in-flight ack stays valid.
+    // in-flight ack stays valid. The mark follows the same
+    // predicate, so a merge that replaces nothing sets no mark
+    // and a pending mark never carries sequence 0.
     tx.execute(
         "UPDATE messages SET body = (\
              SELECT cand.body FROM messages AS cand \
@@ -1285,7 +1305,78 @@ fn merge_lid_thread(
              ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
                            THEN cand.winner_rowid ELSE cand.rowid END ASC \
              LIMIT 1), \
-             edited = 2, pending_publish = 1, \
+             edited = 2, pending_publish = CASE WHEN (\
+             SELECT cand.body FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1) IS NOT messages.body OR ((\
+             SELECT cand.media_json FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1) IS NOT NULL AND (\
+             SELECT cand.kind FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1) IS NOT messages.kind) OR ((\
+             SELECT cand.media_json FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1) IS NOT NULL AND (\
+             SELECT cand.media_json FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1) IS NOT messages.media_json) \
+             THEN 1 ELSE messages.pending_publish END, \
              pending_publish_seq = CASE WHEN (\
              SELECT cand.body FROM messages AS cand \
              WHERE cand.session = ?1 AND cand.id = messages.id \
