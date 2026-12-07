@@ -7262,6 +7262,80 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn owner_prompt_read_returns_a_long_line_on_a_high_vmin_terminal() -> TestResult {
+        // A noncanonical terminal with a high VMIN must not
+        // strand a completed line: with VMIN=70 and 69 digits
+        // plus a newline queued, the first read must consume
+        // the whole line instead of leaving a remainder below
+        // the threshold that no later poll reports as ready.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag &= !libc::ICANON;
+        termios.c_cc[libc::VMIN] = 70;
+        termios.c_cc[libc::VTIME] = 0;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        let typed = "1".repeat(69) + "\n";
+        assert_eq!(
+            unsafe { libc::write(master, typed.as_ptr().cast(), typed.len()) },
+            typed.len() as isize,
+            "writing the typed line to the pty failed"
+        );
+        use std::sync::mpsc::channel;
+        let (outcome_tx, outcome_rx) = channel();
+        let reader = std::thread::spawn(move || {
+            let guard = OwnerPromptSigintGuard::install();
+            let outcome = guard.read_line(slave, true);
+            let _ = outcome_tx.send(outcome);
+        });
+        // Bound the wait instead of joining outright: if the
+        // read strands the line below the VMIN threshold, the
+        // test must fail instead of hanging the suite.
+        let outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the prompt read did not return a long line within 5 seconds")?;
+        let _ = reader.join();
+        let line = outcome.map_err(bx)?;
+        assert_eq!(
+            line.as_deref(),
+            Some(typed.as_str()),
+            "a completed line below the VMIN threshold must still be returned"
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn open_prompt_input_selects_a_pty_stdin_handle() -> TestResult {
         // The prompt must read a PTY stdin through its own tty
         // handle, not stdin itself: only the separate handle
