@@ -5399,7 +5399,7 @@ mod tests {
     fn offline_cli(dir: &Path) -> Cli {
         Cli {
             json: false,
-            data_dir: Some(dir.clone()),
+            data_dir: Some(dir.to_path_buf()),
             // A closed loopback port: no daemon answers, so the
             // session commands take their offline store path.
             api_url: Some("http://127.0.0.1:9".to_owned()),
