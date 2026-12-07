@@ -3419,18 +3419,6 @@ struct PromptInput {
     nonblocking: bool,
 }
 
-#[cfg(test)]
-#[cfg(unix)]
-impl PromptInput {
-    fn fd(&self) -> std::os::unix::io::RawFd {
-        use std::os::unix::io::AsRawFd;
-        match &self.file {
-            Some(file) => file.as_raw_fd(),
-            None => libc::STDIN_FILENO,
-        }
-    }
-}
-
 /// Device number of the terminal `fd` names, or `None` when it
 /// cannot be read. Two descriptors for the same terminal share
 /// the number; a redirected stdin names a different one.
@@ -3453,12 +3441,6 @@ fn terminal_identity(fd: libc::c_int) -> Option<(libc::dev_t, libc::ino_t, libc:
     } else {
         Some((st.st_dev, st.st_ino, st.st_rdev))
     }
-}
-
-#[cfg(test)]
-#[cfg(unix)]
-fn open_prompt_input() -> PromptInput {
-    open_prompt_input_for(libc::STDIN_FILENO)
 }
 
 /// Open the terminal `fd` names by the path `ttyname` reports
@@ -3824,6 +3806,7 @@ impl FdNonblockGuard {
     }
 }
 
+#[cfg(test)]
 #[cfg(unix)]
 impl Drop for FdNonblockGuard {
     fn drop(&mut self) {
