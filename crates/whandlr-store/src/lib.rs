@@ -14447,6 +14447,96 @@ mod tests {
         );
     }
 
+    #[test]
+    fn duplicate_recovery_withholds_the_snapshot_when_the_edit_alias_names_another_row() {
+        // CodeRabbit review 6216341599 on PR #55: the early
+        // duplicate branch finds the edit id in the alias
+        // table, but the alias can point at a different row
+        // than the incoming edit target. The evidence then does
+        // not tie the edit to the target row, so the recovery
+        // must stay silent: publishing the target's pending
+        // content under the unrelated edit id would announce
+        // it as the wrong edit and clear a mark the edit never
+        // earned. The outcome stays Duplicate, the edit already
+        // landed somewhere, but no snapshot is granted.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let first = msg("m1", &chat, &sender, 100, Some("first original"), false);
+        store.upsert_message(&session, &first).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("second original"), false);
+        store.upsert_message(&session, &second).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "edited first",
+                    Some(&MessageId("e1".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "edited second",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // The edit id e1 names m1, not m2: its redelivery
+        // addressed at m2 is a duplicate of the m1 edit, and
+        // must not publish m2's pending content.
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("m2".to_owned()),
+                "edited second",
+                Some(&MessageId("e1".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        assert!(
+            snapshot.is_none(),
+            "an alias naming another row must not grant recovery for this target"
+        );
+        // The withheld recovery leaves m2's mark set: the
+        // genuine edit of m2 still publishes on redelivery.
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("m2".to_owned()),
+                "edited second",
+                Some(&MessageId("e2".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the genuine edit must still recover m2");
+        assert_eq!(snapshot.body.as_deref(), Some("edited second"));
+    }
+
     // CodeRabbit round 43, review 6214627875, lib.rs:5199-5205:
     // the settled-key guard refuses a fresh media edit at a key
     // whose discard names another caption. The stored media here
