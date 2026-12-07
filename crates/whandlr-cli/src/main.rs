@@ -29,7 +29,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use whandlr_core::{Confirmation, Jid, JidKind, OperationId, OwnInfo, SessionId};
 use whandlr_policy::Caller;
-use whandlr_session::{audit_content_hash, AdapterMode, Daemon, DaemonConfig, OfflineOwnerChange, PairingMethod};
+use whandlr_session::{
+    audit_content_hash, AdapterMode, Daemon, DaemonConfig, OfflineOwnerChange, PairingMethod,
+};
 use whandlr_store::{hash_token, AuditEntry, PreviousOwnerRead, Store};
 
 mod menu;
