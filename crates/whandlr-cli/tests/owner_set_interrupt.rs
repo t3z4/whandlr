@@ -6,6 +6,7 @@
 //! harness does not build it, so deriving its path from the test
 //! executable fails in CI.
 
+#![cfg(unix)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -31,7 +32,6 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-#[cfg(unix)]
 #[test]
 fn owner_set_interrupt_audits_through_the_cli() {
     let dir = temp_dir("owner-set-pty-interrupt");
@@ -163,6 +163,34 @@ fn owner_set_interrupt_audits_through_the_cli() {
         }
         panic!("the CLI did not exit within 10 seconds of SIGINT");
     }
+    // Drain what the child printed after the prompt: the
+    // rejection message proves the interruption path ran, not
+    // the typed-mismatch path, which prints a different
+    // cancellation message.
+    let drain_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() <= drain_deadline {
+        let mut pfd = libc::pollfd {
+            fd: master,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
+        if ready <= 0 || pfd.revents & libc::POLLIN == 0 {
+            break;
+        }
+        let read = unsafe { libc::read(master, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if read <= 0 {
+            break;
+        }
+        if let Some(bytes) = chunk.get(..read as usize) {
+            output.extend_from_slice(bytes);
+        }
+    }
+    let printed = String::from_utf8_lossy(&output);
+    assert!(
+        printed.contains("owner change cancelled: interrupted"),
+        "the child must report the interruption, got: {printed}"
+    );
     unsafe {
         libc::close(master);
     }
