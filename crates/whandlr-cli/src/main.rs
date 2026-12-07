@@ -6706,9 +6706,25 @@ mod tests {
         // outright: if the wakeup regresses, the reader never
         // returns, and the test must fail instead of hanging the
         // suite.
-        let outcome = outcome_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .map_err(|_| "the prompt reader did not return within 5 seconds of SIGINT")?;
+        let outcome = match outcome_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                // Release the reader before reporting: closing
+                // the writer lets its read reach EOF and exit,
+                // and the lock must stay held until the reader
+                // has dropped the handler it owns.
+                unsafe {
+                    libc::close(write_fd);
+                }
+                let _ = reader.join();
+                unsafe {
+                    libc::close(read_fd);
+                }
+                return Err(
+                    "the prompt reader did not return within 5 seconds of SIGINT".into(),
+                );
+            }
+        };
         let _ = reader.join();
         unsafe {
             libc::close(read_fd);
@@ -6763,9 +6779,25 @@ mod tests {
         // outright: if the wakeup regresses, the reader never
         // returns, and the test must fail instead of hanging the
         // suite.
-        let outcome = outcome_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .map_err(|_| "the prompt reader did not return within 5 seconds of SIGINT")?;
+        let outcome = match outcome_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                // Release the reader before reporting: closing
+                // the writer lets its read reach EOF and exit,
+                // and the lock must stay held until the reader
+                // has dropped the handler it owns.
+                unsafe {
+                    libc::close(write_fd);
+                }
+                let _ = reader.join();
+                unsafe {
+                    libc::close(read_fd);
+                }
+                return Err(
+                    "the prompt reader did not return within 5 seconds of SIGINT".into(),
+                );
+            }
+        };
         let _ = reader.join();
         unsafe {
             libc::close(read_fd);
@@ -6814,9 +6846,24 @@ mod tests {
         unsafe {
             libc::raise(libc::SIGINT);
         }
-        let outcome = outcome_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .map_err(|_| "the blocking prompt reader did not return within 5 seconds of SIGINT")?;
+        let outcome = match outcome_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                // Release the reader before reporting: closing
+                // the writer lets its read reach EOF and exit,
+                // and the lock must stay held until the reader
+                // has dropped the handler it owns.
+                unsafe {
+                    libc::close(write_fd);
+                }
+                let _ = reader.join();
+                unsafe {
+                    libc::close(read_fd);
+                }
+                return Err("the blocking prompt reader did not return within 5 seconds of SIGINT"
+                    .into());
+            }
+        };
         let _ = reader.join();
         let line = outcome.map_err(bx)?;
         assert!(
@@ -6824,14 +6871,12 @@ mod tests {
             "a SIGINT during a blocking prompt read must still cancel the prompt, got {line:?}"
         );
         // Closing the write end lets the abandoned helper
-        // thread's read reach EOF and exit before the read end
-        // is closed.
+        // thread's read reach EOF and exit. The read end is
+        // left open on purpose: the helper may still hold it,
+        // and closing it could hand its number to another
+        // test's descriptor while the helper still reads.
         unsafe {
             libc::close(write_fd);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        unsafe {
-            libc::close(read_fd);
         }
         Ok(())
     }

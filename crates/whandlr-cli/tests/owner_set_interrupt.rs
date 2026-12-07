@@ -86,6 +86,12 @@ fn owner_set_interrupt_audits_through_the_cli() {
             libc::dup2(slave, libc::STDOUT_FILENO);
             libc::dup2(slave, libc::STDERR_FILENO);
             libc::ioctl(slave, libc::TIOCSCTTY, 0);
+            // Put the child in the foreground of its terminal:
+            // the interrupt character written to the master only
+            // reaches a process group in the foreground.
+            if libc::tcsetpgrp(slave, libc::getpid()) != 0 {
+                libc::_exit(126);
+            }
             libc::close(master);
             libc::close(slave);
             let mut action: libc::sigaction = std::mem::zeroed();
@@ -125,11 +131,19 @@ fn owner_set_interrupt_audits_through_the_cli() {
             }
         }
     }
+    // Send Ctrl-C through the pty, not a process-directed
+    // signal: the interrupt character only reaches the child
+    // through its controlling terminal and foreground group,
+    // so this proves the terminal delivery path, not just
+    // the signal handler.
     assert_eq!(
-        unsafe { libc::kill(pid, libc::SIGINT) },
-        0,
-        "sending SIGINT to the test child failed"
+        unsafe { libc::write(master, [0x03u8].as_ptr().cast(), 1) },
+        1,
+        "writing the interrupt character to the pty failed"
     );
+    // A fresh deadline for the exit: the startup deadline may
+    // be nearly spent by the time the prompt appears.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut status = 0;
     let waited = loop {
         let done = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
