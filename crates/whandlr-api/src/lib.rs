@@ -33,7 +33,7 @@ use serde_json::{json, Value};
 
 use whandlr_core::{
     clamp_page_limit, Confirmation, Jid, MessageId, MessageKind, OperationId, Page, SessionId,
-    DEFAULT_PAGE_SIZE, DEFAULT_PER_CHAT_LIMIT, VERSION,
+    DEFAULT_PAGE_SIZE, DEFAULT_PER_CHAT_LIMIT, SESSION_REMOVE_KEEP_DIR_FEATURE, VERSION,
 };
 use whandlr_policy::Caller;
 use whandlr_session::{Daemon, PairingAttemptView, PairingMethod, SessionError};
@@ -644,7 +644,11 @@ async fn health() -> Response {
         StatusCode::OK,
         Json(json!({
             "ok": true,
-            "data": { "status": "ok", "version": VERSION },
+            "data": {
+                "status": "ok",
+                "version": VERSION,
+                "features": [SESSION_REMOVE_KEEP_DIR_FEATURE],
+            },
         })),
     )
         .into_response()
@@ -662,7 +666,7 @@ async fn openapi(State(state): State<ApiState>, req: axum::extract::Request) -> 
             "description": "Every operation, its response envelopes, the bearer auth scheme, and the shared query and header parameters. Request body schemas are not modeled in this document."
         },
         "paths": {
-            "/v1/health": { "get": { "summary": "liveness and version, no auth" } },
+            "/v1/health": { "get": { "summary": "liveness, version, and feature flags, no auth" } },
             "/v1/sessions": {
                 "get": { "summary": "list sessions visible to the caller" },
                 "post": { "summary": "create a session (admin)" }
@@ -789,7 +793,7 @@ async fn openapi(State(state): State<ApiState>, req: axum::extract::Request) -> 
             "Cursor": { "name": "cursor", "in": "query", "schema": { "type": "string" }, "description": "the next_cursor value from the previous page" },
             "Query": { "name": "query", "in": "query", "schema": { "type": "string" }, "description": "name or JID substring filter" },
             "OnlyUnread": { "name": "only_unread", "in": "query", "schema": { "type": "boolean" } },
-            "KeepDir": { "name": "keep_dir", "in": "query", "schema": { "type": "boolean" }, "description": "on session removal, drop the registry row but leave the session directory on disk" },
+            "KeepDir": { "name": "keep_dir", "in": "query", "schema": { "type": "boolean" }, "description": "on session removal, drop the registry row but leave the session directory on disk, with a .whandlr-retained record in it naming the removed session" },
             "Chat": { "name": "chat", "in": "query", "schema": { "type": "string" }, "description": "chat JID" },
             "ChatRequired": { "name": "chat", "in": "query", "required": true, "schema": { "type": "string" }, "description": "chat JID" },
             "TimeoutSecs": { "name": "timeout_secs", "in": "query", "schema": { "type": "integer" }, "description": "max seconds to wait for a new message" },
@@ -1082,10 +1086,13 @@ async fn remove_session(
 }
 
 /// `?keep_dir=true` on session removal: drop the registry row
-/// but leave the session directory on disk. A failed add over a
-/// directory that pre-existed the run cleans up with this, so the
-/// directory, which may hold another session's credentials,
-/// survives. Without it removal deletes the directory too.
+/// but leave the session directory on disk, with a
+/// `.whandlr-retained` record in it naming the removed session
+/// so the leftover credentials can be found for a full deletion
+/// retry. A failed add over a directory that pre-existed the run
+/// cleans up with this, so the directory, which may hold another
+/// session's credentials, survives. Without it removal deletes
+/// the directory too.
 #[derive(Debug, Deserialize)]
 struct RemoveQuery {
     keep_dir: Option<bool>,

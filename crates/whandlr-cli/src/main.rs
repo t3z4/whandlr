@@ -1260,6 +1260,19 @@ impl Rest {
         }
     }
 
+    /// Whether the daemon honours `?keep_dir=true` on session
+    /// removal, from the feature flags in its public health
+    /// response. A daemon that predates the flag, or one whose
+    /// health response cannot be read, reads as not supporting
+    /// it, so the caller refuses rather than risking a full
+    /// deletion.
+    async fn daemon_supports_keep_dir(&self) -> bool {
+        match self.get("/v1/health").await {
+            Ok(health) => health_supports_keep_dir(&health),
+            Err(_) => false,
+        }
+    }
+
     async fn get(&self, path: &str) -> CliResult<Value> {
         self.request(reqwest::Method::GET, path, None, false).await
     }
@@ -1288,6 +1301,25 @@ impl Rest {
         self.request_with_confirm_value(reqwest::Method::DELETE, path, None, Some(confirm_value))
             .await
     }
+}
+
+/// Whether a `GET /v1/health` body advertises keep-dir session
+/// removal: the `data.features` array must contain the flag.
+/// Anything else, a missing array, a missing data object, or a
+/// non-string entry, reads as unsupported, so a daemon older
+/// than the flag is never sent a preservation request it would
+/// carry out as a full deletion.
+fn health_supports_keep_dir(health: &Value) -> bool {
+    health
+        .get("data")
+        .and_then(|data| data.get("features"))
+        .and_then(Value::as_array)
+        .map(|features| {
+            features.iter().any(|feature| {
+                feature.as_str() == Some(whandlr_core::SESSION_REMOVE_KEEP_DIR_FEATURE)
+            })
+        })
+        .unwrap_or(false)
 }
 
 fn print_value(cli: &Cli, value: &Value, render: fn(&Value) -> String) {
@@ -3178,6 +3210,21 @@ impl PairBackend {
                 // up with keep_dir, so the remote removal drops
                 // only the registry row: the directory may be the
                 // same one this machine keeps, and must survive.
+                // A daemon older than the preservation option
+                // ignores the flag and deletes the whole directory,
+                // so the request goes out only when the daemon
+                // advertises the capability in its health response.
+                // Refusing leaves the registry row in place: the
+                // operator upgrades the daemon or removes the
+                // session locally instead of losing the directory.
+                if keep_dir && !rest.daemon_supports_keep_dir().await {
+                    eprintln!(
+                        "refusing to remove session {} with directory preservation: the daemon at {} predates keep_dir support, so it would delete the whole session directory instead of preserving it; upgrade the daemon or remove the session locally",
+                        sid.as_str(),
+                        rest.base
+                    );
+                    return;
+                }
                 let path = if keep_dir {
                     format!("/v1/sessions/{}?keep_dir=true", sid.as_str())
                 } else {

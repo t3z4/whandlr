@@ -12,6 +12,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub const VERSION: &str = "0.6.1";
+/// Feature flag a daemon advertises in the `GET /v1/health`
+/// response when its session removal honours `?keep_dir=true`.
+/// A daemon without it is older than the preservation option:
+/// it deletes the whole session directory for any removal, so
+/// a client must not send it a keep-dir request.
+pub const SESSION_REMOVE_KEEP_DIR_FEATURE: &str = "session_remove_keep_dir";
 pub const DEFAULT_MAX_SESSIONS: usize = 20;
 pub const DEFAULT_PAGE_SIZE: usize = 50;
 pub const MAX_PAGE_SIZE: usize = 500;
