@@ -1736,6 +1736,11 @@ enum DaemonStopDecision {
     /// The lock is held but the pid file is missing or unparseable:
     /// report the situation and signal nothing.
     LockHeldWithoutUsablePid,
+    /// The lock is held but the pid could not be verified as the
+    /// daemon or not: signal nothing and keep the pid file, so a
+    /// later stop can retry once process visibility is restored.
+    /// An unverified pid is not proof that the daemon is gone.
+    CannotVerify,
 }
 
 /// Decide what `daemon stop` may do from the raw pid file contents and
@@ -1774,22 +1779,26 @@ fn daemon_stop_decision(pid_raw: Option<&str>, lock_held: bool) -> DaemonStopDec
 /// Returns the decision; the caller only signals on
 /// [`DaemonStopDecision::Signal`].
 fn daemon_stop_plan(dir: &std::path::Path) -> DaemonStopDecision {
-    daemon_stop_plan_with(dir, daemon_lock_held, |pid| daemon_pid_is_daemon(dir, pid))
+    daemon_stop_plan_with(dir, daemon_lock_held, |pid| {
+        daemon_pid_identity(dir, pid)
+    })
 }
 
 /// The stop plan with its two local observations injected, so tests
-/// can script them: whether the daemon lock is held, and whether a
-/// pid identifies the running daemon. A signal needs both: a lock
-/// that is still held a short delay later, which is how a display
-/// probe holding the lock for a moment is told apart from a daemon
-/// holding it for its lifetime, and a pid whose command line starts
-/// a daemon serve and which holds the lock for this data dir, which
-/// is how a stale pid file naming a recycled pid, or a daemon for
-/// another dir, is told apart from the daemon itself.
+/// can script them: whether the daemon lock is held, and what a pid
+/// identifies as. A signal needs both: a lock that is still held a
+/// short delay later, which is how a display probe holding the lock
+/// for a moment is told apart from a daemon holding it for its
+/// lifetime, and a pid that identifies as the daemon, which is how
+/// a stale pid file naming a recycled pid, or a daemon for another
+/// dir, is told apart from the daemon itself. A pid that identifies
+/// as not the daemon retires the pid file; a pid that cannot be
+/// verified keeps it, so refusing an unverified signal and
+/// retiring the record stay separate decisions.
 fn daemon_stop_plan_with(
     dir: &std::path::Path,
     lock_held: impl for<'a> Fn(&'a std::path::Path) -> bool,
-    pid_is_daemon: impl Fn(i32) -> bool,
+    pid_identity: impl Fn(i32) -> DaemonIdentity,
 ) -> DaemonStopDecision {
     let pid_path = dir.join("daemon.pid");
     let raw = read_file_guarded(&pid_path).ok();
@@ -1801,9 +1810,11 @@ fn daemon_stop_plan_with(
     };
     let mut decision = daemon_stop_decision(raw.as_deref(), held);
     if let DaemonStopDecision::Signal(pid) = decision {
-        if !pid_is_daemon(pid) {
-            decision = DaemonStopDecision::StalePidFile;
-        }
+        decision = match pid_identity(pid) {
+            DaemonIdentity::IsDaemon => DaemonStopDecision::Signal(pid),
+            DaemonIdentity::NotDaemon => DaemonStopDecision::StalePidFile,
+            DaemonIdentity::Unknown => DaemonStopDecision::CannotVerify,
+        };
     }
     if decision == DaemonStopDecision::StalePidFile {
         let _ = std::fs::remove_file(&pid_path);
@@ -1851,6 +1862,9 @@ fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
         ))),
         DaemonStopDecision::LockHeldWithoutUsablePid => Err(CliError::general(
             "a daemon appears to be running (its lock is held) but the pid file is missing or corrupt, so no process was signalled; stop the daemon with Ctrl-C in its terminal",
+        )),
+        DaemonStopDecision::CannotVerify => Err(CliError::general(
+            "a daemon appears to be running (its lock is held) but its process could not be verified, so no process was signalled and the pid file was kept; stop the daemon with Ctrl-C in its terminal",
         )),
     }
 }
@@ -2378,49 +2392,68 @@ fn daemon_pid_holds_lock(dir: &std::path::Path, pid: i32) -> bool {
     })
 }
 
+/// What the identity check of a pid establishes: the pid is the
+/// daemon for the data dir, it is not that daemon, or it could not
+/// be verified at all. Only the first authorizes a signal, only
+/// the second retires the pid file, and the third keeps it: an
+/// unverified pid is not proof that the daemon is gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DaemonIdentity {
+    IsDaemon,
+    NotDaemon,
+    Unknown,
+}
+
 /// Whether the process named by `pid` is the daemon for `dir`:
 /// its command line starts a daemon serve, and on Linux it also
-/// holds the lock for this data dir. Lock contention alone never
-/// proves that, and a stale pid file can name any process the pid
-/// was recycled to, so the stop path only signals a pid that
-/// passes this check. On Unix without /proc the command line
-/// comes from KERN_PROCARGS2 on macOS, which keeps argument
-/// boundaries, and from `ps` elsewhere, which does not, so the
-/// check is the command line alone there. That leaves a narrow
-/// residual on non-Linux Unix: a stale pid naming a daemon serve
-/// for another data dir, paired with a display probe stalled
-/// while holding the lock, could still be signaled. Refusing to
-/// signal there would disable `daemon stop` on macOS entirely,
-/// and the only robust native holder check, enumerating the
-/// pid's open files, cannot be verified without a macOS runner,
-/// so the command-line check plus the persistent-lock re-check
-/// stand as the check on those targets. On other platforms there
-/// is no process to verify, and the stop command refuses to
-/// signal there anyway, so the check passes the pid through
-/// unchanged.
+/// holds the lock for this data dir. A command line that cannot
+/// be read is unknown, not a refusal: the process may have died
+/// between the lock check and the read, or the reader may lack
+/// permission, and neither proves the pid file is stale. Lock
+/// contention alone never proves identity, and a stale pid file
+/// can name any process the pid was recycled to, so the stop path
+/// only signals a pid that passes this check. On Unix without
+/// /proc the command line comes from KERN_PROCARGS2 on macOS,
+/// which keeps argument boundaries, and from `ps` elsewhere,
+/// which does not, so the check is the command line alone there.
+/// That leaves a narrow residual on non-Linux Unix: a stale pid
+/// naming a daemon serve for another data dir, paired with a
+/// display probe stalled while holding the lock, could still be
+/// signaled. Refusing to signal there would disable `daemon
+/// stop` on macOS entirely, and the only robust native holder
+/// check, enumerating the pid's open files, cannot be verified
+/// without a macOS runner, so the command-line check plus the
+/// persistent-lock re-check stand as the check on those targets.
+/// On other platforms there is no process to verify, and the stop
+/// command refuses to signal there anyway, so the check passes
+/// the pid through unchanged.
 #[cfg(unix)]
-fn daemon_pid_is_daemon(dir: &std::path::Path, pid: i32) -> bool {
+fn daemon_pid_identity(dir: &std::path::Path, pid: i32) -> DaemonIdentity {
     let args = match daemon_cmdline_args(pid) {
         Some(args) => args,
-        None => return false,
+        None => return DaemonIdentity::Unknown,
     };
     if !daemon_args_are_daemon_serve(&args) {
-        return false;
+        return DaemonIdentity::NotDaemon;
     }
     #[cfg(target_os = "linux")]
     {
-        daemon_pid_holds_lock(dir, pid)
+        if daemon_pid_holds_lock(dir, pid) {
+            DaemonIdentity::IsDaemon
+        } else {
+            DaemonIdentity::NotDaemon
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = dir;
-        true
+        DaemonIdentity::IsDaemon
     }
 }
 
 #[cfg(not(unix))]
-fn daemon_pid_is_daemon(_dir: &std::path::Path, _pid: i32) -> bool {
-    true
+fn daemon_pid_identity(_dir: &std::path::Path, _pid: i32) -> DaemonIdentity {
+    DaemonIdentity::IsDaemon
 }
 
 /// Whether a daemon for this machine's data dir is running, judged
@@ -6447,7 +6480,7 @@ mod tests {
                 let first = AtomicBool::new(true);
                 move |_| first.swap(false, Ordering::SeqCst)
             },
-            |_| true,
+            |_| DaemonIdentity::IsDaemon,
         );
         assert_eq!(
             decision,
@@ -6466,7 +6499,8 @@ mod tests {
     fn daemon_stop_plan_still_signals_a_persistently_held_lock() -> TestResult {
         let dir = guard_temp_dir("stop-held-lock");
         std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
-        let decision = daemon_stop_plan_with(&dir, |_| true, |_| true);
+        let decision =
+            daemon_stop_plan_with(&dir, |_| true, |_| DaemonIdentity::IsDaemon);
         assert!(
             matches!(decision, DaemonStopDecision::Signal(_)),
             "a lock held for the whole check still authorizes the signal, got {decision:?}"
@@ -6481,13 +6515,40 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn daemon_pid_is_daemon_refuses_a_non_daemon_process() {
+    fn daemon_pid_identity_refuses_a_non_daemon_process() {
         let dir = guard_temp_dir("is-daemon-refuse");
-        assert!(
-            !daemon_pid_is_daemon(&dir, std::process::id() as i32),
+        assert_eq!(
+            daemon_pid_identity(&dir, std::process::id() as i32),
+            DaemonIdentity::NotDaemon,
             "the test process is not a daemon serve"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_stop_plan_keeps_the_pid_file_when_the_pid_cannot_be_verified() -> TestResult {
+        // The lock is held for the whole check but the pid cannot
+        // be read: that is not proof the daemon is gone, so the
+        // plan refuses to signal and keeps the pid file for a
+        // later stop to retry.
+        let dir = guard_temp_dir("stop-cannot-verify");
+        std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
+        let decision = daemon_stop_plan_with(
+            &dir,
+            |_| true,
+            |_| DaemonIdentity::Unknown,
+        );
+        assert_eq!(
+            decision,
+            DaemonStopDecision::CannotVerify,
+            "an unverified pid must not retire the pid file"
+        );
+        assert!(
+            dir.join("daemon.pid").exists(),
+            "the pid file must be kept when the pid cannot be verified"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
