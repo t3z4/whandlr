@@ -6191,10 +6191,17 @@ mod tests {
         std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
         // The lock reads as held once, then free: a display probe
         // holding it for a moment, not a daemon. The observations
-        // are scripted, so no thread timing is involved.
-        let first = AtomicBool::new(true);
-        let lock_held = move |_| first.swap(false, Ordering::SeqCst);
-        let decision = daemon_stop_plan_with(&dir, lock_held, |_| true);
+        // are scripted, so no thread timing is involved. The probe
+        // closure is passed inline so its signature stays generic
+        // over the path lifetime.
+        let decision = daemon_stop_plan_with(
+            &dir,
+            {
+                let first = AtomicBool::new(true);
+                move |_| first.swap(false, Ordering::SeqCst)
+            },
+            |_| true,
+        );
         assert_eq!(
             decision,
             DaemonStopDecision::StalePidFile,
