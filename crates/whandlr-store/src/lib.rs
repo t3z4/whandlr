@@ -15085,7 +15085,8 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_recovery_recovers_the_literal_row_for_a_same_id_retry_whose_address_became_an_alias() {
+    fn duplicate_recovery_recovers_the_literal_row_for_a_same_id_retry_whose_address_became_an_alias(
+    ) {
         // CodeRabbit review 6219727402 on PR #55: a same-id
         // retry carries no distinct edit id, so the early
         // duplicate branch cannot recognise it, and the exact
