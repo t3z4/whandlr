@@ -10,6 +10,7 @@
 + fix the owner-set cancellation audit row being lost when the current owner could not be read
 + fix session owner-set starting the daemon before checking the session exists, which bound owners for other sessions and connected them when the session id was mistyped
 + fix `session owner-set` binding the digits of a LID or other JID as a phone number: an argument that is not a phone number is now refused before the confirmation prompt, and the refused attempt is audited as a denial when it names a number
++ fix offline `session owner` reporting an unregistered session as not bound yet: it now errors not-found instead
 + fix a contact's lid and phone number threads staying split forever when the pairing was first recorded by an owner bind or an owner change instead of by a message: the bind and the change now merge the lid thread into the phone number thread in the same transaction as the pairing insert
 + fix a cancelled `session owner-set` audit row recording only the proposed owner: it now records the bound owner and the proposed owner, each masked, in the same form as a successful owner change
 + fix the pairing wizard naming the newly paired account as the trusted owner when the session already had a different owner bound
