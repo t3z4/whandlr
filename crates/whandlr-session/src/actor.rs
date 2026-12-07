@@ -3614,6 +3614,74 @@ mod tests {
     }
 
     #[test]
+    fn chained_edit_redelivery_stays_silent_after_its_publish() {
+        // CodeRabbit review 6216017011 on PR #55: the actor
+        // acknowledged a recovered announcement by the incoming
+        // edit target, but the store files the survivor under
+        // its canonical id. A chained edit (edit-2 targets the
+        // alias edit-1) published once, then its redelivery
+        // published again on every repeat, because the clear
+        // matched no row and the mark stayed set.
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let mut rx = actor.hub.subscribe();
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "m1",
+            Some("original wording"),
+            None,
+            100,
+        ));
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-1",
+            Some("edited wording"),
+            Some("m1"),
+            200,
+        ));
+        // The chained edit targets the alias edit-1 and applies
+        // to the same row.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-2",
+            Some("twice edited"),
+            Some("edit-1"),
+            300,
+        ));
+        assert!(rx.try_recv().is_ok(), "the original must publish");
+        assert!(rx.try_recv().is_ok(), "the first edit must publish");
+        let published = rx.try_recv().expect("the chained edit must publish");
+        assert_eq!(
+            published
+                .message
+                .as_ref()
+                .and_then(|message| message.body.as_deref()),
+            Some("twice edited"),
+            "the chained edit must announce the stored body"
+        );
+        // The publish acknowledged the canonical row: the
+        // redelivery is a silent duplicate, not a republication.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-2",
+            Some("twice edited"),
+            Some("edit-1"),
+            300,
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "a redelivery of a published chained edit must stay silent"
+        );
+    }
+
+    #[test]
     fn r7_stanza_edit_in_the_same_second_as_a_protocol_edit_applies() {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let id = SessionId::new("alpha").unwrap();

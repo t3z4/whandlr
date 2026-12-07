@@ -14355,6 +14355,74 @@ mod tests {
         );
     }
 
+    #[test]
+    fn clear_pending_publish_resolves_an_alias_to_its_canonical_row() {
+        // CodeRabbit review 6216017011 on PR #55: the actor
+        // acknowledges a recovered announcement by the incoming
+        // edit target, which can be an alias for the canonical
+        // row. The clear must resolve that alias, or the mark
+        // stays set and every redelivery republishes.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let original = msg("m1", &chat, &sender, 100, Some("original wording"), false);
+        store.upsert_message(&session, &original).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "edited wording",
+                    Some(&MessageId("edit-1".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        let pending: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![chat.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending, 1,
+            "the publishing-route edit must mark the canonical row"
+        );
+        store
+            .clear_pending_publish(
+                &session,
+                &chat,
+                &MessageId("edit-1".to_owned()),
+                Some("edited wording"),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        let pending: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![chat.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending, 0,
+            "a clear addressed to the alias must clear the canonical row"
+        );
+    }
+
     // CodeRabbit round 43, review 6214627875, lib.rs:5199-5205:
     // the settled-key guard refuses a fresh media edit at a key
     // whose discard names another caption. The stored media here
