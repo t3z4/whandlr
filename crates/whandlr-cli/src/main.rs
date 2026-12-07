@@ -5396,7 +5396,7 @@ mod tests {
         Ok(())
     }
 
-    fn offline_cli(dir: &PathBuf) -> Cli {
+    fn offline_cli(dir: &Path) -> Cli {
         Cli {
             json: false,
             data_dir: Some(dir.clone()),
