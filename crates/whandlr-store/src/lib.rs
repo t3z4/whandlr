@@ -5996,21 +5996,43 @@ impl Store {
                 // delivery's body, kind and media: the stale
                 // write itself is still refused, nothing is
                 // written, and the actor publishes the stored
-                // content, never the redelivered body. An older
-                // delivery whose content did not survive stays
-                // silent, and a distinct-id stale edit keeps
-                // its silent refusal.
+                // content, never the redelivered body. The
+                // survivor's body must have been accepted at a
+                // recorded key: a keyless write stores no key,
+                // so an explicit-zero retry is not its replay
+                // even when the stored zero and the body agree,
+                // and the literal row's own announcement must
+                // stand instead. An older delivery whose content
+                // did not survive stays silent, and a distinct-id
+                // stale edit keeps its silent refusal.
                 if edit_id.is_none() {
-                    let survivor: Option<(Option<String>, String, Option<String>, i64)> = tx
+                    let survivor: Option<(
+                        Option<String>,
+                        String,
+                        Option<String>,
+                        i64,
+                        Option<i64>,
+                    )> = tx
                         .query_row(
-                            "SELECT body, kind, media_json, pending_publish FROM messages \
+                            "SELECT body, kind, media_json, pending_publish, edit_keyed FROM messages \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                             params![session.as_str(), chat.as_str(), target.0],
-                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                            |row| {
+                                Ok((
+                                    row.get(0)?,
+                                    row.get(1)?,
+                                    row.get(2)?,
+                                    row.get(3)?,
+                                    row.get(4)?,
+                                ))
+                            },
                         )
                         .ok();
-                    if let Some((stored_body, stored_kind, stored_media, pending)) = survivor {
+                    if let Some((stored_body, stored_kind, stored_media, pending, stored_keyed)) =
+                        survivor
+                    {
                         if pending != 0
+                            && stored_keyed.unwrap_or(0) != 0
                             && stored_body.as_deref() == Some(new_body)
                             && delivery_media_matches(
                                 &stored_kind,
