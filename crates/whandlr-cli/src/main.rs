@@ -1887,35 +1887,55 @@ fn pid_holds_daemon_lock(dir: &std::path::Path, pid: i32) -> bool {
 /// cleanup serializes with daemon startup: while stop holds the lock,
 /// a successor cannot take it and publish its pid. Returns the open
 /// file while the lock is held; dropping it releases the lock. A
-/// missing lock file is created, the way daemon startup creates it.
-/// Lock files that are links, multiply linked, or not regular files
-/// are refused, the way the guarded daemon open refuses them, so stop
-/// never flocks a foreign inode.
+/// missing lock file is created by the open, exactly as the guarded
+/// daemon open creates it.
+///
+/// The open follows the same guarded discipline the CLI writer and
+/// the session crate's `open_lock_file_guarded` use: an existing
+/// plant that is a symlink, a non-regular file, or a hardlink is
+/// refused from the path metadata before any open, the open itself
+/// carries O_NOFOLLOW plus O_NONBLOCK so a FIFO swapped in after
+/// the check fails instead of blocking the opener forever, and the
+/// opened handle is verified regular with exactly one link before
+/// the caller may flock it. The file is created with mode 0600 at
+/// open time, and an existing file is tightened to 0600 as well:
+/// on Linux an exclusive flock can be taken on a read-only
+/// descriptor, and a later chmod does not revoke that descriptor,
+/// so a lock file left behind with default permissions in a
+/// traversable data directory could let another local account hold
+/// the daemon's lock and refuse its startup.
+#[cfg(unix)]
 fn hold_daemon_lock(dir: &std::path::Path) -> Option<std::fs::File> {
     use fs2::FileExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let lock_path = dir.join("daemon.lock");
-    match std::fs::symlink_metadata(&lock_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return None;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if meta.nlink() > 1 {
-                    return None;
-                }
-            }
+    if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.nlink() > 1 {
+            return None;
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return None,
     }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    options.mode(0o600);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options.open(&lock_path).ok()?;
+    let handle_meta = file.metadata().ok()?;
+    if !handle_meta.is_file() || handle_meta.nlink() > 1 {
+        return None;
+    }
+    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    file.try_lock_exclusive().ok().map(|()| file)
+}
+
+#[cfg(not(unix))]
+fn hold_daemon_lock(dir: &std::path::Path) -> Option<std::fs::File> {
+    use fs2::FileExt;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(&lock_path)
+        .open(dir.join("daemon.lock"))
         .ok()?;
     file.try_lock_exclusive().ok().map(|()| file)
 }
