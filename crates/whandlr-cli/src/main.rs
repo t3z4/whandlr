@@ -6374,6 +6374,73 @@ mod tests {
     }
 
     #[test]
+    fn daemon_args_are_daemon_serve_accepts_the_forms_a_daemon_runs_with() {
+        let plain = ["whandlr", "daemon", "serve"];
+        assert!(daemon_args_are_daemon_serve(&plain.map(str::to_owned)));
+        let alias = ["whandlr", "daemon", "start"];
+        assert!(daemon_args_are_daemon_serve(&alias.map(str::to_owned)));
+        // The menu starts the daemon with global options first.
+        let menu = [
+            "whandlr",
+            "--data-dir",
+            "/tmp/whandlr",
+            "--api-url",
+            "http://127.0.0.1:19876",
+            "daemon",
+            "serve",
+            "--bind",
+            "127.0.0.1:19876",
+        ];
+        assert!(daemon_args_are_daemon_serve(&menu.map(str::to_owned)));
+        let equals = ["whandlr", "--data-dir=/tmp/whandlr", "daemon", "serve"];
+        assert!(daemon_args_are_daemon_serve(&equals.map(str::to_owned)));
+        let json = ["whandlr", "--json", "daemon", "serve"];
+        assert!(daemon_args_are_daemon_serve(&json.map(str::to_owned)));
+    }
+
+    #[test]
+    fn daemon_args_are_daemon_serve_rejects_other_invocations() {
+        let other = ["whandlr", "session", "owner", "main"];
+        assert!(!daemon_args_are_daemon_serve(&other.map(str::to_owned)));
+        let stop = ["whandlr", "daemon", "stop"];
+        assert!(!daemon_args_are_daemon_serve(&stop.map(str::to_owned)));
+        let bare = ["whandlr", "daemon"];
+        assert!(!daemon_args_are_daemon_serve(&bare.map(str::to_owned)));
+        let none: [&str; 0] = [];
+        assert!(!daemon_args_are_daemon_serve(&none.map(str::to_owned)));
+        let only_binary = ["whandlr"];
+        assert!(!daemon_args_are_daemon_serve(&only_binary.map(str::to_owned)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_pid_holds_lock_tracks_the_holder() -> TestResult {
+        use fs2::FileExt;
+        let dir = guard_temp_dir("holds-lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("daemon.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        assert!(
+            daemon_pid_holds_lock(&dir, std::process::id() as i32),
+            "the lock holder must read as holding it"
+        );
+        let _ = lock_file.unlock();
+        assert!(
+            !daemon_pid_holds_lock(&dir, std::process::id() as i32),
+            "once released, no process holds the lock"
+        );
+        assert!(
+            !daemon_pid_holds_lock(&dir, 999999),
+            "a pid that never held the lock must not read as holding it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn daemon_stop_plan_refuses_a_pid_that_is_not_the_daemon() -> TestResult {
         use fs2::FileExt;
         // The pid file names this live test process, which is not a
