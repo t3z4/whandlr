@@ -14485,6 +14485,87 @@ mod tests {
         );
     }
 
+    // CodeRabbit review 6215756294 on this branch: the alias
+    // resolve above must not steal a clear meant for an ordinary
+    // row whose id also names an edit alias of another row. A
+    // plain delivery of that row publishes the literal row, so
+    // its clear must land there and leave the aliased row's mark
+    // set: the aliased row's update was never sent, and a later
+    // refused redelivery of it still needs the mark to recover.
+    #[test]
+    fn clear_pending_publish_prefers_the_literal_row_over_an_alias() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let original = msg("m2", &chat, &sender, 100, Some("second original"), false);
+        store.upsert_message(&session, &original).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "second edit",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET pending_publish = 1 \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id IN ('e2', 'm2')",
+                rusqlite::params![chat.as_str()],
+            )
+            .unwrap();
+        }
+        // Publishing the plain e2 delivery clears e2's mark only.
+        store
+            .clear_pending_publish(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                Some("ordinary wording"),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        let pending_e2: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'e2'",
+                rusqlite::params![chat.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending_e2, 0,
+            "the clear must land on the literal row the delivery published"
+        );
+        let pending_m2: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm2'",
+                rusqlite::params![chat.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending_m2, 1,
+            "the aliased row's mark must survive: its update was never sent"
+        );
+    }
+
     // CodeRabbit round 43, review 6214627875, lib.rs:5199-5205:
     // the settled-key guard refuses a fresh media edit at a key
     // whose discard names another caption. The stored media here
