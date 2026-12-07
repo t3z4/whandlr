@@ -568,12 +568,30 @@ pub(crate) fn open_lock_file_guarded(path: &Path) -> std::io::Result<std::fs::Fi
             }
         }
     }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open the entry itself, not
+        // its target, so a link swapped in after the check above
+        // cannot redirect the lock to another file.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(path)?;
     let handle_meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT: the opened entry is a link
+        // or junction, not the daemon's lock file.
+        if handle_meta.file_attributes() & 0x400 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the opened file is a link or not a regular file",
+            ));
+        }
+    }
     if !handle_meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,

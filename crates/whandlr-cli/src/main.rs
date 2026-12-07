@@ -2789,16 +2789,31 @@ fn hold_daemon_lock(dir: &std::path::Path) -> Option<std::fs::File> {
                 }
             }
         }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(lock_path)
-            .ok()?;
-        if file.metadata().map(|meta| meta.is_file()).unwrap_or(false)
-            && file.try_lock_exclusive().is_ok()
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(windows)]
         {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_OPEN_REPARSE_POINT: open the entry itself,
+            // so a link swapped in after the check above cannot be
+            // followed to its target.
+            options.custom_flags(0x0020_0000);
+        }
+        let file = options.open(lock_path).ok()?;
+        let handle_meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(_) => return None,
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            // FILE_ATTRIBUTE_REPARSE_POINT: the opened entry is a
+            // link or junction, not the daemon's lock file.
+            if handle_meta.file_attributes() & 0x400 != 0 {
+                return None;
+            }
+        }
+        if handle_meta.is_file() && file.try_lock_exclusive().is_ok() {
             Some(file)
         } else {
             None
