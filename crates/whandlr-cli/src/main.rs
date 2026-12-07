@@ -1196,6 +1196,25 @@ impl Rest {
             .is_ok()
     }
 
+    /// Probe daemon reachability, reporting a client build failure
+    /// distinctly from a down daemon: callers that fall back to the
+    /// local registry need to know whether the daemon is known to
+    /// be down or its state is unknown, and the outcome is computed
+    /// once so the fallback warning reports the error that selected
+    /// the fallback instead of retrying the build.
+    async fn health(&self) -> RestHealth {
+        match self.client() {
+            Err(err) => RestHealth::BuildFailed(err.message),
+            Ok(_) => {
+                if self.health_ok().await {
+                    RestHealth::Up
+                } else {
+                    RestHealth::Down
+                }
+            }
+        }
+    }
+
     async fn require_daemon(&self) -> CliResult<()> {
         // Surface a client build failure (for example a missing
         // daemon certificate for an HTTPS URL) with its own error,
@@ -3244,16 +3263,39 @@ fn ensure_owner_set_session_exists(dir: &Path, sid: &SessionId) -> CliResult<()>
     }
 }
 
+/// Outcome of a daemon reachability probe: the daemon answered,
+/// it did not answer, or the REST client itself could not be built
+/// (so no request was sent and the daemon state is unknown).
+enum RestHealth {
+    Up,
+    Down,
+    BuildFailed(String),
+}
+
 /// Warn when a session command falls back to the local registry
-/// because the REST client itself could not be built (for example
-/// a missing daemon certificate): no health request was sent, so
-/// the daemon may still be running and the local answer is a
-/// fallback, not the daemon's.
-fn warn_local_fallback_on_client_error(rest: &Rest) {
-    if let Err(err) = rest.client() {
+/// because the REST client could not be built: no health request
+/// was sent, so the daemon may still be running and the local
+/// answer is a fallback, not the daemon's. The caller passes the
+/// outcome of the probe that selected the fallback; the build is
+/// not retried here.
+fn warn_local_fallback(health: &RestHealth) {
+    if let RestHealth::BuildFailed(message) = health {
         eprintln!(
-            "warning: the daemon could not be checked over REST ({err}); showing the local registry instead"
+            "warning: the daemon could not be checked over REST ({message}); showing the local registry instead"
         );
+    }
+}
+
+/// The owner number shown by the `session owner` local fallback:
+/// the full number only when the daemon is known to be stopped;
+/// masked when the daemon state is unknown (the REST client could
+/// not be built), so a live daemon's owner is never disclosed
+/// through the fallback.
+fn fallback_owner_display(owner: &Jid, daemon_known_stopped: bool) -> String {
+    if daemon_known_stopped {
+        owner.as_str().to_owned()
+    } else {
+        owner.masked()
     }
 }
 
@@ -3265,7 +3307,8 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
         SessionCommand::Connect { id } => cmd_session_connect(cli, rest, id).await,
         SessionCommand::Pair { id } => cmd_pairing_wizard(cli, id, false, false).await,
         SessionCommand::List { limit, cursor } => {
-            if rest.health_ok().await {
+            let health = rest.health().await;
+            if matches!(&health, RestHealth::Up) {
                 let mut path = format!("/v1/sessions?limit={limit}");
                 if let Some(cursor) = cursor {
                     path.push_str(&format!("&cursor={}", url_encode(cursor)));
@@ -3274,7 +3317,7 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 print_value(cli, &value, render_sessions);
                 Ok(())
             } else {
-                warn_local_fallback_on_client_error(rest);
+                warn_local_fallback(&health);
                 let store = open_store(cli)?;
                 let records = store
                     .list_sessions()
@@ -3302,12 +3345,13 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
         }
         SessionCommand::Status { id } => {
             let sid = parse_session(id)?;
-            if rest.health_ok().await {
+            let health = rest.health().await;
+            if matches!(&health, RestHealth::Up) {
                 let value = rest.get(&format!("/v1/sessions/{}", sid.as_str())).await?;
                 print_value(cli, &value, render_sessions);
                 Ok(())
             } else {
-                warn_local_fallback_on_client_error(rest);
+                warn_local_fallback(&health);
                 let store = open_store(cli)?;
                 let record = store
                     .session(&sid)
@@ -3322,7 +3366,17 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                         print_value(cli, &value, render_sessions);
                         Ok(())
                     }
-                    None => Err(CliError::general(format!("session {sid} not found"))),
+                    None => {
+                        // With no local record and an unverified
+                        // daemon, the lookup cannot say "not found":
+                        // the daemon may hold the session. Report
+                        // the build error that left the daemon
+                        // unverified instead.
+                        if let RestHealth::BuildFailed(message) = &health {
+                            return Err(CliError::general(message.clone()));
+                        }
+                        Err(CliError::general(format!("session {sid} not found")))
+                    }
                 }
             }
         }
@@ -3337,7 +3391,8 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
         }
         SessionCommand::Owner { id } => {
             let sid = parse_session(id)?;
-            if rest.health_ok().await {
+            let health = rest.health().await;
+            if matches!(&health, RestHealth::Up) {
                 let value = rest.get(&format!("/v1/sessions/{}", sid.as_str())).await?;
                 let data = data_of(&value);
                 let owner = field_str(&data, &["owner_jid"]);
@@ -3357,7 +3412,12 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 }
                 Ok(())
             } else {
-                warn_local_fallback_on_client_error(rest);
+                warn_local_fallback(&health);
+                // The full owner number is shown only when the
+                // daemon is known to be stopped; when the client
+                // could not be built, the daemon state is unknown
+                // and the owner stays masked.
+                let daemon_known_stopped = matches!(&health, RestHealth::Down);
                 let store = open_store(cli)?;
                 let owner = store
                     .owner_jid(&sid)
@@ -3367,14 +3427,12 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                     .map_err(|e| CliError::general(format!("reading the owner lid failed: {e}")))?;
                 if cli.json {
                     // This branch reads the store directly with the
-                    // daemon unreachable, so it is genuinely
-                    // local-only and may show the full owner number
-                    // to the operator. The LID is masked even here,
-                    // the same way audit targets are, because the
-                    // local owner view has no use for it in full.
-                    // When the daemon is running, the branch above
-                    // goes through REST and the owner arrives already
-                    // masked. The JSON carries the source so
+                    // daemon unreachable. The LID is masked even
+                    // here, the same way audit targets are, because
+                    // the local owner view has no use for it in
+                    // full. When the daemon is running, the branch
+                    // above goes through REST and the owner arrives
+                    // already masked. The JSON carries the source so
                     // automation can tell the local answer apart
                     // from the daemon's.
                     let value = json!({
@@ -3382,14 +3440,19 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                         "source": "local",
                         "data": {
                             "session": sid.as_str(),
-                            "owner_jid": owner.as_ref().map(|j| j.as_str()),
+                            "owner_jid": owner
+                                .as_ref()
+                                .map(|j| fallback_owner_display(j, daemon_known_stopped)),
                             "owner_lid": lid.as_ref().map(|j| j.masked()),
                         },
                     });
                     print_value(cli, &value, render_generic);
                 } else {
                     match owner {
-                        Some(owner) => println!("trusted owner for {sid}: {owner}"),
+                        Some(owner) => println!(
+                            "trusted owner for {sid}: {}",
+                            fallback_owner_display(&owner, daemon_known_stopped)
+                        ),
                         None => println!(
                             "trusted owner for {sid}: not bound yet (it is bound when pairing completes)"
                         ),
