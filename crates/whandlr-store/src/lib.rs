@@ -295,6 +295,9 @@ type LiteralRow = (
     i64,
     Option<String>,
     Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
 );
 
 /// Whether the literal row a no-id delivery addresses still holds
@@ -325,6 +328,17 @@ type LiteralRow = (
 /// recorded key of 0 is a key, not an unknown key: the keyed
 /// flag tells a recorded 0 apart from a genuinely unknown legacy
 /// key, so only the unknown key falls back to matching any key.
+/// A recorded nonzero key is a key whatever its source: a
+/// fallback edit without an edit timestamp stores its ordering
+/// key from the stanza timestamp with the keyed flag clear, but
+/// the key is recorded, so a retry at another key is a newer
+/// edit, not a replay. A known writer address must name this
+/// delivery: a row written through another address holds a
+/// different delivery's content, even when body and key
+/// coincide. A media-bearing delivery must prove the row
+/// accepted that payload: media a text edit left standing is
+/// inherited, not accepted, so the stored payload hash and the
+/// key it was written at must both agree with the delivery.
 fn literal_row_matches_delivery(
     tx: &rusqlite::Connection,
     session: &SessionId,
@@ -337,7 +351,7 @@ fn literal_row_matches_delivery(
     use rusqlite::OptionalExtension;
     let literal: Option<LiteralRow> = tx
         .query_row(
-            "SELECT body, kind, media_json, body_ts, edited, body_edit_id, edit_keyed FROM messages \
+            "SELECT body, kind, media_json, body_ts, edited, body_edit_id, edit_keyed, body_address, edit_payload_hash, edit_payload_ts FROM messages \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
             params![session.as_str(), chat.as_str(), original_id.0],
             |row| {
@@ -349,6 +363,9 @@ fn literal_row_matches_delivery(
                     row.get(4)?,
                     row.get(5)?,
                     row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
                 ))
             },
         )
@@ -361,15 +378,46 @@ fn literal_row_matches_delivery(
         literal_edited,
         literal_body_edit_id,
         literal_keyed,
+        literal_body_address,
+        literal_payload_hash,
+        literal_payload_ts,
     )) = literal
     else {
         return Ok(false);
     };
     let key_known = literal_keyed.unwrap_or(0) != 0;
-    let key_matches =
-        (literal_edited == 1 || literal_edited == -1) && !(key_known && literal_body_ts != edit_ts);
+    let key_matches = (literal_edited == 1 || literal_edited == -1)
+        && (literal_body_ts == edit_ts || (literal_body_ts == 0 && !key_known));
     if body.as_deref() != Some(new_body) || !key_matches || literal_body_edit_id.is_some() {
         return Ok(false);
+    }
+    // A known writer address must name this delivery: a row
+    // written through another address holds a different
+    // delivery's content, even when body and key coincide.
+    // A legacy row with no recorded address keeps the old
+    // reading, since no address exists to disagree.
+    if literal_body_address
+        .as_deref()
+        .is_some_and(|address| address != original_id.0.as_str())
+    {
+        return Ok(false);
+    }
+    // A media-bearing delivery must prove the literal row
+    // accepted that payload: media a text edit left standing
+    // is inherited, not accepted, so matching the row's
+    // current media alone would suppress a first media edit.
+    // The payload hash and the key it was written at must
+    // both agree, so a payload an earlier delivery left
+    // standing at another key cannot stand in for this one.
+    if let Some((kind, Some(media))) = media_update {
+        let media_json = serde_json::to_string(media).ok();
+        let delivery_hash =
+            edit_payload_hash(Some(new_body), kind_str(*kind), media_json.as_deref());
+        if literal_payload_hash.as_deref() != Some(delivery_hash.as_str())
+            || literal_payload_ts != Some(edit_ts)
+        {
+            return Ok(false);
+        }
     }
     Ok(delivery_media_matches(
         &kind_raw,
@@ -5223,6 +5271,10 @@ impl Store {
                     // different body writes the target too. A
                     // same-id retry carries no distinct edit id,
                     // so the writer's edit id must be absent too.
+                    // The stored key must be explicit: a keyless
+                    // write stores 0 with the keyed flag clear,
+                    // and an explicit-zero retry must not claim
+                    // it.
                     // The payload is the last proof: when the
                     // target's payload was written together with
                     // its body, at the same key, the retry must
@@ -5233,7 +5285,7 @@ impl Store {
                     // form that kept it.
                     let target_written_by_this_delivery: bool = tx
                         .query_row(
-                            "SELECT body_address, body_ts, body_edit_id, body, kind, media_json, edit_payload_hash, edit_payload_ts FROM messages \
+                            "SELECT body_address, body_ts, body_edit_id, body, kind, media_json, edit_payload_hash, edit_payload_ts, edit_keyed FROM messages \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                             params![session.as_str(), chat.as_str(), target.0],
                             |row| {
@@ -5246,6 +5298,7 @@ impl Store {
                                     row.get::<_, Option<String>>(5)?,
                                     row.get::<_, Option<String>>(6)?,
                                     row.get::<_, Option<i64>>(7)?,
+                                    row.get::<_, Option<i64>>(8)?,
                                 ))
                             },
                         )
@@ -5260,9 +5313,11 @@ impl Store {
                                 written_media,
                                 written_payload_hash,
                                 written_payload_ts,
+                                written_keyed,
                             )| {
                                 address.as_deref() == Some(original_id.0.as_str())
                                     && written_key == key
+                                    && written_keyed.unwrap_or(0) != 0
                                     && written_edit_id.is_none()
                                     && written_body.as_deref() == Some(new_body)
                                     && delivery_media_matches(
