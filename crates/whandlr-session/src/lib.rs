@@ -3504,12 +3504,14 @@ impl Daemon {
             &pn.masked(),
         )?;
         let previous = self.store.owner_jid(id)?;
-        // Adopt a LID from history only when the mapping is
-        // unambiguous; with several historical LIDs the new owner
-        // starts with no LID and the next live bind presents the
-        // current one.
-        let lid = self.store.lid_for_pn_unambiguous(id, &pn)?;
-        self.store.set_owner(id, &pn, lid.as_ref())?;
+        // The LID is derived from history inside the store
+        // transaction that writes the owner, so a live bind cannot
+        // rotate it between a lookup and the write and have the
+        // stale value written back over it. An unambiguous history
+        // adopts its one LID; an ambiguous one keeps the stored
+        // LID when the requested owner is already bound and stores
+        // none for a different owner.
+        self.store.set_owner_deriving_lid(id, &pn)?;
         let hash = content_hash(&self.audit_key, "owner_change");
         // The success row's target carries both owners, masked, old
         // first, so an operator can reconstruct the change from the
@@ -6789,6 +6791,38 @@ mod tests {
         assert!(!daemon.owner_matches(&id, &lid_a));
         assert!(!daemon.owner_matches(&id, &lid_b));
         assert!(daemon.owner_matches(&id, &next));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_owner_reconfirming_the_same_owner_keeps_the_stored_lid() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-reconfirm-keeps-lid").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        // The fake adapter's paired account is the bound owner after
+        // start; a rebind presenting its current LID records it.
+        let owner = jid("15550100001@s.whatsapp.net")?;
+        let current = jid("27170734866654@lid")?;
+        let retired = jid("11112222333344@lid")?;
+        daemon.store().bind_owner(&id, &owner, Some(&current))?;
+        // A retired LID for the same PN stays in history, so the
+        // lookup is ambiguous from here on.
+        daemon.store().record_lid_pn_pair(&id, &retired, &owner)?;
+        let (bound, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(bound, Some(owner.clone()));
+        assert_eq!(lid, Some(current.clone()));
+        // Re-confirming the same owner is a no-op for the principal,
+        // so it must not clear the stored LID.
+        daemon.set_owner(&Caller::Local, &id, &owner, &Confirmation::InteractiveLocal)?;
+        let (bound, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(bound, Some(owner.clone()));
+        assert_eq!(
+            lid,
+            Some(current.clone()),
+            "re-confirming the current owner must keep its stored lid"
+        );
+        assert!(daemon.owner_matches(&id, &current));
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())

@@ -15,6 +15,7 @@
 + fix a cancelled `session owner-set` audit row recording only the proposed owner: it now records the bound owner and the proposed owner, each masked, in the same form as a successful owner change
 + fix the pairing wizard naming the newly paired account as the trusted owner when the session already had a different owner bound
 + fix a retired owner LID coming back after a restart: historical LID mappings no longer override the current owner LID
++ fix re-confirming the current owner clearing its stored LID when its history holds more than one LID: the stored LID is kept instead
 + fix owner changes applying partially if the process stopped mid-write: the owner number and its LID now change in one transaction
 + add trusted owner principal: pairing now binds the paired account itself as the session owner (phone number form, LID recorded alongside), the wizard states the trusted owner before the typed yes, and session status reports it as a masked owner_jid on REST and MCP (the full number is only shown by the local owner view with the daemon stopped)
 + add `whandlr session owner` to show the bound owner and `whandlr session owner-set` to change it: an L4, local-only change that token callers cannot make, with the change and every refusal audited
