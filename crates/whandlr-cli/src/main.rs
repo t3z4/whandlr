@@ -3114,12 +3114,11 @@ fn prompt_owner_confirmation(prompt: &str) -> CliResult<Option<String>> {
     let guard = OwnerPromptSigintGuard::install();
     print!("{prompt}");
     if let Err(e) = std::io::stdout().flush() {
-        // A cancellation recorded before the flush failed still
-        // takes precedence: the attempt is audited, not lost to
-        // the output error.
-        let interrupted = OwnerPromptSigintGuard::interrupted();
+        // Check after dropping the guard: a signal recorded
+        // while the guard is being dropped must still reach
+        // the audit instead of the output error.
         drop(guard);
-        if interrupted {
+        if OwnerPromptSigintGuard::interrupted() {
             return Ok(None);
         }
         return Err(CliError::general(format!("writing the prompt failed: {e}")));
