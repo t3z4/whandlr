@@ -58,7 +58,10 @@ struct CliError {
     // needs it, because a stalled stderr must not block the
     // command's exit after the denial audit. Other errors
     // keep the synchronous write, so a validation failure
-    // still explains itself before exiting.
+    // still explains itself before exiting. Unix-only: the
+    // reader and the tests that use it are Unix-only, and a
+    // field no Windows path reads would be dead code there.
+    #[cfg(unix)]
     bounded: bool,
 }
 
@@ -67,6 +70,7 @@ impl CliError {
         Self {
             code,
             message: message.into(),
+            #[cfg(unix)]
             bounded: false,
         }
     }
@@ -89,6 +93,7 @@ impl CliError {
         Self {
             code: EXIT_REJECTED,
             message: message.into(),
+            #[cfg(unix)]
             bounded: true,
         }
     }
@@ -7197,6 +7202,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn only_the_owner_set_cancellation_uses_a_bounded_stderr_write() -> TestResult {
         // The bounded top-level stderr write exists only so a
         // stalled stderr cannot block the owner-set cancellation
