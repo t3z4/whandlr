@@ -5322,11 +5322,7 @@ impl Daemon {
                                     // the pairing was learned
                                     // matches once the pairing
                                     // exists.
-                                    self.store.same_canonical_chat(
-                                        id,
-                                        want,
-                                        &message.chat_jid,
-                                    )
+                                    self.store.same_canonical_chat(id, want, &message.chat_jid)
                                 }
                                 None => true,
                             };
