@@ -4000,22 +4000,36 @@ async fn cmd_doctor(cli: &Cli, rest: &Rest) -> CliResult<()> {
             lines.push(("ok".to_owned(), "daemon lock is not held".to_owned()));
         }
     }
-    if rest.health_ok().await {
-        lines.push((
-            "ok".to_owned(),
-            format!(
-                "daemon answers health checks at {}",
-                configured_api_url(cli)
-            ),
-        ));
-    } else {
-        lines.push((
-            "warn".to_owned(),
-            format!(
-                "daemon is not running (no answer at {})",
-                configured_api_url(cli)
-            ),
-        ));
+    // A failed client build (for example a missing daemon
+    // certificate) means no health request was sent at all, so it
+    // must not be reported as a down daemon: the daemon may be
+    // serving with TLS material this invocation cannot read.
+    match rest.client() {
+        Ok(_) => {
+            if rest.health_ok().await {
+                lines.push((
+                    "ok".to_owned(),
+                    format!(
+                        "daemon answers health checks at {}",
+                        configured_api_url(cli)
+                    ),
+                ));
+            } else {
+                lines.push((
+                    "warn".to_owned(),
+                    format!(
+                        "daemon is not running (no answer at {})",
+                        configured_api_url(cli)
+                    ),
+                ));
+            }
+        }
+        Err(err) => {
+            lines.push((
+                "warn".to_owned(),
+                format!("daemon REST status unverified: {err}"),
+            ));
+        }
     }
     let db_path = dir.join("whandlr.db");
     // symlink_metadata, not exists(): a dangling symlink at the db
