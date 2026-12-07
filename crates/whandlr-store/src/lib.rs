@@ -18780,6 +18780,14 @@ mod tests {
                     let _ = store.bind_owner(&session, &pn, Some(&lid_new));
                 })
             };
+            // Let the binder reach the barrier first, so this thread
+            // is the last arriver and the change starts before the
+            // rotation lands: the disputed ordering is
+            // derive-then-rotate. Without this the binder is usually
+            // last to arrive and rotates before the change even
+            // starts, which would hide the stale write this test
+            // guards against.
+            std::thread::sleep(std::time::Duration::from_millis(10));
             barrier.wait();
             store.set_owner_deriving_lid(&session, &pn).unwrap();
             let _ = binder.join();
