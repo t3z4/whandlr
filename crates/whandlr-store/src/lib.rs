@@ -16528,15 +16528,17 @@ mod tests {
     // A stale ack bound to an adopted copy's mark instance must
     // not clear the fresh repair mark a provenance-only merge
     // sets: the merge advances the repair mark from the kept
-    // sequence 2 to 4, one past the adopted copy's advanced
-    // sequence 3, so the adopted copy's ack cannot clear it.
-    // The adopted copy is advanced past the kept sequence on
-    // purpose: a mark that incremented only the phone number
-    // row would land at 3 and accept that ack, so the test
-    // distinguishes the full maximum over every copy from an
-    // increment of the row alone. The repair mark must advance
-    // past the adopted copy's sequence, so only an ack bound to
-    // the repair mark itself can clear it.
+    // sequence 2 to 5, one past the highest copy's sequence 4,
+    // so neither the adopted copy's ack nor the highest copy's
+    // ack can clear it. The adopted copy is advanced to 3 and
+    // a third copy in an unpaired chat to 4 on purpose: a mark
+    // that took the maximum over only the phone number row and
+    // the adopted copy would land at 4 and accept the third
+    // copy's ack, so the test distinguishes the full maximum
+    // over every copy from a maximum over the merging copies
+    // alone. The repair mark must advance past every copy's
+    // sequence, so only an ack bound to the repair mark itself
+    // can clear it.
     #[test]
     fn stale_lid_ack_must_not_clear_a_fresh_provenance_repair_mark() {
         let Some((store, session, _chat, _sender)) = fixtures() else {
@@ -16673,6 +16675,40 @@ mod tests {
             seq_first + 1,
             "control: the captured ack names one past the kept sequence"
         );
+        // A third copy in an unpaired chat holds the highest
+        // sequence: it never merges, so only the maximum over
+        // every copy of the id can see it. Its content matches
+        // the repair, so it changes nothing but the maximum.
+        let lid3 = Jid::parse("33333333333333@lid").unwrap();
+        let mut copy4 = msg("m1", &lid3, &lid3, 100, Some("caption a"), false);
+        copy4.kind = MessageKind::Image;
+        copy4.media = Some(media_meta("image/jpeg", 100));
+        let (stored4, _, _) = store.upsert_message_snapshot(&session, &copy4).unwrap();
+        assert!(stored4, "control: the third copy stores");
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET pending_publish_seq = 4 \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![lid3.as_str()],
+            )
+            .unwrap();
+        }
+        let (third_pending, third_seq): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![lid3.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            (third_pending, third_seq),
+            (1, 4),
+            "control: the unpaired copy carries an in-flight mark at sequence 4"
+        );
         // Lid1 merges next: its copy is the earliest, and its
         // media is identical to the repaired media, so the
         // provenance-only step marks the repair.
@@ -16695,7 +16731,7 @@ mod tests {
         );
         assert_eq!(
             seq2,
-            lid_seq + 1,
+            third_seq + 1,
             "control: the repair mark advances past every copy's sequence, not just the row's"
         );
         // The stale ack for the lid1 copy's own mark arrives
@@ -16730,8 +16766,42 @@ mod tests {
         );
         assert_eq!(
             seq_after_ack,
-            lid_seq + 1,
+            third_seq + 1,
             "the repair mark must advance past the kept sequence and the adopted copy's sequence"
+        );
+        // The highest copy's own ack names sequence 4: a mark
+        // that took the maximum over only the merging copies
+        // would carry that same sequence and this ack would
+        // clear it, so it pins the maximum over every copy.
+        store
+            .clear_pending_publish(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                Some("caption a"),
+                MessageKind::Image,
+                Some(&media_meta("image/jpeg", 100)),
+                third_seq,
+            )
+            .unwrap();
+        let (pending_after_high_ack, seq_after_high_ack): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending_after_high_ack, 1,
+            "a stale ack from the highest copy must not clear the fresh repair mark either"
+        );
+        assert_eq!(
+            seq_after_high_ack,
+            third_seq + 1,
+            "the repair mark must advance past the highest copy's sequence"
         );
         // A refused replay of the losing caption must still
         // surface the merged survivor while the mark stands.
