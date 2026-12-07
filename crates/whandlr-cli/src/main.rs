@@ -4435,13 +4435,21 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 // owner; when the daemon is known stopped (Down),
                 // the id is simply not a registered session, so
                 // error not-found, the same as offline
-                // `session status` and the online path. An
+                // `session status` and the online path. A bound
+                // owner counts as registered too: the owner lives
+                // in session metadata, not the session row, so a
+                // session with an owner bound but no row yet still
+                // shows its owner instead of erroring. An
                 // existing session without an owner keeps the
                 // unbound result below.
                 let record = store
                     .session(&sid)
                     .map_err(|e| CliError::general(format!("reading session failed: {e}")))?;
-                if record.is_none() {
+                let owner_bound = store
+                    .owner_jid(&sid)
+                    .map_err(|e| CliError::general(format!("reading the owner failed: {e}")))?
+                    .is_some();
+                if record.is_none() && !owner_bound {
                     if let RestHealth::Unknown(message) = &health {
                         return Err(CliError::general(message.clone()));
                     }
