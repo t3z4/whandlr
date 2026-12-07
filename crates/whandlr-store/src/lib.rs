@@ -18739,49 +18739,47 @@ mod tests {
     }
 
     #[test]
-    fn set_owner_deriving_lid_never_restores_a_retired_lid_under_concurrent_binds() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-        let Some((store, session, _chat, _sender)) = fixtures() else {
-            return;
-        };
-        let store = Arc::new(store);
+    fn set_owner_deriving_lid_keeps_the_rotated_lid_when_a_bind_races_it() {
+        use std::sync::{Arc, Barrier};
         let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
-        let lid_a = Jid::parse("27170734866654@lid").unwrap();
-        let lid_b = Jid::parse("19998887776655@lid").unwrap();
-        let lid_final = Jid::parse("12223334445566@lid").unwrap();
-
-        store.bind_owner(&session, &pn, Some(&lid_a)).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
-        let binder = {
-            let store = Arc::clone(&store);
-            let session = session.clone();
-            let pn = pn.clone();
-            let stop = Arc::clone(&stop);
-            std::thread::spawn(move || {
-                let mut flip = false;
-                while !stop.load(Ordering::Relaxed) {
-                    let lid = if flip { &lid_b } else { &lid_a };
-                    flip = !flip;
-                    let _ = store.bind_owner(&session, &pn, Some(lid));
-                }
-            })
-        };
-        for _ in 0..300 {
+        let lid_old = Jid::parse("27170734866654@lid").unwrap();
+        let lid_new = Jid::parse("19998887776655@lid").unwrap();
+        // Each round races one deriving re-confirmation against one
+        // one-way rotation on a fresh session, so the history holds
+        // a single LID when the race starts and the rotated LID is
+        // the only correct outcome. Both threads start from a
+        // barrier; after both finish, the owner LID must be the
+        // rotated one: if the change ran first it adopted the old
+        // LID and the rotation then overwrote it, and if the
+        // rotation ran first the change preserved it. A change
+        // that derived first and wrote after the rotation would
+        // restore the retired LID instead.
+        for _ in 0..50 {
+            let Some((store, session, _chat, _sender)) = fixtures() else {
+                return;
+            };
+            let store = Arc::new(store);
+            store.bind_owner(&session, &pn, Some(&lid_old)).unwrap();
+            let barrier = Arc::new(Barrier::new(2));
+            let binder = {
+                let store = Arc::clone(&store);
+                let session = session.clone();
+                let pn = pn.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let _ = store.bind_owner(&session, &pn, Some(&lid_new));
+                })
+            };
+            barrier.wait();
             store.set_owner_deriving_lid(&session, &pn).unwrap();
+            let _ = binder.join();
+            assert_eq!(
+                store.owner_lid(&session).unwrap(),
+                Some(lid_new.clone()),
+                "a re-confirmation racing a rotation must keep the rotated lid"
+            );
         }
-        stop.store(true, Ordering::Relaxed);
-        let _ = binder.join();
-        // The last bind wins: establish a fresh current LID, then a
-        // re-confirmation must keep exactly it, never a retired one
-        // the rotations left in history.
-        store.bind_owner(&session, &pn, Some(&lid_final)).unwrap();
-        store.set_owner_deriving_lid(&session, &pn).unwrap();
-        assert_eq!(
-            store.owner_lid(&session).unwrap(),
-            Some(lid_final),
-            "a re-confirmation racing live rotations must keep the current lid"
-        );
     }
 
     #[test]
