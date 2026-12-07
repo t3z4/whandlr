@@ -1012,27 +1012,27 @@ impl SessionActor {
                     // returns.
                     let published_row_id =
                         match persist_incoming_message(&self.store, &self.id, &message) {
-                        Ok(Some((stored, row_id))) => {
-                            event.message = Some(stored);
-                            row_id
-                        }
-                        Ok(None) => return,
-                        Err(err) => {
-                            let kind = match &err {
-                                whandlr_store::StoreError::Sqlite(_) => "sqlite",
-                                whandlr_store::StoreError::Json(_) => "json",
-                                whandlr_store::StoreError::NotFound(_) => "not_found",
-                                whandlr_store::StoreError::TooBroad(_) => "too_broad",
-                                whandlr_store::StoreError::InvalidPath(_) => "invalid_path",
-                            };
-                            tracing::error!(
-                                session = %self.id,
-                                error_kind = kind,
-                                "failed to persist incoming message; event not published"
-                            );
-                            return;
-                        }
-                    };
+                            Ok(Some((stored, row_id))) => {
+                                event.message = Some(stored);
+                                row_id
+                            }
+                            Ok(None) => return,
+                            Err(err) => {
+                                let kind = match &err {
+                                    whandlr_store::StoreError::Sqlite(_) => "sqlite",
+                                    whandlr_store::StoreError::Json(_) => "json",
+                                    whandlr_store::StoreError::NotFound(_) => "not_found",
+                                    whandlr_store::StoreError::TooBroad(_) => "too_broad",
+                                    whandlr_store::StoreError::InvalidPath(_) => "invalid_path",
+                                };
+                                tracing::error!(
+                                    session = %self.id,
+                                    error_kind = kind,
+                                    "failed to persist incoming message; event not published"
+                                );
+                                return;
+                            }
+                        };
                     let chat_jid = self.store.canonical_chat(&self.id, &message.chat_jid);
                     let row_id = published_row_id.unwrap_or_else(|| {
                         message
