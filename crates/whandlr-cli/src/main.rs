@@ -6220,6 +6220,35 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn daemon_stop_plan_refuses_a_pid_that_is_not_the_daemon() -> TestResult {
+        use fs2::FileExt;
+        // The pid file names this live test process, which is not a
+        // daemon: a held lock alone must never authorize a signal
+        // to it, whatever process the stale pid was recycled to.
+        let dir = guard_temp_dir("stop-not-daemon");
+        std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("daemon.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        let decision = daemon_stop_plan(&dir);
+        assert_eq!(
+            decision,
+            DaemonStopDecision::StalePidFile,
+            "a pid that is not the daemon must never be signalled"
+        );
+        assert!(
+            !dir.join("daemon.pid").exists(),
+            "the stale pid file must be removed"
+        );
+        let _ = lock_file.unlock();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn rest_pair_backend_drives_the_daemon_pairing_endpoints() -> TestResult {
         let fake = Arc::new(FakeRest::new(None, "pairing"));
