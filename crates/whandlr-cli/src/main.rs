@@ -5385,6 +5385,109 @@ mod tests {
     }
 
     #[test]
+    fn owner_set_phone_digits_rejects_a_lid_instead_of_binding_its_digits() -> TestResult {
+        // Board defect B37: the digit filter used to turn
+        // `27170734866654@lid` into the digits `27170734866654` and
+        // bind them as a phone number principal. A JID in any form
+        // is not a phone number and must be refused before the
+        // confirmation prompt, as must anything else that is not a
+        // written phone number.
+        for rejected in [
+            "27170734866654@lid",
+            "27170734866654@s.whatsapp.net",
+            "120207012345678901@g.us",
+            "6281234567890:5",
+            "15550100009x",
+            "call me",
+        ] {
+            let err = match owner_set_phone_digits(rejected) {
+                Ok(digits) => {
+                    return Err(
+                        format!("{rejected} must be refused, not bound as +{digits}").into(),
+                    );
+                }
+                Err(err) => err,
+            };
+            assert_eq!(
+                err.code, EXIT_VALIDATION,
+                "{rejected} must fail as a validation error"
+            );
+        }
+        // Controls: the written phone number forms the command
+        // accepted before still pass, with the same digits.
+        assert_eq!(
+            owner_set_phone_digits("15550100009").map_err(bx)?,
+            "15550100009"
+        );
+        assert_eq!(
+            owner_set_phone_digits("+1 555-010-0009").map_err(bx)?,
+            "15550100009"
+        );
+        assert_eq!(
+            owner_set_phone_digits("+62 812 3456 7890").map_err(bx)?,
+            "6281234567890"
+        );
+        assert_eq!(
+            owner_set_phone_digits("(555) 010-0009").map_err(bx)?,
+            "5550100009"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_rejected_lid_input_is_audited_as_a_denial() -> TestResult {
+        // A rejected owner-set attempt is still a refused owner
+        // change, so it is audited in the same shape as a cancelled
+        // attempt (B15/B17) when the input names a number: the
+        // digits of a LID name the number the input would have
+        // bound. An input that names no number has nothing to
+        // record, so it writes no row, the same as the existing
+        // too-short rejection.
+        let dir = guard_temp_dir("owner-set-reject-lid");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-set-reject-lid").map_err(bx)?;
+        let old = Jid::parse("15550100001@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+            store.set_owner(&sid, &old, None).map_err(bx)?;
+        }
+        audit_rejected_owner_set_input(&dir, &sid, "27170734866654@lid");
+        let store = Store::open(&db).map_err(bx)?;
+        let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
+        let row = rows
+            .iter()
+            .find(|row| row.action == "owner_change" && row.decision == "deny")
+            .ok_or("a rejected LID owner-set attempt must write a deny audit row")?;
+        let attempted = Jid::parse("27170734866654@s.whatsapp.net").map_err(bx)?;
+        assert_eq!(row.caller, "local");
+        assert_eq!(row.session, sid.as_str());
+        assert_eq!(
+            row.target,
+            format!("{} -> {}", old.masked(), attempted.masked())
+        );
+        assert!(
+            !row.target.contains("27170734866654"),
+            "the audit target must mask the attempted owner number: {}",
+            row.target
+        );
+        assert_eq!(row.result, "CONFIRMATION_REQUIRED");
+        assert!(row.content_hash.is_empty());
+        audit_rejected_owner_set_input(&dir, &sid, "not a number");
+        let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.action == "owner_change" && row.decision == "deny")
+                .count(),
+            1,
+            "a rejected input with no number must not add a denial row"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn owner_set_missing_session_fails_before_daemon_start_side_effects() -> TestResult {
         // Board defect B13: `session owner-set` used to start the
         // daemon before discovering the target session was missing.
