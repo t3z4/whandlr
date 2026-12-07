@@ -6459,6 +6459,33 @@ mod tests {
     }
 
     #[test]
+    fn daemon_stop_plan_keeps_a_pid_file_replaced_while_the_plan_ran() -> TestResult {
+        // The plan reads pid 4242, then a new daemon publishes its
+        // own pid before the plan unlinks the path: the unlink must
+        // not orphan the new daemon's record. The lock observation
+        // runs after the plan's read and before its removal, so the
+        // scripted closure stands in for the new daemon publishing.
+        let dir = guard_temp_dir("stop-replaced-pid");
+        std::fs::write(dir.join("daemon.pid"), "4242")?;
+        let decision = daemon_stop_plan_with(
+            &dir,
+            |d| {
+                let _ = std::fs::write(d.join("daemon.pid"), "9999");
+                false
+            },
+            |_| DaemonIdentity::NotDaemon,
+        );
+        assert_eq!(decision, DaemonStopDecision::StalePidFile);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("daemon.pid"))?,
+            "9999",
+            "a pid file replaced while the plan ran must be kept"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn daemon_stop_plan_refuses_a_non_positive_pid_without_cleaning_up() -> TestResult {
         let dir = guard_temp_dir("stop-corrupt");
         std::fs::write(dir.join("daemon.pid"), "-3")?;
