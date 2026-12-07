@@ -13401,6 +13401,82 @@ mod tests {
         );
     }
 
+    // CodeRabbit round 43, review 6214627875, architecture row B:
+    // the pending mark is cleared inside the store transaction,
+    // before the publisher sends the snapshot to the hub, so an
+    // interruption between the two leaves no pending state for a
+    // later redelivery to recover. The mark must survive a
+    // snapshot call until the publisher clears it after sending.
+    #[test]
+    fn pending_publish_survives_a_snapshot_call_until_cleared() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let mut original = msg("m1", &chat, &sender, 150, Some("caption a"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET pending_publish = 1 \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![chat.as_str()],
+            )
+            .unwrap();
+        }
+        // An older redelivery of different media is refused by
+        // the stored row, so the pending mark is what publishes
+        // the survivor.
+        let mut redelivery = msg("m1", &chat, &sender, 100, Some("caption a"), false);
+        redelivery.kind = MessageKind::Image;
+        redelivery.media = Some(media_meta("image/png", 200));
+        let (stored, snapshot) = store
+            .upsert_message_snapshot(&session, &redelivery)
+            .unwrap();
+        assert!(!stored, "the redelivery stores nothing new");
+        assert_eq!(
+            snapshot.as_ref().and_then(|snap| snap.media.as_ref()),
+            Some(&media_meta("image/jpeg", 100)),
+            "the pending survivor must publish on the redelivery"
+        );
+        let pending: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![chat.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending, 1,
+            "the mark must survive the snapshot call until the publisher clears it after sending"
+        );
+        store
+            .clear_pending_publish(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap();
+        let pending: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![chat.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(pending, 0, "clearing the mark must clear it");
+        let (_, snapshot) = store
+            .upsert_message_snapshot(&session, &redelivery)
+            .unwrap();
+        assert!(
+            snapshot.is_none(),
+            "once the mark is cleared, a redelivery that changes nothing publishes nothing"
+        );
+    }
+
     // CodeRabbit round 43, review 6214627875, lib.rs:5199-5205:
     // the settled-key guard refuses a fresh media edit at a key
     // whose discard names another caption. The stored media here
