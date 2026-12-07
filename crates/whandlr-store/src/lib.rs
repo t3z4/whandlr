@@ -2875,6 +2875,26 @@ impl Store {
             Ok(true) => {}
             Err(_) => return None,
         }
+        // Open the file without blocking first: a FIFO at this path
+        // would block a plain open forever, and this check runs
+        // while the daemon lock is held. The opened handle is
+        // verified regular before SQLite touches the path, so a
+        // non-regular file is unjudgeable rather than a hang. A
+        // file swapped in between this check and the SQLite open
+        // is the same exposure Store::open already carries.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .ok()?;
+            let meta = file.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+        }
         let conn =
             Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
         let count: i64 = conn
@@ -7606,6 +7626,30 @@ mod tests {
             return None;
         }
         Some((store, session, chat, sender))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_exists_read_only_rejects_a_non_regular_store() {
+        // A FIFO at the store path must not hang the check: the
+        // nonblocking open sees it is not a regular file and the
+        // check answers unjudgeable at once.
+        let dir =
+            std::env::temp_dir().join(format!("whandlr-store-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("whandlr.db");
+        std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        let missing = SessionId::new("no-such-session").unwrap();
+        assert_eq!(
+            Store::session_exists_read_only(&path, &missing),
+            None,
+            "a non-regular store path is unjudgeable, not absent"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
