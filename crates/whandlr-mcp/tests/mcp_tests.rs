@@ -1796,13 +1796,22 @@ async fn mcp_session_view_masks_the_changed_owner_for_a_session_token() {
     let session_token = token(&daemon, "session", Some(&session));
     let app = router(Arc::clone(&daemon), enabled_config());
     let (mcp_session, _) = initialize(app.clone(), &session_token, false).await;
+    // The masked owner must actually be present: a bare "full number
+    // absent" check also passes on an error body or when the view
+    // stops emitting owner_jid at all.
+    let masked = next.masked();
     for (tool, args) in [
         ("session_list", json!({})),
         ("session_get_status", json!({ "account_id": ACCOUNT })),
         ("session_get_health", json!({ "account_id": ACCOUNT })),
     ] {
         let body = call_tool(app.clone(), &session_token, &mcp_session, tool, args).await;
+        assert_eq!(body["result"]["isError"], json!(false), "{tool}: {body}");
         let text = body.to_string();
+        assert!(
+            text.contains(&masked),
+            "{tool} must carry the masked owner {masked}: {text}"
+        );
         assert!(
             !text.contains("15550100009"),
             "{tool} must not disclose the changed owner in full: {text}"
