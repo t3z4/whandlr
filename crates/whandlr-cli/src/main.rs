@@ -3414,7 +3414,13 @@ fn open_prompt_input_for(fd: libc::c_int) -> PromptInput {
             nonblocking: false,
         };
     }
-    if unsafe { libc::strcmp(name.as_ptr(), c"/dev/ptmx".as_ptr()) } == 0 {
+    // A PTY master reports the ptmx path, under either
+    // spelling: opening it would allocate a different master
+    // that never sees the typed line, so a master stdin is
+    // read directly instead.
+    if unsafe { libc::strcmp(name.as_ptr(), c"/dev/ptmx".as_ptr()) } == 0
+        || unsafe { libc::strcmp(name.as_ptr(), c"/dev/pts/ptmx".as_ptr()) } == 0
+    {
         return PromptInput {
             file: None,
             nonblocking: false,
@@ -3599,6 +3605,12 @@ struct OwnerPromptSigintGuard {
     wake_read: libc::c_int,
     wake_write: libc::c_int,
     installed: bool,
+    // Whether the blocking reader helper is currently blocked
+    // in its read: the helper sets this immediately before each
+    // read and clears it when the read returns, so a caller can
+    // tell the reader is in the read it intends to cancel
+    // before delivering a signal.
+    reader_blocked: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(unix)]
@@ -3626,6 +3638,7 @@ impl OwnerPromptSigintGuard {
                 wake_read,
                 wake_write,
                 installed: false,
+                reader_blocked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             };
         }
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -3646,7 +3659,15 @@ impl OwnerPromptSigintGuard {
             wake_read,
             wake_write,
             installed: true,
+            reader_blocked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Whether the blocking reader helper is currently blocked
+    /// in its read.
+    fn reader_is_blocked(&self) -> bool {
+        self.reader_blocked
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn interrupted() -> bool {
@@ -3827,6 +3848,7 @@ impl OwnerPromptSigintGuard {
         // can signal it out of a blocked read on cancellation.
         let helper_thread = Arc::new(AtomicUsize::new(0));
         let helper_thread_in = Arc::clone(&helper_thread);
+        let reader_blocked = std::sync::Arc::clone(&self.reader_blocked);
         let spawned = std::thread::Builder::new().spawn(move || {
             helper_thread_in.store(unsafe { libc::pthread_self() } as usize, Ordering::Release);
             let mut line: Vec<u8> = Vec::new();
@@ -3842,7 +3864,9 @@ impl OwnerPromptSigintGuard {
                 if Self::interrupted() {
                     return;
                 }
+                reader_blocked.store(true, std::sync::atomic::Ordering::Release);
                 let read = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+                reader_blocked.store(false, std::sync::atomic::Ordering::Release);
                 if read < 0 {
                     let err = std::io::Error::last_os_error();
                     if err.kind() == std::io::ErrorKind::Interrupted {
@@ -3944,9 +3968,16 @@ impl OwnerPromptSigintGuard {
     }
 
     /// Stop a blocking prompt reader after cancellation: signal
-    /// its thread so the blocked read ends, then wait for it to
-    /// finish, so a line typed while the command audits the
-    /// denial is not consumed and discarded. Bounded: if the
+    /// its thread so the blocked read ends, then wait until the
+    /// reader is confirmed finished, so a line typed while the
+    /// command audits the denial is not consumed and discarded.
+    /// The signal is retried until shutdown is confirmed: a
+    /// single signal can land in the interval between the
+    /// helper's interruption check and its read, and be
+    /// consumed before the read starts, leaving the helper
+    /// blocked. Retrying guarantees a signal lands while the
+    /// helper is in the read, where it ends the read with
+    /// EINTR. The wait is bounded as a safety valve: if the
     /// reader does not finish, the command still exits, and the
     /// window ends with the process. The signal is the same
     /// SIGINT the guard records, delivered to the helper thread
@@ -3956,20 +3987,25 @@ impl OwnerPromptSigintGuard {
         thread: &std::sync::atomic::AtomicUsize,
     ) {
         use std::sync::atomic::Ordering;
-        // The helper records its thread id as its first action;
-        // wait briefly for it to appear before signalling.
-        let started = std::time::Instant::now();
-        let mut id = thread.load(Ordering::Acquire);
-        while id == 0 && started.elapsed() < std::time::Duration::from_millis(50) {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            id = thread.load(Ordering::Acquire);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !helper.is_finished() {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            // The helper records its thread id as its first
+            // action; until it appears, there is nothing to
+            // signal yet.
+            let id = thread.load(Ordering::Acquire);
+            if id != 0 {
+                let _ = unsafe { libc::pthread_kill(id as libc::pthread_t, libc::SIGINT) };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        if id != 0 {
-            let _ = unsafe { libc::pthread_kill(id as libc::pthread_t, libc::SIGINT) };
-        }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-        while !helper.is_finished() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        // Confirm shutdown: join the helper once it finished.
+        // If the deadline passed first, the handle is dropped
+        // and the reader stays detached, as before.
+        if helper.is_finished() {
+            let _ = helper.join();
         }
     }
 
