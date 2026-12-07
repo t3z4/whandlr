@@ -3335,22 +3335,19 @@ fn prompt_owner_confirmation(
         }
         Some(Ok(())) => {}
     };
-    let input = open_prompt_input();
-    // The terminal mode can change between selection and the
-    // read: if the reopened terminal now needs a blocking
-    // read, use the inherited-descriptor worker instead of
-    // the poll path, so a short line cannot return before
-    // the new VMIN threshold or inter-byte timer expires.
-    // No bytes were read yet, so the worker starts empty.
-    // Direct noncanonical poll fixtures call read_line
-    // themselves and keep the poll path; this rule is for
-    // production calls that went through the selector.
-    let outcome = if input.nonblocking && terminal_needs_blocking_read(input.fd()) {
-        guard.read_line_blocking(libc::STDIN_FILENO, Vec::new())
-    } else {
-        guard.read_line(input.fd(), input.nonblocking, true)
-    };
-    drop(input);
+    // The prompt reads through the cancellable blocking reader
+    // on inherited stdin: a blocking read applies the terminal
+    // mode in effect when the read begins, while a nonblocking
+    // read can complete a line below a threshold set between
+    // the last mode check and the read (digits after Ctrl-D,
+    // then a lone newline once the terminal switches to
+    // VMIN=7, for example). A further mode check would only
+    // narrow that gap, not close it. The reader never changes
+    // the inherited descriptor's flags, and a signal recorded
+    // while it waits still cancels through the wake pipe. The
+    // poll path and its selector are kept for the direct
+    // fixtures that intentionally poll a noncanonical terminal.
+    let outcome = guard.read_line_blocking(libc::STDIN_FILENO, Vec::new());
     // The caller owns the guard and keeps SIGINT covered
     // through the audit that follows the prompt, so a second
     // Ctrl-C cannot kill the process before the denial row is
