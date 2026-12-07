@@ -3109,20 +3109,75 @@ fn owner_set_interrupted(dir: &Path, sid: &SessionId, new_owner: &Jid) -> CliRes
 /// Other confirmation prompts keep using `prompt_line`: they do
 /// not audit a cancellation, so a handler there would have nothing
 /// to record.
+/// Flush stdout on a helper thread and wait for it, or for a
+/// recorded SIGINT: a stalled stdout must not stop the prompt
+/// answering a cancellation. Returns `None` when interrupted
+/// (the flush thread is abandoned; the command exits right
+/// after the prompt), otherwise the flush result. When no
+/// thread can be started, flush directly instead.
+#[cfg(unix)]
+fn flush_prompt_output(guard: &OwnerPromptSigintGuard) -> Option<std::io::Result<()>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .spawn(move || {
+            let _ = tx.send(std::io::stdout().flush());
+        })
+        .is_ok();
+    if !spawned {
+        return Some(std::io::stdout().flush());
+    }
+    loop {
+        if OwnerPromptSigintGuard::interrupted() {
+            return None;
+        }
+        if let Ok(result) = rx.try_recv() {
+            return Some(result);
+        }
+        let mut wake = libc::pollfd {
+            fd: guard.wake_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if guard.wake_fd() < 0 {
+            wake.fd = -1;
+            wake.events = 0;
+        }
+        let ready = unsafe { libc::poll(&mut wake, 1, 100) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            continue;
+        }
+        if ready > 0 && wake.revents & libc::POLLIN != 0 {
+            return None;
+        }
+    }
+}
+
 #[cfg(unix)]
 fn prompt_owner_confirmation(prompt: &str) -> CliResult<Option<String>> {
     let guard = OwnerPromptSigintGuard::install();
     print!("{prompt}");
-    if let Err(e) = std::io::stdout().flush() {
-        // Check after dropping the guard: a signal recorded
-        // while the guard is being dropped must still reach
-        // the audit instead of the output error.
-        drop(guard);
-        if OwnerPromptSigintGuard::interrupted() {
-            return Ok(None);
+    match flush_prompt_output(&guard) {
+        // The flush thread is abandoned: it stays blocked in
+        // the write while holding stdout's lock, but the
+        // command exits right after the prompt, so nothing
+        // else can wait on it.
+        None => return Ok(None),
+        Some(Err(e)) => {
+            // Check after dropping the guard: a signal recorded
+            // while the guard is being dropped must still reach
+            // the audit instead of the output error.
+            drop(guard);
+            if OwnerPromptSigintGuard::interrupted() {
+                return Ok(None);
+            }
+            return Err(CliError::general(format!("writing the prompt failed: {e}")));
         }
-        return Err(CliError::general(format!("writing the prompt failed: {e}")));
-    }
+        Some(Ok(())) => {}
+    };
     let input = open_prompt_input();
     let outcome = guard.read_line(input.fd(), input.nonblocking);
     drop(input);
@@ -3409,6 +3464,13 @@ impl OwnerPromptSigintGuard {
 
     fn interrupted() -> bool {
         OWNER_PROMPT_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The read end of the self-pipe, or -1 when no pipe was
+    /// created: a wait that must wake on a recorded SIGINT
+    /// polls this descriptor.
+    fn wake_fd(&self) -> libc::c_int {
+        self.wake_read
     }
 
     /// Read one line from `fd` for the owner-set prompt, returning
