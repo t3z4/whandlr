@@ -7286,7 +7286,13 @@ mod tests {
             store.register_session(&sid, false).map_err(bx)?;
         }
         // Without a signal, the mismatch rejection is
-        // synchronous.
+        // synchronous. The guard is installed before the
+        // first mismatch so its install clears any
+        // interruption recorded by an earlier test; the
+        // same guard stays installed for the second
+        // mismatch, so both outcomes are independent of
+        // test order.
+        let guard = OwnerPromptSigintGuard::install();
         let plain = confirm_owner_set(&dir, &sid, &new_owner, "15550100009", "15550100008");
         let err = match plain {
             Ok(()) => return Err("a mismatched typed number must cancel the change".into()),
@@ -7304,7 +7310,6 @@ mod tests {
         // With Ctrl-C recorded during the audit, the same
         // mismatch rejection is bounded, and no second denial
         // row is written.
-        let guard = OwnerPromptSigintGuard::install();
         assert_eq!(
             unsafe { libc::raise(libc::SIGINT) },
             0,
@@ -8497,9 +8502,16 @@ mod tests {
             }
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let mut status = 0;
+            // Track reaping separately from the exit code: a
+            // reader that exited with the wrong status is
+            // already reaped, and its PID must not be signalled
+            // (the OS may have reused it). Only a reader still
+            // running at the deadline gets SIGKILL.
+            let mut reaped = false;
             let cancelled = loop {
                 let waited = unsafe { libc::waitpid(second, &mut status, libc::WNOHANG) };
                 if waited == second {
+                    reaped = true;
                     break libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 5;
                 }
                 if waited < 0 || std::time::Instant::now() >= deadline {
@@ -8508,7 +8520,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             };
             unsafe {
-                if !cancelled {
+                if !reaped {
                     libc::kill(second, libc::SIGKILL);
                     libc::waitpid(second, std::ptr::null_mut(), 0);
                 }
@@ -9159,9 +9171,16 @@ mod tests {
             }
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let mut status = 0;
+            // Track reaping separately from the exit code: a
+            // reader that exited with the wrong status is
+            // already reaped, and its PID must not be signalled
+            // (the OS may have reused it). Only a reader still
+            // running at the deadline gets SIGKILL.
+            let mut reaped = false;
             let exited = loop {
                 let waited = unsafe { libc::waitpid(second, &mut status, libc::WNOHANG) };
                 if waited == second {
+                    reaped = true;
                     break libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
                 }
                 if waited < 0 || std::time::Instant::now() >= deadline {
@@ -9170,7 +9189,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             };
             unsafe {
-                if !exited {
+                if !reaped {
                     libc::kill(second, libc::SIGKILL);
                     libc::waitpid(second, std::ptr::null_mut(), 0);
                 }
