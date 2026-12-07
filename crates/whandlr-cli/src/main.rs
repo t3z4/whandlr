@@ -4188,6 +4188,28 @@ fn confirm_owner_set(
 /// A Ctrl-C recorded while the prompt handler is installed must
 /// not leave the command stuck behind a warning it cannot
 /// deliver.
+/// Write a message to stderr without blocking the command's
+/// exit: stderr can be a pipe a launcher stopped draining,
+/// and a synchronous write would wait indefinitely even after
+/// the work (and the audit) returned. Write on a helper thread
+/// and wait only briefly; the message is lost if stderr is
+/// stalled, but the exit code still reaches the launcher.
+#[cfg(unix)]
+fn write_stderr_bounded(text: &str) {
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.push(b'\n');
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .spawn(move || {
+            let _ = unsafe { libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len()) };
+            let _ = tx.send(());
+        })
+        .is_ok();
+    if spawned {
+        let _ = rx.recv_timeout(std::time::Duration::from_millis(100));
+    }
+}
+
 #[cfg(unix)]
 fn warn_best_effort(message: &str) {
     let mut pfd = libc::pollfd {
@@ -4199,8 +4221,6 @@ fn warn_best_effort(message: &str) {
     if ready <= 0 || pfd.revents & libc::POLLOUT == 0 {
         return;
     }
-    let mut bytes = message.as_bytes().to_vec();
-    bytes.push(b'\n');
     // Write on a helper thread and wait only briefly: stderr
     // can be a pipe a reader left nearly full, and another
     // writer can consume the space the readiness check just
@@ -4209,16 +4229,7 @@ fn warn_best_effort(message: &str) {
     // terminating) even after the store returned. The warning
     // is best effort, so a stalled write is abandoned and the
     // command exits instead of waiting on it.
-    let (tx, rx) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .spawn(move || {
-            let _ = unsafe { libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len()) };
-            let _ = tx.send(());
-        })
-        .is_ok();
-    if spawned {
-        let _ = rx.recv_timeout(std::time::Duration::from_millis(100));
-    }
+    write_stderr_bounded(message);
 }
 
 #[cfg(not(unix))]
@@ -9966,6 +9977,15 @@ async fn main() -> anyhow::Result<()> {
                     })
                 );
             } else {
+                // A bounded write: stderr can be a pipe a
+                // launcher stopped draining, and a synchronous
+                // write would wait indefinitely even after the
+                // work (and the audit) returned. The message is
+                // lost if stderr is stalled, but the exit code
+                // still reaches the launcher.
+                #[cfg(unix)]
+                write_stderr_bounded(&format!("error: {}", err.message));
+                #[cfg(not(unix))]
                 eprintln!("error: {}", err.message);
             }
             std::process::exit(err.code);
