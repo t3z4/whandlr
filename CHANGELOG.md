@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ fix a persist-only media repair staying unpublished when a later provenance-only merge adopts an identical-media copy: the repair now sets a flag the sequence alone cannot carry, the matching-caption step marks an unmarked row that carries it, and the ack clears the flag with the mark, while an acknowledged legacy winner without the flag stays unmarked
 + fix clearing a published edit's publication mark failing when the edit edited another edit: the clear now resolves the previous edit's id to the stored message, so a redelivery does not republish the edit
 + fix a thread merge's fresh publication mark being erased by a chained edit's ack when the merge commits between the edit's snapshot and the ack: the clear is now bound to the mark instance the snapshot observed, so a stale ack leaves the merge's mark and a later redelivery still surfaces the merged state
 + fix a stale ack for a phone number row a thread merge deletes clearing the replacement LID row's fresh publication mark: the merge now advances the replacement row's mark sequence past the deleted row's before the delete, and a pending mark created before the upgrade migrates to sequence 1 instead of 0, so a sequence-0 ack bound to a fresh snapshot cannot erase it through an alias collision
