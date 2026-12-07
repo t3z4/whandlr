@@ -3931,7 +3931,7 @@ impl Store {
         // already covers the new content, and a later redelivery
         // surfaces it.
         let mut seq = surviving_seq;
-        if !want_snapshot && !pending && pre_write.as_ref().map_or(false, |prior| prior != &after) {
+        if !want_snapshot && !pending && pre_write.as_ref().is_some_and(|prior| prior != &after) {
             tx.execute(
                 "UPDATE messages SET pending_publish_seq = 0 \
                  WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
