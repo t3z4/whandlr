@@ -16241,7 +16241,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(outcome, EditOutcome::Applied);
-        let snapshot = snapshot.expect("the first edit through the alias must apply and return its row");
+        let snapshot =
+            snapshot.expect("the first edit through the alias must apply and return its row");
         assert_eq!(
             snapshot.id.0, "m2",
             "the first edit applies to the alias target, it does not duplicate the plain row"
@@ -16331,7 +16332,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(outcome, EditOutcome::Duplicate);
-        let snapshot = snapshot.expect("the retry must recover the target that accepted the delivery");
+        let snapshot =
+            snapshot.expect("the retry must recover the target that accepted the delivery");
         assert_eq!(
             snapshot.id.0, "m2",
             "the recovered snapshot names the target, not the literal row"
@@ -16423,7 +16425,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(outcome, EditOutcome::Duplicate);
-        let snapshot = snapshot.expect("the retry must recover the literal row that still holds it");
+        let snapshot =
+            snapshot.expect("the retry must recover the literal row that still holds it");
         assert_eq!(
             snapshot.id.0, "e2",
             "the recovered snapshot names the literal row, not the target holding another body"
