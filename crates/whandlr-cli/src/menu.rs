@@ -143,8 +143,10 @@ pub trait MenuActions: Send + Sync {
     fn open_docs(&self);
     /// The last log lines for Doctor & logs.
     fn tail_logs(&self) -> Vec<String>;
-    /// Stop the daemon.
-    fn stop_daemon(&self);
+    /// Stop the daemon. Returns an exit code: 0 when the daemon was
+    /// stopped, the stop error's code when nothing was signalled, so
+    /// the menu does not present a refused stop as a clean exit.
+    fn stop_daemon(&self) -> i32;
 }
 
 /// A [`MenuActions`] double that records every call instead of acting.
@@ -155,6 +157,10 @@ pub trait MenuActions: Send + Sync {
 pub struct FakeActions {
     calls: Mutex<Vec<String>>,
     logs: Vec<String>,
+    /// The exit code `stop_daemon` returns: 0 for a clean stop, the
+    /// stop error's code for a refusal (for example a daemon that is
+    /// running but whose recorded pid does not hold its lock).
+    stop_code: i32,
 }
 
 #[cfg(test)]
@@ -164,6 +170,16 @@ impl FakeActions {
         Self {
             calls: Mutex::new(Vec::new()),
             logs,
+            stop_code: 0,
+        }
+    }
+
+    /// A fake whose `stop_daemon` returns `stop_code` instead of 0.
+    pub fn with_stop_code(stop_code: i32) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            logs: Vec::new(),
+            stop_code,
         }
     }
 
@@ -214,8 +230,9 @@ impl MenuActions for FakeActions {
         self.logs.clone()
     }
 
-    fn stop_daemon(&self) {
+    fn stop_daemon(&self) -> i32 {
         self.record("stop_daemon".to_owned());
+        self.stop_code
     }
 }
 
@@ -805,7 +822,9 @@ fn prompt(out: &mut impl Write, text: &str) {
     let _ = out.flush();
 }
 
-/// Run the interactive main menu until the user exits. Returns 0.
+/// Run the interactive main menu until the user exits. Returns the
+/// menu exit code: 0 on a clean exit, or the stop error's code when
+/// the operator asked to stop the daemon and the stop was refused.
 ///
 /// Input is read line by line; end of input at the main menu exits
 /// quietly with the daemon left running.
@@ -849,7 +868,7 @@ pub async fn run_menu<D: MenuData>(
                 prompt(&mut out, "Leave the daemon running? [Y/n] ");
                 let answer = read_line(&mut input).unwrap_or_default();
                 if answer.trim() == "n" || answer.trim() == "N" {
-                    actions.stop_daemon();
+                    return actions.stop_daemon();
                 }
                 return 0;
             }
@@ -1252,6 +1271,16 @@ mod tests {
         (code, text, actions, data)
     }
 
+    async fn run_script_with_stop_code(script: &str, stop_code: i32) -> (i32, String, FakeActions) {
+        let data = FakeMenuData::new();
+        let actions = FakeActions::with_stop_code(stop_code);
+        let input = Cursor::new(script.as_bytes().to_vec());
+        let mut out: Cursor<Vec<u8>> = Cursor::new(Vec::new());
+        let code = run_menu(&data, input, &mut out, Style::plain(), &actions).await;
+        let text = String::from_utf8(out.get_ref().clone()).unwrap_or_default();
+        (code, text, actions)
+    }
+
     #[tokio::test]
     async fn menu_scripted_navigation_sessions_inspect_and_back() {
         let (code, text, _, _) = run_script("1\n1\nalpha\n0\n7\n\n").await;
@@ -1278,6 +1307,21 @@ mod tests {
 
         let (_, _, actions, _) = run_script("7\nn\n").await;
         assert_eq!(actions.count("stop_daemon"), 1);
+    }
+
+    #[tokio::test]
+    async fn menu_stop_refusal_is_not_a_clean_exit() {
+        // A refused stop reports the general error code (1), as a
+        // PidNotLockHolder daemon stop does: the menu must return
+        // that code instead of 0, so the operator is not told the
+        // daemon stopped when it is still running.
+        let (code, _, actions) = run_script_with_stop_code("7\nn\n", 1).await;
+        assert_eq!(actions.count("stop_daemon"), 1);
+        assert_eq!(code, 1, "a refused stop must not exit 0");
+
+        // A clean stop still exits 0.
+        let (code, _, _) = run_script_with_stop_code("7\nn\n", 0).await;
+        assert_eq!(code, 0);
     }
 
     #[test]
