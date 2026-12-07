@@ -3159,6 +3159,22 @@ impl PromptInput {
     }
 }
 
+/// Device number of the terminal `fd` names, or `None` when it
+/// cannot be read. Two descriptors for the same terminal share
+/// the number; a redirected stdin names a different one.
+#[cfg(unix)]
+fn terminal_device(fd: libc::c_int) -> Option<libc::dev_t> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return None;
+    }
+    if st.st_rdev == 0 {
+        None
+    } else {
+        Some(st.st_rdev)
+    }
+}
+
 #[cfg(unix)]
 fn open_prompt_input() -> PromptInput {
     open_prompt_input_for(libc::STDIN_FILENO)
@@ -3167,31 +3183,55 @@ fn open_prompt_input() -> PromptInput {
 /// Open the terminal `fd` names by the path `ttyname` reports
 /// for it, so the returned descriptor is a separate open file
 /// description for the same terminal: O_NONBLOCK on it never
-/// touches the shell's stdin flags. Comparing `fstat` device
-/// numbers does not identify the terminal: /dev/tty reports its
-/// own device number, not the terminal's, so that comparison
-/// never matches on Linux PTYs.
+/// touches the shell's stdin flags. The flags are requested at
+/// open time, so the handle never proceeds without them, and
+/// O_NOCTTY keeps the open from acquiring a controlling
+/// terminal. A PTY master reports the ptmx path: opening it
+/// would allocate a different master that never sees the typed
+/// line, so a master stdin is read directly instead. The
+/// reopened handle is only used when its device number matches
+/// stdin's, so it is the same terminal instance, not another
+/// terminal that happens to share the path.
 #[cfg(unix)]
 fn open_prompt_input_for(fd: libc::c_int) -> PromptInput {
     use std::os::unix::io::FromRawFd;
     let mut name = [0 as libc::c_char; 1024];
-    if unsafe { libc::ttyname_r(fd, name.as_mut_ptr(), name.len()) } == 0 {
-        let tty = unsafe { libc::open(name.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if tty >= 0 {
-            let file = unsafe { std::fs::File::from_raw_fd(tty) };
-            if unsafe { libc::isatty(tty) } == 1 {
-                return PromptInput {
-                    file: Some(file),
-                    nonblocking: true,
-                };
-            }
-            // Not a terminal after all: drop the handle and fall
-            // back to stdin itself, without touching its flags.
-        }
+    if unsafe { libc::ttyname_r(fd, name.as_mut_ptr(), name.len()) } != 0 {
+        return PromptInput {
+            file: None,
+            nonblocking: false,
+        };
+    }
+    if unsafe { libc::strcmp(name.as_ptr(), c"/dev/ptmx".as_ptr()) } == 0 {
+        return PromptInput {
+            file: None,
+            nonblocking: false,
+        };
+    }
+    let tty = unsafe {
+        libc::open(
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY,
+        )
+    };
+    if tty < 0 {
+        return PromptInput {
+            file: None,
+            nonblocking: false,
+        };
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(tty) };
+    if unsafe { libc::isatty(tty) } != 1 || terminal_device(tty) != terminal_device(fd) {
+        // Not the same terminal after all: drop the handle and
+        // fall back to stdin itself, without touching its flags.
+        return PromptInput {
+            file: None,
+            nonblocking: false,
+        };
     }
     PromptInput {
-        file: None,
-        nonblocking: false,
+        file: Some(file),
+        nonblocking: true,
     }
 }
 
