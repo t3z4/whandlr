@@ -7326,8 +7326,10 @@ impl Store {
     /// Replace the trusted owner principal. This is the write behind
     /// the daemon's local-only L4 owner change gate; the store itself
     /// performs no caller check. A `None` LID clears any recorded
-    /// owner LID, so a stale LID from the previous owner can never be
-    /// mistaken for the new owner's.
+    /// owner LID when `pn` differs from the current owner, so a stale
+    /// LID from the previous owner can never be mistaken for the new
+    /// owner's. When `pn` is already the owner, the recorded LID is
+    /// kept.
     pub fn set_owner(
         &self,
         session: &SessionId,
