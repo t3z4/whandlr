@@ -733,12 +733,16 @@ fn merge_lid_thread(
     // with a confirmed edit of its own (marker 1) is not
     // displaced: the phone number copy keeps precedence when
     // both copies carry confirmed edits. The sequence advances
-    // only when the adoption changes published content: an edit
+    // only when the adoption changes published content or the
+    // row never carried an announcement obligation: an edit
     // that lands on the same body, kind, and media the phone
-    // number row already holds leaves an in-flight ack valid.
-    // The mark follows the same predicate, so a content-neutral
-    // adoption sets no mark and a pending mark never carries
-    // sequence 0.
+    // number row already holds leaves an in-flight ack valid,
+    // but a row whose sequence is still 0 was never announced,
+    // so the adoption must mark it or the overflow fallback's
+    // persist-only copy is never announced at all. The mark
+    // follows the same predicate, so a content-neutral adoption
+    // of already-published content sets no mark and a pending
+    // mark never carries sequence 0.
     tx.execute(
         "UPDATE messages SET body = (\
              SELECT dup.body FROM messages AS dup \
@@ -839,7 +843,7 @@ fn merge_lid_thread(
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 OR \
              messages.media_json IS NULL) AND (\
              SELECT dup.media_json FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT messages.media_json) \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT messages.media_json OR messages.pending_publish_seq = 0) \
              THEN 1 ELSE messages.pending_publish END, \
              pending_publish_seq = CASE WHEN (\
              SELECT dup.body FROM messages AS dup \
@@ -855,7 +859,7 @@ fn merge_lid_thread(
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 OR \
              messages.media_json IS NULL) AND (\
              SELECT dup.media_json FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT messages.media_json) \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT messages.media_json OR messages.pending_publish_seq = 0) \
              THEN pending_publish_seq + 1 ELSE pending_publish_seq END \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND EXISTS (SELECT 1 FROM messages AS dup \
@@ -887,13 +891,15 @@ fn merge_lid_thread(
     // surviving content would depend on the order the pairings
     // were learned in while claiming the earliest copy's
     // provenance. The sequence advances only when the step
-    // changes published content, on the same predicate that sets
+    // changes published content or the row never carried an
+    // announcement obligation, on the same predicate that sets
     // the mark: a provenance-only adoption leaves an in-flight
     // ack valid, since the row was already published at that
-    // sequence and the merge created no new obligation. A content
-    // change advances it even when the mark was already set, so
-    // an ack for the superseded content cannot clear the renewed
-    // mark.
+    // sequence and the merge created no new obligation, but a
+    // row whose sequence is still 0 was never announced, so
+    // the adoption must mark it. A content change advances it
+    // even when the mark was already set, so an ack for the
+    // superseded content cannot clear the renewed mark.
     tx.execute(
         "UPDATE messages SET winner_rowid = (\
              SELECT MIN(dup.rowid) FROM messages AS dup \
@@ -974,7 +980,7 @@ fn merge_lid_thread(
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
                AND dup.id = messages.id AND dup.body IS messages.body \
                AND dup.edited = 0 \
-             ORDER BY dup.rowid ASC LIMIT 1) IS NOT messages.kind) \
+             ORDER BY dup.rowid ASC LIMIT 1) IS NOT messages.kind OR messages.pending_publish_seq = 0) \
              THEN 1 ELSE messages.pending_publish END, \
              pending_publish_seq = CASE WHEN (\
              SELECT dup.media_json FROM messages AS dup \
@@ -991,7 +997,7 @@ fn merge_lid_thread(
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
                AND dup.id = messages.id AND dup.body IS messages.body \
                AND dup.edited = 0 \
-             ORDER BY dup.rowid ASC LIMIT 1) IS NOT messages.kind) \
+             ORDER BY dup.rowid ASC LIMIT 1) IS NOT messages.kind OR messages.pending_publish_seq = 0) \
              THEN pending_publish_seq + 1 ELSE pending_publish_seq END \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND messages.edited = 2 AND messages.winner_rowid > 0 \
@@ -1043,10 +1049,15 @@ fn merge_lid_thread(
     // stays: clearing it would let a later merge record the
     // surviving payload as discarded. The sequence advances only
     // when the winner's body, kind, or media differs from the
-    // row's: when the phone number row itself wins, an
-    // in-flight ack stays valid. The mark follows the same
-    // predicate, so a merge that replaces nothing sets no mark
-    // and a pending mark never carries sequence 0.
+    // row's, or the row never carried an announcement
+    // obligation: when the phone number row itself wins, an
+    // in-flight ack stays valid, but a row whose sequence is
+    // still 0 was never announced, so the merge must mark it
+    // or the overflow fallback's persist-only copy is never
+    // announced at all. The mark follows the same predicate,
+    // so a merge that replaces nothing in already-published
+    // content sets no mark and a pending mark never carries
+    // sequence 0.
     tx.execute(
         "UPDATE messages SET body = (\
              SELECT cand.body FROM messages AS cand \
@@ -1375,7 +1386,7 @@ fn merge_lid_thread(
                                  AND a.canonical_id = cand.id) \
              ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
                            THEN cand.winner_rowid ELSE cand.rowid END ASC \
-             LIMIT 1) IS NOT messages.media_json) \
+             LIMIT 1) IS NOT messages.media_json OR messages.pending_publish_seq = 0) \
              THEN 1 ELSE messages.pending_publish END, \
              pending_publish_seq = CASE WHEN (\
              SELECT cand.body FROM messages AS cand \
@@ -1447,7 +1458,7 @@ fn merge_lid_thread(
                                  AND a.canonical_id = cand.id) \
              ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
                            THEN cand.winner_rowid ELSE cand.rowid END ASC \
-             LIMIT 1) IS NOT messages.media_json) \
+             LIMIT 1) IS NOT messages.media_json OR messages.pending_publish_seq = 0) \
              THEN pending_publish_seq + 1 ELSE pending_publish_seq END \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND messages.edited IN (0, 2) \
@@ -3903,8 +3914,30 @@ impl Store {
             } else {
                 None
             };
+        // A call that publishes must mark the row for the ack
+        // that follows the send: the delivery itself when its
+        // content is now stored, or the enriched snapshot when
+        // the stored content differs. The sequence is what
+        // tells a published row apart from one the overflow
+        // fallback only persisted. A row already pending keeps
+        // its mark and sequence: the call re-issues the same
+        // obligation, and the in-flight ack must still clear it.
+        let seq = if want_snapshot && (stored || enriched.is_some()) {
+            let marked = tx.execute(
+                "UPDATE messages SET pending_publish = 1, pending_publish_seq = pending_publish_seq + 1 \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 AND pending_publish = 0",
+                params![session.as_str(), chat_jid.as_str(), msg.id.0],
+            )? > 0;
+            if marked {
+                surviving_seq + 1
+            } else {
+                surviving_seq
+            }
+        } else {
+            surviving_seq
+        };
         tx.commit()?;
-        Ok((stored, enriched, surviving_seq))
+        Ok((stored, enriched, seq))
     }
 
     /// Store a message that arrived as an edit whose target was
@@ -5051,8 +5084,26 @@ impl Store {
         };
         // The mark sequence the ack carries: read inside this
         // transaction, so a merge cannot advance it between the
-        // snapshot and this read.
+        // snapshot and this read. Issuing the snapshot marks a
+        // row that carries no mark yet, on the same rule as the
+        // plain delivery path: the sequence is what tells a
+        // published row apart from one the overflow fallback
+        // only persisted.
         let seq = pending_publish_seq(&tx, session.as_str(), chat_jid.as_str(), target_id)?;
+        let seq = if snapshot.is_some() {
+            let marked = tx.execute(
+                "UPDATE messages SET pending_publish = 1, pending_publish_seq = pending_publish_seq + 1 \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 AND pending_publish = 0",
+                params![session.as_str(), chat_jid.as_str(), target_id],
+            )? > 0;
+            if marked {
+                seq + 1
+            } else {
+                seq
+            }
+        } else {
+            seq
+        };
         tx.commit()?;
         Ok((!stale_edit, snapshot, seq))
     }
@@ -6136,8 +6187,26 @@ impl Store {
         };
         // The mark sequence the ack carries: read inside this
         // transaction, so a merge cannot advance it between the
-        // snapshot and this read.
+        // snapshot and this read. Issuing the snapshot marks a
+        // row that carries no mark yet, on the same rule as the
+        // plain delivery path: the sequence is what tells a
+        // published row apart from one the overflow fallback
+        // only persisted.
         let seq = pending_publish_seq(&tx, session.as_str(), chat.as_str(), &target.0)?;
+        let seq = if snapshot.is_some() {
+            let marked = tx.execute(
+                "UPDATE messages SET pending_publish = 1, pending_publish_seq = pending_publish_seq + 1 \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 AND pending_publish = 0",
+                params![session.as_str(), chat.as_str(), &target.0],
+            )? > 0;
+            if marked {
+                seq + 1
+            } else {
+                seq
+            }
+        } else {
+            seq
+        };
         tx.commit()?;
         Ok((EditOutcome::Applied, snapshot, seq))
     }
