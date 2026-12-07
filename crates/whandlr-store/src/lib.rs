@@ -14699,6 +14699,19 @@ mod tests {
             pending, 1,
             "a clear for stale content must leave the mark even through an alias"
         );
+        // Control: while the mark stands, a refused replay of
+        // the superseded body surfaces the stored survivor, so
+        // the probe below is sensitive to the mark.
+        let refused = msg("m1", &chat, &sender, 300, Some("v1"), false);
+        let (stored, snapshot, _seq) = store
+            .upsert_message_snapshot(&session, &refused)
+            .unwrap();
+        assert!(!stored, "the refused replay stores nothing new");
+        assert_eq!(
+            snapshot.as_ref().and_then(|snap| snap.body.as_deref()),
+            Some("v3"),
+            "while the mark stands, the refused replay must surface the stored survivor"
+        );
         store
             .clear_pending_publish(
                 &session,
@@ -14724,16 +14737,19 @@ mod tests {
             pending, 0,
             "a clear through the chained edit's alias id must clear the canonical row's mark"
         );
-        // A redelivery of the stored content now publishes
-        // nothing: the mark is gone, so no spurious republication.
-        let redelivery = msg("m1", &chat, &sender, 300, Some("v3"), false);
+        // A refused replay of the superseded body now publishes
+        // nothing: the mark is gone, so no spurious
+        // republication. Replaying the stored content would not
+        // prove this: the actor publishes that delivery because
+        // it stores it, even with no snapshot.
+        let refused = msg("m1", &chat, &sender, 300, Some("v1"), false);
         let (stored, snapshot, _seq) = store
-            .upsert_message_snapshot(&session, &redelivery)
+            .upsert_message_snapshot(&session, &refused)
             .unwrap();
-        assert!(stored, "the redelivery is the stored content");
+        assert!(!stored, "the refused replay stores nothing new");
         assert!(
             snapshot.is_none(),
-            "once the mark is cleared through the alias, a redelivery publishes nothing"
+            "once the mark is cleared through the alias, a refused replay publishes nothing"
         );
     }
 
@@ -15410,11 +15426,35 @@ mod tests {
             .unwrap()
             .expect("the merge must keep the row under pn");
         assert_eq!(adopted.body.as_deref(), Some("A"));
-        // The actor's ack for the already-published content,
-        // bound to the sequence the row carried before the merge
-        // (0: the row was never marked), must still clear the
-        // mark the merge set: the merge created no new
-        // obligation.
+        // The adoption happened (the row now carries the edit
+        // marker) but created no publication mark: the content
+        // did not change, so there is nothing new to announce
+        // and a pending mark never carries sequence 0.
+        let (edited_after_merge, pending_after_merge, seq_after_merge): (i64, i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT edited, pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            edited_after_merge, 1,
+            "the merge must adopt the edit's marker even when the content does not change"
+        );
+        assert_eq!(
+            pending_after_merge, 0,
+            "a content-neutral adoption must set no publication mark"
+        );
+        assert_eq!(
+            seq_after_merge, 0,
+            "a content-neutral adoption must not advance the sequence"
+        );
+        // The actor's ack for the already-published content is
+        // a no-op on the unmarked row: nothing was ever
+        // announced twice.
         store
             .clear_pending_publish(
                 &session,
@@ -15772,6 +15812,80 @@ mod tests {
         assert_eq!(
             reconciled_seq, 1,
             "a zero-sequence pending mark must reconcile to 1 on reopen, even when the column already exists"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The same repair must leave a mark that already carries a
+    // nonzero sequence alone: a reopen between a snapshot and
+    // its acknowledgement must not rewrite the sequence the
+    // acknowledgement names.
+    #[test]
+    fn reopened_nonzero_sequence_mark_keeps_its_sequence() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-legacy-seq-n-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("alpha").unwrap();
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        {
+            let store = Store::open(&db).unwrap();
+            assert!(store.register_session(&session, false).is_ok());
+            let m1 = msg("m1", &pn, &pn, 100, Some("v3"), false);
+            store.upsert_message(&session, &m1).unwrap();
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET pending_publish = 1, pending_publish_seq = 2 \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let kept_seq: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            kept_seq, 2,
+            "the reopen repair must leave a nonzero-sequence mark unchanged"
+        );
+        // The acknowledgement naming that sequence still clears
+        // the mark after the reopen.
+        store
+            .clear_pending_publish(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                Some("v3"),
+                MessageKind::Text,
+                None,
+                2,
+            )
+            .unwrap();
+        let pending_after_clear: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending_after_clear, 0,
+            "an acknowledgement naming the reopened mark's sequence must clear it"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
