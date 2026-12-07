@@ -2209,23 +2209,22 @@ fn skip_global_options(args: &mut std::iter::Peekable<std::slice::Iter<'_, Strin
 
 /// Parse a KERN_PROCARGS2 buffer into argument strings: a native
 /// endian int argc, then that many NUL terminated strings. The
-/// environment block follows the arguments and is ignored. Pure,
-/// so it is tested on every platform even though only macOS
-/// fills such a buffer.
+/// environment block follows the arguments and is ignored. Only
+/// macOS fills such a buffer, but the parser stays ungated so its
+/// tests run on every platform.
+#[cfg(any(target_os = "macos", test))]
 fn daemon_parse_procargs2(buffer: &[u8]) -> Option<Vec<String>> {
-    if buffer.len() < 4 {
-        return None;
-    }
-    let argc = i32::from_ne_bytes(buffer[..4].try_into().ok()?);
+    let first = buffer.get(..4)?;
+    let argc = i32::from_ne_bytes(first.try_into().ok()?);
     if argc <= 0 {
         return None;
     }
     let mut args = Vec::with_capacity(argc as usize);
-    let mut rest = &buffer[4..];
+    let mut rest = buffer.get(4..)?;
     for _ in 0..argc {
         let end = rest.iter().position(|byte| *byte == 0)?;
-        args.push(String::from_utf8_lossy(&rest[..end]).into_owned());
-        rest = &rest[end + 1..];
+        args.push(String::from_utf8_lossy(rest.get(..end)?).into_owned());
+        rest = rest.get(end + 1..)?;
     }
     Some(args)
 }
@@ -2237,11 +2236,7 @@ fn daemon_parse_procargs2(buffer: &[u8]) -> Option<Vec<String>> {
 /// cannot be read.
 #[cfg(target_os = "macos")]
 fn daemon_cmdline_args_macos(pid: i32) -> Option<Vec<String>> {
-    let mut mib = [
-        libc::CTL_KERN,
-        libc::KERN_PROCARGS2,
-        pid as libc::c_int,
-    ];
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
     let mib_len = mib.len() as libc::c_uint;
     let mut size: libc::size_t = 0;
     // First call with no buffer learns the size needed.
