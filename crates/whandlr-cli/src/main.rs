@@ -6540,6 +6540,28 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn daemon_stop_plan_creates_the_lock_file_with_private_permissions() -> TestResult {
+        // The stale cleanup may create a missing daemon.lock; it must
+        // arrive with mode 0600, so another local account cannot open
+        // it in a traversable data directory and hold the daemon's
+        // lock before startup hardens it.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = guard_temp_dir("stop-lock-perms");
+        std::fs::write(dir.join("daemon.pid"), "999999")?;
+        let decision = daemon_stop_plan(&dir);
+        assert_eq!(decision, DaemonStopDecision::StalePidFile);
+        let meta = std::fs::metadata(dir.join("daemon.lock"))?;
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o600,
+            "a lock file created by stop must be private"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn daemon_stop_plan_keeps_the_pid_file_when_the_lock_file_is_a_link() -> TestResult {
         // A linked lock file is refused by the guarded daemon open,
         // so stop cannot serialize its cleanup against startup
