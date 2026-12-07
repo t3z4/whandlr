@@ -5772,12 +5772,9 @@ mod tests {
         let (mut cfg, journal_path, sid) = hot_journal_cfg("require-hot-journal")?;
         let data_dir = cfg.data_dir.clone();
         cfg.require_session = Some(sid.clone());
-        let outcome = start_daemon_bounded(cfg);
-        let daemon = match outcome {
-            Some(Ok(daemon)) => daemon,
-            Some(Err(e)) => panic!("a recoverable required store must start, got error: {e}"),
-            None => panic!("a recoverable required store must start, got no outcome"),
-        };
+        let daemon = start_daemon_bounded(cfg)
+            .ok_or("a recoverable required store must start: no outcome")?
+            .map_err(|e| format!("a recoverable required store must start: {e}"))?;
         assert!(
             daemon.store().session(&sid)?.is_some(),
             "the required session must read back after the start"
