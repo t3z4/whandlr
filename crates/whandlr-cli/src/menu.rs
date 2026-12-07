@@ -143,10 +143,13 @@ pub trait MenuActions: Send + Sync {
     fn open_docs(&self);
     /// The last log lines for Doctor & logs.
     fn tail_logs(&self) -> Vec<String>;
-    /// Stop the daemon. Returns 0 when the daemon is stopped or
-    /// was not running, and non-zero when it may still be running,
-    /// so the menu can tell the operator the stop was refused
-    /// instead of exiting as if it worked.
+    /// Stop the daemon. Returns 0 when the stop was delivered
+    /// (SIGTERM sent) or the daemon was not running, and non-zero
+    /// when the stop was refused and the daemon may still be
+    /// running, so the menu can tell the operator the stop did not
+    /// go through instead of exiting as if it worked. Zero here
+    /// means the request went out, not that shutdown has finished:
+    /// the daemon can still be winding down when the menu exits.
     fn stop_daemon(&self) -> i32;
 }
 
@@ -819,7 +822,10 @@ fn prompt(out: &mut impl Write, text: &str) {
 
 /// Run the interactive main menu until the user exits. Returns 0,
 /// or the stop failure code when the user asked to stop the daemon
-/// and it could not be stopped.
+/// and the stop was refused. Zero after a stop means the signal
+/// was delivered or nothing was running, not that shutdown has
+/// finished: the daemon can still be winding down when the menu
+/// exits.
 ///
 /// Input is read line by line; end of input at the main menu exits
 /// quietly with the daemon left running.
