@@ -14794,9 +14794,7 @@ mod tests {
         // the superseded body surfaces the stored survivor, so
         // the probe below is sensitive to the mark.
         let refused = msg("m1", &chat, &sender, 300, Some("v1"), false);
-        let (stored, snapshot, _seq) = store
-            .upsert_message_snapshot(&session, &refused)
-            .unwrap();
+        let (stored, snapshot, _seq) = store.upsert_message_snapshot(&session, &refused).unwrap();
         assert!(!stored, "the refused replay stores nothing new");
         assert_eq!(
             snapshot.as_ref().and_then(|snap| snap.body.as_deref()),
@@ -14834,9 +14832,7 @@ mod tests {
         // prove this: the actor publishes that delivery because
         // it stores it, even with no snapshot.
         let refused = msg("m1", &chat, &sender, 300, Some("v1"), false);
-        let (stored, snapshot, _seq) = store
-            .upsert_message_snapshot(&session, &refused)
-            .unwrap();
+        let (stored, snapshot, _seq) = store.upsert_message_snapshot(&session, &refused).unwrap();
         assert!(!stored, "the refused replay stores nothing new");
         assert!(
             snapshot.is_none(),
