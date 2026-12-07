@@ -5619,6 +5619,58 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn daemon_start_with_an_unreadable_required_store_refuses_without_recovery() -> TestResult {
+        // A rollback-mode database with a hot journal cannot be
+        // read through a read-only connection, so the probe cannot
+        // tell whether the required session is there. The start
+        // must refuse the request without opening the store: the
+        // open would roll back the journal and run the migrations
+        // for a request that may still be refused. The journal
+        // file still being there afterwards proves no recovery ran.
+        // The hot journal is made by a child process that writes
+        // enough to spill its page cache, then dies without
+        // committing: a small write would stay in cache and leave
+        // the database file clean.
+        let mut cfg = test_cfg("require-hot-journal");
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let data_dir = cfg.data_dir.clone();
+        let db_path = data_dir.join("whandlr.db");
+        let sid = SessionId::new("require-hot-journal")?;
+        let script = format!(
+            "import sqlite3, os\nc = sqlite3.connect({db_path:?})\nc.execute('CREATE TABLE sessions (id TEXT PRIMARY KEY)')\nc.execute(\"INSERT INTO sessions VALUES ('require-hot-journal')\")\nc.commit()\nc.execute('PRAGMA cache_size=1')\nc.execute('BEGIN IMMEDIATE')\nfor i in range(2000):\n    c.execute(\"INSERT INTO sessions VALUES (?)\", ('beta-%04d' % i + 'x' * 200,))\nos._exit(1)\n"
+        );
+        let status = std::process::Command::new("python3")
+            .args(["-c", &script])
+            .status()?;
+        assert_eq!(status.code(), Some(1), "the writer must die uncommitted");
+        assert!(
+            db_path.with_extension("db-journal").exists(),
+            "the writer must leave a hot journal"
+        );
+        assert_eq!(
+            Store::session_exists_read_only(&db_path, &sid),
+            None,
+            "a hot journal must leave the probe undecided"
+        );
+        cfg.require_session = Some(sid);
+        let outcome = start_daemon_bounded(cfg);
+        assert!(
+            matches!(
+                outcome,
+                Some(Err(SessionError::Store(StoreError::InvalidPath(_))))
+            ),
+            "an undecided probe must refuse the start without opening the store, got {outcome:?}"
+        );
+        assert!(
+            db_path.with_extension("db-journal").exists(),
+            "the refused start must not roll back the journal"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn daemon_start_with_a_missing_required_session_creates_no_store() -> TestResult {
         // A rejected owner-set must not reach the store at all:
         // refusing a target that was never stored must leave no
