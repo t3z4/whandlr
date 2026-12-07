@@ -3663,9 +3663,7 @@ impl Store {
                         && alias_target == target_id
                         && match row_state {
                             Some((edited, body_key)) => {
-                                edited == -1
-                                    || (body_key > 0
-                                        && msg.edit_order_key() > body_key)
+                                edited == -1 || (body_key > 0 && msg.edit_order_key() > body_key)
                             }
                             None => false,
                         };
