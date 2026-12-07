@@ -1311,7 +1311,16 @@ fn merge_lid_thread(
                  ON CONFLICT (session, chat_jid, msg_id, edit_ts, body_hash) \
                  DO UPDATE SET keyed = MAX(keyed, excluded.keyed), \
                                media_form = MAX(superseded_edits.media_form, excluded.media_form)",
-                params![session, lid, pn, id, edit_ts, hash_token(&body), keyed, media_none],
+                params![
+                    session,
+                    lid,
+                    pn,
+                    id,
+                    edit_ts,
+                    hash_token(&body),
+                    keyed,
+                    media_none
+                ],
             )?;
         }
     }
@@ -3592,33 +3601,6 @@ impl Store {
             msg.sender_jid.clone()
         };
         type LegacyEvidence = (i64, Option<i64>, Option<String>, String, Option<String>);
-        // Recheck the edit ordering guard inside this transaction:
-        // the caller's target miss and this write are separate
-        // store operations, so another writer may have landed this
-        // same edit, or a different edit of the same target, in
-        // between. An edit id that is already recorded is a
-        // redelivery and must no-op here too, not just in
-        // apply_edit. A target row that now exists was created by
-        // a different edit: this edit is fresh (its id is not
-        // recorded), so its body applies to that row exactly as
-        // apply_edit would have applied it, instead of keeping
-        // the other edit's body while recording this edit's alias
-        // as if it had landed.
-        if let Some(edit_id) = edit_id {
-            if edit_id.0 != msg.id.0 {
-                let already: Option<String> = tx
-                    .query_row(
-                        "SELECT canonical_id FROM message_aliases \
-                         WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
-                        params![session.as_str(), chat_jid.as_str(), edit_id.0],
-                        |row| row.get(0),
-                    )
-                    .ok();
-                if already.is_some() {
-                    return Ok((false, None));
-                }
-            }
-        }
         // The target is resolved again inside this transaction:
         // the caller's miss and this write are separate store
         // operations, so the edit this delivery's target names
@@ -3626,6 +3608,9 @@ impl Store {
         // recorded the target as an alias of the row it inserted.
         // Writing to the canonical row keeps one row per message
         // instead of inserting a second row under the edit id.
+        // It is resolved before the edit id recheck below, so
+        // that check can tell a proven alias from an unproven
+        // one carried onto a row the edit never reached.
         let canonical_target: Option<String> = tx
             .query_row(
                 "SELECT canonical_id FROM message_aliases \
@@ -3638,6 +3623,58 @@ impl Store {
             Some(canonical) if canonical != &msg.id.0 => canonical.as_str(),
             _ => msg.id.0.as_str(),
         };
+        // Recheck the edit ordering guard inside this transaction:
+        // the caller's target miss and this write are separate
+        // store operations, so another writer may have landed this
+        // same edit, or a different edit of the same target, in
+        // between. An edit id that is already recorded is a
+        // redelivery and must no-op here too, not just in
+        // apply_edit. A target row that now exists was created by
+        // a different edit: this edit is fresh (its id is not
+        // recorded), so its body applies to that row exactly as
+        // apply_edit would have applied it, instead of keeping
+        // the other edit's body while recording this edit's alias
+        // as if it had landed. The exception is an alias marked
+        // unproven at open: it proves nothing until the target
+        // row shows the edit is the one stored, so the delivery
+        // falls through to the carried alias handling below
+        // instead of no-opping here.
+        if let Some(edit_id) = edit_id {
+            if edit_id.0 != msg.id.0 {
+                let already: Option<(String, i64, i64)> = tx
+                    .query_row(
+                        "SELECT canonical_id, unproven, confirmed FROM message_aliases \
+                         WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+                        params![session.as_str(), chat_jid.as_str(), edit_id.0],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .ok();
+                if let Some((alias_target, alias_unproven, alias_confirmed)) = already {
+                    let row_state: Option<(i64, i64)> = tx
+                        .query_row(
+                            "SELECT edited, body_ts FROM messages \
+                             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                            params![session.as_str(), chat_jid.as_str(), target_id],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .ok();
+                    let demotable = alias_unproven != 0
+                        && alias_confirmed == 0
+                        && alias_target == target_id
+                        && match row_state {
+                            Some((edited, body_key)) => {
+                                edited == -1
+                                    || (body_key > 0
+                                        && msg.edit_order_key() > body_key)
+                            }
+                            None => false,
+                        };
+                    if !demotable {
+                        return Ok((false, None));
+                    }
+                }
+            }
+        }
         // A bodyless delivery that only reaches its target
         // through an unproven alias stores no body, so it must
         // not mark the target row or advance its watermark
