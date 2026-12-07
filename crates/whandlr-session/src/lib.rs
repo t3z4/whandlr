@@ -644,66 +644,69 @@ fn load_or_create_audit_key(dir: &Path) -> Result<[u8; 32], SessionError> {
     match read_audit_key_guarded(&path) {
         Ok(raw) => parse_audit_key(&raw),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let mut raw_key = uuid::Uuid::new_v4().as_bytes().to_vec();
-            raw_key.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
-            let key = <[u8; 32]>::try_from(raw_key.as_slice())
-                .map_err(|_| SessionError::Locked("audit key generation failed".to_owned()))?;
-            let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
-            // Publish the key atomically: a reader must never see a
-            // half-written audit.key. Write the full key to a unique
-            // temporary file in the same directory, then publish it
-            // with a no-replace link, so a concurrent creator (a
-            // daemon starting while the CLI mints a token, or two
-            // daemons starting together) either wins the publish or
-            // reads back the winner's key; both return the same key.
-            let tmp_path = dir.join(format!(
-                ".audit.key.tmp-{}-{}",
-                std::process::id(),
-                uuid::Uuid::new_v4().simple()
-            ));
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options
-                .open(&tmp_path)
-                .map_err(|e| SessionError::Locked(format!("writing the audit key: {e}")))?;
-            use std::io::Write;
-            if let Err(err) = file.write_all(hex.as_bytes()) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(SessionError::Locked(format!(
-                    "writing the audit key: {err}"
-                )));
-            }
-            drop(file);
-            match std::fs::hard_link(&tmp_path, &path) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    Ok(key)
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    // The winner's key is already published; read it
-                    // back so both processes use the same key.
-                    let raw = read_audit_key_guarded(&path)
-                        .map_err(|e| SessionError::Locked(format!("reading the audit key: {e}")))?;
-                    parse_audit_key(&raw)
-                }
-                Err(err) => {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    Err(SessionError::Locked(format!(
-                        "writing the audit key: {err}"
-                    )))
-                }
-            }
+            create_audit_key_locked(dir, &path)
         }
         Err(err) => Err(SessionError::Locked(format!(
             "reading the audit key: {err}"
         ))),
     }
+}
+
+/// Create the audit key under the creation lock: serialize first
+/// loads across processes, recheck the destination once the lock
+/// is held, then publish the complete key with an atomic rename.
+/// The rename keeps audit.key a single-link regular file at every
+/// moment, which the guarded reader requires; a publisher that
+/// dies mid-write leaves only a stale temporary file behind, and
+/// the next load retries the creation.
+fn create_audit_key_locked(dir: &Path, path: &Path) -> Result<[u8; 32], SessionError> {
+    let lock_file = open_lock_file_guarded(&dir.join(".audit.key.lock"))
+        .map_err(|e| SessionError::Locked(format!("audit key lock file: {e}")))?;
+    lock_file
+        .lock_exclusive()
+        .map_err(|e| SessionError::Locked(format!("audit key lock: {e}")))?;
+    // Recheck under the lock: another creator may have published
+    // while this process waited, and its key is the one to use.
+    match read_audit_key_guarded(path) {
+        Ok(raw) => return parse_audit_key(&raw),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(SessionError::Locked(format!(
+                "reading the audit key: {err}"
+            )));
+        }
+    }
+    let mut raw_key = uuid::Uuid::new_v4().as_bytes().to_vec();
+    raw_key.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+    let key = <[u8; 32]>::try_from(raw_key.as_slice())
+        .map_err(|_| SessionError::Locked("audit key generation failed".to_owned()))?;
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp_path = dir.join(format!(
+        ".audit.key.tmp-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp_path)
+        .map_err(|e| SessionError::Locked(format!("writing the audit key: {e}")))?;
+    use std::io::Write;
+    if let Err(err) = file.write_all(hex.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(SessionError::Locked(format!(
+            "writing the audit key: {err}"
+        )));
+    }
+    drop(file);
+    std::fs::rename(&tmp_path, path)
+        .map_err(|e| SessionError::Locked(format!("writing the audit key: {e}")))?;
+    Ok(key)
 }
 
 fn kind_from_extension(path: &Path) -> MessageKind {
@@ -5556,13 +5559,24 @@ mod tests {
     fn audit_key_concurrent_first_loads_agree_on_one_key() {
         // A CLI mint and a daemon start can create the key at the
         // same time; every concurrent first load must return the
-        // same key, never an error from the losing create.
+        // same key, never an error from the losing create. The
+        // handles are collected before any join, and a barrier
+        // releases all workers together, so the loads really
+        // compete instead of running one after another.
         let dir = std::sync::Arc::new(audit_key_dir("concurrent"));
-        let keys: Vec<[u8; 32]> = (0..8)
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<std::thread::JoinHandle<Result<[u8; 32], SessionError>>> = (0..8)
             .map(|_| {
                 let dir = std::sync::Arc::clone(&dir);
-                std::thread::spawn(move || load_or_create_audit_key(&dir))
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    load_or_create_audit_key(&dir)
+                })
             })
+            .collect();
+        let keys: Vec<[u8; 32]> = handles
+            .into_iter()
             .map(|handle| handle.join().unwrap().unwrap())
             .collect();
         let first = keys[0];
