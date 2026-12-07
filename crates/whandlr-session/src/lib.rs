@@ -844,21 +844,30 @@ impl Daemon {
         // A rejected owner-set must not reach the store's
         // initialization: a read-only existence check runs first,
         // and only a conclusive absence refuses here. When the
-        // check cannot tell (a missing shared-memory file, a
-        // query failure), the start falls through to the recheck
-        // after the open, which stays the authority.
+        // check cannot tell, a rollback-mode database with a hot
+        // journal, an unreadable WAL, a corrupt file, the request
+        // is refused without opening the store at all: the open
+        // would roll back the journal and run the migrations for
+        // a request that may still be refused. A normal start,
+        // with no required session, still recovers the store.
         if let Some(required) = &cfg.require_session {
-            if Store::session_exists_read_only(&cfg.data_dir.join("whandlr.db"), required)
-                == Some(false)
-            {
-                return Err(SessionError::NotFound);
+            match Store::session_exists_read_only(&cfg.data_dir.join("whandlr.db"), required) {
+                Some(false) => return Err(SessionError::NotFound),
+                Some(true) => {}
+                None => {
+                    return Err(SessionError::Store(StoreError::InvalidPath(
+                        "the store could not be read before the required-session check"
+                            .to_owned(),
+                    )));
+                }
             }
         }
         let store = Arc::new(Store::open(&cfg.data_dir.join("whandlr.db"))?);
         // A required session is rechecked here, after the lock is
-        // held and before any initialization: the caller pre-check
-        // runs before the lock is held, so a missing target must
-        // fail before reconciliation, owner backfill, or autostart.
+        // held: the read-only probe above is the check that runs
+        // before any initialization, and this recheck confirms it
+        // after the open, so a missing target still fails before
+        // reconciliation, owner backfill, or autostart.
         if let Some(required) = &cfg.require_session {
             if store.session(required)?.is_none() {
                 return Err(SessionError::NotFound);
