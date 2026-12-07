@@ -2702,7 +2702,7 @@ impl Store {
     /// The canonical form of a direct chat JID: the phone number
     /// form when this LID is a known alternate of one, otherwise the
     /// JID unchanged. Non-LID JIDs are returned as they are.
-    fn canonical_chat(&self, session: &SessionId, chat: &Jid) -> Jid {
+    pub fn canonical_chat(&self, session: &SessionId, chat: &Jid) -> Jid {
         if chat.kind() != JidKind::Lid {
             return chat.clone();
         }
@@ -2764,38 +2764,6 @@ impl Store {
     /// collection: callers decide when and how the mapping is
     /// stored, so a plain upsert can keep the mapping, the merge,
     /// and its own write in one transaction.
-    fn lid_pn_candidates(msg: &NormalizedMessage) -> Vec<(String, String)> {
-        // A pairing may only join two forms of the SAME party. The
-        // sender pair always qualifies. The chat JID names the other
-        // party of a direct chat: paired with the sender's alternate
-        // it describes the sender, but only on an incoming message;
-        // paired with the recipient's alternate it describes the
-        // recipient, but only on an outgoing one. Mixing them (an
-        // outgoing message pairing the recipient's LID with the
-        // account's own phone number, or an incoming one pairing the
-        // sender's LID with it) would merge two different people's
-        // threads, so each chat pairing is gated on the direction.
-        let mut candidates: Vec<(String, String)> = Vec::new();
-        if let Some(alt) = &msg.sender_alt {
-            if let Some(pair) = lid_pn_pair(&msg.sender_jid, alt) {
-                candidates.push(pair);
-            }
-            if !msg.is_from_me {
-                if let Some(pair) = lid_pn_pair(&msg.chat_jid, alt) {
-                    candidates.push(pair);
-                }
-            }
-        }
-        if let Some(alt) = &msg.recipient_alt {
-            if msg.is_from_me {
-                if let Some(pair) = lid_pn_pair(&msg.chat_jid, alt) {
-                    candidates.push(pair);
-                }
-            }
-        }
-        candidates
-    }
-
     /// Record one pairing in the caller's transaction. Returns
     /// true when the mapping is new.
     fn insert_lid_pn_mapping(
@@ -3183,19 +3151,38 @@ impl Store {
     // promise to publish, and an interruption between the store
     // commit and the hub send must leave the mark for a later
     // redelivery to recover. The publisher calls this after a
-    // successful send; a redelivery that changes nothing then
-    // publishes nothing.
+    // successful send, for the row the snapshot came from and
+    // the content it published: the row can change between the
+    // snapshot and the send, and a clear for stale content
+    // would erase a newer merge's mark. The media is compared
+    // as the stored JSON, serialized the same way every write
+    // serializes it.
     pub fn clear_pending_publish(
         &self,
         session: &SessionId,
         chat: &Jid,
         id: &MessageId,
+        body: Option<&str>,
+        kind: MessageKind,
+        media: Option<&MediaMeta>,
     ) -> Result<(), StoreError> {
+        let media_json = match media {
+            Some(media) => Some(serde_json::to_string(media)?),
+            None => None,
+        };
         let conn = self.lock();
         conn.execute(
             "UPDATE messages SET pending_publish = 0 \
-             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
-            params![session.as_str(), chat.as_str(), id.0],
+             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
+               AND body IS ?4 AND kind = ?5 AND media_json IS ?6",
+            params![
+                session.as_str(),
+                chat.as_str(),
+                id.0,
+                body,
+                kind_str(kind),
+                media_json.as_deref(),
+            ],
         )?;
         Ok(())
     }
@@ -3226,7 +3213,7 @@ impl Store {
         // after this call's inserts, not the one it held
         // before them.
         let mut pending_merges: Vec<(String, String)> = Vec::new();
-        for (lid, pn) in Self::lid_pn_candidates(msg) {
+        for (lid, pn) in pairing_candidates(msg) {
             if Self::insert_lid_pn_mapping(&tx, session, &lid, &pn)? {
                 pending_merges.push((lid, pn));
             }
@@ -13503,7 +13490,14 @@ mod tests {
             "an identical redelivery returns no snapshot"
         );
         store
-            .clear_pending_publish(&session, &pn, &MessageId("m1".to_owned()))
+            .clear_pending_publish(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                Some("caption a"),
+                MessageKind::Image,
+                Some(&media_meta("image/png", 200)),
+            )
             .unwrap();
         let pending: i64 = {
             let conn = store.lock();
@@ -13620,7 +13614,14 @@ mod tests {
             "the mark must survive the snapshot call until the publisher clears it after sending"
         );
         store
-            .clear_pending_publish(&session, &chat, &MessageId("m1".to_owned()))
+            .clear_pending_publish(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                Some("caption a"),
+                MessageKind::Image,
+                Some(&media_meta("image/gif", 300)),
+            )
             .unwrap();
         let pending: i64 = {
             let conn = store.lock();

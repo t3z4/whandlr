@@ -912,7 +912,7 @@ impl SessionActor {
         self.handle_event(event);
     }
 
-    fn publish(&mut self, mut event: NormalizedEvent) {
+    fn publish(&mut self, mut event: NormalizedEvent) -> bool {
         self.seq += 1;
         event.seq = Seq(self.seq);
         // Update the in-memory high-water mark first: even when the
@@ -944,7 +944,10 @@ impl SessionActor {
         } else {
             event
         };
-        let _ = self.hub.send(outbound);
+        // Whether any subscriber received the event: a broadcast
+        // send fails when no receiver is subscribed, and the
+        // caller that promised a publication must know.
+        self.hub.send(outbound).is_ok()
     }
 
     fn handle_event(&mut self, event: NormalizedEvent) {
@@ -954,7 +957,13 @@ impl SessionActor {
                 // The stored row the published event describes,
                 // captured while the delivery is in scope: the
                 // edit's target when the delivery is an edit, and
-                // the delivery itself otherwise.
+                // the delivery itself otherwise. The chat is the
+                // canonical form of the delivery chat, the form
+                // the store files the row under once a pairing is
+                // known: a LID delivery that teaches a pairing
+                // moves the row to the phone number thread, so
+                // clearing under the delivery chat would match
+                // no row.
                 let mut published_row: Option<(Jid, MessageId)> = None;
                 if let Some(message) = event.message.clone() {
                     // Store first: an event whose message cannot
@@ -987,39 +996,53 @@ impl SessionActor {
                         }
                     }
                     published_row = Some((
-                        message.chat_jid.clone(),
+                        self.store.canonical_chat(&self.id, &message.chat_jid),
                         message
                             .edit_of
                             .clone()
                             .unwrap_or_else(|| message.id.clone()),
                     ));
                 }
-                self.publish(event);
-                // The publication mark on the stored row is cleared
-                // only after the hub send: the store call above
-                // returns a snapshot as a promise to publish, and
-                // an interruption between the store commit and the
-                // send must leave the mark for a later redelivery
-                // to recover. A failed clear only republishes the
-                // current content on the next redelivery, so it
-                // warns instead of failing the event.
-                if let Some((chat_jid, row_id)) = published_row {
-                    if let Err(err) = self
-                        .store
-                        .clear_pending_publish(&self.id, &chat_jid, &row_id)
+                // The published content, captured before the send
+                // consumes the event: the event message carries
+                // the stored row's body, kind, and media.
+                let published_content = event.message.clone();
+                let sent = self.publish(event);
+                // The publication mark is cleared only after a
+                // successful hub send, and only when the row still
+                // holds the published content: the row can change
+                // between the persist call and this clear, and an
+                // older event must not erase a newer merge's mark.
+                // A failed send keeps the mark, so a later
+                // redelivery can publish the merged row. A failed
+                // clear only republishes the current content on
+                // the next redelivery, so it warns instead of
+                // failing the event.
+                if sent {
+                    if let (Some((chat_jid, row_id)), Some(published)) =
+                        (published_row, published_content)
                     {
-                        let kind = match &err {
-                            whandlr_store::StoreError::Sqlite(_) => "sqlite",
-                            whandlr_store::StoreError::Json(_) => "json",
-                            whandlr_store::StoreError::NotFound(_) => "not_found",
-                            whandlr_store::StoreError::TooBroad(_) => "too_broad",
-                            whandlr_store::StoreError::InvalidPath(_) => "invalid_path",
-                        };
-                        tracing::warn!(
-                            session = %self.id,
-                            error_kind = kind,
-                            "failed to clear pending publish mark after publishing; a later redelivery will republish"
-                        );
+                        if let Err(err) = self.store.clear_pending_publish(
+                            &self.id,
+                            &chat_jid,
+                            &row_id,
+                            published.body.as_deref(),
+                            published.kind,
+                            published.media.as_ref(),
+                        ) {
+                            let kind = match &err {
+                                whandlr_store::StoreError::Sqlite(_) => "sqlite",
+                                whandlr_store::StoreError::Json(_) => "json",
+                                whandlr_store::StoreError::NotFound(_) => "not_found",
+                                whandlr_store::StoreError::TooBroad(_) => "too_broad",
+                                whandlr_store::StoreError::InvalidPath(_) => "invalid_path",
+                            };
+                            tracing::warn!(
+                                session = %self.id,
+                                error_kind = kind,
+                                "failed to clear pending publish mark after publishing; a later redelivery will republish"
+                            );
+                        }
                     }
                 }
             }
