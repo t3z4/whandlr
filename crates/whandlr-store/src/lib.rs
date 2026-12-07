@@ -2859,6 +2859,35 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
+    /// Whether `id` is a stored session, checked without opening
+    /// the store for writing: a read-only open that runs no
+    /// migrations and creates nothing. `Some(false)` when the
+    /// database file is missing or the session row is absent,
+    /// `Some(true)` when the row is present, `None` when the
+    /// check cannot be made (the file exists but cannot be read
+    /// or queried), so the caller falls back to a full open.
+    /// Callers must not treat `None` as absent: a WAL database
+    /// whose shared memory is unavailable fails a read-only
+    /// open, and its rows may still be there.
+    pub fn session_exists_read_only(path: &std::path::Path, id: &SessionId) -> Option<bool> {
+        if !path.exists() {
+            return Some(false);
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .ok()?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+                params![id.as_str()],
+                |row| row.get(0),
+            )
+            .ok()?;
+        Some(count > 0)
+    }
+
     pub fn register_session(
         &self,
         id: &SessionId,
@@ -7578,6 +7607,39 @@ mod tests {
             return None;
         }
         Some((store, session, chat, sender))
+    }
+
+    #[test]
+    fn session_exists_read_only_reads_without_writing() {
+        let dir = std::env::temp_dir().join(format!(
+            "whandlr-store-read-only-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("whandlr.db");
+        let missing = SessionId::new("no-such-session").unwrap();
+        assert_eq!(
+            Store::session_exists_read_only(&path, &missing),
+            Some(false),
+            "a missing database has no sessions"
+        );
+        let session = SessionId::new("alpha").unwrap();
+        {
+            let store = Store::open(&path).unwrap();
+            store.register_session(&session, false).unwrap();
+        }
+        assert_eq!(
+            Store::session_exists_read_only(&path, &session),
+            Some(true),
+            "a registered session is found by the read-only check"
+        );
+        assert_eq!(
+            Store::session_exists_read_only(&path, &missing),
+            Some(false),
+            "an unregistered session is absent in the read-only check"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

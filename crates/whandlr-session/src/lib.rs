@@ -790,6 +790,19 @@ impl Daemon {
         if !acquired {
             return Err(SessionError::Locked("daemon".to_owned()));
         }
+        // A rejected owner-set must not reach the store's
+        // initialization: a read-only existence check runs first,
+        // and only a conclusive absence refuses here. When the
+        // check cannot tell (a missing shared-memory file, a
+        // query failure), the start falls through to the recheck
+        // after the open, which stays the authority.
+        if let Some(required) = &cfg.require_session {
+            if Store::session_exists_read_only(&cfg.data_dir.join("whandlr.db"), required)
+                == Some(false)
+            {
+                return Err(SessionError::NotFound);
+            }
+        }
         let store = Arc::new(Store::open(&cfg.data_dir.join("whandlr.db"))?);
         // A required session is rechecked here, after the lock is
         // held and before any initialization: the caller pre-check
