@@ -2505,6 +2505,21 @@ fn local_daemon_running(dir: &std::path::Path) -> bool {
     daemon_lock_held(dir) || daemon_pid_alive(dir)
 }
 
+/// Whether the daemon may be running, for decisions that must not
+/// act as if it were stopped: only a lock that probes free, with no
+/// live pid, counts as stopped. A lock that cannot be judged
+/// (indeterminate) never proves the daemon stopped, so callers that
+/// would reveal something a running daemon owns must treat it as
+/// running. The wizard backend choice above keeps the plain
+/// `local_daemon_running` read: there an indeterminate lock makes
+/// the in-process start fail with a clear error either way.
+fn local_daemon_may_be_running(dir: &std::path::Path) -> bool {
+    match daemon_lock_state(dir) {
+        DaemonLockState::Held | DaemonLockState::Indeterminate => true,
+        DaemonLockState::Free => daemon_pid_alive(dir),
+    }
+}
+
 /// The phone number the local wizard presents as the paired
 /// account's own number. An explicit phone from the adapter wins.
 /// Without one, only a phone number (user) JID may stand in for it:
@@ -3702,12 +3717,15 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 // one: a daemon on a custom port (a wrong --api-url)
                 // fails the health check while its lock is still
                 // held. Only show the full owner when local state
-                // says no daemon is running; otherwise mask it
-                // exactly the way the online branch above does.
-                // The check is read only: it probes the lock and the
-                // pid file, and takes no lock itself.
+                // says the daemon is stopped; otherwise mask it
+                // exactly the way the online branch above does. A
+                // lock that cannot be judged counts as running
+                // here: an indeterminate lock never proves the
+                // daemon stopped. The check is read only: it probes
+                // the lock and the pid file, and takes no lock
+                // itself.
                 let owner = owner.as_ref().map(|j| {
-                    if local_daemon_running(&data_dir(cli)) {
+                    if local_daemon_may_be_running(&data_dir(cli)) {
                         j.masked()
                     } else {
                         j.as_str().to_owned()
