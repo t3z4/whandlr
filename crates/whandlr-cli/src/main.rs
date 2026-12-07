@@ -5469,6 +5469,104 @@ mod tests {
     }
 
     #[test]
+    fn owner_set_without_daemon_changes_only_the_target_session() -> TestResult {
+        // B35: the command used to start a daemon to change one
+        // session's owner, and daemon start backfilled every stored
+        // session's owner and started every autostart actor first.
+        // The offline change must leave the other session alone.
+        let dir = guard_temp_dir("owner-set-offline-only-target");
+        let db = dir.join("whandlr.db");
+        let alpha = SessionId::new("owner-set-offline-alpha").map_err(bx)?;
+        let other = SessionId::new("owner-set-offline-other").map_err(bx)?;
+        let own_pn = Jid::parse("15550100007@s.whatsapp.net").map_err(bx)?;
+        let own_lid = Jid::parse("27170734866655@lid").map_err(bx)?;
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&alpha, false).map_err(bx)?;
+            store.register_session(&other, true).map_err(bx)?;
+            store
+                .set_session_state(&other, "created", Some(&own_pn))
+                .map_err(bx)?;
+            store
+                .record_lid_pn_pair(&other, &own_lid, &own_pn)
+                .map_err(bx)?;
+        }
+        set_owner_without_daemon(&dir, &alpha, &new_owner)?;
+        let store = Store::open(&db).map_err(bx)?;
+        assert_eq!(
+            store.owner_jid(&alpha).map_err(bx)?,
+            Some(new_owner),
+            "the target session's owner must move"
+        );
+        assert_eq!(
+            store.owner_jid(&other).map_err(bx)?,
+            None,
+            "the other session must keep its unbound owner"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_without_daemon_keeps_the_old_errors() -> TestResult {
+        // A missing target keeps the exact not found failure the
+        // daemon path produced, and a held daemon lock keeps the
+        // exit 4 start refusal, so the operator's remedy is
+        // unchanged. Neither refusal writes anything.
+        let dir = guard_temp_dir("owner-set-offline-errors");
+        let db = dir.join("whandlr.db");
+        let alpha = SessionId::new("owner-set-offline-errors").map_err(bx)?;
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&alpha, false).map_err(bx)?;
+        }
+        let missing = SessionId::new("owner-set-offline-ghost").map_err(bx)?;
+        let err = match set_owner_without_daemon(&dir, &missing, &new_owner) {
+            Ok(()) => return Err("a missing target session must fail".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_GENERAL);
+        assert_eq!(
+            err.message,
+            "changing the trusted owner failed: session not found"
+        );
+        {
+            use fs2::FileExt;
+            let lock_file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(dir.join("daemon.lock"))?;
+            lock_file.try_lock_exclusive()?;
+            let err = match set_owner_without_daemon(&dir, &alpha, &new_owner) {
+                Ok(()) => return Err("a held daemon lock must refuse the change".into()),
+                Err(err) => err,
+            };
+            assert_eq!(err.code, EXIT_REJECTED);
+            assert!(
+                err.message
+                    .starts_with("could not start an in-process daemon (locked: daemon)"),
+                "a held lock must keep the start refusal wording: {}",
+                err.message
+            );
+            lock_file.unlock()?;
+            drop(lock_file);
+        }
+        let store = Store::open(&db).map_err(bx)?;
+        assert_eq!(
+            store.owner_jid(&alpha).map_err(bx)?,
+            None,
+            "the refused change must not move the owner"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn owner_set_pre_check_defers_on_a_corrupt_store() -> TestResult {
         // A corrupt store is not the missing session case: on
         // nightly the typed confirmation never touched the store,

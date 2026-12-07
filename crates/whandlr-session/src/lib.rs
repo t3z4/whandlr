@@ -6707,6 +6707,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn owner_set_offline_changes_only_the_target_session() -> TestResult {
+        // B35: `session owner-set` for alpha used to start the daemon
+        // first, and daemon start backfills owners for every stored
+        // session and starts every autostart actor, so a valid-target
+        // owner change permanently bound beta's owner (and connected
+        // its autostart actor) as a side effect. The offline change
+        // must touch only the target session: alpha's owner moves and
+        // is audited, beta keeps its unbound owner, its persisted
+        // state, and no audit row.
+        let cfg = test_cfg("owner-set-offline-only-target");
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let alpha = sid("alpha")?;
+        let beta = sid("beta")?;
+        let beta_own = jid("15550100007@s.whatsapp.net")?;
+        let beta_lid = jid("27170734866655@lid")?;
+        {
+            let store = Store::open(&cfg.data_dir.join("whandlr.db"))?;
+            store.register_session(&alpha, false)?;
+            store.register_session(&beta, true)?;
+            store.set_session_state(&beta, "created", Some(&beta_own))?;
+            store.record_lid_pn_pair(&beta, &beta_lid, &beta_own)?;
+            assert_eq!(
+                store.owner_jid(&beta)?,
+                None,
+                "beta must start with no owner bound"
+            );
+        }
+        let next = jid("15550100009@s.whatsapp.net")?;
+        let change = OfflineOwnerChange::begin(&cfg.data_dir)?;
+        change.set_owner(&alpha, &next, &Confirmation::InteractiveLocal)?;
+        drop(change);
+        let store = Store::open(&cfg.data_dir.join("whandlr.db"))?;
+        assert_eq!(store.owner_jid(&alpha)?, Some(next.clone()));
+        assert_eq!(
+            store.owner_jid(&beta)?,
+            None,
+            "changing alpha's owner must not backfill beta's owner"
+        );
+        assert_eq!(
+            store.session(&beta)?.map(|record| record.state),
+            Some("created".to_owned()),
+            "changing alpha's owner must not start beta's autostart actor or reset its state"
+        );
+        let rows = store.list_audit(Some(&alpha), 100)?;
+        let row = rows
+            .iter()
+            .find(|row| row.action == "owner_change" && row.decision == "allow")
+            .ok_or("the owner change must write an allow audit row")?;
+        assert_eq!(row.target, next.masked());
+        assert_eq!(row.result, "done");
+        assert!(!row.content_hash.is_empty());
+        assert!(
+            store
+                .list_audit(Some(&beta), 100)?
+                .iter()
+                .all(|row| row.action != "owner_change"),
+            "beta must gain no owner change audit row"
+        );
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_set_offline_refuses_a_missing_session_and_a_held_lock() -> TestResult {
+        // The offline change keeps the old path's refusals: a missing
+        // target fails as not found before any write, and a held
+        // daemon lock (a running daemon) refuses a second change, so
+        // the operator gets the same stop-the-daemon-first outcome.
+        // The lock is released when the change is dropped, so a later
+        // change can begin.
+        let cfg = test_cfg("owner-set-offline-lock");
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let alpha = sid("alpha")?;
+        {
+            let store = Store::open(&cfg.data_dir.join("whandlr.db"))?;
+            store.register_session(&alpha, false)?;
+        }
+        let change = OfflineOwnerChange::begin(&cfg.data_dir)?;
+        let missing = sid("ghost")?;
+        let next = jid("15550100009@s.whatsapp.net")?;
+        assert!(
+            matches!(
+                change.set_owner(&missing, &next, &Confirmation::InteractiveLocal),
+                Err(SessionError::NotFound)
+            ),
+            "a missing target session must fail as not found"
+        );
+        assert!(
+            matches!(
+                OfflineOwnerChange::begin(&cfg.data_dir),
+                Err(SessionError::Locked(_))
+            ),
+            "a second change must refuse while the first holds the daemon lock"
+        );
+        drop(change);
+        let _again = OfflineOwnerChange::begin(&cfg.data_dir)?;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn owner_matches_never_matches_a_wrong_kind_lid_from_bind() -> TestResult {
         let (daemon, cfg, id) = daemon_with_session("owner-wrong-kind-lid").await?;
         daemon.start_session(&Caller::Local, &id).await?;
