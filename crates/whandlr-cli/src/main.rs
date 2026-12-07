@@ -2168,8 +2168,7 @@ fn daemon_pid_is_daemon(pid: i32) -> bool {
         .filter(|arg| !arg.is_empty())
         .map(|arg| String::from_utf8_lossy(arg).into_owned())
         .collect();
-    args.get(1).is_some_and(|arg| arg == "daemon")
-        && args.get(2).is_some_and(|arg| arg == "serve")
+    args.get(1).is_some_and(|arg| arg == "daemon") && args.get(2).is_some_and(|arg| arg == "serve")
 }
 
 #[cfg(not(unix))]
@@ -6193,15 +6192,8 @@ mod tests {
         // The lock reads as held once, then free: a display probe
         // holding it for a moment, not a daemon. The observations
         // are scripted, so no thread timing is involved.
-        let first = std::cell::Cell::new(true);
-        let lock_held = |_| {
-            if first.get() {
-                first.set(false);
-                true
-            } else {
-                false
-            }
-        };
+        let first = AtomicBool::new(true);
+        let lock_held = move |_| first.swap(false, Ordering::SeqCst);
         let decision = daemon_stop_plan_with(&dir, lock_held, |_| true);
         assert_eq!(
             decision,
@@ -6237,7 +6229,7 @@ mod tests {
     #[test]
     fn daemon_pid_is_daemon_refuses_a_non_daemon_process() {
         assert!(
-            !daemon_pid_is_daemon(std::process::id()),
+            !daemon_pid_is_daemon(std::process::id() as i32),
             "the test process is not a daemon serve"
         );
     }
