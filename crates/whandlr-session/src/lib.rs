@@ -5468,6 +5468,46 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn daemon_start_retries_a_transiently_held_lock() {
+        let cfg = test_cfg("lock-transient");
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(cfg.data_dir.join("daemon.lock"))
+            .unwrap();
+        lock_file.try_lock_exclusive().unwrap();
+        // Let go of the lock shortly after the start begins: without
+        // the retry the first attempt fails at once, with it the
+        // start lands once the holder lets go.
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(lock_file);
+        });
+        let data_dir = cfg.data_dir.clone();
+        let outcome = run_bounded(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let daemon = Daemon::start(cfg.clone()).await;
+                if let Ok(daemon) = &daemon {
+                    daemon.shutdown().await;
+                }
+                daemon.map(|_| ())
+            })
+        });
+        let _ = release.join();
+        assert!(
+            matches!(outcome, Some(Ok(()))),
+            "a daemon start must survive a lock held only briefly"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn session_lock_fifo_is_refused_without_blocking() {
         let cfg = test_cfg("session-lock-fifo");
         let data_dir = cfg.data_dir.clone();
