@@ -6129,6 +6129,73 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn daemon_stop_plan_ignores_a_lock_held_only_briefly() -> TestResult {
+        use fs2::FileExt;
+        let dir = guard_temp_dir("stop-brief-lock");
+        // A pid file naming this live process: without the re-check
+        // the decision would be to signal it.
+        std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let lock_path = dir.join("daemon.lock");
+        let holder = std::thread::spawn(move || {
+            let lock_file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&lock_path)
+                .expect("open daemon.lock");
+            lock_file.try_lock_exclusive().expect("hold the lock");
+            let _ = tx.send(());
+            // A display probe holds the lock for microseconds; 5 ms
+            // is already far longer than any probe, yet far shorter
+            // than the re-check delay.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            drop(lock_file);
+        });
+        // Wait until the holder owns the lock, so the first look
+        // inside the plan lands while it is held.
+        rx.recv().map_err(bx)?;
+        let decision = daemon_stop_plan(&dir);
+        let _ = holder.join();
+        assert_eq!(
+            decision,
+            DaemonStopDecision::StalePidFile,
+            "a lock held only briefly must not authorize a signal"
+        );
+        assert!(
+            !dir.join("daemon.pid").exists(),
+            "the stale pid file must be removed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_stop_plan_still_signals_a_persistently_held_lock() -> TestResult {
+        use fs2::FileExt;
+        let dir = guard_temp_dir("stop-held-lock");
+        std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("daemon.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        let decision = daemon_stop_plan(&dir);
+        assert!(
+            matches!(decision, DaemonStopDecision::Signal(_)),
+            "a lock held for the whole check still authorizes the signal, got {decision:?}"
+        );
+        assert!(
+            dir.join("daemon.pid").exists(),
+            "a signalled pid file is kept"
+        );
+        let _ = lock_file.unlock();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn rest_pair_backend_drives_the_daemon_pairing_endpoints() -> TestResult {
         let fake = Arc::new(FakeRest::new(None, "pairing"));
