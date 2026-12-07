@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ fix an exact edit retry staying silent when its address later became an alias for another row: the recovery now recognises the retry through the edit id's own alias, which names the literal row the delivery addresses, and recovers that row instead of the row the address now resolves to, while a redelivery whose alias names a different row than its address stays silent
 + fix a duplicate edit recovery publishing another row's pending content when the edit alias names a different row than the delivery targets: the recovery is granted only when the alias evidence identifies the same row, so the mismatched redelivery stays a silent duplicate
 + fix a published chained edit republishing on every redelivery: the edit snapshot now carries its canonical row id, resolved inside the apply transaction, and the actor acknowledges exactly that row, so the mark clears after the first publish and a further redelivery stays silent, while an ordinary message acknowledgement still names its own row
 + fix an edit redelivery staying silent when the edited row still owed its announcement: a merge-marked survivor now publishes on the edit redelivery, and a delivery-route edit marks its row until the actor publishes it, so an interruption between the store commit and the hub send surfaces the edit on redelivery instead of leaving subscribers on the pre-edit content; the mark clears after a successful publish, so a further redelivery stays silent

@@ -4950,9 +4950,27 @@ impl Store {
                         // redelivery addressed at this target
                         // stays a silent duplicate instead of
                         // publishing this row's pending content
-                        // under the unrelated edit id.
+                        // under the unrelated edit id. One shape
+                        // still identifies the row: the edit id's
+                        // own alias names the literal address the
+                        // delivery carries, even though that
+                        // address has since become an alias for a
+                        // different row (an ordinary row can share
+                        // its id with a later edit's alias). The
+                        // retry is then an exact retry of the edit
+                        // that landed on the literal row, so it
+                        // recovers that row, not the row the
+                        // address now resolves to.
                         let recovery = if alias_target == target.0 {
                             duplicate_recovery(&tx, session, chat, target, want_snapshot)?
+                        } else if alias_target == original_id.0 {
+                            duplicate_recovery(
+                                &tx,
+                                session,
+                                chat,
+                                &MessageId(alias_target.clone()),
+                                want_snapshot,
+                            )?
                         } else {
                             None
                         };
