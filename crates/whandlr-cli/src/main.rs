@@ -2483,9 +2483,12 @@ fn daemon_cmdline_args(pid: i32) -> Option<Vec<String>> {
 /// (device numbers there are hex, the inode decimal). When no
 /// entry matches yet the pid holds a flock write elsewhere, the
 /// device mapping itself may be off, Btrfs subvolumes report a
-/// different device from stat than the lock table does, so that
-/// is unknown, not a refusal: an unverified pid never retires
-/// the pid file.
+/// different device from stat than the lock table does, so the
+/// holder's open descriptors are checked instead: a descriptor
+/// naming the lock file binds the holder to the target file in
+/// the same identity view on both sides. A flock elsewhere with
+/// no such descriptor is not the daemon, and an unreadable
+/// descriptor list stays unknown.
 #[cfg(target_os = "linux")]
 fn daemon_pid_lock_identity(dir: &std::path::Path, pid: i32) -> DaemonIdentity {
     use std::os::unix::fs::MetadataExt;
@@ -2503,10 +2506,41 @@ fn daemon_pid_lock_identity(dir: &std::path::Path, pid: i32) -> DaemonIdentity {
     if daemon_locks_hold_pid(&locks, pid, want_major, want_minor, want_ino) {
         DaemonIdentity::IsDaemon
     } else if daemon_locks_pid_holds_flock(&locks, pid) {
-        DaemonIdentity::Unknown
+        match daemon_pid_has_fd_for(pid, &dir.join("daemon.lock")) {
+            Some(true) => DaemonIdentity::IsDaemon,
+            Some(false) => DaemonIdentity::NotDaemon,
+            None => DaemonIdentity::Unknown,
+        }
     } else {
         DaemonIdentity::NotDaemon
     }
+}
+
+/// Whether any open descriptor of `pid` names the file at
+/// `path`, by the descriptor's own target path. Returns `None`
+/// when the descriptor list cannot be read, or when a descriptor
+/// names the file with a deleted marker, so a file unlinked
+/// since the descriptor was opened never counts as a match.
+#[cfg(target_os = "linux")]
+fn daemon_pid_has_fd_for(pid: i32, path: &std::path::Path) -> Option<bool> {
+    let target = std::fs::canonicalize(path).ok()?;
+    let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    let mut found = false;
+    for fd in fds.flatten() {
+        let link = match std::fs::read_link(fd.path()) {
+            Ok(link) => link,
+            Err(_) => continue,
+        };
+        let link = link.to_string_lossy();
+        if let Some(base) = link.strip_suffix(" (deleted)") {
+            if base == target.to_string_lossy() {
+                return None;
+            }
+        } else if link == target.to_string_lossy() {
+            found = true;
+        }
+    }
+    Some(found)
 }
 
 /// Whether the lock table holds any FLOCK WRITE entry for `pid`,
@@ -7022,6 +7056,40 @@ mod tests {
         // global option, so it does not count as a daemon serve.
         let serve_opt = ["whandlr", "daemon", "--bind", "127.0.0.1:19876", "serve"];
         assert!(!daemon_args_are_daemon_serve(&serve_opt.map(str::to_owned)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_pid_has_fd_for_names_an_open_lock_file() -> TestResult {
+        use fs2::FileExt;
+        let dir = guard_temp_dir("fd-for-lock");
+        let lock_path = dir.join("daemon.lock");
+        let other_path = dir.join("other.lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)?;
+        lock_file.try_lock_exclusive()?;
+        let pid = std::process::id();
+        assert_eq!(
+            daemon_pid_has_fd_for(i32::try_from(pid)?, &lock_path),
+            Some(true),
+            "the test process holds the lock file open"
+        );
+        assert_eq!(
+            daemon_pid_has_fd_for(i32::try_from(pid)?, &other_path),
+            Some(false),
+            "the test process has no descriptor for the other file"
+        );
+        assert_eq!(
+            daemon_pid_has_fd_for(999_999, &lock_path),
+            None,
+            "a missing process has no readable descriptor list"
+        );
+        let _ = lock_file.unlock();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
