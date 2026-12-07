@@ -5628,29 +5628,35 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn daemon_start_with_an_unreadable_required_store_refuses_without_recovery() -> TestResult {
-        // A rollback-mode database with a hot journal cannot be
-        // read through a read-only connection, so the probe cannot
-        // tell whether the required session is there. The start
-        // must refuse the request without opening the store: the
-        // open would roll back the journal and run the migrations
-        // for a request that may still be refused. The journal
-        // file still being there afterwards proves no recovery ran.
-        // The hot journal is made by a child process that writes
-        // enough to spill its page cache, then dies without
-        // committing: a small write would stay in cache and leave
-        // the database file clean.
+        // A store that cannot be read through a read-only
+        // connection leaves the probe undecided, so the start must
+        // refuse the request without opening the store: the open
+        // would roll back the journal and run the migrations for
+        // a request that may still be refused. The fixture is a
+        // writer that spills its page cache, then never commits:
+        // the database file holds uncommitted pages behind a hot
+        // journal, and the read-only probe cannot recover them.
+        // The writer connection is leaked for the test, so no host
+        // tool is needed to make the store unreadable.
         let mut cfg = test_cfg("require-hot-journal");
         std::fs::create_dir_all(&cfg.data_dir)?;
         let data_dir = cfg.data_dir.clone();
         let db_path = data_dir.join("whandlr.db");
         let sid = SessionId::new("require-hot-journal")?;
-        let script = format!(
-            "import sqlite3, os\nc = sqlite3.connect({db_path:?})\nc.execute('CREATE TABLE sessions (id TEXT PRIMARY KEY)')\nc.execute(\"INSERT INTO sessions VALUES ('require-hot-journal')\")\nc.commit()\nc.execute('PRAGMA cache_size=1')\nc.execute('BEGIN IMMEDIATE')\nfor i in range(2000):\n    c.execute(\"INSERT INTO sessions VALUES (?)\", ('beta-%04d' % i + 'x' * 200,))\nos._exit(1)\n"
-        );
-        let status = std::process::Command::new("python3")
-            .args(["-c", &script])
-            .status()?;
-        assert_eq!(status.code(), Some(1), "the writer must die uncommitted");
+        {
+            let conn = rusqlite::Connection::open(&db_path)?;
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY); \
+                 INSERT INTO sessions (id) VALUES ('require-hot-journal');",
+            )?;
+        }
+        let writer = rusqlite::Connection::open(&db_path)?;
+        writer.execute_batch("PRAGMA cache_size=1; BEGIN IMMEDIATE;")?;
+        for i in 0..2000 {
+            let id = format!("beta-{i:04}{}", "x".repeat(200));
+            writer.execute("INSERT INTO sessions VALUES (?1)", rusqlite::params![id])?;
+        }
+        std::mem::forget(writer);
         assert!(
             db_path.with_extension("db-journal").exists(),
             "the writer must leave a hot journal"
