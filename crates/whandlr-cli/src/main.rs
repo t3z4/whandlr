@@ -2165,7 +2165,7 @@ fn daemon_args_are_daemon_serve(args: &[String]) -> bool {
     }
     let mut args = args.peekable();
     loop {
-        match args.peek().map(String::as_str) {
+        match args.peek().map(|arg| arg.as_str()) {
             Some("--json") => {
                 args.next();
             }
