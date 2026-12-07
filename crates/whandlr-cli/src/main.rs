@@ -3413,6 +3413,10 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
         SessionCommand::Remove { id, yes } => {
             let sid = parse_session(id)?;
             require_type_name_confirmation(*yes, sid.as_str(), "session remove")?;
+            // Surface a client build failure (for example a missing
+            // daemon certificate) unchanged: the rewrite below must
+            // only cover a daemon that is actually down.
+            rest.client()?;
             rest.require_daemon().await.map_err(|_| {
                 CliError::no_daemon(
                     "session remove requires the running daemon; the in-process fallback \
@@ -4994,7 +4998,7 @@ mod tests {
 
     fn rest_at(base: String) -> Rest {
         Rest {
-            http: std::sync::Arc::new(std::sync::OnceLock::from(Ok(reqwest::Client::new()))),
+            http: std::sync::Arc::new(std::sync::OnceLock::from(reqwest::Client::new())),
             base: base.clone(),
             token: None,
             api_url: base,
@@ -7120,9 +7124,11 @@ mod tests {
         // refuse, so a local-only command can dispatch first. The
         // refusal moves to the first REST use, with the same error.
         let rest = Rest::new(&cli_for("https://127.0.0.1:9741")).map_err(bx)?;
-        let err = match rest.require_daemon().await {
-            Ok(()) => {
-                return Err("an HTTPS client without a daemon certificate must refuse".into());
+        let err = match rest.client() {
+            Ok(_) => {
+                return Err(
+                    "an HTTPS client was built without a daemon certificate".into(),
+                );
             }
             Err(err) => err,
         };
@@ -7131,30 +7137,80 @@ mod tests {
             "the refusal must name the missing certificate: {}",
             err.message
         );
-        // Plain HTTP loopback never needs a certificate, so its first
-        // REST use reaches the daemon check instead.
-        let http = Rest::new(&cli_for("http://127.0.0.1:9741")).map_err(bx)?;
-        let err = match http.require_daemon().await {
-            Ok(()) => return Err("no daemon answers on plain HTTP either".into()),
-            Err(err) => err,
-        };
-        assert!(
-            err.message.contains("daemon is not running"),
-            "plain HTTP must fail on the absent daemon, not the certificate: {}",
-            err.message
-        );
+        // Plain HTTP loopback never needs a certificate: the first
+        // REST use reaches a test-owned fake daemon and answers.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        let base = spawn_fake_rest(&fake).await?;
+        let http = Rest::new(&cli_for(&base)).map_err(bx)?;
+        http.require_daemon().await.map_err(bx)?;
         // Once the daemon certificate exists, the HTTPS client builds
-        // and pins it as its trust root, so its first REST use also
-        // reaches the daemon check.
+        // and pins it as its trust root.
         let _ = tls::ensure_tls_material(&dir, "127.0.0.1:9741").map_err(bx)?;
         let rest = Rest::new(&cli_for("https://127.0.0.1:9741")).map_err(bx)?;
-        let err = match rest.require_daemon().await {
-            Ok(()) => return Err("no daemon answers on HTTPS either".into()),
+        let _ = rest.client().map_err(bx)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_client_retries_a_failed_build_after_the_certificate_appears() -> TestResult {
+        // A failed client build must not stick to the handle: the
+        // menu autostart waits for a daemon that creates its
+        // certificate after the first probe, so the next use has to
+        // see the fresh outcome.
+        let dir = guard_temp_dir("b41-retry-cert");
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: None,
+        };
+        let rest = Rest::new(&cli).map_err(bx)?;
+        assert!(
+            rest.client().is_err(),
+            "no certificate exists yet, so the first build must refuse"
+        );
+        let _ = tls::ensure_tls_material(&dir, "127.0.0.1:9741").map_err(bx)?;
+        let _ = rest.client().map_err(bx)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_remove_keeps_the_certificate_error() -> TestResult {
+        // `session remove` rewrites a down daemon into its own
+        // message, but a client build failure (a missing daemon
+        // certificate) must reach the operator unchanged, with the
+        // general exit code rather than the no-daemon one.
+        let dir = guard_temp_dir("b41-remove-cert");
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: Some(Command::Session {
+                action: SessionCommand::Remove {
+                    id: "main".to_owned(),
+                    yes: true,
+                },
+            }),
+        };
+        let result = run(&cli).await;
+        let err = match result {
+            Ok(()) => {
+                return Err("session remove must fail without a daemon certificate".into());
+            }
             Err(err) => err,
         };
         assert!(
-            err.message.contains("daemon is not running"),
-            "with a certificate the failure must be the absent daemon: {}",
+            err.message.contains("no daemon certificate was found"),
+            "session remove must keep the certificate refusal: {}",
+            err.message
+        );
+        assert_eq!(
+            err.code, EXIT_GENERAL,
+            "the certificate refusal keeps the general exit code: {}",
             err.message
         );
         let _ = std::fs::remove_dir_all(&dir);
