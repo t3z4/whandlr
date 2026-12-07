@@ -1774,7 +1774,7 @@ fn daemon_stop_decision(pid_raw: Option<&str>, lock_held: bool) -> DaemonStopDec
 /// Returns the decision; the caller only signals on
 /// [`DaemonStopDecision::Signal`].
 fn daemon_stop_plan(dir: &std::path::Path) -> DaemonStopDecision {
-    daemon_stop_plan_with(dir, daemon_lock_held, daemon_pid_is_daemon)
+    daemon_stop_plan_with(dir, daemon_lock_held, |pid| daemon_pid_is_daemon(dir, pid))
 }
 
 /// The stop plan with its two local observations injected, so tests
@@ -1783,8 +1783,9 @@ fn daemon_stop_plan(dir: &std::path::Path) -> DaemonStopDecision {
 /// that is still held a short delay later, which is how a display
 /// probe holding the lock for a moment is told apart from a daemon
 /// holding it for its lifetime, and a pid whose command line starts
-/// a daemon serve, which is how a stale pid file naming a recycled
-/// pid is told apart from the daemon itself.
+/// a daemon serve and which holds the lock for this data dir, which
+/// is how a stale pid file naming a recycled pid, or a daemon for
+/// another dir, is told apart from the daemon itself.
 fn daemon_stop_plan_with(
     dir: &std::path::Path,
     lock_held: impl for<'a> Fn(&'a std::path::Path) -> bool,
@@ -2147,32 +2148,161 @@ fn daemon_pid_alive(dir: &std::path::Path) -> bool {
     }
 }
 
-/// Whether the process named by `pid` identifies itself as a
-/// running whandlr daemon: its command line starts a daemon serve.
-/// Lock contention alone never proves that, and a stale pid file
-/// can name any process the pid was recycled to, so the stop path
-/// only signals a pid that passes this check. On Unix the command
-/// line comes from /proc; a process that cannot be read, a zombie
-/// with an empty command line, and anything that is not a daemon
-/// serve all fail the check. On other platforms there is no
-/// process to verify, and the stop command refuses to signal
-/// there anyway, so the check passes the pid through unchanged.
+/// Whether a process command line identifies a whandlr daemon
+/// serve invocation: after skipping the global options the CLI
+/// accepts before its subcommand, the next two arguments are
+/// `daemon` and `serve` (or its `start` alias). The menu starts
+/// the daemon with global options first, so fixed positions would
+/// reject a daemon it launched. The option list here must match
+/// the global options on [`Cli`]: `--json` takes no value, while
+/// `--data-dir`, `--api-url`, and `--token` take one, either
+/// separate or as an `=value` form.
+fn daemon_args_are_daemon_serve(args: &[String]) -> bool {
+    let mut args = args.iter();
+    // The binary itself.
+    if args.next().is_none() {
+        return false;
+    }
+    let mut args = args.peekable();
+    loop {
+        match args.peek().map(String::as_str) {
+            Some("--json") => {
+                args.next();
+            }
+            Some("--data-dir") | Some("--api-url") | Some("--token") => {
+                args.next();
+                if args.next().is_none() {
+                    return false;
+                }
+            }
+            Some(arg)
+                if arg.starts_with("--data-dir=")
+                    || arg.starts_with("--api-url=")
+                    || arg.starts_with("--token=") =>
+            {
+                args.next();
+            }
+            _ => break,
+        }
+    }
+    matches!(args.next().map(String::as_str), Some("daemon"))
+        && matches!(
+            args.next().map(String::as_str),
+            Some("serve") | Some("start")
+        )
+}
+
+/// The command line of `pid`, as argument strings. On Linux it
+/// comes from /proc, where arguments are NUL separated and exact;
+/// elsewhere on Unix it comes from `ps`, which has no procfs to
+/// read. Returns `None` when the process cannot be read.
 #[cfg(unix)]
-fn daemon_pid_is_daemon(pid: i32) -> bool {
-    let cmdline = match std::fs::read(format!("/proc/{pid}/cmdline")) {
-        Ok(cmdline) => cmdline,
+fn daemon_cmdline_args(pid: i32) -> Option<Vec<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        Some(
+            cmdline
+                .split(|byte| *byte == 0)
+                .filter(|arg| !arg.is_empty())
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .collect(),
+        )
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let output = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "args="])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let args = text.lines().next()?;
+        Some(args.split_whitespace().map(str::to_owned).collect())
+    }
+}
+
+/// Whether `pid` holds the exclusive flock on the daemon lock file
+/// for `dir`, read from /proc/locks: the lock holder for this data
+/// dir is the daemon for it, so a stale pid naming a daemon for
+/// another dir does not qualify. A lock entry matches when its
+/// type is a FLOCK WRITE, its pid is `pid`, and its device and
+/// inode are the lock file's (device numbers in /proc/locks are
+/// hex, the inode decimal). Any failure to read or parse is a
+/// refusal, never an assumption.
+#[cfg(target_os = "linux")]
+fn daemon_pid_holds_lock(dir: &std::path::Path, pid: i32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let meta = match std::fs::metadata(dir.join("daemon.lock")) {
+        Ok(meta) => meta,
         Err(_) => return false,
     };
-    let args: Vec<String> = cmdline
-        .split(|byte| *byte == 0)
-        .filter(|arg| !arg.is_empty())
-        .map(|arg| String::from_utf8_lossy(arg).into_owned())
-        .collect();
-    args.get(1).is_some_and(|arg| arg == "daemon") && args.get(2).is_some_and(|arg| arg == "serve")
+    let locks = match std::fs::read_to_string("/proc/locks") {
+        Ok(locks) => locks,
+        Err(_) => return false,
+    };
+    let want_major = u64::from(libc::major(meta.dev()));
+    let want_minor = u64::from(libc::minor(meta.dev()));
+    let want_ino = meta.ino();
+    locks.lines().any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.get(1) != Some(&"FLOCK") || fields.get(3) != Some(&"WRITE") {
+            return false;
+        }
+        let lock_pid = match fields.get(4).and_then(|pid| pid.parse::<i32>().ok()) {
+            Some(lock_pid) => lock_pid,
+            None => return false,
+        };
+        if lock_pid != pid {
+            return false;
+        }
+        let mut ids = match fields.get(5) {
+            Some(ids) => ids.split(':'),
+            None => return false,
+        };
+        let major = ids.next().and_then(|id| u64::from_str_radix(id, 16).ok());
+        let minor = ids.next().and_then(|id| u64::from_str_radix(id, 16).ok());
+        let ino = ids.next().and_then(|id| id.parse::<u64>().ok());
+        matches!((major, minor, ino), (Some(major), Some(minor), Some(ino))
+            if major == want_major && minor == want_minor && ino == want_ino)
+    })
+}
+
+/// Whether the process named by `pid` is the daemon for `dir`:
+/// its command line starts a daemon serve, and on Linux it also
+/// holds the lock for this data dir. Lock contention alone never
+/// proves that, and a stale pid file can name any process the pid
+/// was recycled to, so the stop path only signals a pid that
+/// passes this check. On Unix without /proc the command line
+/// comes from `ps` instead, and the lock holder binding is not
+/// available there, so the check is the command line alone. On
+/// other platforms there is no process to verify, and the stop
+/// command refuses to signal there anyway, so the check passes
+/// the pid through unchanged.
+#[cfg(unix)]
+fn daemon_pid_is_daemon(dir: &std::path::Path, pid: i32) -> bool {
+    let args = match daemon_cmdline_args(pid) {
+        Some(args) => args,
+        None => return false,
+    };
+    if !daemon_args_are_daemon_serve(&args) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        daemon_pid_holds_lock(dir, pid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        true
+    }
 }
 
 #[cfg(not(unix))]
-fn daemon_pid_is_daemon(_pid: i32) -> bool {
+fn daemon_pid_is_daemon(_dir: &std::path::Path, _pid: i32) -> bool {
     true
 }
 
@@ -6235,10 +6365,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn daemon_pid_is_daemon_refuses_a_non_daemon_process() {
+        let dir = guard_temp_dir("is-daemon-refuse");
         assert!(
-            !daemon_pid_is_daemon(std::process::id() as i32),
+            !daemon_pid_is_daemon(&dir, std::process::id() as i32),
             "the test process is not a daemon serve"
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
