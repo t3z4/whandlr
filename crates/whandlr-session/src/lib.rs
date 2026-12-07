@@ -5304,7 +5304,26 @@ impl Daemon {
                         }
                         if let Some(message) = event.message {
                             let matches = match chat {
-                                Some(want) => &message.chat_jid == want,
+                                Some(want) => {
+                                    // The published event names the
+                                    // canonical chat, so a filter
+                                    // given in the pre-merge form
+                                    // must be compared by canonical
+                                    // identity, not literally: a
+                                    // waiter on the linked id would
+                                    // otherwise time out on a
+                                    // delivery that matched before
+                                    // the pairing was learned. Both
+                                    // sides are canonicalized on
+                                    // each arrival, so a wait that
+                                    // started before the pairing was
+                                    // learned matches once the
+                                    // pairing exists, and a filter
+                                    // already in canonical form is
+                                    // unaffected.
+                                    self.store.canonical_chat(id, want)
+                                        == self.store.canonical_chat(id, &message.chat_jid)
+                                }
                                 None => true,
                             };
                             if matches {

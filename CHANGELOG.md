@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ fix a linked id filtered message wait timing out after the pairing was learned: the waiter now compares canonical chat identities on each arrival, so a wait on the linked id matches an event published under the phone number chat, including a wait that started before the pairing was learned
 + fix a merge losing a pending edit announcement when both copies carry a confirmed edit to the same body: the pending mark now moves onto the surviving phone number row before the duplicate lid row is deleted, so an exact retry of the lid edit recovers the survivor instead of staying silent, while two clear copies stay clear
 + fix a recovered edit after a thread merge publishing under the old chat: the published event now names the canonical thread the row lives in, the same thread the acknowledgement uses, so a subscriber waiting on that thread matches the event instead of the update staying invisible until the history is reloaded
 + fix an exact edit retry staying silent when its address later became an alias for another row: the recovery now recognises the retry through the edit id's own alias, which names the literal row the delivery addresses, and recovers that row instead of the row the address now resolves to, while a redelivery whose alias names a different row than its address stays silent
