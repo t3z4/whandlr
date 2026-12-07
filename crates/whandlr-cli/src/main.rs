@@ -6982,8 +6982,8 @@ mod tests {
         .into_iter()
         .map(|arg| std::ffi::CString::new(arg).map_err(bx))
         .collect::<Result<Vec<std::ffi::CString>, Box<dyn std::error::Error>>>()?;
-        let mut argv: Vec<*mut libc::c_char> =
-            args.iter().map(|arg| arg.as_ptr() as *mut libc::c_char).collect();
+        let mut argv: Vec<*const libc::c_char> =
+            args.iter().map(|arg| arg.as_ptr()).collect();
         argv.push(std::ptr::null_mut());
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "forking the test child failed");
