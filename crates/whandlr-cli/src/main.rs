@@ -3179,7 +3179,12 @@ fn terminal_device(fd: libc::c_int) -> Option<libc::dev_t> {
 #[cfg(unix)]
 fn open_prompt_input() -> PromptInput {
     use std::os::unix::io::FromRawFd;
-    let fd = unsafe { libc::open(b"/dev/tty\0".as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    let fd = unsafe {
+        libc::open(
+            b"/dev/tty\0".as_ptr().cast(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
     if fd >= 0 {
         let file = unsafe { std::fs::File::from_raw_fd(fd) };
         if terminal_device(fd) == terminal_device(libc::STDIN_FILENO) {
