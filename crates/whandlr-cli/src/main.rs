@@ -3461,6 +3461,13 @@ struct WizardCleanup {
     backend: PairBackend,
     sid: SessionId,
     session_dir: PathBuf,
+    /// Whether the local session directory already existed before
+    /// this wizard run created the session: only a directory the
+    /// wizard itself made may be removed on cleanup. A REST
+    /// backend creates the session on the remote daemon, so a
+    /// local directory it finds is pre-existing, and deleting it
+    /// would destroy a local session the wizard never owned.
+    session_dir_preexisted: bool,
 }
 
 type WizardCleanupState = std::sync::Arc<std::sync::Mutex<Option<WizardCleanup>>>;
@@ -3496,7 +3503,9 @@ fn take_wizard_cleanup(state: &WizardCleanupState) -> Option<WizardCleanup> {
 async fn run_wizard_cleanup(cleanup: WizardCleanup) {
     cleanup.backend.stop(&cleanup.sid).await;
     cleanup.backend.remove(&cleanup.sid).await;
-    let _ = std::fs::remove_dir_all(&cleanup.session_dir);
+    if !cleanup.session_dir_preexisted {
+        let _ = std::fs::remove_dir_all(&cleanup.session_dir);
+    }
 }
 
 /// Spawn the wizard Ctrl-C handler. On Ctrl-C it runs the registered
@@ -3559,7 +3568,16 @@ async fn pairing_wizard_inner(
             Some(trimmed)
         }
     };
+    // Whether the local session directory pre-existed this run:
+    // set below when adding, read by the error path, so cleanup
+    // only removes a directory the wizard itself made.
+    let mut session_dir_preexisted = false;
     if is_add {
+        // Whether the local session directory already exists is
+        // judged before the backend creates the session: a REST
+        // backend creates it remotely, so a local directory found
+        // here is pre-existing and must survive cleanup.
+        session_dir_preexisted = session_dir_path(cli, sid).exists();
         backend.create_strict(sid, autostart).await?;
         // From here on a Ctrl-C must not leave the created session
         // behind: register it with the Ctrl-C handler, and clear the
@@ -3570,6 +3588,7 @@ async fn pairing_wizard_inner(
                 backend: backend.clone(),
                 sid: sid.clone(),
                 session_dir: session_dir_path(cli, sid),
+                session_dir_preexisted,
             },
         );
     }
@@ -3584,7 +3603,9 @@ async fn pairing_wizard_inner(
         backend.stop(sid).await;
         if is_add {
             backend.remove(sid).await;
-            let _ = std::fs::remove_dir_all(session_dir_path(cli, sid));
+            if !session_dir_preexisted {
+                let _ = std::fs::remove_dir_all(session_dir_path(cli, sid));
+            }
             clear_wizard_cleanup(cleanup_state);
         }
     } else {
