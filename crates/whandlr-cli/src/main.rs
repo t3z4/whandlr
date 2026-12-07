@@ -3456,6 +3456,7 @@ fn terminal_has_zero_vmin(fd: libc::c_int) -> bool {
     termios.c_lflag & libc::ICANON == 0 && termios.c_cc[libc::VMIN] == 0
 }
 
+#[cfg(unix)]
 fn terminal_needs_blocking_read(fd: libc::c_int) -> bool {
     let mut termios: libc::termios = unsafe { std::mem::zeroed() };
     if unsafe { libc::tcgetattr(fd, &mut termios) } != 0 {
@@ -3891,7 +3892,7 @@ impl OwnerPromptSigintGuard {
         if nonblocking {
             self.read_line_poll(fd)
         } else {
-            self.read_line_blocking(fd)
+            self.read_line_blocking(fd, Vec::new())
         }
     }
 
@@ -4009,12 +4010,15 @@ impl OwnerPromptSigintGuard {
             // switches: a noncanonical terminal with VMIN > 0
             // keeps its delivery threshold on the poll path,
             // and a blocking read would wait for the same
-            // threshold.
-            if ready == 0
-                && line.is_empty()
-                && (is_background_terminal(fd) || terminal_has_zero_vmin(fd))
-            {
-                return self.read_line_blocking(libc::STDIN_FILENO);
+            // threshold. Bytes already read are carried into
+            // the blocking reader, so a partial line is
+            // returned as the timed EOF instead of waiting
+            // for more input that never arrives.
+            if ready == 0 && line.is_empty() && is_background_terminal(fd) {
+                return self.read_line_blocking(libc::STDIN_FILENO, Vec::new());
+            }
+            if ready == 0 && terminal_has_zero_vmin(fd) {
+                return self.read_line_blocking(libc::STDIN_FILENO, line);
             }
             if ready == 0 && line.is_empty() {
                 continue;
@@ -4081,7 +4085,11 @@ impl OwnerPromptSigintGuard {
     /// audits the denial is not consumed and discarded by a
     /// reader nobody waits for. The command exits right after
     /// the prompt, so the reader never outlives the process.
-    fn read_line_blocking(&self, fd: std::os::unix::io::RawFd) -> CliResult<Option<String>> {
+    fn read_line_blocking(
+        &self,
+        fd: std::os::unix::io::RawFd,
+        initial: Vec<u8>,
+    ) -> CliResult<Option<String>> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
         let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
@@ -4094,7 +4102,10 @@ impl OwnerPromptSigintGuard {
         let reader_read_once = std::sync::Arc::clone(&self.reader_read_once);
         let spawned = std::thread::Builder::new().spawn(move || {
             helper_thread_in.store(unsafe { libc::pthread_self() } as usize, Ordering::Release);
-            let mut line: Vec<u8> = Vec::new();
+            // Bytes already read by the poll path are carried
+            // in, so a partial line is returned as the timed
+            // EOF instead of waiting for more input.
+            let mut line: Vec<u8> = initial;
             // Read in the same 8 KiB chunks as Rust's buffered
             // stdin read, for the same VMIN reason as the poll
             // path: a smaller chunk can strand a completed line
