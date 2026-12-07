@@ -284,6 +284,10 @@ fn delivery_media_matches(
     stored_media.as_ref() == media.as_deref()
 }
 
+/// A literal row's stored body, kind, media, body key, and edit
+/// marker, as the literal match reads them.
+type LiteralRow = (Option<String>, String, Option<String>, i64, i64);
+
 /// Whether the literal row a no-id delivery addresses still holds
 /// exactly the delivery: the same body at the same body key, and
 /// the same kind and media when the delivery describes them. A
@@ -312,7 +316,7 @@ fn literal_row_matches_delivery(
     media_update: &Option<(MessageKind, Option<&MediaMeta>)>,
 ) -> Result<bool, StoreError> {
     use rusqlite::OptionalExtension;
-    let literal: Option<(Option<String>, String, Option<String>, i64, i64)> = tx
+    let literal: Option<LiteralRow> = tx
         .query_row(
             "SELECT body, kind, media_json, body_ts, edited FROM messages \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
@@ -331,8 +335,7 @@ fn literal_row_matches_delivery(
     let Some((body, kind_raw, media_json, literal_body_ts, literal_edited)) = literal else {
         return Ok(false);
     };
-    let key_matches =
-        literal_body_ts == edit_ts || (literal_body_ts == 0 && literal_edited != 0);
+    let key_matches = literal_body_ts == edit_ts || (literal_body_ts == 0 && literal_edited != 0);
     if body.as_deref() != Some(new_body) || !key_matches {
         return Ok(false);
     }
@@ -15898,9 +15901,7 @@ mod tests {
             file_name: None,
         });
         edit.edit_timestamp_ms = Some(300_000);
-        assert!(store
-            .upsert_edited_message(&session, &edit, None)
-            .unwrap());
+        assert!(store.upsert_edited_message(&session, &edit, None).unwrap());
         let (outcome, snapshot) = store
             .apply_edit_delivery_snapshot(
                 &session,
