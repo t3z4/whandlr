@@ -97,6 +97,15 @@ impl CliError {
             bounded: true,
         }
     }
+    /// Mark an existing rejection as bounded: used when a
+    /// Ctrl-C is recorded after the rejection was created
+    /// but before the guard is dropped, so the top-level
+    /// report still uses a bounded write.
+    #[cfg(unix)]
+    fn bounded(mut self) -> Self {
+        self.bounded = true;
+        self
+    }
 }
 
 impl std::fmt::Display for CliError {
@@ -3124,7 +3133,7 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
             return Err(e);
         }
     };
-    let outcome = confirm_owner_set(&data_dir(cli), &sid, &new_owner, &digits, &line);
+    let mut outcome = confirm_owner_set(&data_dir(cli), &sid, &new_owner, &digits, &line);
     // A Ctrl-C recorded after the prompt's last flag check must
     // cancel the change instead of letting a matching answer
     // proceed: route it to the denial audit before the owner
@@ -3147,6 +3156,15 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
             drop(late_guard);
             return result;
         }
+        // A Ctrl-C recorded after mismatch_rejection()
+        // sampled the flag but before the guard was dropped:
+        // the rejection was created synchronous, so mark it
+        // bounded here. The denial row is already written,
+        // so no second denial is appended.
+        outcome = match outcome {
+            Err(err) if OwnerPromptSigintGuard::interrupted() => Err(err.bounded()),
+            other => other,
+        };
     }
     outcome?;
     ensure_owner_set_session_exists(&data_dir(cli), &sid)?;
