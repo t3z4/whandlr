@@ -6803,9 +6803,7 @@ mod tests {
         // A live process that holds no flock at all is not the
         // daemon: a sleep child holds nothing, so locks held by
         // other tests in this process cannot skew it.
-        let mut sleeper = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()?;
+        let mut sleeper = std::process::Command::new("sleep").arg("30").spawn()?;
         let sleeper_pid = sleeper.id() as i32;
         assert_eq!(
             daemon_pid_lock_identity(&dir, sleeper_pid),
