@@ -3094,24 +3094,34 @@ fn owner_set_interrupted(dir: &Path, sid: &SessionId, new_owner: &Jid) -> CliRes
 /// written. Returns `Ok(None)` when the prompt was interrupted.
 ///
 /// On Unix the prompt installs a SIGINT handler that only records
-/// the interruption (the handler does no I/O) and reads stdin
-/// directly, so a signal arriving while the read blocks fails it
-/// with EINTR and the interruption is noticed instead of the read
-/// resuming. The handler is installed just for the prompt and the
-/// previous handler is restored when the prompt returns, so SIGINT
-/// anywhere else in the CLI keeps its default behaviour. EOF and an
-/// empty line still return a line, so they take the existing
-/// mismatch path in `confirm_owner_set`. Other confirmation prompts
-/// keep using `prompt_line`: they do not audit a cancellation, so
-/// a handler there would have nothing to record.
+/// the interruption and wakes the reader through a self-pipe, and
+/// reads stdin directly: a signal arriving while the reader waits
+/// in `poll` either fails the wait with EINTR or leaves a byte in
+/// the pipe, so the wait ends at once instead of blocking until
+/// more input arrives, whichever thread handled the signal. The
+/// handler is installed just for the prompt and the previous
+/// handler is restored when the prompt returns, so SIGINT anywhere
+/// else in the CLI keeps its default behaviour. A SIGINT recorded
+/// while the handler was installed is checked once more after the
+/// handler is restored, so Ctrl-C always wins over a line typed
+/// at the same moment. EOF and an empty line still return a line,
+/// so they take the existing mismatch path in `confirm_owner_set`.
+/// Other confirmation prompts keep using `prompt_line`: they do
+/// not audit a cancellation, so a handler there would have nothing
+/// to record.
 #[cfg(unix)]
 fn prompt_owner_confirmation(prompt: &str) -> CliResult<Option<String>> {
-    let _guard = OwnerPromptSigintGuard::install();
+    let guard = OwnerPromptSigintGuard::install();
     print!("{prompt}");
     std::io::stdout()
         .flush()
         .map_err(|e| CliError::general(format!("writing the prompt failed: {e}")))?;
-    read_owner_confirmation_line(libc::STDIN_FILENO, &OWNER_PROMPT_INTERRUPTED)
+    let outcome = guard.read_line(libc::STDIN_FILENO);
+    drop(guard);
+    if OwnerPromptSigintGuard::interrupted() {
+        return Ok(None);
+    }
+    outcome
 }
 
 #[cfg(not(unix))]
@@ -3123,28 +3133,55 @@ fn prompt_owner_confirmation(prompt: &str) -> CliResult<Option<String>> {
 static OWNER_PROMPT_INTERRUPTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Write end of the prompt guard's self-pipe, or -1 when no guard
+/// is installed. The signal handler writes one byte here so the
+/// reader waiting in `poll` wakes at once.
+#[cfg(unix)]
+static OWNER_PROMPT_WAKE_WRITE: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+
 #[cfg(unix)]
 extern "C" fn owner_prompt_sigint_handler(_signal: libc::c_int) {
     OWNER_PROMPT_INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let fd = OWNER_PROMPT_WAKE_WRITE.load(std::sync::atomic::Ordering::SeqCst);
+    if fd >= 0 {
+        let byte = [1u8; 1];
+        unsafe {
+            libc::write(fd, byte.as_ptr().cast(), byte.len());
+        }
+    }
 }
 
 /// RAII guard for the owner-set prompt window: installs the
 /// recording SIGINT handler on creation and restores the previous
-/// handler on drop, so the handler never outlives the prompt.
+/// handler on drop, so the handler never outlives the prompt. It
+/// also owns the self-pipe the handler writes to: the read end is
+/// what the prompt read polls on, so a signal recorded on any
+/// thread wakes the reader.
 #[cfg(unix)]
 struct OwnerPromptSigintGuard {
     previous: libc::sigaction,
+    wake_read: libc::c_int,
+    wake_write: libc::c_int,
 }
 
 #[cfg(unix)]
 impl OwnerPromptSigintGuard {
     fn install() -> Self {
         OWNER_PROMPT_INTERRUPTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut fds = [-1; 2];
+        let mut wake_read = -1;
+        let mut wake_write = -1;
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } == 0 {
+            wake_read = fds[0];
+            wake_write = fds[1];
+            OWNER_PROMPT_WAKE_WRITE.store(wake_write, std::sync::atomic::Ordering::SeqCst);
+        }
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         action.sa_sigaction = owner_prompt_sigint_handler as *const () as libc::sighandler_t;
         // No SA_RESTART: a SIGINT arriving while the prompt read
-        // blocks must fail the read with EINTR so the interruption
-        // is noticed instead of the read resuming.
+        // waits must fail the wait with EINTR, so the interruption
+        // is noticed instead of the wait resuming.
         action.sa_flags = 0;
         unsafe {
             libc::sigemptyset(&mut action.sa_mask);
@@ -3153,11 +3190,111 @@ impl OwnerPromptSigintGuard {
         unsafe {
             libc::sigaction(libc::SIGINT, &action, &mut previous);
         }
-        Self { previous }
+        Self {
+            previous,
+            wake_read,
+            wake_write,
+        }
     }
 
-    fn interrupted(interrupted: &std::sync::atomic::AtomicBool) -> bool {
-        interrupted.load(std::sync::atomic::Ordering::SeqCst)
+    fn interrupted() -> bool {
+        OWNER_PROMPT_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Read one line from `fd` for the owner-set prompt, returning
+    /// `Ok(None)` when SIGINT interrupted the read. Waits in `poll`
+    /// on the input and on the guard's self-pipe, so a signal
+    /// recorded on any thread wakes the wait at once; the pipe
+    /// byte is what covers a signal that arrives after the flag
+    /// check but before the wait blocks. Reads through libc
+    /// directly: `std::io::Stdin::read_line` retries after EINTR,
+    /// so it would resume blocking after the signal instead of
+    /// noticing the interruption. A completed line is only
+    /// returned when no interruption was recorded, so Ctrl-C always
+    /// wins over a line typed at the same moment. Invalid UTF-8 is
+    /// an ordinary read error, like `prompt_line`. Bytes after the
+    /// newline in the same read are dropped: nothing else in this
+    /// command reads stdin.
+    fn read_line(&self, fd: std::os::unix::io::RawFd) -> CliResult<Option<String>> {
+        use std::io::ErrorKind;
+        let mut line: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 64];
+        loop {
+            if Self::interrupted() {
+                return Ok(None);
+            }
+            let mut fds = [
+                libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.wake_read,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+            if ready < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    if Self::interrupted() {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                return Err(CliError::general(format!(
+                    "waiting for input failed: {err}"
+                )));
+            }
+            let [input, wake] = &fds;
+            if wake.revents & libc::POLLIN != 0 {
+                return Ok(None);
+            }
+            if input.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) == 0 {
+                continue;
+            }
+            let read = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+            if read < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    if Self::interrupted() {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                return Err(CliError::general(format!("reading input failed: {err}")));
+            }
+            if read == 0 {
+                break;
+            }
+            let Some(bytes) = chunk.get(..read as usize) else {
+                return Err(CliError::general(
+                    "reading input failed: the prompt read returned an unexpected byte count",
+                ));
+            };
+            let mut complete = false;
+            for byte in bytes {
+                line.push(*byte);
+                if *byte == b'\n' {
+                    complete = true;
+                    break;
+                }
+            }
+            if complete {
+                break;
+            }
+        }
+        if Self::interrupted() {
+            return Ok(None);
+        }
+        match String::from_utf8(line) {
+            Ok(text) => Ok(Some(text)),
+            Err(_) => Err(CliError::general(
+                "reading input failed: stream did not contain valid UTF-8",
+            )),
+        }
     }
 }
 
@@ -3167,68 +3304,18 @@ impl Drop for OwnerPromptSigintGuard {
         unsafe {
             libc::sigaction(libc::SIGINT, &self.previous, std::ptr::null_mut());
         }
-    }
-}
-
-/// Read one line from `fd` for the owner-set prompt, returning
-/// `Ok(None)` when SIGINT interrupted the read. Reads through libc
-/// directly: `std::io::Stdin::read_line` retries after EINTR, so it
-/// would resume blocking after the signal instead of noticing the
-/// interruption. A signal that arrives between reads is caught by
-/// the flag check, and a completed line is only returned when no
-/// interruption was recorded, so Ctrl-C always wins over a line
-/// typed at the same moment. Invalid UTF-8 is an ordinary read
-/// error, like `prompt_line`. Bytes after the newline in the same
-/// read are dropped: nothing else in this command reads stdin.
-#[cfg(unix)]
-fn read_owner_confirmation_line(
-    fd: std::os::unix::io::RawFd,
-    interrupted: &std::sync::atomic::AtomicBool,
-) -> CliResult<Option<String>> {
-    use std::io::ErrorKind;
-    let mut line: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 64];
-    loop {
-        if OwnerPromptSigintGuard::interrupted(interrupted) {
-            return Ok(None);
-        }
-        let read = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
-        if read < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == ErrorKind::Interrupted {
-                if OwnerPromptSigintGuard::interrupted(interrupted) {
-                    return Ok(None);
-                }
-                continue;
-            }
-            return Err(CliError::general(format!("reading input failed: {err}")));
-        }
-        if read == 0 {
-            break;
-        }
-        let Some(bytes) = chunk.get(..read as usize) else {
-            return Err(CliError::general(
-                "reading input failed: the prompt read returned an unexpected byte count",
-            ));
-        };
-        let mut complete = false;
-        for byte in bytes {
-            line.push(*byte);
-            if *byte == b'\n' {
-                complete = true;
-                break;
+        OWNER_PROMPT_WAKE_WRITE.store(-1, std::sync::atomic::Ordering::SeqCst);
+        if self.wake_read >= 0 {
+            unsafe {
+                libc::close(self.wake_read);
             }
         }
-        if complete {
-            break;
+        if self.wake_write >= 0 {
+            unsafe {
+                libc::close(self.wake_write);
+            }
         }
     }
-    if OwnerPromptSigintGuard::interrupted(interrupted) {
-        return Ok(None);
-    }
-    String::from_utf8(line)
-        .map(Some)
-        .map_err(|_| CliError::general("reading input failed: stream did not contain valid UTF-8"))
 }
 
 /// The typed confirmation step of `session owner-set`, split out
