@@ -3441,6 +3441,21 @@ fn is_background_terminal(fd: libc::c_int) -> bool {
 /// not buffer lines and VMIN applies: it needs the blocking
 /// read too.
 #[cfg(unix)]
+/// Whether a terminal is noncanonical with VMIN == 0: a
+/// blocking read returns zero after the VTIME elapses (or
+/// immediately when VTIME is 0), but an idle poll never
+/// attempts that read, so the EOF would never arrive. A
+/// noncanonical terminal with VMIN > 0 is not included: the
+/// poll path already preserves its delivery threshold, and a
+/// blocking read would wait for the same threshold.
+fn terminal_has_zero_vmin(fd: libc::c_int) -> bool {
+    let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(fd, &mut termios) } != 0 {
+        return false;
+    }
+    termios.c_lflag & libc::ICANON == 0 && termios.c_cc[libc::VMIN] == 0
+}
+
 fn terminal_needs_blocking_read(fd: libc::c_int) -> bool {
     let mut termios: libc::termios = unsafe { std::mem::zeroed() };
     if unsafe { libc::tcgetattr(fd, &mut termios) } != 0 {
@@ -3451,6 +3466,20 @@ fn terminal_needs_blocking_read(fd: libc::c_int) -> bool {
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let extproc = false;
     termios.c_lflag & libc::ICANON == 0 || extproc
+}
+
+/// Whether a descriptor is a PTY master: TIOCGPTN succeeds
+/// only on a master. A master is read directly, never
+/// reopened by path, since opening its path allocates a
+/// different master that never sees the typed line. The
+/// check is by terminal role, not path spelling, so a ptmx
+/// node outside /dev/ptmx and /dev/pts/ptmx is still caught.
+/// Linux-only: other Unix targets keep the path-spelling
+/// exclusion in the selector below.
+#[cfg(target_os = "linux")]
+fn is_pty_master(fd: libc::c_int) -> bool {
+    let mut ptn: libc::c_uint = 0;
+    unsafe { libc::ioctl(fd, libc::TIOCGPTN, &mut ptn) == 0 }
 }
 
 #[cfg(unix)]
@@ -3529,6 +3558,20 @@ fn open_prompt_input_for(fd: libc::c_int) -> PromptInput {
     }
     let mut name = [0 as libc::c_char; 1024];
     if unsafe { libc::ttyname_r(fd, name.as_mut_ptr(), name.len()) } != 0 {
+        return PromptInput {
+            file: None,
+            nonblocking: false,
+        };
+    }
+    // A PTY master is read directly: reopening its path
+    // would allocate a different master that never sees the
+    // typed line. Detect the master by terminal role
+    // (TIOCGPTN), not by path spelling, so a ptmx node
+    // outside /dev/ptmx and /dev/pts/ptmx is still caught.
+    // The path spellings below stay as a fallback for
+    // targets without the role check.
+    #[cfg(target_os = "linux")]
+    if is_pty_master(fd) {
         return PromptInput {
             file: None,
             nonblocking: false,
@@ -3953,7 +3996,24 @@ impl OwnerPromptSigintGuard {
             // Queued input is still read by the poll path,
             // matching the merge-base blocking read, which
             // also returns queued bytes without a stop.
-            if ready == 0 && line.is_empty() && is_background_terminal(fd) {
+            //
+            // The terminal mode can change while the prompt
+            // waits, too (another process reconfigures it):
+            // a switch to VMIN=0 with VTIME set makes a
+            // blocking read return zero after the timer, but
+            // an idle poll never attempts that read, so the
+            // timed EOF would never arrive. Recheck the mode
+            // on every idle timeout and switch to the
+            // cancellable blocking reader when it now needs
+            // one, preserving the timed EOF. Only VMIN == 0
+            // switches: a noncanonical terminal with VMIN > 0
+            // keeps its delivery threshold on the poll path,
+            // and a blocking read would wait for the same
+            // threshold.
+            if ready == 0
+                && line.is_empty()
+                && (is_background_terminal(fd) || terminal_has_zero_vmin(fd))
+            {
                 return self.read_line_blocking(libc::STDIN_FILENO);
             }
             if ready == 0 && line.is_empty() {
