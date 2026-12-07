@@ -6501,6 +6501,10 @@ mod tests {
         assert!(daemon_args_are_daemon_serve(&equals.map(str::to_owned)));
         let json = ["whandlr", "--json", "daemon", "serve"];
         assert!(daemon_args_are_daemon_serve(&json.map(str::to_owned)));
+        // An explicit empty option value keeps its position, so
+        // the daemon after it is still recognised.
+        let empty_value = ["whandlr", "--token", "", "daemon", "serve"];
+        assert!(daemon_args_are_daemon_serve(&empty_value.map(str::to_owned)));
         // Global options are also accepted between daemon and serve.
         let mid = ["whandlr", "daemon", "--data-dir", "/tmp/whandlr", "serve"];
         assert!(daemon_args_are_daemon_serve(&mid.map(str::to_owned)));
@@ -6560,6 +6564,28 @@ mod tests {
             "a pid that never held the lock must not read as holding it"
         );
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_cmdline_args_keeps_interior_empty_arguments() -> TestResult {
+        // /proc/<pid>/cmdline NUL-terminates every argument, so an
+        // explicit empty value is a real argument: dropping it
+        // shifts the list and the daemon after it is not
+        // recognised. Spawn a process with an empty argument and
+        // read its command line back through the production path.
+        let mut child = std::process::Command::new("sleep")
+            .args(["", "30"])
+            .spawn()?;
+        let args = daemon_cmdline_args(child.id() as i32).unwrap_or_default();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(
+            args,
+            ["sleep", "", "30"].map(str::to_owned).to_vec(),
+            "an interior empty argument must keep its position"
+        );
         Ok(())
     }
 
