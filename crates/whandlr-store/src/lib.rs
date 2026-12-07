@@ -3170,6 +3170,29 @@ impl Store {
         self.upsert_message_inner(session, msg, true)
     }
 
+    // Clear a row's publication mark after the snapshot that
+    // carried it was sent to the hub. The mark survives the
+    // snapshot call itself on purpose: the snapshot is only a
+    // promise to publish, and an interruption between the store
+    // commit and the hub send must leave the mark for a later
+    // redelivery to recover. The publisher calls this after a
+    // successful send; a redelivery that changes nothing then
+    // publishes nothing.
+    pub fn clear_pending_publish(
+        &self,
+        session: &SessionId,
+        chat: &Jid,
+        id: &MessageId,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE messages SET pending_publish = 0 \
+             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+            params![session.as_str(), chat.as_str(), id.0],
+        )?;
+        Ok(())
+    }
+
     fn upsert_message_inner(
         &self,
         session: &SessionId,
@@ -3540,8 +3563,11 @@ impl Store {
         // the comparison above sees no change in this call. The
         // merge marks such a row, and the mark is what this call
         // publishes: the redelivery is the only live chance to
-        // surface the merged survivor, and the mark is cleared
-        // below once the row is published.
+        // surface the merged survivor. The mark is not cleared
+        // here: the snapshot is only a promise to publish, and
+        // the publisher clears it with clear_pending_publish
+        // after the hub send, so an interruption between the two
+        // leaves the mark for a later redelivery to recover.
         let pending = surviving_pending != 0;
         let enriched =
             if want_snapshot && !stored && (prior_snapshot.as_ref() != Some(&after) || pending) {
@@ -3549,13 +3575,6 @@ impl Store {
             } else {
                 None
             };
-        if want_snapshot && pending && (stored || enriched.is_some()) {
-            tx.execute(
-                "UPDATE messages SET pending_publish = 0 \
-                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
-                params![session.as_str(), chat_jid.as_str(), msg.id.0],
-            )?;
-        }
         tx.commit()?;
         Ok((stored, enriched))
     }
@@ -4619,7 +4638,10 @@ impl Store {
         }
         // The stored row's announced fields, read inside the
         // same transaction when this edit is the one stored, for
-        // the snapshot variant.
+        // the snapshot variant. The publication mark is not
+        // cleared here: the snapshot is only a promise to
+        // publish, and the publisher clears it with
+        // clear_pending_publish after the hub send.
         let snapshot = if stale_edit || !want_snapshot {
             None
         } else {
@@ -4630,13 +4652,6 @@ impl Store {
                 target_id,
             )?)
         };
-        if snapshot.is_some() {
-            tx.execute(
-                "UPDATE messages SET pending_publish = 0 \
-                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
-                params![session.as_str(), chat_jid.as_str(), target_id],
-            )?;
-        }
         tx.commit()?;
         Ok((!stale_edit, snapshot))
     }
@@ -5647,7 +5662,10 @@ impl Store {
         // this edit left, never a later writer's content picked
         // up by a separate read after the commit. Body only
         // callers discard the snapshot, so their writes do not
-        // depend on the read.
+        // depend on the read. The publication mark is not
+        // cleared here: the snapshot is only a promise to
+        // publish, and the publisher clears it with
+        // clear_pending_publish after the hub send.
         let snapshot = if want_snapshot {
             Some(edit_snapshot(
                 &tx,
@@ -5658,13 +5676,6 @@ impl Store {
         } else {
             None
         };
-        if snapshot.is_some() {
-            tx.execute(
-                "UPDATE messages SET pending_publish = 0 \
-                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
-                params![session.as_str(), chat.as_str(), target.0],
-            )?;
-        }
         tx.commit()?;
         Ok((EditOutcome::Applied, snapshot))
     }

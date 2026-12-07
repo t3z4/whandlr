@@ -982,7 +982,38 @@ impl SessionActor {
                         }
                     }
                 }
+                // The publication mark on the stored row is
+                // cleared only after the hub send: the store call
+                // above returns a snapshot as a promise to
+                // publish, and an interruption between the store
+                // commit and the send must leave the mark for a
+                // later redelivery to recover. The row is the
+                // edit's target when the delivery is an edit, and
+                // the delivery itself otherwise. A failed clear
+                // only republishes the current content on the next
+                // redelivery, so it warns instead of failing the
+                // event.
+                let row_id = message
+                    .edit_of
+                    .clone()
+                    .unwrap_or_else(|| message.id.clone());
                 self.publish(event);
+                if let Err(err) =
+                    self.store.clear_pending_publish(&self.id, &message.chat_jid, &row_id)
+                {
+                    let kind = match &err {
+                        whandlr_store::StoreError::Sqlite(_) => "sqlite",
+                        whandlr_store::StoreError::Json(_) => "json",
+                        whandlr_store::StoreError::NotFound(_) => "not_found",
+                        whandlr_store::StoreError::TooBroad(_) => "too_broad",
+                        whandlr_store::StoreError::InvalidPath(_) => "invalid_path",
+                    };
+                    tracing::warn!(
+                        session = %self.id,
+                        error_kind = kind,
+                        "failed to clear pending publish mark after publishing; a later redelivery will republish"
+                    );
+                }
             }
             EventKind::Connection => {
                 let reported = event.state;
