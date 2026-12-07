@@ -3452,16 +3452,14 @@ impl Daemon {
             &pn.masked(),
         )?;
         let previous = self.store.owner_jid(id)?;
-        // Adopt a LID from history only when the mapping is
-        // unambiguous; with several historical LIDs a new owner
-        // starts with no LID and the next live bind presents the
-        // current one. Re-confirming the bound owner keeps the
-        // stored LID: Store::set_owner preserves it inside its
-        // own transaction when no LID is supplied for the bound
-        // owner, so a live bind rotating the LID mid-command
-        // cannot have a stale value written back over it.
-        let lid = self.store.lid_for_pn_unambiguous(id, &pn)?;
-        self.store.set_owner(id, &pn, lid.as_ref())?;
+        // The LID is derived from history inside the store
+        // transaction that writes the owner, so a live bind cannot
+        // rotate it between a lookup and the write and have the
+        // stale value written back over it. An unambiguous history
+        // adopts its one LID; an ambiguous one keeps the stored
+        // LID when the requested owner is already bound and stores
+        // none for a different owner.
+        self.store.set_owner_deriving_lid(id, &pn)?;
         let hash = content_hash(&self.audit_key, "owner_change");
         // The success row's target carries both owners, masked, old
         // first, so an operator can reconstruct the change from the

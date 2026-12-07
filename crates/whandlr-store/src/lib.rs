@@ -7117,8 +7117,19 @@ impl Store {
         pn: &Jid,
     ) -> Result<Option<Jid>, StoreError> {
         let conn = self.lock();
+        let tx = conn.unchecked_transaction()?;
+        Self::lid_for_pn_unambiguous_tx(&tx, session, pn)
+    }
+
+    /// The LID half of `lid_for_pn_unambiguous`, read inside a
+    /// transaction the caller already holds.
+    fn lid_for_pn_unambiguous_tx(
+        tx: &Transaction,
+        session: &SessionId,
+        pn: &Jid,
+    ) -> Result<Option<Jid>, StoreError> {
         let mut stmt =
-            conn.prepare("SELECT DISTINCT lid FROM lid_pn_map WHERE session = ?1 AND pn = ?2")?;
+            tx.prepare("SELECT DISTINCT lid FROM lid_pn_map WHERE session = ?1 AND pn = ?2")?;
         let rows = stmt.query_map(params![session.as_str(), pn.as_str()], |row| {
             row.get::<_, String>(0)
         })?;
@@ -7332,23 +7343,65 @@ impl Store {
         // a failure partway must not leave the new owner number
         // persisted next to the previous owner's LID.
         let tx = conn.unchecked_transaction()?;
-        // Read the bound owner inside this transaction, before the
-        // write below replaces it: when the requested owner is the
-        // one already bound, a missing LID means "keep what is
-        // stored", not "clear it". Reading it here keeps a live
-        // bind that rotates the LID between a caller's read and
-        // this write from having the stale value written back.
-        let previous = {
-            let mut stmt =
-                tx.prepare("SELECT value FROM session_meta WHERE session = ?1 AND key = ?2")?;
-            let mut rows = stmt.query_map(params![session.as_str(), "owner_jid"], |row| {
-                row.get::<_, String>(0)
-            })?;
-            match rows.next() {
-                Some(raw) => Some(raw?),
-                None => None,
-            }
-        };
+        let previous = Self::owner_jid_in_tx(&tx, session)?;
+        Self::set_owner_in_tx(&tx, session, pn, lid, previous.as_deref())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Change the trusted owner principal, deriving the LID from
+    /// history inside the same transaction that writes the owner.
+    /// Deriving it in a separate call first leaves a window where
+    /// a live bind rotates the LID and the stale derived value is
+    /// then written back over the current one; doing both here,
+    /// under one store lock in one transaction, closes it. The
+    /// derived LID follows the same rules as `set_owner`: an
+    /// unambiguous history adopts its one LID, an ambiguous one
+    /// keeps the stored LID for the bound owner and stores none
+    /// for a different owner.
+    pub fn set_owner_deriving_lid(
+        &self,
+        session: &SessionId,
+        pn: &Jid,
+    ) -> Result<(), StoreError> {
+        let conn = self.lock();
+        let tx = conn.unchecked_transaction()?;
+        let lid = Self::lid_for_pn_unambiguous_tx(&tx, session, pn)?;
+        let lid = lid.filter(|lid| lid.kind() == JidKind::Lid);
+        let previous = Self::owner_jid_in_tx(&tx, session)?;
+        Self::set_owner_in_tx(&tx, session, pn, lid.as_ref(), previous.as_deref())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The owner bound before a change, read inside the caller's
+    /// transaction so the same-owner decision and the write cannot
+    /// be separated by a concurrent bind.
+    fn owner_jid_in_tx(
+        tx: &Transaction,
+        session: &SessionId,
+    ) -> Result<Option<String>, StoreError> {
+        let mut stmt =
+            tx.prepare("SELECT value FROM session_meta WHERE session = ?1 AND key = ?2")?;
+        let mut rows = stmt.query_map(params![session.as_str(), "owner_jid"], |row| {
+            row.get::<_, String>(0)
+        })?;
+        match rows.next() {
+            Some(raw) => Ok(Some(raw?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Write the owner row and apply one LID decision inside the
+    /// caller's transaction. `previous` is the owner bound before
+    /// this write, read in the same transaction.
+    fn set_owner_in_tx(
+        tx: &Transaction,
+        session: &SessionId,
+        pn: &Jid,
+        lid: Option<&Jid>,
+        previous: Option<&str>,
+    ) -> Result<(), StoreError> {
         tx.execute(
             "INSERT INTO session_meta (session, key, value) VALUES (?1, 'owner_jid', ?2) \
              ON CONFLICT (session, key) DO UPDATE SET value = excluded.value",
@@ -7382,7 +7435,7 @@ impl Store {
                 // several historical LIDs no caller can say which
                 // one is current, and the stored one is the live
                 // bind's current one.
-                if previous.as_deref() != Some(pn.as_str()) {
+                if previous != Some(pn.as_str()) {
                     tx.execute(
                         "DELETE FROM session_meta WHERE session = ?1 AND key = 'owner_lid'",
                         params![session.as_str()],
@@ -7390,7 +7443,6 @@ impl Store {
                 }
             }
         }
-        tx.commit()?;
         Ok(())
     }
 
