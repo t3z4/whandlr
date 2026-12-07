@@ -7634,8 +7634,10 @@ mod tests {
         // An interrupted prompt cancels with the interruption
         // rejection, not the mismatch message.
         let guard = OwnerPromptSigintGuard::install();
-        let err =
-            dispatch_owner_set_prompt(&dir, &sid, &new_owner, digits, Ok(None), guard).unwrap_err();
+        let err = match dispatch_owner_set_prompt(&dir, &sid, &new_owner, digits, Ok(None), guard) {
+            Ok(()) => return Err("an interrupted prompt must cancel the change".into()),
+            Err(err) => err,
+        };
         assert_eq!(err.code, EXIT_REJECTED);
         assert_eq!(err.message, "owner change cancelled: interrupted");
         assert_eq!(
@@ -7647,15 +7649,17 @@ mod tests {
         // interruption: same exit and denial count, but the
         // mismatch message.
         let guard = OwnerPromptSigintGuard::install();
-        let err = dispatch_owner_set_prompt(
+        let err = match dispatch_owner_set_prompt(
             &dir,
             &sid,
             &new_owner,
             digits,
             Ok(Some(String::new())),
             guard,
-        )
-        .unwrap_err();
+        ) {
+            Ok(()) => return Err("an empty answer must be a mismatch".into()),
+            Err(err) => err,
+        };
         assert_eq!(err.code, EXIT_REJECTED);
         assert_eq!(
             err.message,
