@@ -14583,7 +14583,10 @@ mod tests {
             )
             .unwrap();
         let snapshot = snapshot.expect("an applied edit returns its snapshot");
-        assert_eq!(snapshot.id.0, "m1", "the chained snapshot names the canonical row");
+        assert_eq!(
+            snapshot.id.0, "m1",
+            "the chained snapshot names the canonical row"
+        );
         // A redelivery recovers the same row's snapshot.
         let (outcome, snapshot) = store
             .apply_edit_delivery_snapshot(
@@ -14599,10 +14602,7 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, EditOutcome::Duplicate);
         let snapshot = snapshot.expect("the duplicate recovers the stored row");
-        assert_eq!(
-            snapshot.id.0, "m1",
-            "the recovered snapshot names its row"
-        );
+        assert_eq!(snapshot.id.0, "m1", "the recovered snapshot names its row");
     }
 
     // CodeRabbit round 43, review 6214627875, lib.rs:5199-5205:
