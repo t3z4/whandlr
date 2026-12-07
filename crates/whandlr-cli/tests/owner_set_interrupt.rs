@@ -40,7 +40,9 @@ fn owner_set_interrupt_audits_through_the_cli() {
     let old = Jid::parse("15550100001@s.whatsapp.net").expect("old owner");
     {
         let store = Store::open(&db).expect("open store");
-        store.register_session(&sid, false).expect("register session");
+        store
+            .register_session(&sid, false)
+            .expect("register session");
         store.set_owner(&sid, &old, None).expect("set owner");
     }
     let mut master = 0;
