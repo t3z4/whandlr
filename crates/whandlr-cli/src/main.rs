@@ -7120,9 +7120,7 @@ mod tests {
         let rest = Rest::new(&cli_for("https://127.0.0.1:9741")).map_err(bx)?;
         let err = match rest.require_daemon().await {
             Ok(()) => {
-                return Err(
-                    "an HTTPS client without a daemon certificate must refuse".into(),
-                );
+                return Err("an HTTPS client without a daemon certificate must refuse".into());
             }
             Err(err) => err,
         };
