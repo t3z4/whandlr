@@ -7364,10 +7364,7 @@ mod tests {
             "reading the pty slave name failed"
         );
         let ioctl_only = unsafe { libc::open(name.as_ptr(), 3) };
-        assert!(
-            ioctl_only >= 0,
-            "opening the pty slave ioctl-only failed"
-        );
+        assert!(ioctl_only >= 0, "opening the pty slave ioctl-only failed");
         let input = open_prompt_input_for(ioctl_only);
         assert!(
             input.file.is_none(),
