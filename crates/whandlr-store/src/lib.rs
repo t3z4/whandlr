@@ -4071,6 +4071,28 @@ impl Store {
             if watermark_identity_match {
                 replay_record = delivery_payload_hash.clone();
             }
+            // The same settled key rule as the normal edit path:
+            // a no-id delivery at the stored key that keeps the
+            // stored caption while swapping the media is a replay
+            // of a displaced payload even when the displacement
+            // record is missing, when a merge recorded a discarded
+            // body at this key.
+            let settled_key_swap = msg.body.is_some()
+                && msg.body == stored_body
+                && msg.media.is_some()
+                && !media_matches
+                && tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM superseded_edits \
+                     WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                       AND edit_ts = ?4)",
+                    params![
+                        session.as_str(),
+                        chat_jid.as_str(),
+                        target_id,
+                        order_key
+                    ],
+                    |row| row.get::<_, i64>(0),
+                )? != 0;
             // A replay must rest on an accepted edit: a
             // confirmed marker, an accepted payload identity, or
             // a discard record. A media less delivery keeps the
@@ -4087,7 +4109,8 @@ impl Store {
                     || stored_edited == 1
                     || accepted_identity.is_some()
                     || payload_discarded
-                    || body_discarded)
+                    || body_discarded
+                    || settled_key_swap)
                 && (payload_discarded
                     || identity_matches
                     || watermark_identity_match
@@ -4097,7 +4120,8 @@ impl Store {
                             && stored_media_from_edit != 1
                             && delivery_payload_hash.as_ref()
                                 != accepted_identity.as_ref().map(|(hash, _)| hash)))
-                    || body_discarded);
+                    || body_discarded
+                    || settled_key_swap);
             order_key < stored_edit_ts
         } else {
             false
@@ -5137,6 +5161,52 @@ impl Store {
                         tx.commit()?;
                         return Ok((EditOutcome::Duplicate, None));
                     }
+                }
+            }
+        }
+        // A no-id delivery at the stored key that keeps the
+        // stored caption while swapping the media is a replay of
+        // a payload a merge or a later edit displaced, even when
+        // the displacement record itself is missing: the legacy
+        // displaced-payload write records nothing when the
+        // backfill left the legacy acceptance key unknown, so a
+        // superseded legacy photo can return with no record to
+        // refuse it. The key being settled is the evidence that
+        // remains: a merge recorded a discarded body at this key,
+        // so the key's adjudication is done, and a media swap
+        // that carries no edit id to prove it is a fresh edit is
+        // refused as that displaced payload. A delivery with a
+        // distinct edit id still applies below, and a key with
+        // no discard record at all still takes a genuinely new
+        // media only edit.
+        if edit_id.is_none() {
+            if let (Some(edit_ts), Some(_)) = (edit_ts, &media_update) {
+                if edit_ts == stored_edit_ts
+                    && stored_body.as_deref() == Some(new_body)
+                    && delivery_payload_hash.as_deref() != stored_payload_hash.as_deref()
+                    && tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM superseded_edits \
+                         WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                           AND edit_ts = ?4)",
+                        params![
+                            session.as_str(),
+                            chat.as_str(),
+                            target.0,
+                            edit_ts
+                        ],
+                        |row| row.get::<_, i64>(0),
+                    )? != 0
+                {
+                    if let Some(addressed) = addressed_id {
+                        delete_confirmed_envelope_row(
+                            &tx,
+                            session.as_str(),
+                            chat.as_str(),
+                            &addressed.0,
+                        )?;
+                    }
+                    tx.commit()?;
+                    return Ok((EditOutcome::Duplicate, None));
                 }
             }
         }
