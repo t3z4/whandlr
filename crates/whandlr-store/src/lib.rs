@@ -366,8 +366,8 @@ fn literal_row_matches_delivery(
         return Ok(false);
     };
     let key_known = literal_keyed.unwrap_or(0) != 0;
-    let key_matches = (literal_edited == 1 || literal_edited == -1)
-        && !(key_known && literal_body_ts != edit_ts);
+    let key_matches =
+        (literal_edited == 1 || literal_edited == -1) && !(key_known && literal_body_ts != edit_ts);
     if body.as_deref() != Some(new_body) || !key_matches || literal_body_edit_id.is_some() {
         return Ok(false);
     }
