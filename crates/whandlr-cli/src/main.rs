@@ -1935,6 +1935,26 @@ fn daemon_send_sigterm(pid: i32) -> Result<(), SignalFailure> {
     ))
 }
 
+/// The error for a signal that proved the recorded daemon is
+/// gone, from what removing its pid file did: a record replaced
+/// since the plan read it means a daemon may have started since,
+/// so the stop is refused with retry guidance instead of
+/// reporting that no daemon is running. The menu maps only the
+/// confirmed-absence error to a zero exit.
+fn daemon_stop_absent_error(pid: i32, removal: PidFileRemoval) -> CliError {
+    match removal {
+        PidFileRemoval::Replaced => CliError::general(
+            "the pid file changed while stop was checking it, so it was kept; a daemon may have started since, retry `whandlr daemon stop`",
+        ),
+        PidFileRemoval::Removed => CliError::no_daemon(format!(
+            "daemon process {pid} is not running (removed the stale pid file)"
+        )),
+        PidFileRemoval::Missing => {
+            CliError::no_daemon(format!("daemon process {pid} is not running"))
+        }
+    }
+}
+
 fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
     let dir = data_dir(cli);
     let pid_path = dir.join("daemon.pid");
@@ -1948,18 +1968,8 @@ fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
                         Ok(())
                     }
                     Err(SignalFailure::Absent) => {
-                        let removed = matches!(
-                            remove_pid_file_if_unchanged(&dir, &pid.to_string()),
-                            PidFileRemoval::Removed
-                        );
-                        Err(CliError::no_daemon(format!(
-                            "daemon process {pid} is not running{}",
-                            if removed {
-                                " (removed the stale pid file)"
-                            } else {
-                                ""
-                            }
-                        )))
+                        let removal = remove_pid_file_if_unchanged(&dir, &pid.to_string());
+                        Err(daemon_stop_absent_error(pid, removal))
                     }
                     Err(SignalFailure::Denied) => Err(CliError::general(format!(
                         "cannot signal the daemon (pid {pid}): permission denied; it is still running, stop it with Ctrl-C in its terminal"
@@ -6785,6 +6795,25 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn daemon_stop_absent_error_refuses_a_replaced_record() {
+        let replaced = daemon_stop_absent_error(4242, PidFileRemoval::Replaced);
+        assert_eq!(
+            replaced.code, EXIT_GENERAL,
+            "a replaced record must not report that no daemon is running"
+        );
+        let removed = daemon_stop_absent_error(4242, PidFileRemoval::Removed);
+        assert_eq!(
+            removed.code, EXIT_NO_DAEMON,
+            "a removed stale record is a confirmed absence"
+        );
+        let missing = daemon_stop_absent_error(4242, PidFileRemoval::Missing);
+        assert_eq!(
+            missing.code, EXIT_NO_DAEMON,
+            "an already missing record is a confirmed absence"
+        );
     }
 
     #[test]
