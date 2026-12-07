@@ -1742,6 +1742,12 @@ enum DaemonStopDecision {
     /// later stop can retry once process visibility is restored.
     /// An unverified pid is not proof that the daemon is gone.
     CannotVerify,
+    /// The pid file named a different pid by the time stop went to
+    /// remove it: a daemon may have started since, so the record
+    /// is kept and nothing is reported as not running. The menu
+    /// reports this as a refusal, with the retry instructions,
+    /// rather than exiting as if the daemon were stopped.
+    PidFileReplaced,
 }
 
 /// Decide what `daemon stop` may do from the raw pid file contents and
@@ -1817,21 +1823,49 @@ fn daemon_stop_plan_with(
     }
     if decision == DaemonStopDecision::StalePidFile {
         if let Some(raw) = raw.as_deref() {
-            remove_pid_file_if_unchanged(dir, raw);
+            // The removal is decided by the same read that gates
+            // it: if the record changed since the plan read it, a
+            // daemon may have started since, so the plan refuses
+            // rather than reporting that no daemon is running.
+            // A record that is already gone needs no removal.
+            match remove_pid_file_if_unchanged(dir, raw) {
+                PidFileRemoval::Removed | PidFileRemoval::Missing => {}
+                PidFileRemoval::Replaced => {
+                    decision = DaemonStopDecision::PidFileReplaced;
+                }
+            }
         }
     }
     decision
 }
 
+/// What removing the pid file did: it held `expected` and was
+/// removed, it was already gone, or it named a different pid by
+/// then, or the removal could not be carried out, and was kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PidFileRemoval {
+    Removed,
+    Missing,
+    Replaced,
+}
+
 /// Remove the pid file only if it still holds `expected`: a new
 /// daemon may have published its own pid there since the plan read
 /// it, and unlinking then would orphan the new daemon's record.
-/// Returns whether the file was removed.
-fn remove_pid_file_if_unchanged(dir: &std::path::Path, expected: &str) -> bool {
+/// Returns what happened, so the caller can tell a retired record
+/// from one that was kept.
+fn remove_pid_file_if_unchanged(dir: &std::path::Path, expected: &str) -> PidFileRemoval {
     let pid_path = dir.join("daemon.pid");
     match read_file_guarded(&pid_path) {
-        Ok(current) if current.trim() == expected.trim() => std::fs::remove_file(&pid_path).is_ok(),
-        _ => false,
+        Ok(current) if current.trim() == expected.trim() => {
+            if std::fs::remove_file(&pid_path).is_ok() {
+                PidFileRemoval::Removed
+            } else {
+                PidFileRemoval::Replaced
+            }
+        }
+        Ok(_) => PidFileRemoval::Replaced,
+        Err(_) => PidFileRemoval::Missing,
     }
 }
 
@@ -1850,7 +1884,10 @@ fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
                     println!("sent SIGTERM to the whandlr daemon (pid {pid})");
                     return Ok(());
                 }
-                let removed = remove_pid_file_if_unchanged(&dir, &pid.to_string());
+                let removed = matches!(
+                    remove_pid_file_if_unchanged(&dir, &pid.to_string()),
+                    PidFileRemoval::Removed
+                );
                 Err(CliError::no_daemon(format!(
                     "daemon process {pid} is not running{}",
                     if removed {
@@ -1883,6 +1920,9 @@ fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
         )),
         DaemonStopDecision::CannotVerify => Err(CliError::general(
             "a daemon appears to be running (its lock is held) but its process could not be verified, so no process was signalled and the pid file was kept; stop the daemon with Ctrl-C in its terminal",
+        )),
+        DaemonStopDecision::PidFileReplaced => Err(CliError::general(
+            "the pid file changed while stop was checking it, so it was kept; a daemon may have started since, retry `whandlr daemon stop`",
         )),
     }
 }
@@ -6581,7 +6621,11 @@ mod tests {
             },
             |_| DaemonIdentity::NotDaemon,
         );
-        assert_eq!(decision, DaemonStopDecision::StalePidFile);
+        assert_eq!(
+            decision,
+            DaemonStopDecision::PidFileReplaced,
+            "a pid file replaced while the plan ran must not be reported as not running"
+        );
         assert_eq!(
             std::fs::read_to_string(dir.join("daemon.pid"))?,
             "9999",
@@ -6595,17 +6639,28 @@ mod tests {
     fn remove_pid_file_if_unchanged_only_removes_a_matching_record() -> TestResult {
         let dir = guard_temp_dir("remove-pid-unchanged");
         std::fs::write(dir.join("daemon.pid"), "4242")?;
-        assert!(remove_pid_file_if_unchanged(&dir, "4242"));
+        assert_eq!(
+            remove_pid_file_if_unchanged(&dir, "4242"),
+            PidFileRemoval::Removed
+        );
         assert!(
             !dir.join("daemon.pid").exists(),
             "a matching pid file must be removed"
         );
         std::fs::write(dir.join("daemon.pid"), "4242")?;
-        assert!(!remove_pid_file_if_unchanged(&dir, "9999"));
+        assert_eq!(
+            remove_pid_file_if_unchanged(&dir, "9999"),
+            PidFileRemoval::Replaced
+        );
         assert_eq!(
             std::fs::read_to_string(dir.join("daemon.pid"))?,
             "4242",
             "a pid file naming another pid must be kept"
+        );
+        let _ = std::fs::remove_file(dir.join("daemon.pid"));
+        assert_eq!(
+            remove_pid_file_if_unchanged(&dir, "4242"),
+            PidFileRemoval::Missing
         );
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
@@ -6690,10 +6745,21 @@ mod tests {
     #[test]
     fn daemon_pid_identity_refuses_a_non_daemon_process() {
         let dir = guard_temp_dir("is-daemon-refuse");
+        // On the lossy `ps` fallback a non-matching command line
+        // is unknown, not a refusal, so the expectation follows
+        // the platform: Linux and macOS keep exact boundaries.
+        let expected = if cfg!(all(
+            unix,
+            not(any(target_os = "linux", target_os = "macos"))
+        )) {
+            DaemonIdentity::Unknown
+        } else {
+            DaemonIdentity::NotDaemon
+        };
         assert_eq!(
             daemon_pid_identity(&dir, std::process::id() as i32),
-            DaemonIdentity::NotDaemon,
-            "the test process is not a daemon serve"
+            expected,
+            "the test process must not read as the daemon"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6990,6 +7056,9 @@ mod tests {
         // The pid file names this live test process, which is not a
         // daemon: a held lock alone must never authorize a signal
         // to it, whatever process the stale pid was recycled to.
+        // On the lossy `ps` fallback the identity check cannot
+        // tell, so the plan refuses with CannotVerify and keeps
+        // the pid file instead of retiring it as stale.
         let dir = guard_temp_dir("stop-not-daemon");
         std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
         let lock_file = std::fs::OpenOptions::new()
@@ -6999,15 +7068,30 @@ mod tests {
             .open(dir.join("daemon.lock"))?;
         lock_file.try_lock_exclusive()?;
         let decision = daemon_stop_plan(&dir);
-        assert_eq!(
-            decision,
-            DaemonStopDecision::StalePidFile,
-            "a pid that is not the daemon must never be signalled"
-        );
-        assert!(
-            !dir.join("daemon.pid").exists(),
-            "the stale pid file must be removed"
-        );
+        if cfg!(all(
+            unix,
+            not(any(target_os = "linux", target_os = "macos"))
+        )) {
+            assert_eq!(
+                decision,
+                DaemonStopDecision::CannotVerify,
+                "a pid that cannot be verified must not be signalled"
+            );
+            assert!(
+                dir.join("daemon.pid").exists(),
+                "the pid file must be kept when the pid cannot be verified"
+            );
+        } else {
+            assert_eq!(
+                decision,
+                DaemonStopDecision::StalePidFile,
+                "a pid that is not the daemon must never be signalled"
+            );
+            assert!(
+                !dir.join("daemon.pid").exists(),
+                "the stale pid file must be removed"
+            );
+        }
         let _ = lock_file.unlock();
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

@@ -143,6 +143,7 @@ fn offline_owner_is_full_when_no_daemon_is_running() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
 #[test]
 fn offline_owner_is_masked_when_the_lock_cannot_be_judged() {
     // A lock file that exists yet cannot be judged, here a symlink
@@ -152,7 +153,6 @@ fn offline_owner_is_masked_when_the_lock_cannot_be_judged() {
     // not running and the lock state alone decides this.
     let dir = temp_dir("owner-lock-indeterminate");
     bind_owner(&dir);
-    #[cfg(unix)]
     std::os::unix::fs::symlink("/nonexistent-whandlr-lock", dir.join("daemon.lock"))
         .expect("link daemon.lock");
 
