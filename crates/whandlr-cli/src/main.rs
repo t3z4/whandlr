@@ -7592,6 +7592,88 @@ mod tests {
     }
 
 
+    #[cfg(unix)]
+    #[test]
+    fn owner_set_prompt_dispatch_distinguishes_interruption_from_a_mismatch() -> TestResult {
+        // The prompt-result dispatch must send an interrupted
+        // prompt to the interruption rejection and an empty
+        // answer to the mismatch rejection: both exit 4, leave
+        // the owner unchanged, and write one denial, so the
+        // end-to-end assertions alone cannot tell them apart.
+        // This checks the dispatch itself, deterministically,
+        // on the returned rejection, not on best-effort stderr.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let dir = guard_temp_dir("owner-set-dispatch");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-set-dispatch").map_err(bx)?;
+        let old = Jid::parse("15550100001@s.whatsapp.net").map_err(bx)?;
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        let digits = "15550100009";
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+            store.set_owner(&sid, &old, None).map_err(bx)?;
+        }
+        let deny_count = |db: &std::path::Path| -> Result<usize, Box<dyn std::error::Error>> {
+            let store = Store::open(db).map_err(bx)?;
+            let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
+            Ok(rows
+                .iter()
+                .filter(|row| row.action == "owner_change" && row.decision == "deny")
+                .count())
+        };
+        // An interrupted prompt cancels with the interruption
+        // rejection, not the mismatch message.
+        let guard = OwnerPromptSigintGuard::install();
+        let err = dispatch_owner_set_prompt(&dir, &sid, &new_owner, digits, Ok(None), guard)
+            .unwrap_err();
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert_eq!(err.message, "owner change cancelled: interrupted");
+        assert_eq!(deny_count(&db)?, 1, "an interrupted prompt must write one denial");
+        // An empty answer is a typed mismatch, not an
+        // interruption: same exit and denial count, but the
+        // mismatch message.
+        let guard = OwnerPromptSigintGuard::install();
+        let err = dispatch_owner_set_prompt(
+            &dir,
+            &sid,
+            &new_owner,
+            digits,
+            Ok(Some(String::new())),
+            guard,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert_eq!(
+            err.message,
+            "owner change cancelled: the typed number did not match"
+        );
+        assert_eq!(deny_count(&db)?, 2, "an empty answer must write a second denial");
+        // A matching answer confirms and writes no denial.
+        let guard = OwnerPromptSigintGuard::install();
+        dispatch_owner_set_prompt(
+            &dir,
+            &sid,
+            &new_owner,
+            digits,
+            Ok(Some(digits.to_string())),
+            guard,
+        )
+        .map_err(bx)?;
+        assert_eq!(deny_count(&db)?, 2, "a matching answer must write no denial");
+        let store = Store::open(&db).map_err(bx)?;
+        assert_eq!(
+            store.owner_jid(&sid).map_err(bx)?,
+            Some(old),
+            "neither a cancellation nor a mismatch must move the owner"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
     /// Install the default SIGINT disposition for a handler test:
     /// the test binary may be launched with SIGINT ignored (a
     /// backgrounded shell ignores it), and the guard only installs
