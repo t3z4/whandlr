@@ -1213,14 +1213,11 @@ impl Rest {
         let url = format!("{}/v1/health", self.base);
         match client.get(&url).send().await {
             Ok(response) if response.status().is_success() => RestHealth::Up,
-            Ok(response) => {
-                RestHealth::Unknown(format!("daemon returned {}", response.status()))
-            }
+            Ok(response) => RestHealth::Unknown(format!("daemon returned {}", response.status())),
             Err(err) if connection_refused(&err) => RestHealth::Down,
-            Err(err) => RestHealth::Unknown(format!(
-                "cannot reach the daemon at {}: {err}",
-                self.base
-            )),
+            Err(err) => {
+                RestHealth::Unknown(format!("cannot reach the daemon at {}: {err}", self.base))
+            }
         }
     }
 
