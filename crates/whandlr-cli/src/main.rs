@@ -7457,6 +7457,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_owner_reports_the_build_error_when_the_local_session_is_absent() -> TestResult {
+        // With an HTTPS API URL and no daemon certificate, an owner
+        // lookup for a session the local registry does not hold must
+        // report the client build error, not a "not bound yet": the
+        // daemon may hold the session and its owner.
+        let dir = guard_temp_dir("b41-owner-miss");
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: Some(Command::Session {
+                action: SessionCommand::Owner {
+                    id: "main".to_owned(),
+                },
+            }),
+        };
+        let result = run(&cli).await;
+        let err = match result {
+            Ok(()) => {
+                return Err("session owner must fail without a daemon certificate".into());
+            }
+            Err(err) => err,
+        };
+        assert!(
+            err.message.contains("no daemon certificate was found"),
+            "session owner must keep the certificate refusal instead of a local not-bound answer: {}",
+            err.message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_owner_keeps_the_unbound_result_for_an_existing_session_without_an_owner() -> TestResult {
+        // The probe error is only for a missing local session: a
+        // session the registry holds, without an owner, keeps the
+        // unbound result even when the daemon state is unverified.
+        let dir = guard_temp_dir("b41-owner-unbound");
+        let sid = SessionId::new("main").map_err(bx)?;
+        {
+            let store = Store::open(&dir.join("whandlr.db")).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+        }
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: Some(Command::Session {
+                action: SessionCommand::Owner {
+                    id: "main".to_owned(),
+                },
+            }),
+        };
+        run(&cli).await.map_err(bx)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn local_only_token_create_skips_the_rest_client_build() -> TestResult {
         // B41: with an HTTPS API URL and no daemon certificate in the
         // data dir, building the REST client refuses. A local-only
