@@ -126,6 +126,9 @@ and the result:
 
 - `owner_bind`: a session's trusted owner was bound at pairing
   completion (target is the masked owner number, result `bound`).
+  The bind and its audit row commit in one transaction, so a
+  failed audit write leaves the owner unbound and the next link
+  retries the bind instead of leaving a bound owner with no row.
 - `owner_change`: a local owner change succeeded (result `done`;
   the success row records the old and the new owner, each masked,
   in `old -> new` form, so the masked transition is recorded in
@@ -138,8 +141,9 @@ and the result:
   owner, each masked, in `old -> new` form, or just the attempted
   owner masked when no owner was bound, the attempted owner
   equals the bound owner, or the bound owner could not be read).
-- `token_create`: a token mint succeeded on the daemon path. The
-  raw token and its hash never enter the log.
+- `token_create`: a token mint succeeded on the daemon path or from
+  the local CLI (`whandlr token create`). The raw token and its hash
+  never enter the log.
 - `set_allowlist` and `set_writes_enabled`: a successful change to
   either policy switch (result `done`).
 

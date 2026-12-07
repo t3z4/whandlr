@@ -47,6 +47,7 @@ async fn fake_daemon_with_owner(name: &str, owner: OwnerConfig) -> Arc<Daemon> {
         max_sessions: 20,
         adapter_mode: AdapterMode::Fake,
         owner,
+        require_session: None,
     })
     .await
     {
@@ -1796,12 +1797,36 @@ async fn mcp_session_view_masks_the_changed_owner_for_a_session_token() {
     let session_token = token(&daemon, "session", Some(&session));
     let app = router(Arc::clone(&daemon), enabled_config());
     let (mcp_session, _) = initialize(app.clone(), &session_token, false).await;
+    // The masked owner must actually be present in owner_jid: a bare
+    // "full number absent" check also passes on an error body or when
+    // the view stops emitting owner_jid at all. The expected mask is
+    // a literal, not derived from Jid::masked(): the serializers
+    // under test call that same function, so deriving it here would
+    // let a masking regression pass on both sides.
+    let masked = "+15 *** *** 0009";
     for (tool, args) in [
         ("session_list", json!({})),
         ("session_get_status", json!({ "account_id": ACCOUNT })),
         ("session_get_health", json!({ "account_id": ACCOUNT })),
     ] {
         let body = call_tool(app.clone(), &session_token, &mcp_session, tool, args).await;
+        assert_eq!(body["result"]["isError"], json!(false), "{tool}: {body}");
+        let structured = &body["result"]["structuredContent"];
+        // The masked owner must sit in the owner_jid field itself,
+        // not just somewhere in the response text.
+        let owner_jid = match tool {
+            "session_list" => structured["sessions"]
+                .as_array()
+                .and_then(|sessions| sessions.iter().find(|entry| entry["account_id"] == ACCOUNT))
+                .map(|entry| entry["owner_jid"].clone()),
+            "session_get_health" => Some(structured["session"]["owner_jid"].clone()),
+            _ => Some(structured["owner_jid"].clone()),
+        };
+        assert_eq!(
+            owner_jid.as_ref().and_then(Value::as_str),
+            Some(masked),
+            "{tool} must carry the masked owner as owner_jid: {body}"
+        );
         let text = body.to_string();
         assert!(
             !text.contains("15550100009"),

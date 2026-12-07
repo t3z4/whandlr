@@ -28,3 +28,8 @@ chrono-tz = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+
+[dev-dependencies]
+# Only the hot-journal test needs raw SQLite: it builds a store the
+# read-only probe cannot read without going through Store::open.
+rusqlite = { version = "0.32", features = ["bundled"] }

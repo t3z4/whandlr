@@ -29,7 +29,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use whandlr_core::{Confirmation, Jid, JidKind, OperationId, OwnInfo, SessionId};
 use whandlr_policy::Caller;
-use whandlr_session::{AdapterMode, Daemon, DaemonConfig, PairingMethod};
+use whandlr_session::{
+    audit_content_hash, AdapterMode, Daemon, DaemonConfig, OfflineOwnerChange, PairingMethod,
+};
 use whandlr_store::{hash_token, AuditEntry, PreviousOwnerRead, Store};
 
 mod menu;
@@ -1152,35 +1154,35 @@ fn state_name(value: &Value) -> Option<String> {
 
 #[derive(Clone)]
 struct Rest {
-    http: reqwest::Client,
+    http: std::sync::Arc<std::sync::OnceLock<reqwest::Client>>,
     base: String,
     token: Option<String>,
+    api_url: String,
+    data_dir: PathBuf,
 }
 
 /// Build the HTTP client for the configured API URL. For an `https://`
 /// URL the daemon self-signed certificate from the data dir is added as
 /// the only extra trust root; when that file is missing the client
 /// refuses with guidance instead of silently trusting any certificate.
-fn build_http_client(cli: &Cli) -> CliResult<reqwest::Client> {
+fn build_http_client_for(api_url: &str, dir: &Path) -> CliResult<reqwest::Client> {
     let mut builder = reqwest::Client::builder();
-    if configured_api_url(cli).starts_with("https://") {
-        let dir = data_dir(cli);
-        match tls::load_cert_pem(&dir) {
+    if api_url.starts_with("https://") {
+        match tls::load_cert_pem(dir) {
             Some(pem) => {
                 let cert = reqwest::Certificate::from_pem(pem.as_bytes()).map_err(|e| {
                     CliError::general(format!(
                         "parsing the daemon TLS certificate at {} failed: {e}",
-                        tls::cert_path(&dir).display()
+                        tls::cert_path(dir).display()
                     ))
                 })?;
                 builder = builder.add_root_certificate(cert);
             }
             None => {
                 return Err(CliError::general(format!(
-                    "the API URL {} uses HTTPS but no daemon certificate was found at {}; \
+                    "the API URL {api_url} uses HTTPS but no daemon certificate was found at {}; \
                      start the daemon in LAN mode first so it creates one, or check --data-dir",
-                    configured_api_url(cli),
-                    tls::cert_path(&dir).display()
+                    tls::cert_path(dir).display()
                 )));
             }
         }
@@ -1191,12 +1193,35 @@ fn build_http_client(cli: &Cli) -> CliResult<reqwest::Client> {
 }
 
 impl Rest {
+    /// Build a REST handle. Construction never touches the network or
+    /// the TLS material: the HTTP client is built lazily on the first
+    /// REST use (see `client`), so a local-only command dispatches
+    /// without it and a REST command still gets the exact build
+    /// refusal at its first use. The `CliResult` return is kept so
+    /// existing call sites do not change; it always succeeds.
     fn new(cli: &Cli) -> CliResult<Self> {
         Ok(Self {
-            http: build_http_client(cli)?,
+            http: std::sync::Arc::new(std::sync::OnceLock::new()),
             base: configured_api_url(cli).trim_end_matches('/').to_owned(),
             token: cli_token(cli),
+            api_url: configured_api_url(cli).to_owned(),
+            data_dir: data_dir(cli),
         })
+    }
+
+    /// The HTTP client, built on first use. A successful build is
+    /// cached; a failed build is not, so the next use retries it:
+    /// the daemon can create its certificate after the first
+    /// attempt (the menu autostart waits on exactly that), and a
+    /// command must see the fresh outcome instead of a stale refusal.
+    fn client(&self) -> CliResult<&reqwest::Client> {
+        if let Some(client) = self.http.get() {
+            return Ok(client);
+        }
+        match build_http_client_for(&self.api_url, &self.data_dir) {
+            Ok(client) => Ok(self.http.get_or_init(|| client)),
+            Err(err) => Err(err),
+        }
     }
 
     async fn health_ok(&self) -> bool {
@@ -1205,7 +1230,37 @@ impl Rest {
             .is_ok()
     }
 
+    /// Probe daemon reachability, reporting a down daemon distinctly
+    /// from an unknown one: callers that fall back to the local
+    /// registry need to know whether the daemon is known to be down
+    /// or its state is unknown, and the outcome is computed once so
+    /// the fallback warning reports the error that selected the
+    /// fallback instead of retrying the build. Only a refused
+    /// connection means down; any other failure (a client that
+    /// could not be built, a TLS handshake against a running
+    /// daemon, a non-success status) leaves the state unknown.
+    async fn health(&self) -> RestHealth {
+        let client = match self.client() {
+            Ok(client) => client,
+            Err(err) => return RestHealth::Unknown(err.message),
+        };
+        let url = format!("{}/v1/health", self.base);
+        match client.get(&url).send().await {
+            Ok(response) if response.status().is_success() => RestHealth::Up,
+            Ok(response) => RestHealth::Unknown(format!("daemon returned {}", response.status())),
+            Err(err) if connection_refused(&err) => RestHealth::Down,
+            Err(err) => {
+                RestHealth::Unknown(format!("cannot reach the daemon at {}: {err}", self.base))
+            }
+        }
+    }
+
     async fn require_daemon(&self) -> CliResult<()> {
+        // Surface a client build failure (for example a missing
+        // daemon certificate for an HTTPS URL) with its own error,
+        // instead of reporting the daemon as down: the daemon may be
+        // up, only the client cannot be built.
+        self.client()?;
         if self.health_ok().await {
             Ok(())
         } else {
@@ -1241,7 +1296,7 @@ impl Rest {
         confirm_value: Option<&str>,
     ) -> CliResult<Value> {
         let url = format!("{}{path}", self.base);
-        let mut builder = self.http.request(method, &url);
+        let mut builder = self.client()?.request(method, &url);
         if let Some(token) = &self.token {
             builder = builder.header("authorization", format!("Bearer {token}"));
         }
@@ -1292,6 +1347,19 @@ impl Rest {
         }
     }
 
+    /// Whether the daemon honours `?keep_dir=true` on session
+    /// removal, from the feature flags in its public health
+    /// response. A daemon that predates the flag, or one whose
+    /// health response cannot be read, reads as not supporting
+    /// it, so the caller refuses rather than risking a full
+    /// deletion.
+    async fn daemon_supports_keep_dir(&self) -> bool {
+        match self.get("/v1/health").await {
+            Ok(health) => health_supports_keep_dir(&health),
+            Err(_) => false,
+        }
+    }
+
     async fn get(&self, path: &str) -> CliResult<Value> {
         self.request(reqwest::Method::GET, path, None, false).await
     }
@@ -1320,6 +1388,25 @@ impl Rest {
         self.request_with_confirm_value(reqwest::Method::DELETE, path, None, Some(confirm_value))
             .await
     }
+}
+
+/// Whether a `GET /v1/health` body advertises keep-dir session
+/// removal: the `data.features` array must contain the flag.
+/// Anything else, a missing array, a missing data object, or a
+/// non-string entry, reads as unsupported, so a daemon older
+/// than the flag is never sent a preservation request it would
+/// carry out as a full deletion.
+fn health_supports_keep_dir(health: &Value) -> bool {
+    health
+        .get("data")
+        .and_then(|data| data.get("features"))
+        .and_then(Value::as_array)
+        .map(|features| {
+            features.iter().any(|feature| {
+                feature.as_str() == Some(whandlr_core::SESSION_REMOVE_KEEP_DIR_FEATURE)
+            })
+        })
+        .unwrap_or(false)
 }
 
 fn print_value(cli: &Cli, value: &Value, render: fn(&Value) -> String) {
@@ -1600,6 +1687,7 @@ fn daemon_config(cli: &Cli, adapter: Adapter) -> DaemonConfig {
         owner: whandlr_core::OwnerConfig::from_env_value(
             std::env::var("WHANDLR_OWNER_JID").ok().as_deref(),
         ),
+        require_session: None,
     }
 }
 
@@ -1751,8 +1839,11 @@ async fn cmd_daemon_serve(
 /// The pid file survives daemon crashes, and pids are recycled, so the
 /// pid alone never authorizes a signal: a pid may only be signalled
 /// when the daemon lock for the same data dir is held, which proves a
-/// local daemon is actually running. This decision is the unit the
-/// regression tests exercise; no test ever signals a real process.
+/// local daemon is actually running, and the pid holds that lock,
+/// which proves the recorded pid is the running daemon rather than a
+/// stale record left behind while a replacement is still starting.
+/// This decision is the unit the regression tests exercise; no test
+/// ever signals a real process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DaemonStopDecision {
     /// The lock is held and the pid file names a plausible pid: signal it.
@@ -1768,6 +1859,23 @@ enum DaemonStopDecision {
     /// The lock is held but the pid file is missing or unparseable:
     /// report the situation and signal nothing.
     LockHeldWithoutUsablePid,
+    /// The lock is held but the pid could not be verified as the
+    /// daemon or not, or the lock itself could not be judged:
+    /// signal nothing and keep the pid file, so a later stop can
+    /// retry once process visibility is restored. An unverified
+    /// pid is not proof that the daemon is gone.
+    CannotVerify,
+    /// The pid file named a different pid by the time stop went to
+    /// remove it: a daemon may have started since, so the record
+    /// is kept and nothing is reported as not running. The menu
+    /// reports this as a refusal, with the retry instructions,
+    /// rather than exiting as if the daemon were stopped.
+    PidFileReplaced,
+    /// The lock is held but the recorded pid does not hold it: a stale
+    /// pid file from a previous daemon, or a replacement that has not
+    /// published its pid yet. The recorded pid may have been recycled
+    /// to an unrelated process, so signal nothing.
+    PidNotLockHolder,
 }
 
 /// Decide what `daemon stop` may do from the raw pid file contents and
@@ -1801,18 +1909,352 @@ fn daemon_stop_decision(pid_raw: Option<&str>, lock_held: bool) -> DaemonStopDec
     }
 }
 
+/// Whether `pid` holds the daemon lock for `dir` open, judged
+/// strictly: `Some(true)` when a descriptor of the pid names the
+/// lock file, `Some(false)` when the pid is readable and none of
+/// its descriptors does, and `None` when the check cannot be told
+/// (no lock file, no `/proc`, an unreadable descriptor, or a
+/// non-Linux target). Only `Some(false)` is a refusal: `None`
+/// falls back to the command-line identity check, which is how a
+/// pid that cannot be verified is refused without mistaking an
+/// unreadable `/proc` for proof the daemon is gone.
+///
+/// On Linux this inspects `/proc/<pid>/fd` for an entry naming the
+/// lock file. Other Unix systems have no `/proc`, so they cannot
+/// tell and always yield `None`.
+#[cfg(target_os = "linux")]
+fn pid_holds_daemon_lock_strict(dir: &std::path::Path, pid: i32) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let lock_meta = match std::fs::metadata(dir.join("daemon.lock")) {
+        Ok(meta) => meta,
+        Err(_) => return None,
+    };
+    let fds = match std::fs::read_dir(format!("/proc/{pid}/fd")) {
+        Ok(fds) => fds,
+        Err(_) => return None,
+    };
+    for entry in fds.flatten() {
+        match std::fs::metadata(entry.path()) {
+            Ok(meta) => {
+                if meta.dev() == lock_meta.dev() && meta.ino() == lock_meta.ino() {
+                    return Some(true);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // The descriptor closed while we were scanning; it
+                // cannot be the lock, so skip it.
+            }
+            Err(_) => {
+                // An unreadable descriptor must not make a live
+                // daemon look unlocked: the check cannot tell.
+                return None;
+            }
+        }
+    }
+    Some(false)
+}
+
+/// The same strict holder check on targets without `/proc`: it
+/// cannot be told there, so the caller falls back to the
+/// command-line identity check.
+#[cfg(not(target_os = "linux"))]
+fn pid_holds_daemon_lock_strict(_dir: &std::path::Path, _pid: i32) -> Option<bool> {
+    None
+}
+
+/// Hold the daemon lock for `dir` without blocking, so stale-record
+/// cleanup serializes with daemon startup: while stop holds the lock,
+/// a successor cannot take it and publish its pid. Returns the open
+/// file while the lock is held; dropping it releases the lock. A
+/// missing lock file is created by the open, exactly as the guarded
+/// daemon open creates it.
+///
+/// The open follows the same guarded discipline the CLI writer and
+/// the session crate's `open_lock_file_guarded` use: an existing
+/// plant that is a symlink, a non-regular file, or a hardlink is
+/// refused from the path metadata before any open, the open itself
+/// carries O_NOFOLLOW plus O_NONBLOCK so a FIFO swapped in after
+/// the check fails instead of blocking the opener forever, and the
+/// opened handle is verified regular with exactly one link before
+/// the caller may flock it. The file is created with mode 0600 at
+/// open time, and an existing file is tightened to 0600 as well:
+/// on Linux an exclusive flock can be taken on a read-only
+/// descriptor, and a later chmod does not revoke that descriptor,
+/// so a lock file left behind with default permissions in a
+/// traversable data directory could let another local account hold
+/// the daemon's lock and refuse its startup.
+#[cfg(unix)]
+fn hold_daemon_lock(dir: &std::path::Path) -> Option<std::fs::File> {
+    use fs2::FileExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let lock_path = dir.join("daemon.lock");
+    if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.nlink() > 1 {
+            return None;
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    options.mode(0o600);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options.open(&lock_path).ok()?;
+    let handle_meta = file.metadata().ok()?;
+    if !handle_meta.is_file() || handle_meta.nlink() > 1 {
+        return None;
+    }
+    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    file.try_lock_exclusive().ok().map(|()| file)
+}
+
+#[cfg(not(unix))]
+fn hold_daemon_lock(dir: &std::path::Path) -> Option<std::fs::File> {
+    use fs2::FileExt;
+    let lock_path = dir.join("daemon.lock");
+    // The same discipline as the Unix open above: refuse a
+    // link or other reparse point before opening, and verify
+    // the opened handle is a regular file before locking it,
+    // or a link in the data directory would redirect the lock
+    // to another file. The link count is not exposed by std
+    // on Windows, so it is not checked here.
+    if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            // FILE_ATTRIBUTE_REPARSE_POINT: junctions and
+            // other reparse points are links too.
+            if meta.file_attributes() & 0x400 != 0 {
+                return None;
+            }
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open the entry itself,
+        // so a link swapped in after the check above cannot be
+        // followed to its target.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(lock_path).ok()?;
+    let handle_meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(_) => return None,
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT: the opened entry is a
+        // link or junction, not the daemon's lock file.
+        if handle_meta.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+    }
+    if handle_meta.is_file() && file.try_lock_exclusive().is_ok() {
+        Some(file)
+    } else {
+        None
+    }
+}
+
 /// Read the local daemon state for `dir` and apply the side effect the
 /// decision calls for before any signal: a stale pid file is removed.
-/// Returns the decision; the caller only signals on
+/// The removal holds the daemon lock across it, so a successor that
+/// takes the lock and publishes its pid in between cannot lose its
+/// record to this pathname removal; when the lock cannot be held, the
+/// state is re-read instead of deleting a record that may be the
+/// successor's. Returns the decision; the caller only signals on
 /// [`DaemonStopDecision::Signal`].
 fn daemon_stop_plan(dir: &std::path::Path) -> DaemonStopDecision {
+    daemon_stop_plan_with(dir, daemon_lock_state, |pid| daemon_pid_identity(dir, pid))
+}
+
+/// The stop plan with its two local observations injected, so tests
+/// can script them: the daemon lock state, and what a pid
+/// identifies as. A signal needs both: a lock that is still held a
+/// short delay later, which is how a display probe holding the lock
+/// for a moment is told apart from a daemon holding it for its
+/// lifetime, and a pid that identifies as the daemon, which is how
+/// a stale pid file naming a recycled pid, or a daemon for another
+/// dir, is told apart from the daemon itself. A pid that identifies
+/// as not the daemon retires the pid file; a pid that cannot be
+/// verified keeps it, so refusing an unverified signal and
+/// retiring the record stay separate decisions. A lock that cannot
+/// be judged never proves the lock is free, so it refuses too.
+///
+/// Where the lock hold can be told, the recorded pid holding the
+/// lock is checked first: a replacement daemon holds the lock
+/// while the pid file still names the previous daemon, so a pid
+/// that verifiably does not hold it is refused as
+/// [`DaemonStopDecision::PidNotLockHolder`] and the record is
+/// kept, instead of the identity check retiring it as stale. A pid
+/// that verifiably holds the lock is the daemon, so it signals
+/// without the command-line check. When the hold cannot be told
+/// (no lock file, an unreadable `/proc`, a non-Linux target), the
+/// identity check decides, as before.
+fn daemon_stop_plan_with(
+    dir: &std::path::Path,
+    lock_state: impl for<'a> Fn(&'a std::path::Path) -> DaemonLockState,
+    pid_identity: impl Fn(i32) -> DaemonIdentity,
+) -> DaemonStopDecision {
     let pid_path = dir.join("daemon.pid");
     let raw = read_file_guarded(&pid_path).ok();
-    let decision = daemon_stop_decision(raw.as_deref(), daemon_lock_held(dir));
+    let state = match lock_state(dir) {
+        DaemonLockState::Held => {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            lock_state(dir)
+        }
+        other => other,
+    };
+    let mut decision = match state {
+        DaemonLockState::Indeterminate => DaemonStopDecision::CannotVerify,
+        DaemonLockState::Held => daemon_stop_decision(raw.as_deref(), true),
+        DaemonLockState::Free => daemon_stop_decision(raw.as_deref(), false),
+    };
+    if let DaemonStopDecision::Signal(pid) = decision {
+        match pid_holds_daemon_lock_strict(dir, pid) {
+            Some(true) => {}
+            Some(false) => decision = DaemonStopDecision::PidNotLockHolder,
+            None => {
+                decision = match pid_identity(pid) {
+                    DaemonIdentity::IsDaemon => DaemonStopDecision::Signal(pid),
+                    DaemonIdentity::NotDaemon => DaemonStopDecision::StalePidFile,
+                    DaemonIdentity::Unknown => DaemonStopDecision::CannotVerify,
+                };
+            }
+        }
+    }
     if decision == DaemonStopDecision::StalePidFile {
-        let _ = std::fs::remove_file(&pid_path);
+        if let Some(raw) = raw.as_deref() {
+            // The removal is decided by the same read that gates
+            // it: if the record changed since the plan read it, a
+            // daemon may have started since, so the plan refuses
+            // rather than reporting that no daemon is running.
+            // A record that is already gone needs no removal.
+            match remove_pid_file_if_unchanged(dir, raw) {
+                PidFileRemoval::Removed | PidFileRemoval::Missing => {}
+                PidFileRemoval::Replaced => {
+                    decision = DaemonStopDecision::PidFileReplaced;
+                }
+            }
+        }
     }
     decision
+}
+
+/// What removing the pid file did: it held `expected` and was
+/// removed, it was already gone, or it named a different pid by
+/// then, or the removal could not be carried out, and was kept.
+/// Only a confirmed absence reads as missing: any other read
+/// failure keeps the record, so a pid file replaced by a
+/// directory, or unreadable for another reason, is never
+/// reported as a removed stale record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PidFileRemoval {
+    Removed,
+    Missing,
+    Replaced,
+}
+
+/// Remove the pid file only if it still holds `expected`: a new
+/// daemon may have published its own pid there since the plan read
+/// it, and unlinking then would orphan the new daemon's record.
+/// The reread and the unlink run under the daemon lock, so a
+/// daemon starting between them cannot publish a record that the
+/// unlink then destroys: it blocks on the lock until the removal
+/// is done, and its start retries briefly. If the lock cannot be
+/// held, the record is left in place. Returns what happened, so
+/// the caller can tell a retired record from one that was kept.
+fn remove_pid_file_if_unchanged(dir: &std::path::Path, expected: &str) -> PidFileRemoval {
+    let pid_path = dir.join("daemon.pid");
+    // The lock is the guarded daemon-lock acquisition, not a plain
+    // open: a lock path replaced by a symlink between the plan's
+    // probe and this cleanup must not lend another file's lock as
+    // authority to retire the record. A refused lock keeps it.
+    let Some(lock_file) = hold_daemon_lock(dir) else {
+        return PidFileRemoval::Replaced;
+    };
+    let outcome = match read_file_guarded(&pid_path) {
+        Ok(current) if current.trim() == expected.trim() => {
+            if std::fs::remove_file(&pid_path).is_ok() {
+                PidFileRemoval::Removed
+            } else {
+                PidFileRemoval::Replaced
+            }
+        }
+        Ok(_) => PidFileRemoval::Replaced,
+        Err(_) => match std::fs::symlink_metadata(&pid_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => PidFileRemoval::Missing,
+            _ => PidFileRemoval::Replaced,
+        },
+    };
+    drop(lock_file);
+    outcome
+}
+
+/// What a failed signal to the daemon established: the process
+/// is gone, the process is alive but the caller may not signal
+/// it, or the signal failed for another reason. Only absence
+/// proves the pid file is stale; any other failure keeps it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(unix)]
+enum SignalFailure {
+    Absent,
+    Denied,
+    Other(i32),
+}
+
+/// Whether a `kill` errno proves the target is gone, proves it is
+/// alive but unsignallable, or says neither: `ESRCH` is absence,
+/// `EPERM` is a live process the caller may not signal.
+#[cfg(unix)]
+fn signal_failure_for_errno(errno: i32) -> SignalFailure {
+    if errno == libc::ESRCH {
+        SignalFailure::Absent
+    } else if errno == libc::EPERM {
+        SignalFailure::Denied
+    } else {
+        SignalFailure::Other(errno)
+    }
+}
+
+/// Deliver `SIGTERM` to the daemon, classifying a failure by its
+/// errno: a process the caller cannot signal is still running.
+#[cfg(unix)]
+fn daemon_send_sigterm(pid: i32) -> Result<(), SignalFailure> {
+    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+    if rc == 0 {
+        return Ok(());
+    }
+    Err(signal_failure_for_errno(
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+    ))
+}
+
+/// The error for a signal that proved the recorded daemon is
+/// gone, from what removing its pid file did: a record replaced
+/// since the plan read it means a daemon may have started since,
+/// so the stop is refused with retry guidance instead of
+/// reporting that no daemon is running. The menu maps only the
+/// confirmed-absence error to a zero exit. Unix only: the signal
+/// path that calls it does not exist on other platforms.
+#[cfg(unix)]
+fn daemon_stop_absent_error(pid: i32, removal: PidFileRemoval) -> CliError {
+    match removal {
+        PidFileRemoval::Replaced => CliError::general(
+            "the pid file changed while stop was checking it, so it was kept; a daemon may have started since, retry `whandlr daemon stop`",
+        ),
+        PidFileRemoval::Removed => CliError::no_daemon(format!(
+            "daemon process {pid} is not running (removed the stale pid file)"
+        )),
+        PidFileRemoval::Missing => {
+            CliError::no_daemon(format!("daemon process {pid} is not running"))
+        }
+    }
 }
 
 fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
@@ -1822,18 +2264,22 @@ fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
         DaemonStopDecision::Signal(pid) => {
             #[cfg(unix)]
             {
-                let status = std::process::Command::new("kill")
-                    .arg(pid.to_string())
-                    .status()
-                    .map_err(|e| CliError::general(format!("running kill failed: {e}")))?;
-                if status.success() {
-                    println!("sent SIGTERM to the whandlr daemon (pid {pid})");
-                    return Ok(());
+                match daemon_send_sigterm(pid) {
+                    Ok(()) => {
+                        println!("sent SIGTERM to the whandlr daemon (pid {pid})");
+                        Ok(())
+                    }
+                    Err(SignalFailure::Absent) => {
+                        let removal = remove_pid_file_if_unchanged(&dir, &pid.to_string());
+                        Err(daemon_stop_absent_error(pid, removal))
+                    }
+                    Err(SignalFailure::Denied) => Err(CliError::general(format!(
+                        "cannot signal the daemon (pid {pid}): permission denied; it is still running, stop it with Ctrl-C in its terminal"
+                    ))),
+                    Err(SignalFailure::Other(errno)) => Err(CliError::general(format!(
+                        "could not signal the daemon (pid {pid}): kill failed ({errno}); the pid file was kept"
+                    ))),
                 }
-                let _ = std::fs::remove_file(&pid_path);
-                Err(CliError::no_daemon(format!(
-                    "daemon process {pid} is not running (removed the stale pid file)"
-                )))
             }
             #[cfg(not(unix))]
             {
@@ -1844,7 +2290,7 @@ fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
             }
         }
         DaemonStopDecision::StalePidFile => Err(CliError::no_daemon(
-            "daemon is not running (removed the stale pid file)",
+            "daemon is not running (the pid file was stale)",
         )),
         DaemonStopDecision::NotRunning => Err(CliError::no_daemon(
             "daemon is not running (no pid file found; it may have been started outside `whandlr daemon serve`)",
@@ -1856,10 +2302,23 @@ fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
         DaemonStopDecision::LockHeldWithoutUsablePid => Err(CliError::general(
             "a daemon appears to be running (its lock is held) but the pid file is missing or corrupt, so no process was signalled; stop the daemon with Ctrl-C in its terminal",
         )),
+        DaemonStopDecision::CannotVerify => Err(CliError::general(
+            "a daemon appears to be running (its lock is held) but its process could not be verified, so no process was signalled and the pid file was kept; stop the daemon with Ctrl-C in its terminal",
+        )),
+        DaemonStopDecision::PidFileReplaced => Err(CliError::general(
+            "the pid file changed while stop was checking it, so it was kept; a daemon may have started since, retry `whandlr daemon stop`",
+        )),
+        DaemonStopDecision::PidNotLockHolder => Err(CliError::general(
+            "a daemon appears to be running (its lock is held) but the recorded pid does not hold the lock, so no process was signalled; try again once the daemon has finished starting, or stop it with Ctrl-C in its terminal",
+        )),
     }
 }
 
 async fn cmd_daemon_status(cli: &Cli, rest: &Rest) -> CliResult<()> {
+    // Keep the client build refusal: `daemon status` reports on the
+    // daemon over REST, so a missing daemon certificate is its error,
+    // not a "daemon is not running" line.
+    rest.client()?;
     match rest.get("/v1/health").await {
         Ok(value) => {
             if cli.json {
@@ -2139,17 +2598,442 @@ fn daemon_pid_alive(dir: &std::path::Path) -> bool {
     };
     #[cfg(unix)]
     {
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
+        // A direct signal check, not a subprocess: the caller may
+        // hold the daemon lock while asking, and a spawned `kill`
+        // waits without a timeout, so a stalled spawn could eat
+        // the startup retry budget. Only a delivered signal (0)
+        // counts as alive, matching the old `kill -0` exit status.
+        unsafe { libc::kill(pid, 0) == 0 }
     }
     #[cfg(not(unix))]
     {
         let _ = pid;
         false
     }
+}
+
+/// Whether a process command line identifies a whandlr daemon
+/// serve invocation: after skipping the global options the CLI
+/// accepts before its subcommand, the next two arguments are
+/// `daemon` and `serve` (or its `start` alias). The menu starts
+/// the daemon with global options first, and the global options
+/// may also sit between `daemon` and `serve`, because clap
+/// accepts them at any level, so both positions are skipped with
+/// the same rules. The option list here must match the global
+/// options on [`Cli`]: `--json` takes no value, while
+/// `--data-dir`, `--api-url`, and `--token` take one, either
+/// separate or as an `=value` form.
+fn daemon_args_are_daemon_serve(args: &[String]) -> bool {
+    let mut args = args.iter();
+    // The binary itself.
+    if args.next().is_none() {
+        return false;
+    }
+    let mut args = args.peekable();
+    skip_global_options(&mut args);
+    if !matches!(args.next().map(String::as_str), Some("daemon")) {
+        return false;
+    }
+    skip_global_options(&mut args);
+    matches!(
+        args.next().map(String::as_str),
+        Some("serve") | Some("start")
+    )
+}
+
+/// Skip the leading global options of [`Cli`] in an argument
+/// list: `--json` takes no value, `--data-dir`, `--api-url`, and
+/// `--token` take one, either separate or as an `=value` form.
+/// Stops at the first argument that is not a global option, or
+/// when the list runs out, including when a value-taking option
+/// has no value after it.
+fn skip_global_options(args: &mut std::iter::Peekable<std::slice::Iter<'_, String>>) {
+    loop {
+        match args.peek().map(|arg| arg.as_str()) {
+            Some("--json") => {
+                args.next();
+            }
+            Some("--data-dir") | Some("--api-url") | Some("--token") => {
+                args.next();
+                if args.next().is_none() {
+                    return;
+                }
+            }
+            Some(arg)
+                if arg.starts_with("--data-dir=")
+                    || arg.starts_with("--api-url=")
+                    || arg.starts_with("--token=") =>
+            {
+                args.next();
+            }
+            _ => break,
+        }
+    }
+}
+
+/// Parse a KERN_PROCARGS2 buffer into argument strings: a native
+/// endian int argc, then the saved executable path and its NUL
+/// padding, then that many NUL terminated argument strings. The
+/// environment block follows the arguments and is ignored. The
+/// path and padding are skipped exactly as Apple's `ps` does in
+/// `getproclline`: without that step the path and the padding
+/// read as arguments and a live daemon is not recognised. Only
+/// macOS fills such a buffer, but the parser stays ungated so its
+/// tests run on every platform.
+#[cfg(any(target_os = "macos", test))]
+fn daemon_parse_procargs2(buffer: &[u8]) -> Option<Vec<String>> {
+    let first = buffer.get(..4)?;
+    let argc = i32::from_ne_bytes(first.try_into().ok()?);
+    if argc <= 0 {
+        return None;
+    }
+    let mut rest = buffer.get(4..)?;
+    // Skip the saved executable path, up to and past its NUL.
+    let path_end = rest.iter().position(|byte| *byte == 0)?;
+    rest = rest.get(path_end + 1..)?;
+    // Skip the NUL padding between the path and argv.
+    let first_arg = rest.iter().position(|byte| *byte != 0)?;
+    rest = rest.get(first_arg..)?;
+    let mut args = Vec::with_capacity(argc as usize);
+    for _ in 0..argc {
+        let end = rest.iter().position(|byte| *byte == 0)?;
+        args.push(String::from_utf8_lossy(rest.get(..end)?).into_owned());
+        rest = rest.get(end + 1..)?;
+    }
+    Some(args)
+}
+
+/// The command line of `pid` on macOS, from KERN_PROCARGS2 via
+/// sysctl: the only native source that keeps argument boundaries,
+/// which `ps` output cannot, so a data dir with a space in it
+/// still reads as one value. Returns `None` when the process
+/// cannot be read.
+#[cfg(target_os = "macos")]
+fn daemon_cmdline_args_macos(pid: i32) -> Option<Vec<String>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+    let mib_len = mib.len() as libc::c_uint;
+    let mut size: libc::size_t = 0;
+    // First call with no buffer learns the size needed.
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib_len,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    let mut buffer = vec![0u8; size];
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib_len,
+            buffer.as_mut_ptr().cast::<libc::c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    buffer.truncate(size);
+    daemon_parse_procargs2(&buffer)
+}
+
+/// Split a Linux /proc/<pid>/cmdline buffer into argument
+/// strings: the kernel NUL-terminates every argument including
+/// the last, so only that trailing terminator is dropped and
+/// interior empty arguments keep their positions. An explicit
+/// empty option value such as `--token ""` must still read as a
+/// value, or the daemon serve after it is not recognised.
+#[cfg(target_os = "linux")]
+fn daemon_parse_cmdline(cmdline: &[u8]) -> Vec<String> {
+    let bytes: &[u8] = cmdline.strip_suffix(&[0]).unwrap_or(cmdline);
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    bytes
+        .split(|byte| *byte == 0)
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect()
+}
+
+/// The command line of `pid`, as argument strings. On Linux it
+/// comes from /proc, where arguments are NUL separated and exact;
+/// on macOS it comes from KERN_PROCARGS2, which also keeps
+/// argument boundaries; elsewhere on Unix it comes from `ps`,
+/// which joins arguments with spaces, so a value with a space in
+/// it cannot be recovered there. Returns `None` when the process
+/// cannot be read.
+#[cfg(unix)]
+fn daemon_cmdline_args(pid: i32) -> Option<Vec<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        Some(daemon_parse_cmdline(&cmdline))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        daemon_cmdline_args_macos(pid)
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    {
+        let output = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "args="])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let args = text.lines().next()?;
+        Some(args.split_whitespace().map(str::to_owned).collect())
+    }
+}
+
+/// What the lock-holder inspection establishes for `pid` on
+/// Linux: the pid holds the exclusive flock on the daemon lock
+/// file for `dir` (IsDaemon), it holds no flock at all
+/// (NotDaemon), or the inspection could not tell (Unknown). The
+/// exact match compares device and inode from /proc/locks
+/// (device numbers there are hex, the inode decimal). When no
+/// entry matches yet the pid holds a flock write elsewhere, the
+/// device mapping itself may be off, Btrfs subvolumes report a
+/// different device from stat than the lock table does, so the
+/// holder's open descriptors are checked as well. Neither fact
+/// alone binds the holder: a stale pid naming another daemon can
+/// hold the target file open without locking it, while a
+/// different process holds the target flock. Only a flock entry
+/// naming this file's inode, on a descriptor that names this
+/// file, identifies the daemon; a flock elsewhere with no such
+/// descriptor is not the daemon, and anything else stays unknown.
+#[cfg(target_os = "linux")]
+fn daemon_pid_lock_identity(dir: &std::path::Path, pid: i32) -> DaemonIdentity {
+    use std::os::unix::fs::MetadataExt;
+    let meta = match std::fs::metadata(dir.join("daemon.lock")) {
+        Ok(meta) => meta,
+        Err(_) => return DaemonIdentity::Unknown,
+    };
+    let locks = match std::fs::read_to_string("/proc/locks") {
+        Ok(locks) => locks,
+        Err(_) => return DaemonIdentity::Unknown,
+    };
+    let want_major = u64::from(libc::major(meta.dev()));
+    let want_minor = u64::from(libc::minor(meta.dev()));
+    let want_ino = meta.ino();
+    if daemon_locks_hold_pid(&locks, pid, want_major, want_minor, want_ino) {
+        DaemonIdentity::IsDaemon
+    } else if daemon_locks_pid_holds_flock(&locks, pid) {
+        let flock_on_target = daemon_locks_pid_flock_ino(&locks, pid, want_ino);
+        match (
+            flock_on_target,
+            daemon_pid_has_fd_for(pid, &dir.join("daemon.lock")),
+        ) {
+            (true, Some(true)) => DaemonIdentity::IsDaemon,
+            (_, Some(false)) => DaemonIdentity::NotDaemon,
+            _ => DaemonIdentity::Unknown,
+        }
+    } else {
+        DaemonIdentity::NotDaemon
+    }
+}
+
+/// Whether any open descriptor of `pid` names the file at
+/// `path`, by the descriptor's own target path. Returns `None`
+/// when the descriptor list cannot be read, or when a descriptor
+/// names the file with a deleted marker, so a file unlinked
+/// since the descriptor was opened never counts as a match.
+#[cfg(target_os = "linux")]
+fn daemon_pid_has_fd_for(pid: i32, path: &std::path::Path) -> Option<bool> {
+    let target = std::fs::canonicalize(path).ok()?;
+    let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    let mut found = false;
+    for fd in fds.flatten() {
+        let link = match std::fs::read_link(fd.path()) {
+            Ok(link) => link,
+            Err(_) => continue,
+        };
+        let link = link.to_string_lossy();
+        if let Some(base) = link.strip_suffix(" (deleted)") {
+            if base == target.to_string_lossy() {
+                return None;
+            }
+        } else if link == target.to_string_lossy() {
+            found = true;
+        }
+    }
+    Some(found)
+}
+
+/// Whether the lock table holds any FLOCK WRITE entry for `pid`,
+/// whatever file it is on. Pure, so the fallback is testable
+/// without a live lock holder.
+#[cfg(target_os = "linux")]
+fn daemon_locks_pid_holds_flock(locks: &str, pid: i32) -> bool {
+    locks.lines().any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.get(1) != Some(&"FLOCK") || fields.get(3) != Some(&"WRITE") {
+            return false;
+        }
+        matches!(
+            fields.get(4).and_then(|pid| pid.parse::<i32>().ok()),
+            Some(lock_pid) if lock_pid == pid
+        )
+    })
+}
+
+/// Whether the lock table holds a FLOCK WRITE entry for `pid`
+/// whose inode is `want_ino`, whatever device it reports. Pure,
+/// so the inode binding is testable without a live lock holder.
+/// The inode alone never identifies a file across devices, so
+/// callers pair it with the descriptor check.
+#[cfg(target_os = "linux")]
+fn daemon_locks_pid_flock_ino(locks: &str, pid: i32, want_ino: u64) -> bool {
+    locks.lines().any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.get(1) != Some(&"FLOCK") || fields.get(3) != Some(&"WRITE") {
+            return false;
+        }
+        let lock_pid = match fields.get(4).and_then(|pid| pid.parse::<i32>().ok()) {
+            Some(lock_pid) => lock_pid,
+            None => return false,
+        };
+        if lock_pid != pid {
+            return false;
+        }
+        let ino = fields
+            .get(5)
+            .and_then(|ids| ids.rsplit(':').next())
+            .and_then(|ino| ino.parse::<u64>().ok());
+        matches!(ino, Some(ino) if ino == want_ino)
+    })
+}
+
+/// Whether the lock table holds a FLOCK WRITE entry for `pid` on
+/// the file with this device and inode: a lock entry matches when
+/// its type is a FLOCK WRITE, its pid is `pid`, and its device and
+/// inode are the lock file's (device numbers in /proc/locks are
+/// hex, the inode decimal). Pure, so the matching is testable
+/// without a live lock holder.
+#[cfg(target_os = "linux")]
+fn daemon_locks_hold_pid(
+    locks: &str,
+    pid: i32,
+    want_major: u64,
+    want_minor: u64,
+    want_ino: u64,
+) -> bool {
+    locks.lines().any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.get(1) != Some(&"FLOCK") || fields.get(3) != Some(&"WRITE") {
+            return false;
+        }
+        let lock_pid = match fields.get(4).and_then(|pid| pid.parse::<i32>().ok()) {
+            Some(lock_pid) => lock_pid,
+            None => return false,
+        };
+        if lock_pid != pid {
+            return false;
+        }
+        let mut ids = match fields.get(5) {
+            Some(ids) => ids.split(':'),
+            None => return false,
+        };
+        let major = ids.next().and_then(|id| u64::from_str_radix(id, 16).ok());
+        let minor = ids.next().and_then(|id| u64::from_str_radix(id, 16).ok());
+        let ino = ids.next().and_then(|id| id.parse::<u64>().ok());
+        matches!((major, minor, ino), (Some(major), Some(minor), Some(ino))
+            if major == want_major && minor == want_minor && ino == want_ino)
+    })
+}
+
+/// What the identity check of a pid establishes: the pid is the
+/// daemon for the data dir, it is not that daemon, or it could not
+/// be verified at all. Only the first authorizes a signal, only
+/// the second retires the pid file, and the third keeps it: an
+/// unverified pid is not proof that the daemon is gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DaemonIdentity {
+    IsDaemon,
+    NotDaemon,
+    Unknown,
+}
+
+/// What a command line that does not start a daemon serve
+/// establishes: on targets with exact argument boundaries it is
+/// a refusal, but where the command line is a lossy rendering,
+/// the `ps` fallback on Unix without /proc or KERN_PROCARGS2,
+/// it may be a daemon whose option value held a space, so it is
+/// unknown, not proof the pid file is stale. Unix only: the
+/// identity check that calls it does not exist on other
+/// platforms.
+#[cfg(unix)]
+fn daemon_identity_for_unmatched_args(lossy_cmdline: bool) -> DaemonIdentity {
+    if lossy_cmdline {
+        DaemonIdentity::Unknown
+    } else {
+        DaemonIdentity::NotDaemon
+    }
+}
+
+/// Whether the process named by `pid` is the daemon for `dir`:
+/// its command line starts a daemon serve, and on Linux it also
+/// holds the lock for this data dir. A command line that cannot
+/// be read is unknown, not a refusal: the process may have died
+/// between the lock check and the read, or the reader may lack
+/// permission, and neither proves the pid file is stale. A lock
+/// inspection that cannot be read is unknown for the same reason,
+/// and so is a pid that holds a flock write on another file: the
+/// device mapping may disagree, as on Btrfs subvolumes, so a
+/// failed match there is not a refusal either. Lock
+/// contention alone never proves identity, and a stale pid file
+/// can name any process the pid was recycled to, so the stop path
+/// only signals a pid that passes this check. On Unix without
+/// /proc the command line comes from KERN_PROCARGS2 on macOS,
+/// which keeps argument boundaries, and from `ps` elsewhere,
+/// which does not, so the check is the command line alone there.
+/// That leaves a narrow residual on non-Linux Unix: a stale pid
+/// naming a daemon serve for another data dir, paired with a
+/// display probe stalled while holding the lock, could still be
+/// signaled. Refusing to signal there would disable `daemon
+/// stop` on macOS entirely, and the only robust native holder
+/// check, enumerating the pid's open files, cannot be verified
+/// without a macOS runner, so the command-line check plus the
+/// persistent-lock re-check stand as the check on those targets.
+/// On other platforms there is no process to verify, and the stop
+/// command refuses to signal there anyway, so the check passes
+/// the pid through unchanged.
+#[cfg(unix)]
+fn daemon_pid_identity(dir: &std::path::Path, pid: i32) -> DaemonIdentity {
+    let args = match daemon_cmdline_args(pid) {
+        Some(args) => args,
+        None => return DaemonIdentity::Unknown,
+    };
+    if !daemon_args_are_daemon_serve(&args) {
+        return daemon_identity_for_unmatched_args(cfg!(all(
+            unix,
+            not(any(target_os = "linux", target_os = "macos"))
+        )));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        daemon_pid_lock_identity(dir, pid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        DaemonIdentity::IsDaemon
+    }
+}
+
+#[cfg(not(unix))]
+fn daemon_pid_identity(_dir: &std::path::Path, _pid: i32) -> DaemonIdentity {
+    DaemonIdentity::IsDaemon
 }
 
 /// Whether a daemon for this machine's data dir is running, judged
@@ -2495,20 +3379,49 @@ impl PairBackend {
         }
     }
 
-    async fn remove(&self, sid: &SessionId) {
+    async fn remove(&self, sid: &SessionId, keep_dir: bool) {
         match self {
             Self::Rest(rest) => {
-                let _ = rest
-                    .delete_with_confirm_value(
-                        &format!("/v1/sessions/{}", sid.as_str()),
+                // A failed add over a pre-existing directory cleans
+                // up with keep_dir, so the remote removal drops
+                // only the registry row: the directory may be the
+                // same one this machine keeps, and must survive.
+                // A daemon older than the preservation option
+                // ignores the flag and deletes the whole directory,
+                // so the request goes out only when the daemon
+                // advertises the capability in its health response.
+                // Refusing leaves the registry row in place: the
+                // operator upgrades the daemon or removes the
+                // session locally instead of losing the directory.
+                if keep_dir && !rest.daemon_supports_keep_dir().await {
+                    eprintln!(
+                        "refusing to remove session {} with directory preservation: the daemon at {} predates keep_dir support, so it would delete the whole session directory instead of preserving it; upgrade the daemon or remove the session locally",
                         sid.as_str(),
-                    )
-                    .await;
+                        rest.base
+                    );
+                    return;
+                }
+                let path = if keep_dir {
+                    format!("/v1/sessions/{}?keep_dir=true", sid.as_str())
+                } else {
+                    format!("/v1/sessions/{}", sid.as_str())
+                };
+                let _ = rest.delete_with_confirm_value(&path, sid.as_str()).await;
             }
             Self::Local(daemon) => {
-                let _ = daemon
-                    .remove_session(&Caller::Local, sid, Confirmation::InteractiveLocal)
-                    .await;
+                if keep_dir {
+                    let _ = daemon
+                        .remove_session_keep_dir(
+                            &Caller::Local,
+                            sid,
+                            Confirmation::InteractiveLocal,
+                        )
+                        .await;
+                } else {
+                    let _ = daemon
+                        .remove_session(&Caller::Local, sid, Confirmation::InteractiveLocal)
+                        .await;
+                }
             }
         }
     }
@@ -2786,6 +3699,13 @@ struct WizardCleanup {
     backend: PairBackend,
     sid: SessionId,
     session_dir: PathBuf,
+    /// Whether the local session directory already existed before
+    /// this wizard run created the session: only a directory the
+    /// wizard itself made may be removed on cleanup. A REST
+    /// backend creates the session on the remote daemon, so a
+    /// local directory it finds is pre-existing, and deleting it
+    /// would destroy a local session the wizard never owned.
+    session_dir_preexisted: bool,
 }
 
 type WizardCleanupState = std::sync::Arc<std::sync::Mutex<Option<WizardCleanup>>>;
@@ -2820,8 +3740,17 @@ fn take_wizard_cleanup(state: &WizardCleanupState) -> Option<WizardCleanup> {
 
 async fn run_wizard_cleanup(cleanup: WizardCleanup) {
     cleanup.backend.stop(&cleanup.sid).await;
-    cleanup.backend.remove(&cleanup.sid).await;
-    let _ = std::fs::remove_dir_all(&cleanup.session_dir);
+    // A pre-existing directory survives the cleanup: only the
+    // registry row the run created goes, through keep_dir on
+    // both backends, and the explicit removal below is skipped
+    // for it as well.
+    cleanup
+        .backend
+        .remove(&cleanup.sid, cleanup.session_dir_preexisted)
+        .await;
+    if !cleanup.session_dir_preexisted {
+        let _ = std::fs::remove_dir_all(&cleanup.session_dir);
+    }
 }
 
 /// Spawn the wizard Ctrl-C handler. On Ctrl-C it runs the registered
@@ -2884,7 +3813,16 @@ async fn pairing_wizard_inner(
             Some(trimmed)
         }
     };
+    // Whether the local session directory pre-existed this run:
+    // set below when adding, read by the error path, so cleanup
+    // only removes a directory the wizard itself made.
+    let mut session_dir_preexisted = false;
     if is_add {
+        // Whether the local session directory already exists is
+        // judged before the backend creates the session: a REST
+        // backend creates it remotely, so a local directory found
+        // here is pre-existing and must survive cleanup.
+        session_dir_preexisted = session_dir_path(cli, sid).exists();
         backend.create_strict(sid, autostart).await?;
         // From here on a Ctrl-C must not leave the created session
         // behind: register it with the Ctrl-C handler, and clear the
@@ -2895,6 +3833,7 @@ async fn pairing_wizard_inner(
                 backend: backend.clone(),
                 sid: sid.clone(),
                 session_dir: session_dir_path(cli, sid),
+                session_dir_preexisted,
             },
         );
     }
@@ -2908,8 +3847,14 @@ async fn pairing_wizard_inner(
     if result.is_err() {
         backend.stop(sid).await;
         if is_add {
-            backend.remove(sid).await;
-            let _ = std::fs::remove_dir_all(session_dir_path(cli, sid));
+            // The cleanup removes only what the run created: a
+            // pre-existing directory survives, through keep_dir
+            // on both backends, and the explicit removal below
+            // is skipped for it as well.
+            backend.remove(sid, session_dir_preexisted).await;
+            if !session_dir_preexisted {
+                let _ = std::fs::remove_dir_all(session_dir_path(cli, sid));
+            }
             clear_wizard_cleanup(cleanup_state);
         }
     } else {
@@ -2932,7 +3877,28 @@ async fn cmd_pairing_wizard(cli: &Cli, id: &str, autostart: bool, is_add: bool) 
     // check is local only (daemon lock and pid file for this data
     // dir): an unrelated service answering on the API URL must not
     // switch the wizard onto the REST path.
-    let backend = if local_daemon_running(&data_dir(cli)) {
+    // An offline owner read holds daemon.lock briefly while it
+    // decides whether to mask the owner; that transient hold must
+    // not make the wizard choose the REST backend for whatever
+    // answers at the configured API URL. A live pid in this
+    // directory's pid file is a daemon for this directory, so REST
+    // is selected at once. A lock held with no live pid may be a
+    // display probe holding it briefly, or a daemon that has not
+    // published its pid yet: wait for it to free, up to half a
+    // second, and only then trust the lock. A probe releases it
+    // at once; a real daemon holds it. The health check runs once,
+    // in require_daemon below: a daemon that answered it must not
+    // have to answer again before pairing starts.
+    let mut daemon_running = local_daemon_running(&data_dir(cli));
+    if daemon_running && !daemon_pid_alive(&data_dir(cli)) {
+        let mut waited = 0;
+        while daemon_lock_held(&data_dir(cli)) && waited < 50 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            waited += 1;
+        }
+        daemon_running = local_daemon_running(&data_dir(cli));
+    }
+    let backend = if daemon_running {
         let rest = Rest::new(cli)?;
         rest.require_daemon().await?;
         PairBackend::Rest(rest)
@@ -3060,11 +4026,63 @@ async fn cmd_session_connect(cli: &Cli, rest: &Rest, id: &str) -> CliResult<()> 
     Ok(())
 }
 
+/// The digits of a `session owner-set` phone argument, or the
+/// reason it is not a phone number. A JID in any form is not a
+/// phone number: the digit filter used to turn `27170734866654@lid`
+/// into the digits `27170734866654` and bind them as a phone number
+/// principal, so the `@` suffix (and anything else that is not part
+/// of a written phone number) is refused here, before the
+/// confirmation prompt, instead of being silently stripped. A
+/// leading `+`, spaces, dashes, and parentheses are still accepted,
+/// the same written forms the digit filter accepted before, and the
+/// length rule is unchanged.
+fn owner_set_phone_digits(phone: &str) -> Result<String, CliError> {
+    let trimmed = phone.trim();
+    let rest = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    if !rest
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == ' ' || c == '-' || c == '(' || c == ')')
+    {
+        return Err(CliError::validation(
+            "the trusted owner must be a phone number in international format, \
+             not a JID such as 27170734866654@lid",
+        ));
+    }
+    let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
+    if !(7..=15).contains(&digits.len()) {
+        return Err(CliError::validation(
+            "the trusted owner number must be 7 to 15 digits in international format",
+        ));
+    }
+    Ok(digits)
+}
+
+/// Write the denial audit row for a `session owner-set` attempt
+/// rejected before the confirmation prompt because the phone
+/// argument is not a phone number. A rejected attempt is still a
+/// refused owner change, so it is audited in the same shape as a
+/// cancelled one (B15/B17) when the input names a number that can
+/// be recorded: the digits of a LID, for example, name the number
+/// the input would have bound. When the input names no number at
+/// all there is nothing to record and no row is written, the same
+/// as the existing too-short rejection.
+fn audit_rejected_owner_set_input(dir: &Path, sid: &SessionId, phone: &str) {
+    let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
+    if !(7..=15).contains(&digits.len()) {
+        return;
+    }
+    let Ok(new_owner) = Jid::parse(&format!("{digits}@s.whatsapp.net")) else {
+        return;
+    };
+    audit_owner_set_cancelled(dir, sid, &new_owner);
+}
+
 /// Change a session's trusted owner principal. Changing the owner
-/// is an L4 class, local-only operation: it runs in an in-process
-/// daemon as `Caller::Local` (the same shape as `whandlr pair`), so
-/// the daemon must be stopped, and the operator confirms by typing
-/// the new number back exactly. No token caller can do this over
+/// is an L4 class, local-only operation: it changes the owner
+/// straight against the local store as `Caller::Local`, without
+/// starting a daemon, and the operator confirms by typing the new
+/// number back exactly. The change takes the daemon lock, so the
+/// daemon must be stopped first. No token caller can do this over
 /// REST or MCP; the daemon gate refuses them.
 async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()> {
     if wizard::wizard_rejects_json(cli.json) {
@@ -3074,12 +4092,13 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
     }
     wizard::ensure_interactive(std::io::stdin().is_terminal()).map_err(CliError::rejected)?;
     let sid = parse_session(id)?;
-    let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
-    if !(7..=15).contains(&digits.len()) {
-        return Err(CliError::validation(
-            "the trusted owner number must be 7 to 15 digits in international format",
-        ));
-    }
+    let digits = match owner_set_phone_digits(phone) {
+        Ok(digits) => digits,
+        Err(err) => {
+            audit_rejected_owner_set_input(&data_dir(cli), &sid, phone);
+            return Err(err);
+        }
+    };
     let new_owner = Jid::parse(&format!("{digits}@s.whatsapp.net"))
         .map_err(|e| CliError::validation(format!("invalid owner number: {e}")))?;
     println!("Session: {sid}");
@@ -3109,23 +4128,7 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
         dispatch_owner_set_prompt(&data_dir(cli), &sid, &new_owner, &digits, prompt_result);
     outcome?;
     ensure_owner_set_session_exists(&data_dir(cli), &sid)?;
-    let daemon = Daemon::start(daemon_config(cli, Adapter::Upstream))
-        .await
-        .map_err(|e| {
-            CliError::rejected(format!(
-                "could not start an in-process daemon ({e}). If the main daemon is \
-                 already running it holds the session lock; stop it first, then \
-                 run this command again."
-            ))
-        })?;
-    let result = daemon.set_owner(
-        &Caller::Local,
-        &sid,
-        &new_owner,
-        &Confirmation::InteractiveLocal,
-    );
-    daemon.shutdown().await;
-    result.map_err(|e| CliError::general(format!("changing the trusted owner failed: {e}")))?;
+    set_owner_without_daemon(&data_dir(cli), &sid, &new_owner)?;
     println!("trusted owner for {sid} is now +{digits}");
     Ok(())
 }
@@ -3392,8 +4395,8 @@ fn prompt_owner_confirmation(
     // narrow that gap, not close it. The reader never changes
     // the inherited descriptor's flags, and a signal recorded
     // while it waits still cancels through the wake pipe. The
-    // poll path and its selector are kept for the direct
-    // fixtures that intentionally poll a noncanonical terminal.
+    // reader is the only prompt reader now: the direct
+    // fixtures drive it on a noncanonical terminal.
     let outcome = guard.read_line_blocking(libc::STDIN_FILENO, Vec::new());
     // The caller owns the guard and keeps SIGINT covered
     // through the audit that follows the prompt, so a second
@@ -3637,14 +4640,13 @@ impl OwnerPromptSigintGuard {
         let reader_read_once = std::sync::Arc::clone(&self.reader_read_once);
         let spawned = std::thread::Builder::new().spawn(move || {
             helper_thread_in.store(unsafe { libc::pthread_self() } as usize, Ordering::Release);
-            // Bytes already read by the poll path are carried
+            // Bytes already read by the caller are carried
             // in, so a partial line is returned as the timed
             // EOF instead of waiting for more input.
             let mut line: Vec<u8> = initial;
             // Read in the same 8 KiB chunks as Rust's buffered
-            // stdin read, for the same VMIN reason as the poll
-            // path: a smaller chunk can strand a completed line
-            // below a high VMIN threshold.
+            // stdin read: a smaller chunk can strand a completed
+            // line below a high VMIN threshold.
             let mut chunk = [0u8; 8192];
             loop {
                 // Do not start a read after an interruption was
@@ -3841,10 +4843,34 @@ impl Drop for OwnerPromptSigintGuard {
     }
 }
 
+/// Change a session's trusted owner straight against the local
+/// store, without starting a daemon. Starting a daemon to change
+/// one session's owner backfilled owners for every stored session
+/// and started every autostart actor first, so a valid-target owner
+/// change permanently bound other sessions' owners as a side
+/// effect. The offline change takes the daemon lock for the whole
+/// change, so a running daemon refuses it with the same outcome
+/// the daemon start refusal produced; a store or audit key failure
+/// is reported the same way, and a failure in the change itself
+/// (a missing session, a bad number, a refused confirmation) keeps
+/// the old `changing the trusted owner failed` wording.
+fn set_owner_without_daemon(dir: &Path, sid: &SessionId, new_owner: &Jid) -> CliResult<()> {
+    let change = OfflineOwnerChange::begin(dir).map_err(|e| {
+        CliError::rejected(format!(
+            "could not start an in-process daemon ({e}). If the main daemon is \
+             already running it holds the session lock; stop it first, then \
+             run this command again."
+        ))
+    })?;
+    change
+        .set_owner(sid, new_owner, &Confirmation::InteractiveLocal)
+        .map_err(|e| CliError::general(format!("changing the trusted owner failed: {e}")))
+}
+
 /// The typed confirmation step of `session owner-set`, split out
 /// of the command so tests can drive it without a terminal. The
 /// typed line must match the new owner number exactly; anything
-/// else cancels the change before any daemon starts. A cancelled
+/// else cancels the change before the store is touched. A cancelled
 /// attempt is an owner change refusal, so it is audited before
 /// the cancellation error returns, like the daemon's own
 /// `owner_change` denials.
@@ -3937,8 +4963,8 @@ fn warn_best_effort(message: &str) {
 }
 
 /// Write the denial audit row for a cancelled `session owner-set`
-/// attempt. The cancellation happens before an in-process daemon
-/// can start, so the row is written through the local store
+/// attempt. The cancellation happens before the owner change
+/// touches the store, so the row is written through the local store
 /// directly, in the exact shape of the daemon's `audit_deny` rows
 /// for `owner_change`: caller `local`, the session id as the row's
 /// session key (so the per-session audit listing, the only audit
@@ -4003,53 +5029,107 @@ fn audit_owner_set_cancelled(dir: &Path, sid: &SessionId, new_owner: &Jid) {
 }
 
 /// Check that the `session owner-set` target session exists,
-/// before the in-process daemon starts. Starting the daemon is not
-/// side effect free: it backfills owners for every stored session
-/// and starts every autostart actor, so a mistyped session id must
-/// fail here instead of after those writes and connections have
-/// already happened. The failure is worded exactly like the one
-/// the daemon path produced for a missing session, so the
+/// before the owner change touches the store. The change opens the
+/// local store, takes the daemon lock, and loads the audit key, so
+/// a mistyped session id must fail here instead of after those
+/// writes have already happened. The failure is worded exactly like
+/// the one the daemon path produced for a missing session, so the
 /// command's outcome for a bad id does not change.
 ///
 /// The check may only produce that early failure when it can
 /// cleanly decide the session is missing: the daemon lock is
 /// free, the store opens, and the session read succeeds and
 /// finds nothing. In every other uncertain case it defers by
-/// returning `Ok`, so `Daemon::start` reproduces the outcome the
+/// returning `Ok`, so the offline change reproduces the outcome the
 /// command had before this check existed. The lock state is
 /// judged first, before the store is opened, because opening
 /// the store is itself write capable (it can create the
 /// database, set WAL mode, apply schema initialization, and
 /// update file permissions), and on nightly a held lock stopped
 /// the command before any of that happened. A held lock defers,
-/// because daemon start fails on the lock first, so the lock
+/// because the offline change fails on the lock first, so the lock
 /// outcome wins over session not found. An indeterminate lock
 /// (the lock file exists but is a link, has more than one hard
 /// link, is not a regular file, or cannot be opened for a reason
 /// other than absence) defers
-/// too, because the guarded daemon open produces the daemon
-/// start refusal for those shapes (a multiply hard linked lock
+/// too, because the guarded daemon open produces the same lock
+/// refusal for those shapes (a multiply hard linked lock
 /// file included). Only with a free lock does the
 /// check open the store; a store that fails to open (corrupt,
 /// symlinked, or otherwise refused) or a session read that
-/// fails defers there as well, because daemon start reaches the
-/// same store open before any backfill, so deferral
+/// fails defers there as well, because the offline change reaches
+/// the same store open before any owner write, so deferral
 /// reintroduces no side effect.
 fn ensure_owner_set_session_exists(dir: &Path, sid: &SessionId) -> CliResult<()> {
     match daemon_lock_state(dir) {
         DaemonLockState::Held | DaemonLockState::Indeterminate => return Ok(()),
         DaemonLockState::Free => {}
     }
-    let store = match Store::open(&dir.join("whandlr.db")) {
-        Ok(store) => store,
-        Err(_) => return Ok(()),
-    };
-    match store.session(sid) {
-        Ok(Some(_)) => Ok(()),
-        Ok(None) => Err(CliError::general(
+    // A missing store holds no session: refuse without opening
+    // it, or the check itself would create the database it is
+    // refusing to use. An unjudgeable store defers, so the daemon
+    // start reports the path error instead.
+    match Store::session_exists_read_only(&dir.join("whandlr.db"), sid) {
+        Some(false) => Err(CliError::general(
             "changing the trusted owner failed: session not found",
         )),
-        Err(_) => Ok(()),
+        _ => Ok(()),
+    }
+}
+
+/// Outcome of a daemon reachability probe: the daemon answered,
+/// nothing is listening (so the daemon is down), or the daemon
+/// state is unknown (the REST client could not be built, the
+/// request failed another way, or the daemon answered with a
+/// non-success status) with the reason why.
+enum RestHealth {
+    Up,
+    Down,
+    Unknown(String),
+}
+
+/// True when a request failed because nothing is listening on the
+/// other end: the daemon is down, not merely unreachable. Any
+/// other failure (a TLS handshake against a running daemon, a
+/// timeout) leaves the daemon state unknown.
+fn connection_refused(err: &reqwest::Error) -> bool {
+    use std::error::Error as _;
+    let mut source = err.source();
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if io.kind() == std::io::ErrorKind::ConnectionRefused {
+                return true;
+            }
+        }
+        source = cause.source();
+    }
+    false
+}
+
+/// Warn when a session command falls back to the local registry
+/// because the daemon state could not be established: no health
+/// answer was received, so the daemon may still be running and
+/// the local answer is a fallback, not the daemon's. The caller
+/// passes the outcome of the probe that selected the fallback; the
+/// build is not retried here.
+fn warn_local_fallback(health: &RestHealth) {
+    if let RestHealth::Unknown(message) = health {
+        eprintln!(
+            "warning: the daemon could not be checked over REST ({message}); showing the local registry instead"
+        );
+    }
+}
+
+/// The owner number shown by the `session owner` local fallback:
+/// the full number only when the daemon is known to be stopped;
+/// masked when the daemon state is unknown (the REST client could
+/// not be built), so a live daemon's owner is never disclosed
+/// through the fallback.
+fn fallback_owner_display(owner: &Jid, daemon_known_stopped: bool) -> String {
+    if daemon_known_stopped {
+        owner.as_str().to_owned()
+    } else {
+        owner.masked()
     }
 }
 
@@ -4061,7 +5141,8 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
         SessionCommand::Connect { id } => cmd_session_connect(cli, rest, id).await,
         SessionCommand::Pair { id } => cmd_pairing_wizard(cli, id, false, false).await,
         SessionCommand::List { limit, cursor } => {
-            if rest.health_ok().await {
+            let health = rest.health().await;
+            if matches!(&health, RestHealth::Up) {
                 let mut path = format!("/v1/sessions?limit={limit}");
                 if let Some(cursor) = cursor {
                     path.push_str(&format!("&cursor={}", url_encode(cursor)));
@@ -4070,6 +5151,7 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 print_value(cli, &value, render_sessions);
                 Ok(())
             } else {
+                warn_local_fallback(&health);
                 let store = open_store(cli)?;
                 let records = store
                     .list_sessions()
@@ -4088,6 +5170,7 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 );
                 let value = json!({
                     "ok": true,
+                    "source": "local",
                     "data": { "items": page.items, "next_cursor": page.next_cursor },
                 });
                 print_value(cli, &value, render_sessions);
@@ -4096,22 +5179,38 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
         }
         SessionCommand::Status { id } => {
             let sid = parse_session(id)?;
-            if rest.health_ok().await {
+            let health = rest.health().await;
+            if matches!(&health, RestHealth::Up) {
                 let value = rest.get(&format!("/v1/sessions/{}", sid.as_str())).await?;
                 print_value(cli, &value, render_sessions);
                 Ok(())
             } else {
+                warn_local_fallback(&health);
                 let store = open_store(cli)?;
                 let record = store
                     .session(&sid)
                     .map_err(|e| CliError::general(format!("reading session failed: {e}")))?;
                 match record {
                     Some(record) => {
-                        let value = json!({ "ok": true, "data": session_record_json(&record) });
+                        let value = json!({
+                            "ok": true,
+                            "source": "local",
+                            "data": session_record_json(&record)
+                        });
                         print_value(cli, &value, render_sessions);
                         Ok(())
                     }
-                    None => Err(CliError::general(format!("session {sid} not found"))),
+                    None => {
+                        // With no local record and an unverified
+                        // daemon, the lookup cannot say "not found":
+                        // the daemon may hold the session. Report
+                        // the error that left the daemon unverified
+                        // instead.
+                        if let RestHealth::Unknown(message) = &health {
+                            return Err(CliError::general(message.clone()));
+                        }
+                        Err(CliError::general(format!("session {sid} not found")))
+                    }
                 }
             }
         }
@@ -4126,7 +5225,8 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
         }
         SessionCommand::Owner { id } => {
             let sid = parse_session(id)?;
-            if rest.health_ok().await {
+            let health = rest.health().await;
+            if matches!(&health, RestHealth::Up) {
                 let value = rest.get(&format!("/v1/sessions/{}", sid.as_str())).await?;
                 let data = data_of(&value);
                 let owner = field_str(&data, &["owner_jid"]);
@@ -4146,27 +5246,91 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 }
                 Ok(())
             } else {
+                warn_local_fallback(&health);
+                // The full owner number is shown only when the
+                // daemon is known to be stopped; when the client
+                // could not be built, the daemon state is unknown
+                // and the owner stays masked.
+                let daemon_known_stopped = matches!(&health, RestHealth::Down);
                 let store = open_store(cli)?;
+                // The owner is read before the daemon lock is
+                // taken: the lock is held only for the final
+                // stopped check, never across the database reads.
+                // A daemon starting in that window retries the
+                // lock for only about a hundred milliseconds, so a
+                // slow read under the lock could exhaust its
+                // retries and fail a start that should succeed.
+                // The full owner stays masked until that final
+                // check, under the guard, confirms the daemon for
+                // this data directory is stopped: a held lock, or
+                // a live pid, means it may be running. The lock is
+                // released before printing, so a slow stdout can
+                // never delay a concurrent start.
+                // A missing local session means different things
+                // depending on the daemon state: when the client
+                // could not be built (Unknown), report the probe
+                // error instead of a "not bound yet" answer, the
+                // way `session status` does for a local miss,
+                // because the daemon may hold the session and its
+                // owner; when the daemon is known stopped (Down),
+                // the id is simply not a registered session, so
+                // error not-found, the same as offline
+                // `session status` and the online path. A bound
+                // owner counts as registered too: the owner lives
+                // in session metadata, not the session row, so a
+                // session with an owner bound but no row yet still
+                // shows its owner instead of erroring. An
+                // existing session without an owner keeps the
+                // unbound result below.
+                let record = store
+                    .session(&sid)
+                    .map_err(|e| CliError::general(format!("reading session failed: {e}")))?;
+                let owner_bound = store
+                    .owner_jid(&sid)
+                    .map_err(|e| CliError::general(format!("reading the owner failed: {e}")))?
+                    .is_some();
+                if record.is_none() && !owner_bound {
+                    if let RestHealth::Unknown(message) = &health {
+                        return Err(CliError::general(message.clone()));
+                    }
+                    return Err(CliError::general(format!("session {sid} not found")));
+                }
                 let owner = store
                     .owner_jid(&sid)
                     .map_err(|e| CliError::general(format!("reading the owner failed: {e}")))?;
                 let lid = store
                     .owner_lid(&sid)
                     .map_err(|e| CliError::general(format!("reading the owner lid failed: {e}")))?;
+                let dir = data_dir(cli);
+                let lock_guard = hold_daemon_lock(&dir);
+                let may_be_running = lock_guard.is_none() || daemon_pid_alive(&dir);
+                drop(lock_guard);
+                let owner = owner.as_ref().map(|j| {
+                    // The full number shows only when both
+                    // checks agree the daemon is stopped: the
+                    // lock and pid probe above, and the REST
+                    // probe that selected this fallback. Either
+                    // check alone can be fooled by a daemon on
+                    // a custom port that the REST probe never
+                    // reaches.
+                    fallback_owner_display(j, daemon_known_stopped && !may_be_running)
+                });
                 if cli.json {
                     // This branch reads the store directly with the
-                    // daemon stopped, so it is genuinely local-only
-                    // and may show the full owner number to the
-                    // operator. The LID is masked even here, the
-                    // same way audit targets are, because the local
-                    // owner view has no use for it in full. When the
-                    // daemon is running, the branch above goes through
-                    // REST and the owner arrives already masked.
+                    // daemon unreachable. The LID is masked even
+                    // here, the same way audit targets are, because
+                    // the local owner view has no use for it in
+                    // full. When the daemon is running, the branch
+                    // above goes through REST and the owner arrives
+                    // already masked. The JSON carries the source so
+                    // automation can tell the local answer apart
+                    // from the daemon's.
                     let value = json!({
                         "ok": true,
+                        "source": "local",
                         "data": {
                             "session": sid.as_str(),
-                            "owner_jid": owner.as_ref().map(|j| j.as_str()),
+                            "owner_jid": owner,
                             "owner_lid": lid.as_ref().map(|j| j.masked()),
                         },
                     });
@@ -4222,6 +5386,10 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
         SessionCommand::Remove { id, yes } => {
             let sid = parse_session(id)?;
             require_type_name_confirmation(*yes, sid.as_str(), "session remove")?;
+            // Surface a client build failure (for example a missing
+            // daemon certificate) unchanged: the rewrite below must
+            // only cover a daemon that is actually down.
+            rest.client()?;
             rest.require_daemon().await.map_err(|_| {
                 CliError::no_daemon(
                     "session remove requires the running daemon; the in-process fallback \
@@ -4234,6 +5402,44 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
             print_value(cli, &value, render_generic);
             Ok(())
         }
+    }
+}
+
+/// Write the audit row for a token minted by `whandlr token create`.
+/// The mint runs through the local store directly (see cmd_token),
+/// so the row is written here in the exact shape of the daemon's
+/// `create_token` success row: caller `local`, the scope as the
+/// target, decision `allow`, result `done`, the session id as the
+/// row's session key for a session mint and empty for an admin mint,
+/// and the same keyed content hash the daemon computes. Best effort,
+/// like the daemon's own audit writes: a failed write is only
+/// reported and never fails a mint that already succeeded.
+fn audit_token_created(dir: &Path, store: &Store, sid: Option<&SessionId>, scope: &str) {
+    let ts_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    let hash = match audit_content_hash(dir, "token_create") {
+        Ok(hash) => hash,
+        Err(err) => {
+            eprintln!("warning: computing the token mint audit hash failed: {err}");
+            String::new()
+        }
+    };
+    let entry = AuditEntry {
+        id: 0,
+        ts_unix,
+        caller: Caller::Local.label(),
+        session: sid.map(|s| s.as_str().to_owned()).unwrap_or_default(),
+        action: "token_create".to_owned(),
+        target: scope.to_owned(),
+        content_hash: hash,
+        decision: "allow".to_owned(),
+        result: "done".to_owned(),
+        operation_id: None,
+    };
+    if let Err(err) = store.append_audit(&entry) {
+        eprintln!("warning: writing the token mint audit entry failed: {err}");
     }
 }
 
@@ -4269,6 +5475,10 @@ fn cmd_token(cli: &Cli, action: &TokenCommand) -> CliResult<()> {
             store
                 .save_token(&hash_token(&raw), &caller, sid.as_ref())
                 .map_err(|e| CliError::general(format!("saving the token failed: {e}")))?;
+            // A successful mint is a credential event: audit it in
+            // the same shape as the daemon's create_token row, so
+            // the CLI mint is covered by the same audit claim.
+            audit_token_created(&data_dir(cli), &store, sid.as_ref(), &caller);
             let saved_to = if *save_cli {
                 Some(write_cli_token_file(&data_dir(cli), &raw)?)
             } else {
@@ -4805,22 +6015,36 @@ async fn cmd_doctor(cli: &Cli, rest: &Rest) -> CliResult<()> {
             lines.push(("ok".to_owned(), "daemon lock is not held".to_owned()));
         }
     }
-    if rest.health_ok().await {
-        lines.push((
-            "ok".to_owned(),
-            format!(
-                "daemon answers health checks at {}",
-                configured_api_url(cli)
-            ),
-        ));
-    } else {
-        lines.push((
-            "warn".to_owned(),
-            format!(
-                "daemon is not running (no answer at {})",
-                configured_api_url(cli)
-            ),
-        ));
+    // A failed client build (for example a missing daemon
+    // certificate) means no health request was sent at all, so it
+    // must not be reported as a down daemon: the daemon may be
+    // serving with TLS material this invocation cannot read.
+    match rest.client() {
+        Ok(_) => {
+            if rest.health_ok().await {
+                lines.push((
+                    "ok".to_owned(),
+                    format!(
+                        "daemon answers health checks at {}",
+                        configured_api_url(cli)
+                    ),
+                ));
+            } else {
+                lines.push((
+                    "warn".to_owned(),
+                    format!(
+                        "daemon is not running (no answer at {})",
+                        configured_api_url(cli)
+                    ),
+                ));
+            }
+        }
+        Err(err) => {
+            lines.push((
+                "warn".to_owned(),
+                format!("daemon REST status unverified: {err}"),
+            ));
+        }
     }
     let db_path = dir.join("whandlr.db");
     // symlink_metadata, not exists(): a dangling symlink at the db
@@ -5137,9 +6361,18 @@ impl menu::MenuActions for CliMenuActions {
         }
     }
 
-    fn stop_daemon(&self) {
+    fn stop_daemon(&self) -> i32 {
         let cli = self.cli_like();
-        let _ = cmd_daemon_stop(&cli);
+        match cmd_daemon_stop(&cli) {
+            Ok(()) => 0,
+            // No daemon is running, so the operator's ask is met
+            // even though the stop itself reports nothing to stop.
+            Err(e) if e.code == EXIT_NO_DAEMON => 0,
+            Err(e) => {
+                eprintln!("error: {}", e.message);
+                e.code
+            }
+        }
     }
 }
 
@@ -5651,6 +6884,9 @@ mod tests {
     struct FakeRest {
         creates: AtomicUsize,
         pair_calls: AtomicUsize,
+        delete_calls: AtomicUsize,
+        last_delete_uri: Mutex<Option<String>>,
+        health_features: Mutex<Option<Vec<String>>>,
         session_gets: AtomicUsize,
         strict_seen: AtomicBool,
         existing_id: Option<String>,
@@ -5668,6 +6904,9 @@ mod tests {
             Self {
                 creates: AtomicUsize::new(0),
                 pair_calls: AtomicUsize::new(0),
+                delete_calls: AtomicUsize::new(0),
+                last_delete_uri: Mutex::new(None),
+                health_features: Mutex::new(None),
                 session_gets: AtomicUsize::new(0),
                 strict_seen: AtomicBool::new(false),
                 existing_id: existing_id.map(ToOwned::to_owned),
@@ -5698,6 +6937,16 @@ mod tests {
             }
         }
 
+        /// Advertise these feature flags from the health endpoint,
+        /// as a daemon new enough to support them. With none set
+        /// the fake models a merge-base daemon, which advertises
+        /// no features.
+        fn serve_health_features(&self, features: &[&str]) {
+            if let Ok(mut slot) = self.health_features.lock() {
+                *slot = Some(features.iter().map(|f| (*f).to_owned()).collect());
+            }
+        }
+
         /// Report this `owner_jid` value in session GET responses,
         /// as a session whose trusted owner is already bound. The
         /// real daemon reports the bound owner masked, so tests pass
@@ -5717,8 +6966,29 @@ mod tests {
         }
     }
 
-    async fn fake_health() -> axum::Json<Value> {
-        axum::Json(json!({ "ok": true, "data": { "status": "ok" } }))
+    async fn fake_health(
+        axum::extract::State(fake): axum::extract::State<Arc<FakeRest>>,
+    ) -> axum::Json<Value> {
+        let mut data = json!({ "status": "ok" });
+        if let Ok(features) = fake.health_features.lock() {
+            if let Some(features) = features.as_ref() {
+                if let Some(map) = data.as_object_mut() {
+                    map.insert("features".to_owned(), json!(features));
+                }
+            }
+        }
+        axum::Json(json!({ "ok": true, "data": data }))
+    }
+
+    async fn fake_delete_session(
+        axum::extract::State(fake): axum::extract::State<Arc<FakeRest>>,
+        uri: axum::http::Uri,
+    ) -> axum::Json<Value> {
+        fake.delete_calls.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut last) = fake.last_delete_uri.lock() {
+            *last = Some(uri.to_string());
+        }
+        axum::Json(json!({ "ok": true, "data": { "removed": "main" } }))
     }
 
     async fn fake_create_session(
@@ -5844,6 +7114,10 @@ mod tests {
             .route("/v1/sessions", axum::routing::post(fake_create_session))
             .route("/v1/sessions/{id}", axum::routing::get(fake_get_session))
             .route(
+                "/v1/sessions/{id}",
+                axum::routing::delete(fake_delete_session),
+            )
+            .route(
                 "/v1/sessions/{id}/identity",
                 axum::routing::get(fake_identity),
             )
@@ -5862,9 +7136,11 @@ mod tests {
 
     fn rest_at(base: String) -> Rest {
         Rest {
-            http: reqwest::Client::new(),
-            base,
+            http: std::sync::Arc::new(std::sync::OnceLock::from(reqwest::Client::new())),
+            base: base.clone(),
             token: None,
+            api_url: base,
+            data_dir: PathBuf::new(),
         }
     }
 
@@ -6100,6 +7376,92 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn token_create_audits_the_admin_mint() -> TestResult {
+        // `whandlr token create` mints through the local store, so
+        // the mint must still land a token_create audit row, in the
+        // same shape as the daemon's create_token success row.
+        let dir = guard_temp_dir("token-create-audit-admin");
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: None,
+            token: None,
+            command: None,
+        };
+        cmd_token(
+            &cli,
+            &TokenCommand::Create {
+                scope: TokenScope::Admin,
+                session: None,
+                save_cli: false,
+            },
+        )
+        .map_err(bx)?;
+        let store = Store::open(&dir.join("whandlr.db")).map_err(bx)?;
+        let row = store
+            .list_audit(None, 100)
+            .map_err(bx)?
+            .into_iter()
+            .find(|row| row.action == "token_create")
+            .ok_or("a CLI token mint must write a token_create audit row")?;
+        assert_eq!(row.caller, "local");
+        assert_eq!(row.session, "");
+        assert_eq!(row.target, "admin");
+        assert_eq!(row.decision, "allow");
+        assert_eq!(row.result, "done");
+        assert!(
+            !row.content_hash.is_empty(),
+            "the mint row must carry the keyed content hash, like the daemon's row"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn token_create_audits_the_session_mint() -> TestResult {
+        let dir = guard_temp_dir("token-create-audit-session");
+        let sid = SessionId::new("token-audit").map_err(bx)?;
+        {
+            let store = Store::open(&dir.join("whandlr.db")).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+        }
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: None,
+            token: None,
+            command: None,
+        };
+        cmd_token(
+            &cli,
+            &TokenCommand::Create {
+                scope: TokenScope::Session,
+                session: Some(sid.as_str().to_owned()),
+                save_cli: false,
+            },
+        )
+        .map_err(bx)?;
+        let store = Store::open(&dir.join("whandlr.db")).map_err(bx)?;
+        let row = store
+            .list_audit(Some(&sid), 100)
+            .map_err(bx)?
+            .into_iter()
+            .find(|row| row.action == "token_create")
+            .ok_or("a CLI session token mint must write a token_create audit row")?;
+        assert_eq!(row.caller, "local");
+        assert_eq!(row.session, sid.as_str());
+        assert_eq!(row.target, "session");
+        assert_eq!(row.decision, "allow");
+        assert_eq!(row.result, "done");
+        assert!(
+            !row.content_hash.is_empty(),
+            "the mint row must carry the keyed content hash, like the daemon's row"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn cli_token_file_write_race_with_a_hardlink_swapper_never_touches_the_victim() {
@@ -6284,6 +7646,187 @@ mod tests {
         Ok(())
     }
 
+    fn offline_cli(dir: &Path) -> Cli {
+        Cli {
+            json: false,
+            data_dir: Some(dir.to_path_buf()),
+            // A closed loopback port: no daemon answers, so the
+            // session commands take their offline store path.
+            api_url: Some("http://127.0.0.1:9".to_owned()),
+            token: None,
+            command: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn session_owner_offline_errors_for_unregistered_session() -> TestResult {
+        // An id with no session row is not a session waiting to be
+        // bound: offline `session owner` must error not-found, the
+        // same as offline `session status` and the online path,
+        // instead of reporting "not bound yet" with exit 0.
+        let dir = guard_temp_dir("owner-unregistered");
+        let cli = offline_cli(&dir);
+        let rest = Rest::new(&cli).map_err(bx)?;
+        assert!(
+            !rest.health_ok().await,
+            "the test port must stay unreachable so the offline path runs"
+        );
+        let err = match cmd_session(
+            &cli,
+            &rest,
+            &SessionCommand::Owner {
+                id: "ghost".to_owned(),
+            },
+        )
+        .await
+        {
+            Ok(()) => return Err("an unregistered session must not report an owner".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_GENERAL);
+        assert!(
+            err.message.contains("ghost"),
+            "the error must name the session: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("not found"),
+            "the error must say the session was not found: {}",
+            err.message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_owner_offline_reports_unbound_registered_session() -> TestResult {
+        // Control: a registered session with no owner bound yet
+        // still reports "not bound yet" with exit 0.
+        let dir = guard_temp_dir("owner-unbound");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-unbound").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+        }
+        let cli = offline_cli(&dir);
+        let rest = Rest::new(&cli).map_err(bx)?;
+        cmd_session(
+            &cli,
+            &rest,
+            &SessionCommand::Owner {
+                id: "owner-unbound".to_owned(),
+            },
+        )
+        .await
+        .map_err(bx)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_phone_digits_rejects_a_lid_instead_of_binding_its_digits() -> TestResult {
+        // Board defect B37: the digit filter used to turn
+        // `27170734866654@lid` into the digits `27170734866654` and
+        // bind them as a phone number principal. A JID in any form
+        // is not a phone number and must be refused before the
+        // confirmation prompt, as must anything else that is not a
+        // written phone number.
+        for rejected in [
+            "27170734866654@lid",
+            "27170734866654@s.whatsapp.net",
+            "120207012345678901@g.us",
+            "6281234567890:5",
+            "15550100009x",
+            "call me",
+        ] {
+            let err = match owner_set_phone_digits(rejected) {
+                Ok(digits) => {
+                    return Err(
+                        format!("{rejected} must be refused, not bound as +{digits}").into(),
+                    );
+                }
+                Err(err) => err,
+            };
+            assert_eq!(
+                err.code, EXIT_VALIDATION,
+                "{rejected} must fail as a validation error"
+            );
+        }
+        // Controls: the written phone number forms the command
+        // accepted before still pass, with the same digits.
+        assert_eq!(
+            owner_set_phone_digits("15550100009").map_err(bx)?,
+            "15550100009"
+        );
+        assert_eq!(
+            owner_set_phone_digits("+1 555-010-0009").map_err(bx)?,
+            "15550100009"
+        );
+        assert_eq!(
+            owner_set_phone_digits("+62 812 3456 7890").map_err(bx)?,
+            "6281234567890"
+        );
+        assert_eq!(
+            owner_set_phone_digits("(555) 010-0009").map_err(bx)?,
+            "5550100009"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_rejected_lid_input_is_audited_as_a_denial() -> TestResult {
+        // A rejected owner-set attempt is still a refused owner
+        // change, so it is audited in the same shape as a cancelled
+        // attempt (B15/B17) when the input names a number: the
+        // digits of a LID name the number the input would have
+        // bound. An input that names no number has nothing to
+        // record, so it writes no row, the same as the existing
+        // too-short rejection.
+        let dir = guard_temp_dir("owner-set-reject-lid");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-set-reject-lid").map_err(bx)?;
+        let old = Jid::parse("15550100001@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+            store.set_owner(&sid, &old, None).map_err(bx)?;
+        }
+        audit_rejected_owner_set_input(&dir, &sid, "27170734866654@lid");
+        let store = Store::open(&db).map_err(bx)?;
+        let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
+        let row = rows
+            .iter()
+            .find(|row| row.action == "owner_change" && row.decision == "deny")
+            .ok_or("a rejected LID owner-set attempt must write a deny audit row")?;
+        let attempted = Jid::parse("27170734866654@s.whatsapp.net").map_err(bx)?;
+        assert_eq!(row.caller, "local");
+        assert_eq!(row.session, sid.as_str());
+        assert_eq!(
+            row.target,
+            format!("{} -> {}", old.masked(), attempted.masked())
+        );
+        assert!(
+            !row.target.contains("27170734866654"),
+            "the audit target must mask the attempted owner number: {}",
+            row.target
+        );
+        assert_eq!(row.result, "CONFIRMATION_REQUIRED");
+        assert!(row.content_hash.is_empty());
+        audit_rejected_owner_set_input(&dir, &sid, "not a number");
+        let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.action == "owner_change" && row.decision == "deny")
+                .count(),
+            1,
+            "a rejected input with no number must not add a denial row"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[test]
     fn owner_set_missing_session_fails_before_daemon_start_side_effects() -> TestResult {
         // Board defect B13: `session owner-set` used to start the
@@ -6361,6 +7904,104 @@ mod tests {
     }
 
     #[test]
+    fn owner_set_without_daemon_changes_only_the_target_session() -> TestResult {
+        // B35: the command used to start a daemon to change one
+        // session's owner, and daemon start backfilled every stored
+        // session's owner and started every autostart actor first.
+        // The offline change must leave the other session alone.
+        let dir = guard_temp_dir("owner-set-offline-only-target");
+        let db = dir.join("whandlr.db");
+        let alpha = SessionId::new("owner-set-offline-alpha").map_err(bx)?;
+        let other = SessionId::new("owner-set-offline-other").map_err(bx)?;
+        let own_pn = Jid::parse("15550100007@s.whatsapp.net").map_err(bx)?;
+        let own_lid = Jid::parse("27170734866655@lid").map_err(bx)?;
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&alpha, false).map_err(bx)?;
+            store.register_session(&other, true).map_err(bx)?;
+            store
+                .set_session_state(&other, "created", Some(&own_pn))
+                .map_err(bx)?;
+            store
+                .record_lid_pn_pair(&other, &own_lid, &own_pn)
+                .map_err(bx)?;
+        }
+        set_owner_without_daemon(&dir, &alpha, &new_owner)?;
+        let store = Store::open(&db).map_err(bx)?;
+        assert_eq!(
+            store.owner_jid(&alpha).map_err(bx)?,
+            Some(new_owner),
+            "the target session's owner must move"
+        );
+        assert_eq!(
+            store.owner_jid(&other).map_err(bx)?,
+            None,
+            "the other session must keep its unbound owner"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_without_daemon_keeps_the_old_errors() -> TestResult {
+        // A missing target keeps the exact not found failure the
+        // daemon path produced, and a held daemon lock keeps the
+        // exit 4 start refusal, so the operator's remedy is
+        // unchanged. Neither refusal writes anything.
+        let dir = guard_temp_dir("owner-set-offline-errors");
+        let db = dir.join("whandlr.db");
+        let alpha = SessionId::new("owner-set-offline-errors").map_err(bx)?;
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&alpha, false).map_err(bx)?;
+        }
+        let missing = SessionId::new("owner-set-offline-ghost").map_err(bx)?;
+        let err = match set_owner_without_daemon(&dir, &missing, &new_owner) {
+            Ok(()) => return Err("a missing target session must fail".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_GENERAL);
+        assert_eq!(
+            err.message,
+            "changing the trusted owner failed: session not found"
+        );
+        {
+            use fs2::FileExt;
+            let lock_file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(dir.join("daemon.lock"))?;
+            lock_file.try_lock_exclusive()?;
+            let err = match set_owner_without_daemon(&dir, &alpha, &new_owner) {
+                Ok(()) => return Err("a held daemon lock must refuse the change".into()),
+                Err(err) => err,
+            };
+            assert_eq!(err.code, EXIT_REJECTED);
+            assert!(
+                err.message
+                    .starts_with("could not start an in-process daemon (locked: daemon)"),
+                "a held lock must keep the start refusal wording: {}",
+                err.message
+            );
+            lock_file.unlock()?;
+            drop(lock_file);
+        }
+        let store = Store::open(&db).map_err(bx)?;
+        assert_eq!(
+            store.owner_jid(&alpha).map_err(bx)?,
+            None,
+            "the refused change must not move the owner"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn owner_set_pre_check_defers_on_a_corrupt_store() -> TestResult {
         // A corrupt store is not the missing session case: on
         // nightly the typed confirmation never touched the store,
@@ -6409,11 +8050,13 @@ mod tests {
 
     #[test]
     fn owner_set_pre_check_defers_on_a_session_read_error() -> TestResult {
-        // A store that opens but whose session read fails (here a
-        // sessions table whose stored schema names a column the
-        // session query does not select) is not the missing session
-        // case either: nightly surfaced the failure inside
-        // Daemon::start, so the pre-check must defer.
+        // A store that opens but whose session read fails is not
+        // the missing session case either: nightly surfaced the
+        // failure inside Daemon::start, so the pre-check must
+        // defer. The fixture breaks the probe's id query as well
+        // as the full session read, so the deferral really comes
+        // from the probe's None path, not from a healthy probe
+        // that happens to find the session.
         let dir = guard_temp_dir("owner-set-read-error");
         let db = dir.join("whandlr.db");
         let sid = SessionId::new("owner-set-read-error").map_err(bx)?;
@@ -6439,6 +8082,28 @@ mod tests {
                 slot.copy_from_slice(b"own_jix");
             }
         }
+        // Rename the sessions id column too, so the probe's id
+        // query fails as well: the probe must reach its None path.
+        // The schema text appears twice in the file, the live row
+        // and a stale copy on a freelist page, so every occurrence
+        // is renamed, the way the own_jid rename above does it.
+        let id_needle = b"sessions (\n    id TEXT PRIMARY KEY";
+        let id_positions: Vec<usize> = bytes
+            .windows(id_needle.len())
+            .enumerate()
+            .filter(|(_, window)| *window == id_needle)
+            .map(|(at, _)| at)
+            .collect();
+        assert!(
+            !id_positions.is_empty(),
+            "the schema text must name the sessions id column"
+        );
+        for at in id_positions {
+            let col = at + id_needle.len() - "id TEXT PRIMARY KEY".len();
+            if let Some(slot) = bytes.get_mut(col..col + 2) {
+                slot.copy_from_slice(b"ix");
+            }
+        }
         std::fs::write(&db, &bytes)?;
         let _ = std::fs::remove_file(dir.join("whandlr.db-wal"));
         let _ = std::fs::remove_file(dir.join("whandlr.db-shm"));
@@ -6451,6 +8116,11 @@ mod tests {
             "the patched schema must make the session read fail"
         );
         drop(store);
+        assert_eq!(
+            Store::session_exists_read_only(&db, &sid),
+            None,
+            "the probe must not decide when its id query fails"
+        );
         let checked = ensure_owner_set_session_exists(&dir, &sid);
         assert!(
             checked.is_ok(),
@@ -8750,6 +10420,267 @@ mod tests {
     }
 
     #[test]
+    fn daemon_stop_plan_keeps_a_pid_file_replaced_while_the_plan_ran() -> TestResult {
+        // The plan reads pid 4242, then a new daemon publishes its
+        // own pid before the plan unlinks the path: the unlink must
+        // not orphan the new daemon's record. The lock observation
+        // runs after the plan's read and before its removal, so the
+        // scripted closure stands in for the new daemon publishing.
+        let dir = guard_temp_dir("stop-replaced-pid");
+        std::fs::write(dir.join("daemon.pid"), "4242")?;
+        let decision = daemon_stop_plan_with(
+            &dir,
+            |d| {
+                let _ = std::fs::write(d.join("daemon.pid"), "9999");
+                DaemonLockState::Free
+            },
+            |_| DaemonIdentity::NotDaemon,
+        );
+        assert_eq!(
+            decision,
+            DaemonStopDecision::PidFileReplaced,
+            "a pid file replaced while the plan ran must not be reported as not running"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("daemon.pid"))?,
+            "9999",
+            "a pid file replaced while the plan ran must be kept"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_precheck_refuses_a_missing_session_without_opening_the_store() -> TestResult {
+        // A mistyped session on a fresh data directory must fail
+        // before the store opens: the pre-check refusing the target
+        // must not leave a new database with schema behind.
+        let dir = guard_temp_dir("owner-set-precheck-missing");
+        let sid = SessionId::new("no-such-session")?;
+        let err = match ensure_owner_set_session_exists(&dir, &sid) {
+            Ok(()) => return Err("the pre-check must refuse a missing session".into()),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("session not found"),
+            "the failure must say the session was not found: {err}"
+        );
+        assert!(
+            !dir.join("whandlr.db").exists(),
+            "refusing a missing session must not create the store"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_stop_absent_error_refuses_a_replaced_record() {
+        let replaced = daemon_stop_absent_error(4242, PidFileRemoval::Replaced);
+        assert_eq!(
+            replaced.code, EXIT_GENERAL,
+            "a replaced record must not report that no daemon is running"
+        );
+        let removed = daemon_stop_absent_error(4242, PidFileRemoval::Removed);
+        assert_eq!(
+            removed.code, EXIT_NO_DAEMON,
+            "a removed stale record is a confirmed absence"
+        );
+        let missing = daemon_stop_absent_error(4242, PidFileRemoval::Missing);
+        assert_eq!(
+            missing.code, EXIT_NO_DAEMON,
+            "an already missing record is a confirmed absence"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_pid_file_if_unchanged_keeps_the_record_when_the_lock_is_a_link() -> TestResult {
+        // A daemon.lock replaced by a symlink must not lend its
+        // target's lock as authority to retire the pid record:
+        // the lock the cleanup holds must be the daemon's own.
+        let dir = guard_temp_dir("remove-pid-lock-link");
+        std::fs::write(dir.join("daemon.pid"), "4242")?;
+        let target = dir.join("target.lock");
+        std::fs::write(&target, "")?;
+        std::os::unix::fs::symlink(&target, dir.join("daemon.lock"))?;
+        assert_eq!(
+            remove_pid_file_if_unchanged(&dir, "4242"),
+            PidFileRemoval::Replaced
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("daemon.pid"))?,
+            "4242",
+            "a linked lock path must keep the pid file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn remove_pid_file_if_unchanged_keeps_the_record_when_the_lock_is_held() -> TestResult {
+        use fs2::FileExt;
+        // A live daemon holds daemon.lock: the reread and the
+        // unlink must not run against a record a daemon may be
+        // publishing, so a held lock keeps the file.
+        let dir = guard_temp_dir("remove-pid-lock-held");
+        std::fs::write(dir.join("daemon.pid"), "4242")?;
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("daemon.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        assert_eq!(
+            remove_pid_file_if_unchanged(&dir, "4242"),
+            PidFileRemoval::Replaced
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("daemon.pid"))?,
+            "4242",
+            "a held lock must keep the pid file"
+        );
+        let _ = lock_file.unlock();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn remove_pid_file_if_unchanged_only_removes_a_matching_record() -> TestResult {
+        let dir = guard_temp_dir("remove-pid-unchanged");
+        std::fs::write(dir.join("daemon.pid"), "4242")?;
+        assert_eq!(
+            remove_pid_file_if_unchanged(&dir, "4242"),
+            PidFileRemoval::Removed
+        );
+        assert!(
+            !dir.join("daemon.pid").exists(),
+            "a matching pid file must be removed"
+        );
+        std::fs::write(dir.join("daemon.pid"), "4242")?;
+        assert_eq!(
+            remove_pid_file_if_unchanged(&dir, "9999"),
+            PidFileRemoval::Replaced
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("daemon.pid"))?,
+            "4242",
+            "a pid file naming another pid must be kept"
+        );
+        let _ = std::fs::remove_file(dir.join("daemon.pid"));
+        std::fs::create_dir(dir.join("daemon.pid"))?;
+        assert_eq!(
+            remove_pid_file_if_unchanged(&dir, "4242"),
+            PidFileRemoval::Replaced,
+            "a pid path replaced by a directory is not a missing record"
+        );
+        assert!(
+            dir.join("daemon.pid").is_dir(),
+            "an unreadable pid record must be kept"
+        );
+        let _ = std::fs::remove_dir(dir.join("daemon.pid"));
+        assert_eq!(
+            remove_pid_file_if_unchanged(&dir, "4242"),
+            PidFileRemoval::Missing
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_failure_for_errno_names_absence_and_denial() {
+        assert_eq!(
+            signal_failure_for_errno(libc::ESRCH),
+            SignalFailure::Absent,
+            "ESRCH is the only errno that proves the process is gone"
+        );
+        assert_eq!(
+            signal_failure_for_errno(libc::EPERM),
+            SignalFailure::Denied,
+            "EPERM is a live process the caller may not signal"
+        );
+        assert_eq!(
+            signal_failure_for_errno(libc::EINVAL),
+            SignalFailure::Other(libc::EINVAL),
+            "other errnos keep the pid file without claiming absence"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_send_sigterm_delivers_and_reports_a_gone_pid() -> TestResult {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = std::process::Command::new("sleep").arg("30").spawn()?;
+        let pid = i32::try_from(child.id())?;
+        assert!(
+            daemon_send_sigterm(pid).is_ok(),
+            "the signal must reach the live sleep child"
+        );
+        // A bounded wait, so a regression that merely checks
+        // liveness cannot pass by the child exiting on its own
+        // after 30 seconds: the exit status must report SIGTERM,
+        // and a child that never exits is killed and reaped.
+        let mut status = None;
+        for _ in 0..50 {
+            if let Some(exited) = child.try_wait()? {
+                status = Some(exited);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let status = match status {
+            Some(status) => status,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("the child did not exit after SIGTERM".into());
+            }
+        };
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGTERM),
+            "the child must die by SIGTERM, not exit on its own"
+        );
+        assert_eq!(
+            daemon_send_sigterm(pid),
+            Err(SignalFailure::Absent),
+            "a dead pid must report absence, not a general failure"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_stop_plan_refuses_when_the_lock_probe_fails() -> TestResult {
+        // A lock path the probe cannot open for writing, here a
+        // directory, does not prove the lock is free: a daemon
+        // whose lock file turned read-only, or whose lock path is
+        // no longer a file at all, still holds its lock while a
+        // stop process fails to open it. The plan must refuse and
+        // keep the pid file, not retire it as stale. A directory
+        // is used instead of a read-only file so the outcome does
+        // not depend on the test user's privileges: root can open
+        // a 0444 file for writing, but no user can open a
+        // directory for writing.
+        let dir = guard_temp_dir("stop-lock-unreadable");
+        std::fs::create_dir(dir.join("daemon.lock"))?;
+        std::fs::write(dir.join("daemon.pid"), "4242")?;
+        let decision = daemon_stop_plan(&dir);
+        assert_eq!(
+            decision,
+            DaemonStopDecision::CannotVerify,
+            "a failed lock probe must not retire the pid file"
+        );
+        assert!(
+            dir.join("daemon.pid").exists(),
+            "the pid file must be kept when the lock cannot be probed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn daemon_stop_plan_refuses_a_non_positive_pid_without_cleaning_up() -> TestResult {
         let dir = guard_temp_dir("stop-corrupt");
         std::fs::write(dir.join("daemon.pid"), "-3")?;
@@ -8759,6 +10690,736 @@ mod tests {
             dir.join("daemon.pid").exists(),
             "a corrupt pid file is reported, not silently removed"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_stop_plan_ignores_a_lock_held_only_briefly() -> TestResult {
+        let dir = guard_temp_dir("stop-brief-lock");
+        std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
+        // The lock reads as held once, then free: a display probe
+        // holding it for a moment, not a daemon. The observations
+        // are scripted, so no thread timing is involved. The probe
+        // closure is passed inline so its signature stays generic
+        // over the path lifetime.
+        let decision = daemon_stop_plan_with(
+            &dir,
+            {
+                let first = AtomicBool::new(true);
+                move |_| {
+                    if first.swap(false, Ordering::SeqCst) {
+                        DaemonLockState::Held
+                    } else {
+                        DaemonLockState::Free
+                    }
+                }
+            },
+            |_| DaemonIdentity::IsDaemon,
+        );
+        assert_eq!(
+            decision,
+            DaemonStopDecision::StalePidFile,
+            "a lock held only briefly must not authorize a signal"
+        );
+        assert!(
+            !dir.join("daemon.pid").exists(),
+            "the stale pid file must be removed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pid_holds_daemon_lock_strict_matches_only_the_lock_holder() -> TestResult {
+        // This process holds the lock, so its own pid matches; an
+        // unrelated live process never does, even while the lock is
+        // held.
+        use fs2::FileExt;
+        let dir = guard_temp_dir("stop-lock-holder");
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("daemon.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        assert_eq!(
+            pid_holds_daemon_lock_strict(&dir, std::process::id() as i32),
+            Some(true),
+            "the process holding the lock must be recognised as its holder"
+        );
+        let mut other = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .map_err(bx)?;
+        let other_pid = other.id() as i32;
+        assert_eq!(
+            pid_holds_daemon_lock_strict(&dir, other_pid),
+            Some(false),
+            "an unrelated live process must not count as the lock holder"
+        );
+        let _ = other.kill();
+        let _ = other.wait();
+        drop(lock_file);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn menu_stop_daemon_reports_a_refused_stop() -> TestResult {
+        // The B41 stop refusal through the menu's own stop action: a
+        // replacement daemon holds the lock but has not published
+        // its pid yet, so the recorded pid does not hold the lock
+        // and nothing is signalled. The menu action must report the
+        // refusal (exit code 1) instead of discarding it.
+        use fs2::FileExt;
+        use menu::MenuActions;
+        let dir = guard_temp_dir("menu-stop-refused");
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("daemon.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        let mut other = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .map_err(bx)?;
+        std::fs::write(dir.join("daemon.pid"), other.id().to_string())?;
+        let actions = CliMenuActions {
+            data_dir: dir.clone(),
+            api_url: DEFAULT_API_URL.to_owned(),
+            token: None,
+        };
+        assert_eq!(actions.stop_daemon(), EXIT_GENERAL);
+        let _ = other.kill();
+        let _ = other.wait();
+        drop(lock_file);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn daemon_stop_plan_refuses_a_recorded_pid_that_does_not_hold_the_lock() -> TestResult {
+        // A replacement daemon holds the lock but has not published
+        // its pid yet, while the pid file still names the previous
+        // daemon's pid, now recycled to an unrelated process: stop
+        // must signal nothing and must not remove the pid file.
+        use fs2::FileExt;
+        let dir = guard_temp_dir("stop-not-holder");
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("daemon.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        let mut other = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .map_err(bx)?;
+        let other_pid = other.id() as i32;
+        std::fs::write(dir.join("daemon.pid"), other_pid.to_string())?;
+        let decision = daemon_stop_plan(&dir);
+        assert_eq!(decision, DaemonStopDecision::PidNotLockHolder);
+        assert!(
+            dir.join("daemon.pid").exists(),
+            "the pid file must stay while a daemon is running"
+        );
+        // The same plan signals the pid that does hold the lock.
+        std::fs::write(
+            dir.join("daemon.pid"),
+            (std::process::id() as i32).to_string(),
+        )?;
+        assert_eq!(
+            daemon_stop_plan(&dir),
+            DaemonStopDecision::Signal(std::process::id() as i32)
+        );
+        let _ = other.kill();
+        let _ = other.wait();
+        drop(lock_file);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_stop_plan_removes_a_stale_pid_file_with_an_unlocked_lock() -> TestResult {
+        let dir = guard_temp_dir("stop-stale-unlocked");
+        std::fs::write(dir.join("daemon.lock"), b"")?;
+        std::fs::write(dir.join("daemon.pid"), "999999")?;
+        let decision = daemon_stop_plan(&dir);
+        assert_eq!(decision, DaemonStopDecision::StalePidFile);
+        assert!(
+            !dir.join("daemon.pid").exists(),
+            "the stale pid file must be removed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_stop_plan_still_signals_a_persistently_held_lock() -> TestResult {
+        let dir = guard_temp_dir("stop-held-lock");
+        std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
+        let decision = daemon_stop_plan_with(
+            &dir,
+            |_| DaemonLockState::Held,
+            |_| DaemonIdentity::IsDaemon,
+        );
+        assert!(
+            matches!(decision, DaemonStopDecision::Signal(_)),
+            "a lock held for the whole check still authorizes the signal, got {decision:?}"
+        );
+        assert!(
+            dir.join("daemon.pid").exists(),
+            "a signalled pid file is kept"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn daemon_stop_plan_creates_the_lock_file_with_private_permissions() -> TestResult {
+        // The stale cleanup may create a missing daemon.lock; it must
+        // arrive with mode 0600, so another local account cannot open
+        // it in a traversable data directory and hold the daemon's
+        // lock before startup hardens it.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = guard_temp_dir("stop-lock-perms");
+        std::fs::write(dir.join("daemon.pid"), "999999")?;
+        let decision = daemon_stop_plan(&dir);
+        assert_eq!(decision, DaemonStopDecision::StalePidFile);
+        let meta = std::fs::metadata(dir.join("daemon.lock"))?;
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o600,
+            "a lock file created by stop must be private"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn daemon_stop_plan_keeps_the_pid_file_when_the_lock_file_is_a_link() -> TestResult {
+        // A linked lock file is refused by the guarded daemon open,
+        // so stop cannot judge the lock or serialize its cleanup
+        // against startup through it: the plan refuses as
+        // CannotVerify instead of reporting the daemon as not
+        // running, because the link's target was never the daemon's
+        // lock file and its unlocked state proves nothing about a
+        // daemon that may have started through the target. The pid
+        // file stays either way.
+        let dir = guard_temp_dir("stop-lock-link");
+        let target = dir.join("daemon.lock.target");
+        std::fs::write(&target, b"")?;
+        std::os::unix::fs::symlink(&target, dir.join("daemon.lock"))?;
+        std::fs::write(dir.join("daemon.pid"), "999999")?;
+        let decision = daemon_stop_plan(&dir);
+        assert_eq!(decision, DaemonStopDecision::CannotVerify);
+        assert!(
+            dir.join("daemon.pid").exists(),
+            "without a hold on the lock, the pid file must stay"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_identity_for_unmatched_args_keeps_a_lossy_parse_unknown() {
+        assert_eq!(
+            daemon_identity_for_unmatched_args(false),
+            DaemonIdentity::NotDaemon,
+            "exact boundaries make a non-match a refusal"
+        );
+        assert_eq!(
+            daemon_identity_for_unmatched_args(true),
+            DaemonIdentity::Unknown,
+            "a lossy rendering may hide a daemon behind a split option value"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_pid_identity_refuses_a_non_daemon_process() {
+        let dir = guard_temp_dir("is-daemon-refuse");
+        // On the lossy `ps` fallback a non-matching command line
+        // is unknown, not a refusal, so the expectation follows
+        // the platform: Linux and macOS keep exact boundaries.
+        let expected = if cfg!(all(
+            unix,
+            not(any(target_os = "linux", target_os = "macos"))
+        )) {
+            DaemonIdentity::Unknown
+        } else {
+            DaemonIdentity::NotDaemon
+        };
+        assert_eq!(
+            daemon_pid_identity(&dir, std::process::id() as i32),
+            expected,
+            "the test process must not read as the daemon"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_stop_plan_keeps_the_pid_file_when_the_pid_cannot_be_verified() -> TestResult {
+        // The lock is held for the whole check but the pid cannot
+        // be read: that is not proof the daemon is gone, so the
+        // plan refuses to signal and keeps the pid file for a
+        // later stop to retry.
+        let dir = guard_temp_dir("stop-cannot-verify");
+        std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
+        let decision =
+            daemon_stop_plan_with(&dir, |_| DaemonLockState::Held, |_| DaemonIdentity::Unknown);
+        assert_eq!(
+            decision,
+            DaemonStopDecision::CannotVerify,
+            "an unverified pid must not retire the pid file"
+        );
+        assert!(
+            dir.join("daemon.pid").exists(),
+            "the pid file must be kept when the pid cannot be verified"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_args_are_daemon_serve_accepts_the_forms_a_daemon_runs_with() {
+        let plain = ["whandlr", "daemon", "serve"];
+        assert!(daemon_args_are_daemon_serve(&plain.map(str::to_owned)));
+        let alias = ["whandlr", "daemon", "start"];
+        assert!(daemon_args_are_daemon_serve(&alias.map(str::to_owned)));
+        // The menu starts the daemon with global options first.
+        let menu = [
+            "whandlr",
+            "--data-dir",
+            "/tmp/whandlr",
+            "--api-url",
+            "http://127.0.0.1:19876",
+            "daemon",
+            "serve",
+            "--bind",
+            "127.0.0.1:19876",
+        ];
+        assert!(daemon_args_are_daemon_serve(&menu.map(str::to_owned)));
+        let equals = ["whandlr", "--data-dir=/tmp/whandlr", "daemon", "serve"];
+        assert!(daemon_args_are_daemon_serve(&equals.map(str::to_owned)));
+        let json = ["whandlr", "--json", "daemon", "serve"];
+        assert!(daemon_args_are_daemon_serve(&json.map(str::to_owned)));
+        // An explicit empty option value keeps its position, so
+        // the daemon after it is still recognised.
+        let empty_value = ["whandlr", "--token", "", "daemon", "serve"];
+        assert!(daemon_args_are_daemon_serve(
+            &empty_value.map(str::to_owned)
+        ));
+        // Global options are also accepted between daemon and serve.
+        let mid = ["whandlr", "daemon", "--data-dir", "/tmp/whandlr", "serve"];
+        assert!(daemon_args_are_daemon_serve(&mid.map(str::to_owned)));
+        let mid_alias = [
+            "whandlr",
+            "--json",
+            "daemon",
+            "--api-url",
+            "http://127.0.0.1:19876",
+            "start",
+        ];
+        assert!(daemon_args_are_daemon_serve(&mid_alias.map(str::to_owned)));
+    }
+
+    #[test]
+    fn daemon_args_are_daemon_serve_rejects_other_invocations() {
+        let other = ["whandlr", "session", "owner", "main"];
+        assert!(!daemon_args_are_daemon_serve(&other.map(str::to_owned)));
+        let stop = ["whandlr", "daemon", "stop"];
+        assert!(!daemon_args_are_daemon_serve(&stop.map(str::to_owned)));
+        let bare = ["whandlr", "daemon"];
+        assert!(!daemon_args_are_daemon_serve(&bare.map(str::to_owned)));
+        let none: [&str; 0] = [];
+        assert!(!daemon_args_are_daemon_serve(&none.map(str::to_owned)));
+        let only_binary = ["whandlr"];
+        assert!(!daemon_args_are_daemon_serve(
+            &only_binary.map(str::to_owned)
+        ));
+        // A serve-only option between daemon and serve is not a
+        // global option, so it does not count as a daemon serve.
+        let serve_opt = ["whandlr", "daemon", "--bind", "127.0.0.1:19876", "serve"];
+        assert!(!daemon_args_are_daemon_serve(&serve_opt.map(str::to_owned)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_pid_has_fd_for_names_an_open_lock_file() -> TestResult {
+        use fs2::FileExt;
+        let dir = guard_temp_dir("fd-for-lock");
+        let lock_path = dir.join("daemon.lock");
+        let other_path = dir.join("other.lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)?;
+        lock_file.try_lock_exclusive()?;
+        let pid = std::process::id();
+        assert_eq!(
+            daemon_pid_has_fd_for(i32::try_from(pid)?, &lock_path),
+            Some(true),
+            "the test process holds the lock file open"
+        );
+        // The other file must exist for the descriptor check to
+        // answer at all: a missing target has no canonical path.
+        std::fs::write(&other_path, "")?;
+        assert_eq!(
+            daemon_pid_has_fd_for(i32::try_from(pid)?, &other_path),
+            Some(false),
+            "the test process has no descriptor for the other file"
+        );
+        assert_eq!(
+            daemon_pid_has_fd_for(999_999, &lock_path),
+            None,
+            "a missing process has no readable descriptor list"
+        );
+        let _ = lock_file.unlock();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn hold_daemon_lock_blocks_a_second_holder_until_released() -> TestResult {
+        use fs2::FileExt;
+        let dir = guard_temp_dir("hold-daemon-lock");
+        let guard = hold_daemon_lock(&dir);
+        assert!(guard.is_some(), "the lock must be held on a free dir");
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("daemon.lock"))?;
+        assert!(
+            probe.try_lock_exclusive().is_err(),
+            "a second holder must not take the lock while it is held"
+        );
+        drop(guard);
+        assert!(
+            probe.try_lock_exclusive().is_ok(),
+            "releasing the guard must free the lock"
+        );
+        let _ = probe.unlock();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_pid_lock_identity_tracks_the_holder() -> TestResult {
+        use fs2::FileExt;
+        let dir = guard_temp_dir("lock-identity");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("daemon.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        assert_eq!(
+            daemon_pid_lock_identity(&dir, std::process::id() as i32),
+            DaemonIdentity::IsDaemon,
+            "the lock holder must read as the daemon"
+        );
+        let _ = lock_file.unlock();
+        // The lock file handle is dropped here: the test process
+        // must not keep the target file open, or the descriptor
+        // check below would read its own stale handle as the
+        // holder. A live process that holds no flock at all is not
+        // the daemon: a sleep child holds nothing, so locks held
+        // by other tests in this process cannot skew it.
+        drop(lock_file);
+        let mut sleeper = std::process::Command::new("sleep").arg("30").spawn()?;
+        let sleeper_pid = sleeper.id() as i32;
+        assert_eq!(
+            daemon_pid_lock_identity(&dir, sleeper_pid),
+            DaemonIdentity::NotDaemon,
+            "once released, no process holds the lock"
+        );
+        assert_eq!(
+            daemon_pid_lock_identity(&dir, 999999),
+            DaemonIdentity::NotDaemon,
+            "a pid that never held the lock must not read as holding it"
+        );
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+        // A pid that holds a flock write on another file is not
+        // the daemon: the daemon holds its flock through a
+        // descriptor for the lock file, and this pid has none.
+        // The descriptor check is what tells the two apart, so a
+        // flock elsewhere is a refusal, not an unknown.
+        let other = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("other.lock"))?;
+        other.try_lock_exclusive()?;
+        assert_eq!(
+            daemon_pid_lock_identity(&dir, std::process::id() as i32),
+            DaemonIdentity::NotDaemon,
+            "a pid holding a flock elsewhere must not read as the daemon"
+        );
+        // A flock elsewhere plus an unlocked descriptor for the
+        // target file proves neither: the descriptor may belong to
+        // another daemon for a different directory, while a third
+        // process holds the target flock. Only a flock entry naming
+        // this file's inode, on that descriptor, identifies the
+        // daemon, so this stays unknown.
+        let unlocked = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("daemon.lock"))?;
+        assert_eq!(
+            daemon_pid_lock_identity(&dir, std::process::id() as i32),
+            DaemonIdentity::Unknown,
+            "an unlocked descriptor plus a flock elsewhere must not read as the daemon"
+        );
+        drop(unlocked);
+        let _ = other.unlock();
+        let missing = guard_temp_dir("lock-identity-missing");
+        assert_eq!(
+            daemon_pid_lock_identity(&missing, std::process::id() as i32),
+            DaemonIdentity::Unknown,
+            "an unreadable lock file must not read as a mismatch"
+        );
+        let _ = std::fs::remove_dir_all(&missing);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_locks_pid_flock_ino_matches_the_inode_not_the_device() {
+        let locks = "1: POSIX ADVISORY READ 111 00:01:2 0 EOF\n\
+                     38: FLOCK ADVISORY WRITE 4242 103:01:224166356 0 EOF\n\
+                     39: FLOCK ADVISORY WRITE 4242 99:99:777 0 EOF\n";
+        assert!(daemon_locks_pid_flock_ino(locks, 4242, 224166356));
+        assert!(daemon_locks_pid_flock_ino(locks, 4242, 777));
+        assert!(!daemon_locks_pid_flock_ino(locks, 4242, 123));
+        assert!(!daemon_locks_pid_flock_ino(locks, 111, 224166356));
+        // A shared flock for the requested pid and inode must not
+        // count either: the negative must come from a FLOCK READ
+        // entry, not only from a POSIX entry for another pid.
+        let read_only = "1: FLOCK ADVISORY READ 4242 103:01:224166356 0 EOF\n";
+        assert!(
+            !daemon_locks_pid_flock_ino(read_only, 4242, 224166356),
+            "a shared flock is not an exclusive holder"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_locks_pid_holds_flock_matches_any_write_entry() {
+        let locks = "1: POSIX ADVISORY READ 111 00:01:2 0 EOF\n\
+                     38: FLOCK ADVISORY WRITE 4242 103:01:224166356 0 EOF\n\
+                     39: FLOCK ADVISORY READ 4242 103:01:224166356 0 EOF\n";
+        assert!(daemon_locks_pid_holds_flock(locks, 4242));
+        assert!(
+            !daemon_locks_pid_holds_flock(locks, 4243),
+            "another pid holding a flock is not this pid"
+        );
+        assert!(
+            !daemon_locks_pid_holds_flock(locks, 111),
+            "a read lock is not a write lock"
+        );
+        // A shared flock for the requested pid must not count
+        // either: the negative must come from a FLOCK READ entry,
+        // not only from a POSIX entry for another pid.
+        let read_only = "1: FLOCK ADVISORY READ 4242 103:01:224166356 0 EOF\n";
+        assert!(
+            !daemon_locks_pid_holds_flock(read_only, 4242),
+            "a shared flock is not an exclusive holder"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_locks_hold_pid_matches_only_a_flock_write_entry() {
+        let locks = "1: POSIX ADVISORY READ 111 00:01:2 0 EOF\n\
+                     38: FLOCK ADVISORY WRITE 4242 103:01:224166356 0 EOF\n\
+                     39: FLOCK ADVISORY READ 4242 103:01:224166356 0 EOF\n";
+        assert!(daemon_locks_hold_pid(locks, 4242, 0x103, 0x01, 224166356));
+        assert!(
+            !daemon_locks_hold_pid(locks, 4243, 0x103, 0x01, 224166356),
+            "another pid holding the same file is not this pid"
+        );
+        assert!(
+            !daemon_locks_hold_pid(locks, 4242, 0x103, 0x01, 999),
+            "the same pid on another file is not this lock"
+        );
+        assert!(
+            !daemon_locks_hold_pid(locks, 111, 0x103, 0x01, 224166356),
+            "a POSIX lock is not a flock holder"
+        );
+        // A shared flock for the requested pid and file must not
+        // count either: the negative must come from a FLOCK READ
+        // entry, not only from a POSIX entry for another pid.
+        let read_only = "1: FLOCK ADVISORY READ 4242 103:01:224166356 0 EOF\n";
+        assert!(
+            !daemon_locks_hold_pid(read_only, 4242, 0x103, 0x01, 224166356),
+            "a shared flock is not an exclusive holder"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_cmdline_args_keeps_interior_empty_arguments() -> TestResult {
+        // /proc/<pid>/cmdline NUL-terminates every argument, so an
+        // explicit empty value is a real argument: dropping it
+        // shifts the list and the daemon after it is not
+        // recognised. Spawn a shell that sleeps with an empty
+        // argument among its ignored operands, and read its command
+        // line back through the production path. A plain `sleep`
+        // with an empty operand exits at once, which would race
+        // the read against a zombie's empty command line, and a
+        // shell whose only command is the sleep may replace itself
+        // with it, losing its own arguments: `; wait` keeps the
+        // shell itself alive while its arguments are inspected.
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "sleep 5; wait", "sh", "", "extra"])
+            .spawn()?;
+        // Spawn returns before the child has exec'd, and its
+        // command line reads empty until it has, so poll briefly
+        // for the command line to appear before asserting on it.
+        let mut args = Vec::new();
+        for _ in 0..50 {
+            args = daemon_cmdline_args(child.id() as i32).unwrap_or_default();
+            if !args.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(
+            args,
+            ["sh", "-c", "sleep 5; wait", "sh", "", "extra"]
+                .map(str::to_owned)
+                .to_vec(),
+            "an interior empty argument must keep its position"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_parse_cmdline_drops_only_the_trailing_terminator() {
+        assert_eq!(
+            daemon_parse_cmdline(b"whandlr\0--token\0\0daemon\0serve\0"),
+            ["whandlr", "--token", "", "daemon", "serve"]
+                .map(str::to_owned)
+                .to_vec()
+        );
+        assert_eq!(
+            daemon_parse_cmdline(b"whandlr\0"),
+            ["whandlr"].map(str::to_owned).to_vec()
+        );
+        assert!(daemon_parse_cmdline(b"").is_empty());
+        assert!(daemon_parse_cmdline(b"\0").is_empty());
+    }
+
+    #[test]
+    fn daemon_parse_procargs2_keeps_spaced_arguments_whole() {
+        let args = [
+            "whandlr",
+            "--data-dir",
+            "/tmp/owner data",
+            "daemon",
+            "serve",
+        ];
+        let mut buffer = (args.len() as i32).to_ne_bytes().to_vec();
+        // The native layout has the saved executable path and NUL
+        // padding before argv, as Apple's ps skips them.
+        buffer.extend_from_slice(b"/usr/local/bin/whandlr\0");
+        buffer.extend_from_slice(b"\0\0\0");
+        for arg in args {
+            buffer.extend_from_slice(arg.as_bytes());
+            buffer.push(0);
+        }
+        buffer.extend_from_slice(b"HOME=/tmp\0");
+        assert_eq!(
+            daemon_parse_procargs2(&buffer),
+            Some(args.map(str::to_owned).to_vec())
+        );
+        // The parsed form is recognised as a daemon serve, with
+        // the spaced path kept as one option value.
+        assert!(
+            daemon_parse_procargs2(&buffer)
+                .is_some_and(|parsed| daemon_args_are_daemon_serve(&parsed)),
+            "a daemon started in a spaced data dir must still be recognised"
+        );
+    }
+
+    #[test]
+    fn daemon_parse_procargs2_rejects_a_truncated_buffer() {
+        let mut buffer = 3i32.to_ne_bytes().to_vec();
+        buffer.extend_from_slice(b"whandlr\0--data-dir\0");
+        assert!(daemon_parse_procargs2(&buffer).is_none());
+        assert!(daemon_parse_procargs2(&[]).is_none());
+        assert!(daemon_parse_procargs2(&0i32.to_ne_bytes()).is_none());
+        // An unterminated executable path is not a buffer.
+        let mut no_path_end = 1i32.to_ne_bytes().to_vec();
+        no_path_end.extend_from_slice(b"/usr/local/bin/whandlr");
+        assert!(daemon_parse_procargs2(&no_path_end).is_none());
+    }
+
+    #[test]
+    fn daemon_stop_plan_refuses_a_pid_that_is_not_the_daemon() -> TestResult {
+        // The pid file names a live process that is not a daemon:
+        // a held lock alone must never authorize a signal to it.
+        // The lock state is scripted held, so the plan reaches the
+        // identity check, and the identity is scripted too: on the
+        // lossy `ps` fallback it cannot tell, so the plan refuses
+        // with CannotVerify and keeps the pid file instead of
+        // retiring it as stale. The pid file removal runs under
+        // the real daemon lock, which nothing holds here, so a
+        // stale record is retired as before.
+        let dir = guard_temp_dir("stop-not-daemon");
+        std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
+        let identity = if cfg!(all(
+            unix,
+            not(any(target_os = "linux", target_os = "macos"))
+        )) {
+            DaemonIdentity::Unknown
+        } else {
+            DaemonIdentity::NotDaemon
+        };
+        let decision = daemon_stop_plan_with(&dir, |_| DaemonLockState::Held, |_| identity);
+        if cfg!(all(
+            unix,
+            not(any(target_os = "linux", target_os = "macos"))
+        )) {
+            assert_eq!(
+                decision,
+                DaemonStopDecision::CannotVerify,
+                "a pid that cannot be verified must not be signalled"
+            );
+            assert!(
+                dir.join("daemon.pid").exists(),
+                "the pid file must be kept when the pid cannot be verified"
+            );
+        } else {
+            assert_eq!(
+                decision,
+                DaemonStopDecision::StalePidFile,
+                "a pid that is not the daemon must never be signalled"
+            );
+            assert!(
+                !dir.join("daemon.pid").exists(),
+                "the stale pid file must be removed"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -8786,6 +11447,81 @@ mod tests {
         assert_eq!(
             last.as_ref().and_then(|body| body.get("method")),
             Some(&json!("qr"))
+        );
+        Ok(())
+    }
+
+    /// A daemon whose health response advertises no keep-dir
+    /// capability is a merge-base daemon: it ignores the
+    /// parameter and deletes the whole directory, so the CLI
+    /// must send no deletion at all instead of a request the
+    /// daemon would carry out as a full deletion.
+    #[tokio::test]
+    async fn rest_remove_keep_dir_refuses_a_daemon_without_the_capability() -> TestResult {
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        backend.remove(&sid, true).await;
+        assert_eq!(
+            fake.delete_calls.load(Ordering::SeqCst),
+            0,
+            "no deletion may be sent to a daemon that cannot preserve the directory"
+        );
+        Ok(())
+    }
+
+    /// A daemon advertising the keep-dir capability gets the
+    /// preservation request, with the parameter on the query.
+    #[tokio::test]
+    async fn rest_remove_keep_dir_uses_keep_dir_on_a_capable_daemon() -> TestResult {
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        fake.serve_health_features(&["session_remove_keep_dir"]);
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        backend.remove(&sid, true).await;
+        assert_eq!(
+            fake.delete_calls.load(Ordering::SeqCst),
+            1,
+            "a capable daemon must receive the preservation deletion"
+        );
+        let last = match fake.last_delete_uri.lock() {
+            Ok(last) => last.clone(),
+            Err(_) => None,
+        };
+        assert!(
+            last.as_deref()
+                .map(|uri| uri.contains("keep_dir=true"))
+                .unwrap_or(false),
+            "the deletion must carry keep_dir=true, got {last:?}"
+        );
+        Ok(())
+    }
+
+    /// A plain removal needs no capability: it goes out as a
+    /// bare delete even to a daemon that advertises nothing.
+    #[tokio::test]
+    async fn rest_remove_without_keep_dir_issues_a_plain_delete() -> TestResult {
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        backend.remove(&sid, false).await;
+        assert_eq!(
+            fake.delete_calls.load(Ordering::SeqCst),
+            1,
+            "a plain removal must still be sent"
+        );
+        let last = match fake.last_delete_uri.lock() {
+            Ok(last) => last.clone(),
+            Err(_) => None,
+        };
+        assert!(
+            last.as_deref()
+                .map(|uri| !uri.contains("keep_dir"))
+                .unwrap_or(false),
+            "a plain removal must not carry keep_dir, got {last:?}"
         );
         Ok(())
     }
@@ -9716,8 +12452,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn rest_client_refuses_https_without_a_daemon_certificate() -> TestResult {
+    #[tokio::test]
+    async fn rest_client_refuses_https_without_a_daemon_certificate() -> TestResult {
         let dir = guard_temp_dir("https-cert");
         let cli_for = |api_url: &str| Cli {
             json: false,
@@ -9726,7 +12462,11 @@ mod tests {
             token: None,
             command: None,
         };
-        let err = match Rest::new(&cli_for("https://127.0.0.1:9741")) {
+        // Construction is lazy now: building the Rest value must not
+        // refuse, so a local-only command can dispatch first. The
+        // refusal moves to the first REST use, with the same error.
+        let rest = Rest::new(&cli_for("https://127.0.0.1:9741")).map_err(bx)?;
+        let err = match rest.client() {
             Ok(_) => {
                 return Err("an HTTPS client was built without a daemon certificate".into());
             }
@@ -9737,12 +12477,367 @@ mod tests {
             "the refusal must name the missing certificate: {}",
             err.message
         );
-        // Plain HTTP loopback never needs a certificate.
-        let _ = Rest::new(&cli_for("http://127.0.0.1:9741")).map_err(bx)?;
+        // Plain HTTP loopback never needs a certificate: the first
+        // REST use reaches a test-owned fake daemon and answers.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        let base = spawn_fake_rest(&fake).await?;
+        let http = Rest::new(&cli_for(&base)).map_err(bx)?;
+        http.require_daemon().await.map_err(bx)?;
         // Once the daemon certificate exists, the HTTPS client builds
         // and pins it as its trust root.
         let _ = tls::ensure_tls_material(&dir, "127.0.0.1:9741").map_err(bx)?;
-        let _ = Rest::new(&cli_for("https://127.0.0.1:9741")).map_err(bx)?;
+        let rest = Rest::new(&cli_for("https://127.0.0.1:9741")).map_err(bx)?;
+        let _ = rest.client().map_err(bx)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_client_retries_a_failed_build_after_the_certificate_appears() -> TestResult {
+        // A failed client build must not stick to the handle: the
+        // menu autostart waits for a daemon that creates its
+        // certificate after the first probe, so the next use has to
+        // see the fresh outcome.
+        let dir = guard_temp_dir("b41-retry-cert");
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: None,
+        };
+        let rest = Rest::new(&cli).map_err(bx)?;
+        assert!(
+            rest.client().is_err(),
+            "no certificate exists yet, so the first build must refuse"
+        );
+        let _ = tls::ensure_tls_material(&dir, "127.0.0.1:9741").map_err(bx)?;
+        let _ = rest.client().map_err(bx)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_remove_keeps_the_certificate_error() -> TestResult {
+        // `session remove` rewrites a down daemon into its own
+        // message, but a client build failure (a missing daemon
+        // certificate) must reach the operator unchanged, with the
+        // general exit code rather than the no-daemon one.
+        let dir = guard_temp_dir("b41-remove-cert");
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: Some(Command::Session {
+                action: SessionCommand::Remove {
+                    id: "main".to_owned(),
+                    yes: true,
+                },
+            }),
+        };
+        let result = run(&cli).await;
+        let err = match result {
+            Ok(()) => {
+                return Err("session remove must fail without a daemon certificate".into());
+            }
+            Err(err) => err,
+        };
+        assert!(
+            err.message.contains("no daemon certificate was found"),
+            "session remove must keep the certificate refusal: {}",
+            err.message
+        );
+        assert_eq!(
+            err.code, EXIT_GENERAL,
+            "the certificate refusal keeps the general exit code: {}",
+            err.message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_health_reports_a_failed_build_distinctly_from_a_down_daemon() -> TestResult {
+        // The probe behind the local fallback must tell a client
+        // build failure apart from a down daemon: only the first
+        // leaves the daemon state unknown.
+        let dir = guard_temp_dir("b41-health");
+        let cli_for = |api_url: &str| Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some(api_url.to_owned()),
+            token: None,
+            command: None,
+        };
+        let rest = Rest::new(&cli_for("https://127.0.0.1:9741")).map_err(bx)?;
+        assert!(
+            matches!(rest.health().await, RestHealth::Unknown(_)),
+            "an HTTPS client without a certificate must report an unknown daemon, not a down one"
+        );
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        let base = spawn_fake_rest(&fake).await?;
+        let http = Rest::new(&cli_for(&base)).map_err(bx)?;
+        assert!(
+            matches!(http.health().await, RestHealth::Up),
+            "a fake daemon answering health must report up"
+        );
+        // Only a refused connection means down: a port nothing
+        // listens on reports Down.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        drop(listener);
+        let closed = Rest::new(&cli_for(&format!("http://127.0.0.1:{port}"))).map_err(bx)?;
+        assert!(
+            matches!(closed.health().await, RestHealth::Down),
+            "a refused connection must report a down daemon"
+        );
+        // A TLS handshake that fails against a running plain-HTTP
+        // server leaves the daemon state unknown, not down.
+        let _ = tls::ensure_tls_material(&dir, "127.0.0.1:9741").map_err(bx)?;
+        let https_base = base.replacen("http://", "https://", 1);
+        let tls = Rest::new(&cli_for(&https_base)).map_err(bx)?;
+        assert!(
+            matches!(tls.health().await, RestHealth::Unknown(_)),
+            "a failed TLS handshake against a running server must report an unknown daemon, not a down one"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_owner_display_masks_only_when_the_daemon_state_is_unknown() -> TestResult {
+        let owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        assert_eq!(
+            fallback_owner_display(&owner, true),
+            "15550100009@s.whatsapp.net",
+            "a daemon known to be stopped keeps the full local owner view"
+        );
+        let masked = fallback_owner_display(&owner, false);
+        assert_eq!(masked, owner.masked());
+        assert!(
+            !masked.contains("15550100009"),
+            "an unknown daemon state must mask the owner number: {masked}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_status_reports_the_build_error_when_the_local_registry_misses() -> TestResult {
+        // With an HTTPS API URL and no daemon certificate, a status
+        // lookup for a session the local registry does not hold must
+        // report the client build error, not a "not found": the
+        // daemon may hold the session.
+        let dir = guard_temp_dir("b41-status-miss");
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: Some(Command::Session {
+                action: SessionCommand::Status {
+                    id: "main".to_owned(),
+                },
+            }),
+        };
+        let result = run(&cli).await;
+        let err = match result {
+            Ok(()) => {
+                return Err("session status must fail without a daemon certificate".into());
+            }
+            Err(err) => err,
+        };
+        assert!(
+            err.message.contains("no daemon certificate was found"),
+            "session status must keep the certificate refusal instead of a local not-found: {}",
+            err.message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_owner_absent_session_reports_the_probe_error() -> TestResult {
+        // With an HTTPS API URL and no daemon certificate, an owner
+        // lookup for a session the local registry does not hold must
+        // report the client build error, not a "not bound yet": the
+        // daemon may hold the session and its owner.
+        let dir = guard_temp_dir("b41-owner-miss");
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: Some(Command::Session {
+                action: SessionCommand::Owner {
+                    id: "main".to_owned(),
+                },
+            }),
+        };
+        let result = run(&cli).await;
+        let err = match result {
+            Ok(()) => {
+                return Err("session owner must fail without a daemon certificate".into());
+            }
+            Err(err) => err,
+        };
+        assert!(
+            err.message.contains("no daemon certificate was found"),
+            "session owner must keep the certificate refusal instead of a local not-bound answer: {}",
+            err.message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_owner_existing_unbound_session_keeps_its_result() -> TestResult {
+        // The probe error is only for a missing local session: a
+        // session the registry holds, without an owner, keeps the
+        // unbound result even when the daemon state is unverified.
+        let dir = guard_temp_dir("b41-owner-unbound");
+        let sid = SessionId::new("main").map_err(bx)?;
+        {
+            let store = Store::open(&dir.join("whandlr.db")).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+        }
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: Some(Command::Session {
+                action: SessionCommand::Owner {
+                    id: "main".to_owned(),
+                },
+            }),
+        };
+        run(&cli).await.map_err(bx)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_only_token_create_skips_the_rest_client_build() -> TestResult {
+        // B41: with an HTTPS API URL and no daemon certificate in the
+        // data dir, building the REST client refuses. A local-only
+        // command must never build it, so token creation completes.
+        let dir = guard_temp_dir("b41-token-create");
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: Some(Command::Token {
+                action: TokenCommand::Create {
+                    scope: TokenScope::Admin,
+                    session: None,
+                    save_cli: false,
+                },
+            }),
+        };
+        run(&cli).await.map_err(bx)?;
+        assert!(
+            dir.join("whandlr.db").exists(),
+            "token creation must reach the local store"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_set_reaches_its_own_gates_without_a_daemon_certificate() -> TestResult {
+        // B41, the reported shape: `session owner-set` is local-only,
+        // so with an HTTPS API URL and no daemon certificate it must
+        // reach its own gates instead of failing while building the
+        // REST client before dispatch. The JSON gate is the first of
+        // its own gates, so the test uses it: it runs before the
+        // interactive-terminal check, which keeps the test
+        // independent of the test process stdin (a terminal run would
+        // otherwise reach the confirmation prompt and hang).
+        let dir = guard_temp_dir("b41-owner-set");
+        let cli = Cli {
+            json: true,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: Some(Command::Session {
+                action: SessionCommand::OwnerSet {
+                    id: "main".to_owned(),
+                    phone: "15550100009".to_owned(),
+                },
+            }),
+        };
+        let err = match run(&cli).await {
+            Ok(()) => {
+                return Err("owner-set must fail in JSON mode".into());
+            }
+            Err(err) => err,
+        };
+        assert!(
+            !err.message.contains("no daemon certificate was found"),
+            "owner-set must not fail building the REST client: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("does not support --json"),
+            "owner-set must reach its JSON gate: {}",
+            err.message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_commands_still_refuse_https_without_a_daemon_certificate() -> TestResult {
+        // Control for B41: a command that needs the daemon must keep
+        // the exact certificate refusal, at its first REST use.
+        let dir = guard_temp_dir("b41-rest-control");
+        let cli_for = |command: Command| Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: Some(command),
+        };
+        let result = run(&cli_for(Command::Session {
+            action: SessionCommand::Start {
+                id: "main".to_owned(),
+            },
+        }))
+        .await;
+        let err = match result {
+            Ok(()) => {
+                return Err("session start must fail without a daemon certificate".into());
+            }
+            Err(err) => err,
+        };
+        assert!(
+            err.message.contains("no daemon certificate was found"),
+            "session start must keep the certificate refusal: {}",
+            err.message
+        );
+        let result = run(&cli_for(Command::Chats {
+            action: ChatsCommand::List {
+                session: "main".to_owned(),
+                only_unread: false,
+                query: None,
+                limit: 100,
+                cursor: None,
+            },
+        }))
+        .await;
+        let err = match result {
+            Ok(()) => {
+                return Err("chats list must fail without a daemon certificate".into());
+            }
+            Err(err) => err,
+        };
+        assert!(
+            err.message.contains("no daemon certificate was found"),
+            "chats list must keep the certificate refusal: {}",
+            err.message
+        );
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
