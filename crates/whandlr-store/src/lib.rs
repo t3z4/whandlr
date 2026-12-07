@@ -3319,6 +3319,7 @@ impl Store {
                                  AND messages.media_from_edit = 0 \
                                  AND excluded.media_json IS NOT NULL \
                                  AND COALESCE(excluded.body, '') IS COALESCE(messages.body, '') \
+                                 AND messages.kind IS excluded.kind \
                                  AND json_extract(messages.media_json, '$.kind') IS json_extract(excluded.media_json, '$.kind') \
                                  AND (json_extract(messages.media_json, '$.mime') IS NULL \
                                       OR json_extract(excluded.media_json, '$.mime') IS NULL \
