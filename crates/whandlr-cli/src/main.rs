@@ -3052,7 +3052,10 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
         .map_err(|e| CliError::validation(format!("invalid owner number: {e}")))?;
     println!("Session: {sid}");
     println!("New trusted owner: +{digits}");
-    let line = prompt_line("Type the new owner number to confirm: ")?;
+    let line = match prompt_owner_confirmation("Type the new owner number to confirm: ")? {
+        Some(line) => line,
+        None => return owner_set_interrupted(&data_dir(cli), &sid, &new_owner),
+    };
     confirm_owner_set(&data_dir(cli), &sid, &new_owner, &digits, &line)?;
     ensure_owner_set_session_exists(&data_dir(cli), &sid)?;
     let daemon = Daemon::start(daemon_config(cli, Adapter::Upstream))
@@ -3074,6 +3077,153 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
     result.map_err(|e| CliError::general(format!("changing the trusted owner failed: {e}")))?;
     println!("trusted owner for {sid} is now +{digits}");
     Ok(())
+}
+
+/// The Ctrl-C path of `session owner-set`: the operator interrupted
+/// the confirmation prompt instead of typing the number. The change
+/// is cancelled exactly like a typed mismatch, so the denial audit
+/// row is written before the rejection returns.
+fn owner_set_interrupted(dir: &Path, sid: &SessionId, new_owner: &Jid) -> CliResult<()> {
+    audit_owner_set_cancelled(dir, sid, new_owner);
+    Err(CliError::rejected("owner change cancelled: interrupted"))
+}
+
+/// Read the owner-set confirmation line with SIGINT covered: a
+/// Ctrl-C during the prompt cancels the change and audits the
+/// denial, instead of killing the process before any audit row is
+/// written. Returns `Ok(None)` when the prompt was interrupted.
+///
+/// On Unix the prompt installs a SIGINT handler that only records
+/// the interruption (the handler does no I/O) and reads stdin
+/// directly, so a signal arriving while the read blocks fails it
+/// with EINTR and the interruption is noticed instead of the read
+/// resuming. The handler is installed just for the prompt and the
+/// previous handler is restored when the prompt returns, so SIGINT
+/// anywhere else in the CLI keeps its default behaviour. EOF and an
+/// empty line still return a line, so they take the existing
+/// mismatch path in `confirm_owner_set`. Other confirmation prompts
+/// keep using `prompt_line`: they do not audit a cancellation, so
+/// a handler there would have nothing to record.
+#[cfg(unix)]
+fn prompt_owner_confirmation(prompt: &str) -> CliResult<Option<String>> {
+    let _guard = OwnerPromptSigintGuard::install();
+    print!("{prompt}");
+    std::io::stdout()
+        .flush()
+        .map_err(|e| CliError::general(format!("writing the prompt failed: {e}")))?;
+    read_owner_confirmation_line(
+        std::os::unix::io::STDIN_FILENO,
+        &OWNER_PROMPT_INTERRUPTED,
+    )
+}
+
+#[cfg(not(unix))]
+fn prompt_owner_confirmation(prompt: &str) -> CliResult<Option<String>> {
+    prompt_line(prompt).map(Some)
+}
+
+#[cfg(unix)]
+static OWNER_PROMPT_INTERRUPTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn owner_prompt_sigint_handler(_signal: libc::c_int) {
+    OWNER_PROMPT_INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// RAII guard for the owner-set prompt window: installs the
+/// recording SIGINT handler on creation and restores the previous
+/// handler on drop, so the handler never outlives the prompt.
+#[cfg(unix)]
+struct OwnerPromptSigintGuard {
+    previous: libc::sigaction,
+}
+
+#[cfg(unix)]
+impl OwnerPromptSigintGuard {
+    fn install() -> Self {
+        OWNER_PROMPT_INTERRUPTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = owner_prompt_sigint_handler as libc::sighandler_t;
+        // No SA_RESTART: a SIGINT arriving while the prompt read
+        // blocks must fail the read with EINTR so the interruption
+        // is noticed instead of the read resuming.
+        action.sa_flags = 0;
+        unsafe {
+            libc::sigemptyset(&mut action.sa_mask);
+        }
+        let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigaction(libc::SIGINT, &action, &mut previous);
+        }
+        Self { previous }
+    }
+
+    fn interrupted(interrupted: &std::sync::atomic::AtomicBool) -> bool {
+        interrupted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OwnerPromptSigintGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::sigaction(libc::SIGINT, &self.previous, std::ptr::null_mut());
+        }
+    }
+}
+
+/// Read one line from `fd` for the owner-set prompt, returning
+/// `Ok(None)` when SIGINT interrupted the read. Reads through libc
+/// directly: `std::io::Stdin::read_line` retries after EINTR, so it
+/// would resume blocking after the signal instead of noticing the
+/// interruption. A signal that arrives between reads is caught by
+/// the flag check, and a completed line is only returned when no
+/// interruption was recorded, so Ctrl-C always wins over a line
+/// typed at the same moment. Invalid UTF-8 is an ordinary read
+/// error, like `prompt_line`. Bytes after the newline in the same
+/// read are dropped: nothing else in this command reads stdin.
+#[cfg(unix)]
+fn read_owner_confirmation_line(
+    fd: std::os::unix::io::RawFd,
+    interrupted: &std::sync::atomic::AtomicBool,
+) -> CliResult<Option<String>> {
+    use std::io::ErrorKind;
+    let mut line: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 64];
+    loop {
+        if OwnerPromptSigintGuard::interrupted(interrupted) {
+            return Ok(None);
+        }
+        let read = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if read < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                if OwnerPromptSigintGuard::interrupted(interrupted) {
+                    return Ok(None);
+                }
+                continue;
+            }
+            return Err(CliError::general(format!("reading input failed: {err}")));
+        }
+        if read == 0 {
+            break;
+        }
+        let bytes = &chunk[..read as usize];
+        match bytes.iter().position(|byte| *byte == b'\n') {
+            Some(end) => {
+                line.extend_from_slice(&bytes[..=end]);
+                break;
+            }
+            None => line.extend_from_slice(bytes),
+        }
+    }
+    if OwnerPromptSigintGuard::interrupted(interrupted) {
+        return Ok(None);
+    }
+    String::from_utf8(line).map(Some).map_err(|_| {
+        CliError::general("reading input failed: stream did not contain valid UTF-8")
+    })
 }
 
 /// The typed confirmation step of `session owner-set`, split out
