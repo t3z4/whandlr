@@ -18627,6 +18627,112 @@ mod tests {
     }
 
     #[test]
+    fn set_owner_deriving_lid_adopts_the_single_historical_lid() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+
+        store.record_lid_pn_pair(&session, &lid, &pn).unwrap();
+        store.set_owner_deriving_lid(&session, &pn).unwrap();
+        assert_eq!(store.owner_jid(&session).unwrap(), Some(pn.clone()));
+        assert_eq!(
+            store.owner_lid(&session).unwrap(),
+            Some(lid.clone()),
+            "an unambiguous historical lid is adopted by the deriving owner change"
+        );
+    }
+
+    #[test]
+    fn set_owner_deriving_lid_keeps_the_stored_lid_for_the_same_owner() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let current = Jid::parse("27170734866654@lid").unwrap();
+        let retired = Jid::parse("11112222333344@lid").unwrap();
+
+        store.bind_owner(&session, &pn, Some(&current)).unwrap();
+        store.record_lid_pn_pair(&session, &retired, &pn).unwrap();
+        store.set_owner_deriving_lid(&session, &pn).unwrap();
+        assert_eq!(store.owner_jid(&session).unwrap(), Some(pn.clone()));
+        assert_eq!(
+            store.owner_lid(&session).unwrap(),
+            Some(current),
+            "an ambiguous history must not clear the bound owner's stored lid"
+        );
+    }
+
+    #[test]
+    fn set_owner_deriving_lid_clears_the_stored_lid_for_a_different_owner() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let next = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let other = Jid::parse("19998887776655@lid").unwrap();
+
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        store.record_lid_pn_pair(&session, &lid, &next).unwrap();
+        store.record_lid_pn_pair(&session, &other, &next).unwrap();
+        store.set_owner_deriving_lid(&session, &next).unwrap();
+        assert_eq!(store.owner_jid(&session).unwrap(), Some(next));
+        assert_eq!(
+            store.owner_lid(&session).unwrap(),
+            None,
+            "an ambiguous history must not carry the previous owner's lid to a new owner"
+        );
+    }
+
+    #[test]
+    fn set_owner_deriving_lid_never_restores_a_retired_lid_under_concurrent_binds() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let store = Arc::new(store);
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid_a = Jid::parse("27170734866654@lid").unwrap();
+        let lid_b = Jid::parse("19998887776655@lid").unwrap();
+        let lid_final = Jid::parse("12223334445566@lid").unwrap();
+
+        store.bind_owner(&session, &pn, Some(&lid_a)).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let binder = {
+            let store = Arc::clone(&store);
+            let session = session.clone();
+            let pn = pn.clone();
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut flip = false;
+                while !stop.load(Ordering::Relaxed) {
+                    let lid = if flip { &lid_b } else { &lid_a };
+                    flip = !flip;
+                    let _ = store.bind_owner(&session, &pn, Some(lid));
+                }
+            })
+        };
+        for _ in 0..300 {
+            store.set_owner_deriving_lid(&session, &pn).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = binder.join();
+        // The last bind wins: establish a fresh current LID, then a
+        // re-confirmation must keep exactly it, never a retired one
+        // the rotations left in history.
+        store.bind_owner(&session, &pn, Some(&lid_final)).unwrap();
+        store.set_owner_deriving_lid(&session, &pn).unwrap();
+        assert_eq!(
+            store.owner_lid(&session).unwrap(),
+            Some(lid_final),
+            "a re-confirmation racing live rotations must keep the current lid"
+        );
+    }
+
+    #[test]
     fn bind_owner_after_owner_change_does_not_refill_previous_owner_lid() {
         let Some((store, session, _chat, _sender)) = fixtures() else {
             return;
