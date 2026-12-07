@@ -3028,6 +3028,57 @@ async fn cmd_session_connect(cli: &Cli, rest: &Rest, id: &str) -> CliResult<()> 
     Ok(())
 }
 
+/// The digits of a `session owner-set` phone argument, or the
+/// reason it is not a phone number. A JID in any form is not a
+/// phone number: the digit filter used to turn `27170734866654@lid`
+/// into the digits `27170734866654` and bind them as a phone number
+/// principal, so the `@` suffix (and anything else that is not part
+/// of a written phone number) is refused here, before the
+/// confirmation prompt, instead of being silently stripped. A
+/// leading `+`, spaces, dashes, and parentheses are still accepted,
+/// the same written forms the digit filter accepted before, and the
+/// length rule is unchanged.
+fn owner_set_phone_digits(phone: &str) -> Result<String, CliError> {
+    let trimmed = phone.trim();
+    let rest = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    if !rest
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == ' ' || c == '-' || c == '(' || c == ')')
+    {
+        return Err(CliError::validation(
+            "the trusted owner must be a phone number in international format, \
+             not a JID such as 27170734866654@lid",
+        ));
+    }
+    let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
+    if !(7..=15).contains(&digits.len()) {
+        return Err(CliError::validation(
+            "the trusted owner number must be 7 to 15 digits in international format",
+        ));
+    }
+    Ok(digits)
+}
+
+/// Write the denial audit row for a `session owner-set` attempt
+/// rejected before the confirmation prompt because the phone
+/// argument is not a phone number. A rejected attempt is still a
+/// refused owner change, so it is audited in the same shape as a
+/// cancelled one (B15/B17) when the input names a number that can
+/// be recorded: the digits of a LID, for example, name the number
+/// the input would have bound. When the input names no number at
+/// all there is nothing to record and no row is written, the same
+/// as the existing too-short rejection.
+fn audit_rejected_owner_set_input(dir: &Path, sid: &SessionId, phone: &str) {
+    let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
+    if !(7..=15).contains(&digits.len()) {
+        return;
+    }
+    let Ok(new_owner) = Jid::parse(&format!("{digits}@s.whatsapp.net")) else {
+        return;
+    };
+    audit_owner_set_cancelled(dir, sid, &new_owner);
+}
+
 /// Change a session's trusted owner principal. Changing the owner
 /// is an L4 class, local-only operation: it runs in an in-process
 /// daemon as `Caller::Local` (the same shape as `whandlr pair`), so
@@ -3042,12 +3093,13 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
     }
     wizard::ensure_interactive(std::io::stdin().is_terminal()).map_err(CliError::rejected)?;
     let sid = parse_session(id)?;
-    let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
-    if !(7..=15).contains(&digits.len()) {
-        return Err(CliError::validation(
-            "the trusted owner number must be 7 to 15 digits in international format",
-        ));
-    }
+    let digits = match owner_set_phone_digits(phone) {
+        Ok(digits) => digits,
+        Err(err) => {
+            audit_rejected_owner_set_input(&data_dir(cli), &sid, phone);
+            return Err(err);
+        }
+    };
     let new_owner = Jid::parse(&format!("{digits}@s.whatsapp.net"))
         .map_err(|e| CliError::validation(format!("invalid owner number: {e}")))?;
     println!("Session: {sid}");
