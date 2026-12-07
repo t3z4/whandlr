@@ -1347,6 +1347,7 @@ mod tests {
         assert_eq!(code, 0, "a stop that succeeds still exits 0");
     }
 
+    #[tokio::test]
     async fn menu_stop_refusal_is_not_a_clean_exit() {
         // A refused stop reports the general error code (1), as a
         // PidNotLockHolder daemon stop does: the menu must return
