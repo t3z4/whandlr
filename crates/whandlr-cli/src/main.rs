@@ -3377,6 +3377,21 @@ fn open_prompt_input() -> PromptInput {
 /// partial line early. A descriptor that is not a terminal, or
 /// whose termios cannot be read, does not need the blocking
 /// read. Canonical terminals need no special handling: the line
+/// Whether the calling process group is in the background
+/// of `fd`'s terminal: the terminal's foreground process
+/// group is not the command's own group. A background job
+/// must not poll for input: only a blocking read from the
+/// controlling terminal triggers the SIGTTIN stop the shell
+/// uses to report that the job needs the terminal. When
+/// the foreground group cannot be read (no controlling
+/// terminal), the check is skipped and the job is treated
+/// as foreground.
+#[cfg(unix)]
+fn is_background_terminal(fd: libc::c_int) -> bool {
+    let foreground = unsafe { libc::tcgetpgrp(fd) };
+    foreground >= 0 && foreground != unsafe { libc::getpgrp() }
+}
+
 /// discipline delivers complete lines, and VMIN/VTIME do not
 /// apply to them. On Linux, a canonical terminal with EXTPROC
 /// set is processed externally, so the line discipline does
@@ -3463,8 +3478,7 @@ fn open_prompt_input_for(fd: libc::c_int) -> PromptInput {
     // and let the driver enforce job control. When the
     // foreground group cannot be read (no controlling
     // terminal), the check is skipped.
-    let foreground = unsafe { libc::tcgetpgrp(fd) };
-    if foreground >= 0 && foreground != unsafe { libc::getpgrp() } {
+    if is_background_terminal(fd) {
         return PromptInput {
             file: None,
             nonblocking: false,
@@ -3879,7 +3893,21 @@ impl OwnerPromptSigintGuard {
             // the inherited blocking read would not yet deliver.
             // Only a line already partly read may be completed
             // by a read after a timeout.
-            if ready == 0 && line.is_empty() {
+            //
+            // The job may have moved to the background after
+            // the prompt started (Ctrl-Z then `bg`): polling
+            // never issues the read that triggers the SIGTTIN
+            // stop, so the job would run until input arrives.
+            // Recheck foreground ownership on every idle
+            // timeout and, once backgrounded, read the
+            // inherited stdin directly: it is blocking, so the
+            // read triggers the normal terminal-input stop;
+            // when the job is foregrounded again the read
+            // restarts. Queued input is still read by the poll
+            // path, matching the merge-base blocking read,
+            // which also returns queued bytes without a stop.
+            let background = ready == 0 && line.is_empty() && is_background_terminal(fd);
+            if ready == 0 && line.is_empty() && !background {
                 continue;
             }
             // Recheck before reading: a signal that arrived after
@@ -3888,7 +3916,12 @@ impl OwnerPromptSigintGuard {
             if Self::interrupted() {
                 return Ok(None);
             }
-            let read = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+            let read_fd = if background {
+                libc::STDIN_FILENO
+            } else {
+                fd
+            };
+            let read = unsafe { libc::read(read_fd, chunk.as_mut_ptr().cast(), chunk.len()) };
             if read < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == ErrorKind::Interrupted {
