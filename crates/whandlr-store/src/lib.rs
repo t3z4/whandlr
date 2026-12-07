@@ -14717,7 +14717,10 @@ mod tests {
             )
             .unwrap()
         };
-        assert_eq!(pending_before_merge, 0, "the edit itself marks nothing here");
+        assert_eq!(
+            pending_before_merge, 0,
+            "the edit itself marks nothing here"
+        );
         // The pairing is learned (overflow path): the real merge
         // moves the row and the alias to the PN thread and marks
         // the moved row pending.
