@@ -7578,6 +7578,90 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn owner_prompt_blocking_read_stops_consuming_input_after_cancellation() -> TestResult {
+        // After Ctrl-C cancels a blocking prompt read, the
+        // helper must stop consuming input: a line typed while
+        // the command writes the denial audit must still be
+        // there for the shell, not swallowed by a reader the
+        // waiter already abandoned.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        use std::sync::mpsc::channel;
+        let (outcome_tx, outcome_rx) = channel();
+        let reader = std::thread::spawn(move || {
+            let guard = OwnerPromptSigintGuard::install();
+            let outcome = guard.read_line(slave, false);
+            let _ = outcome_tx.send(outcome);
+        });
+        // Let the helper block in its read before cancelling.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(
+            unsafe { libc::raise(libc::SIGINT) },
+            0,
+            "raising SIGINT failed"
+        );
+        let outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the prompt read did not return after SIGINT within 5 seconds")?;
+        let _ = reader.join();
+        let line = outcome.map_err(bx)?;
+        assert_eq!(line, None, "SIGINT must cancel the blocking read");
+        // A line typed after the cancellation must still be
+        // queued: the helper must have stopped, not consumed it
+        // while the command writes its denial audit. The pause
+        // gives a still-running helper time to consume it, so
+        // the check is not a race with the test's own read.
+        let typed = "12345\n";
+        assert_eq!(
+            unsafe { libc::write(master, typed.as_ptr().cast(), typed.len()) },
+            typed.len() as isize,
+            "writing the typed line to the pty failed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let mut pfd = libc::pollfd {
+            fd: slave,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 500) };
+        assert!(
+            ready > 0 && pfd.revents & libc::POLLIN != 0,
+            "a line typed after cancellation must still be queued for the shell"
+        );
+        let mut buf = [0u8; 16];
+        let read = unsafe { libc::read(slave, buf.as_mut_ptr().cast(), buf.len()) };
+        assert_eq!(
+            read as usize,
+            typed.len(),
+            "the queued line must be complete"
+        );
+        assert_eq!(&buf[..typed.len()], typed.as_bytes());
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn open_prompt_input_selects_a_pty_stdin_handle() -> TestResult {
         // The prompt must read a PTY stdin through its own tty
         // handle, not stdin itself: only the separate handle
