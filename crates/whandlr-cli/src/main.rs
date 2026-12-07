@@ -3131,14 +3131,25 @@ fn flush_prompt_output(
     let spawned = std::thread::Builder::new()
         .spawn(move || {
             use std::io::Write as _;
-            let mut locked = std::io::stdout().lock();
-            let result = locked
-                .write_all(worker_prompt.as_bytes())
-                .and_then(|_| locked.flush());
+            // A worker delayed past the cancellation must not
+            // publish a prompt nobody reads: once an
+            // interruption is recorded, confirmation is
+            // abandoned, so there is nothing to write.
+            let result = if OwnerPromptSigintGuard::interrupted() {
+                Ok(())
+            } else {
+                let mut locked = std::io::stdout().lock();
+                locked
+                    .write_all(worker_prompt.as_bytes())
+                    .and_then(|_| locked.flush())
+            };
             let _ = tx.send(result);
         })
         .is_ok();
     if !spawned {
+        if OwnerPromptSigintGuard::interrupted() {
+            return None;
+        }
         use std::io::Write as _;
         let mut out = std::io::stdout();
         return Some(out.write_all(prompt.as_bytes()).and_then(|_| out.flush()));
@@ -3286,6 +3297,18 @@ fn open_prompt_input_for(fd: libc::c_int) -> PromptInput {
         };
     }
     if unsafe { libc::strcmp(name.as_ptr(), c"/dev/ptmx".as_ptr()) } == 0 {
+        return PromptInput {
+            file: None,
+            nonblocking: false,
+        };
+    }
+    // `/dev/tty` is an alias for the session's controlling
+    // terminal, not a stable identity: reopening it can select
+    // a different terminal than the inherited descriptor when
+    // the controlling terminal changed, and both report the
+    // same device number, so the check below cannot tell them
+    // apart. Fall back to the inherited descriptor instead.
+    if unsafe { libc::strcmp(name.as_ptr(), c"/dev/tty".as_ptr()) } == 0 {
         return PromptInput {
             file: None,
             nonblocking: false,
