@@ -2,6 +2,8 @@
 
 ## Unreleased
 
++ fix local-only commands failing before prompting when the API URL is HTTPS and no daemon certificate exists: the REST client is now built lazily on first use
++ fix the menu exiting 0 after a refused daemon stop: choosing not to leave the daemon running now reports the refusal with its retry guidance, and the menu exits with the stop error's code instead of presenting the stop as clean
 + fix a bound owner losing its audit row when the audit write failed: the bind and its owner_bind row now commit in one transaction, so a failed audit write leaves the owner unbound and the next link retries the bind
 + fix a message that a pre-upgrade thread merge left with the original body and a carried-over edit alias being treated as edited after the upgrade, which blocked a later delivery of the edited body: such a row's edit state is now unknown instead of edited, the carried alias no longer blocks a delivery of the edited body by itself (the ordering and replay checks still apply: an edit whose ordering key is below the stored watermark is still refused, and a redelivery whose body a merge recorded as discarded is still refused at the stored key: an id-less redelivery is checked against every discard record, while a redelivery through the carried alias is checked only against records backed by the discarded body's own key), while a message whose edit alias was recorded directly in a chat with no recorded pairing stays protected
 + fix a stale redelivery of an edited message replacing its kind, media, sender, direction and quoted target while its body was refused: a marked row now keeps all of those, and a redelivery can still correct its timestamp and fill a quoted target that was never stored
