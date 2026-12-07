@@ -157,6 +157,29 @@ type LegacyMergeRow = (
     i64,
 );
 
+/// The publication-mark sequence of one stored row inside the
+/// caller's transaction, 0 when the row is not there: the ack a
+/// snapshot carries is bound to this sequence, so a merge that
+/// (re)marks the row after the snapshot advances it and the
+/// stale ack cannot clear the merge's mark.
+fn pending_publish_seq(
+    tx: &rusqlite::Connection,
+    session: &str,
+    chat_jid: &str,
+    target: &str,
+) -> Result<i64, StoreError> {
+    use rusqlite::OptionalExtension;
+    Ok(tx
+        .query_row(
+            "SELECT pending_publish_seq FROM messages \
+             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+            params![session, chat_jid, target],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0))
+}
+
 /// Read the snapshot fields for one stored row inside the
 /// caller's transaction. A read error propagates: the edit
 /// fails and rolls back rather than committing content its
@@ -298,6 +321,7 @@ CREATE TABLE IF NOT EXISTS messages (
     edit_keyed INTEGER,
     media_from_edit INTEGER NOT NULL DEFAULT 0,
     pending_publish INTEGER NOT NULL DEFAULT 0,
+    pending_publish_seq INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session, chat_jid, id)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_chat_ts
@@ -795,7 +819,8 @@ fn merge_lid_thread(
              edit_ts = MAX(edit_ts, (\
              SELECT dup.edit_ts FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id)), \
-             edited = 1, winner_rowid = 0, pending_publish = 1 \
+             edited = 1, winner_rowid = 0, pending_publish = 1, \
+             pending_publish_seq = pending_publish_seq + 1 \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND EXISTS (SELECT 1 FROM messages AS dup \
                        WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
@@ -825,7 +850,11 @@ fn merge_lid_thread(
     // usual rule: only when that copy holds media), or the
     // surviving content would depend on the order the pairings
     // were learned in while claiming the earliest copy's
-    // provenance.
+    // provenance. The sequence advances for every row this step
+    // adjudicates, whether or not it (re)marks it: an ack bound
+    // to a pre-merge sequence must not clear a mark this merge
+    // may have set, and a row this step touched may carry a
+    // survivor change the ack did not announce.
     tx.execute(
         "UPDATE messages SET winner_rowid = (\
              SELECT MIN(dup.rowid) FROM messages AS dup \
@@ -907,7 +936,8 @@ fn merge_lid_thread(
                AND dup.id = messages.id AND dup.body IS messages.body \
                AND dup.edited = 0 \
              ORDER BY dup.rowid ASC LIMIT 1) IS NOT messages.kind) \
-             THEN 1 ELSE messages.pending_publish END \
+             THEN 1 ELSE messages.pending_publish END, \
+             pending_publish_seq = pending_publish_seq + 1 \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND messages.edited = 2 AND messages.winner_rowid > 0 \
            AND EXISTS (SELECT 1 FROM messages AS dup \
@@ -1215,7 +1245,8 @@ fn merge_lid_thread(
              ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
                            THEN cand.winner_rowid ELSE cand.rowid END ASC \
              LIMIT 1), \
-             edited = 2, pending_publish = 1 \
+             edited = 2, pending_publish = 1, \
+             pending_publish_seq = pending_publish_seq + 1 \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND messages.edited IN (0, 2) \
            AND EXISTS (SELECT 1 FROM messages AS dup \
@@ -1635,7 +1666,8 @@ fn merge_lid_thread(
     // order the divergence rule above compares, so a later merge
     // could take a later stored copy over the first stored one.
     tx.execute(
-        "UPDATE messages SET chat_jid = ?3, pending_publish = 1 \
+        "UPDATE messages SET chat_jid = ?3, pending_publish = 1, \
+         pending_publish_seq = pending_publish_seq + 1 \
          WHERE session = ?1 AND chat_jid = ?2 \
            AND id NOT IN (SELECT id FROM messages \
                           WHERE session = ?1 AND chat_jid = ?3)",
@@ -1645,10 +1677,10 @@ fn merge_lid_thread(
         "INSERT OR IGNORE INTO messages \
          (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
           is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid, body_ts, \
-          edit_payload_hash, edit_payload_ts, media_from_edit, pending_publish) \
+          edit_payload_hash, edit_payload_ts, media_from_edit, pending_publish, pending_publish_seq) \
          SELECT session, ?3, id, sender_jid, ts, kind, body, media_json, \
           is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid, body_ts, \
-          edit_payload_hash, edit_payload_ts, media_from_edit, 1 \
+          edit_payload_hash, edit_payload_ts, media_from_edit, 1, pending_publish_seq + 1 \
          FROM messages WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid, pn],
     )?;
@@ -2221,6 +2253,16 @@ impl Store {
             "ALTER TABLE messages ADD COLUMN pending_publish INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        // Same for the sequence that binds a publication ack to
+        // the mark instance its snapshot observed: every merge
+        // write that (re)marks a row advances it, so an ack
+        // carrying a pre-merge sequence cannot clear a merge's
+        // mark. Rows written before this column existed keep
+        // sequence 0, the same value a fresh row carries.
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN pending_publish_seq INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         // Same for the media form flag on the discarded body
         // ledger: records that already exist were all written
         // before the payload ledger existed, so every one of
@@ -2460,7 +2502,7 @@ impl Store {
         // here instead of leaving a store whose edit writes all
         // fail: preparing a select of the columns errors when
         // any of them is missing.
-        conn.prepare("SELECT edit_payload_hash, edit_payload_ts, edit_keyed, media_from_edit, media_legacy, legacy_key, pending_publish FROM messages")?;
+        conn.prepare("SELECT edit_payload_hash, edit_payload_ts, edit_keyed, media_from_edit, media_legacy, legacy_key, pending_publish, pending_publish_seq FROM messages")?;
         // The ALTERs above ignore their results (a failure
         // usually means the column is already present), but an
         // open must not succeed with a column the rest of the
@@ -3136,12 +3178,17 @@ impl Store {
     /// one nor the one it replaced. The second element is that
     /// stored content then, so a caller announcing the delivery
     /// publishes what the store holds; it is empty when the
-    /// delivery was stored as delivered or changed nothing.
+    /// delivery was stored as delivered or changed nothing. The
+    /// third element is the row's publication-mark sequence as
+    /// this call's transaction left it: the publisher passes it
+    /// back to clear_pending_publish, so a merge that (re)marks
+    /// the row after this call cannot have its mark cleared by
+    /// this call's ack.
     pub fn upsert_message_snapshot(
         &self,
         session: &SessionId,
         msg: &NormalizedMessage,
-    ) -> Result<(bool, Option<EditSnapshot>), StoreError> {
+    ) -> Result<(bool, Option<EditSnapshot>, i64), StoreError> {
         self.upsert_message_inner(session, msg, true)
     }
 
@@ -3164,7 +3211,13 @@ impl Store {
     // alias, the same precedence get_message uses: an ordinary
     // message can share its id with an edit alias of another
     // row, and clearing through the alias then would erase the
-    // other row's mark for an update that was never sent.
+    // other row's mark for an update that was never sent. The
+    // clear is also bound to the mark instance the snapshot
+    // observed, by its sequence: a merge that (re)marks the row
+    // after the snapshot advances the sequence, so a stale ack
+    // cannot clear the merge's mark even when the content is
+    // byte-identical, which the content guard alone cannot
+    // tell apart from the published content.
     pub fn clear_pending_publish(
         &self,
         session: &SessionId,
@@ -3173,6 +3226,7 @@ impl Store {
         body: Option<&str>,
         kind: MessageKind,
         media: Option<&MediaMeta>,
+        expected_seq: i64,
     ) -> Result<(), StoreError> {
         let media_json = match media {
             Some(media) => Some(serde_json::to_string(media)?),
@@ -3194,7 +3248,8 @@ impl Store {
         conn.execute(
             "UPDATE messages SET pending_publish = 0 \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
-               AND body IS ?4 AND kind = ?5 AND media_json IS ?6",
+               AND body IS ?4 AND kind = ?5 AND media_json IS ?6 \
+               AND pending_publish = 1 AND pending_publish_seq = ?7",
             params![
                 session.as_str(),
                 chat.as_str(),
@@ -3202,6 +3257,7 @@ impl Store {
                 body,
                 kind_str(kind),
                 media_json.as_deref(),
+                expected_seq,
             ],
         )?;
         Ok(())
@@ -3212,7 +3268,7 @@ impl Store {
         session: &SessionId,
         msg: &NormalizedMessage,
         want_snapshot: bool,
-    ) -> Result<(bool, Option<EditSnapshot>), StoreError> {
+    ) -> Result<(bool, Option<EditSnapshot>, i64), StoreError> {
         let media_json = match &msg.media {
             Some(media) => Some(serde_json::to_string(media)?),
             None => None,
@@ -3489,16 +3545,25 @@ impl Store {
         // leaves the caption equal, and a body only comparison
         // would report that delivery as stored when its media was
         // refused.
-        let (surviving_body, surviving_kind, surviving_media_json, surviving_pending): (
-            Option<String>,
-            String,
-            Option<String>,
-            i64,
-        ) = tx.query_row(
-            "SELECT body, kind, media_json, pending_publish FROM messages \
-             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+        let (
+            surviving_body,
+            surviving_kind,
+            surviving_media_json,
+            surviving_pending,
+            surviving_seq,
+        ): (Option<String>, String, Option<String>, i64, i64) = tx.query_row(
+            "SELECT body, kind, media_json, pending_publish, pending_publish_seq \
+             FROM messages WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
             params![session.as_str(), chat_jid.as_str(), msg.id.0],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )?;
         let surviving_media: Option<MediaMeta> = surviving_media_json
             .as_deref()
@@ -3581,7 +3646,11 @@ impl Store {
         // here: the snapshot is only a promise to publish, and
         // the publisher clears it with clear_pending_publish
         // after the hub send, so an interruption between the two
-        // leaves the mark for a later redelivery to recover.
+        // leaves the mark for a later redelivery to recover. The
+        // third element is the row's mark sequence as this
+        // transaction left it: the publisher binds its clear to
+        // it, so a merge that (re)marks the row after this call
+        // cannot have its mark cleared by this call's ack.
         let pending = surviving_pending != 0;
         let enriched =
             if want_snapshot && !stored && (prior_snapshot.as_ref() != Some(&after) || pending) {
@@ -3590,7 +3659,7 @@ impl Store {
                 None
             };
         tx.commit()?;
-        Ok((stored, enriched))
+        Ok((stored, enriched, surviving_seq))
     }
 
     /// Store a message that arrived as an edit whose target was
@@ -3621,13 +3690,16 @@ impl Store {
     /// edit is stored, the second element is the message as this
     /// edit's own transaction left it, so a caller announcing
     /// the edit publishes that snapshot rather than reading the
-    /// row back after the commit.
+    /// row back after the commit. The third element is the row's
+    /// publication-mark sequence as this call's transaction
+    /// left it, for the publisher to pass back to
+    /// clear_pending_publish.
     pub fn upsert_edited_message_snapshot(
         &self,
         session: &SessionId,
         msg: &NormalizedMessage,
         edit_id: Option<&MessageId>,
-    ) -> Result<(bool, Option<EditSnapshot>), StoreError> {
+    ) -> Result<(bool, Option<EditSnapshot>, i64), StoreError> {
         self.upsert_edited_message_inner(session, msg, edit_id, true)
     }
 
@@ -3637,7 +3709,7 @@ impl Store {
         msg: &NormalizedMessage,
         edit_id: Option<&MessageId>,
         want_snapshot: bool,
-    ) -> Result<(bool, Option<EditSnapshot>), StoreError> {
+    ) -> Result<(bool, Option<EditSnapshot>, i64), StoreError> {
         let media_json = match &msg.media {
             Some(media) => Some(serde_json::to_string(media)?),
             None => None,
@@ -3749,7 +3821,7 @@ impl Store {
                             None => false,
                         };
                     if !demotable {
-                        return Ok((false, None));
+                        return Ok((false, None, 0));
                     }
                 }
             }
@@ -3777,7 +3849,7 @@ impl Store {
                         .ok();
                     if let Some((alias_unproven, alias_confirmed)) = alias_flags {
                         if alias_unproven != 0 && alias_confirmed == 0 {
-                            return Ok((false, None));
+                            return Ok((false, None, 0));
                         }
                     }
                 }
@@ -3831,7 +3903,7 @@ impl Store {
                             None => false,
                         };
                     if !unproven {
-                        return Ok((false, None));
+                        return Ok((false, None, 0));
                     }
                     carried_alias = true;
                 }
@@ -3926,7 +3998,7 @@ impl Store {
             // below, where a bodyless stored row would
             // otherwise compare equal (None == None).
             if carried_alias && msg.body.is_none() {
-                return Ok((false, None));
+                return Ok((false, None, 0));
             }
             // The unproven carried alias falls through to here:
             // a delivery whose body already equals the stored
@@ -3960,7 +4032,7 @@ impl Store {
                     )?;
                 }
                 tx.commit()?;
-                return Ok((false, None));
+                return Ok((false, None, 0));
             }
             // A carried alias whose body a merge recorded as
             // superseded at the stored key was already
@@ -3988,7 +4060,7 @@ impl Store {
                 )? != 0
             {
                 tx.commit()?;
-                return Ok((false, None));
+                return Ok((false, None, 0));
             }
             // A carried alias delivering a payload a merge or a
             // later edit discarded at the stored key is a replay
@@ -4020,7 +4092,7 @@ impl Store {
                 };
             if carried_payload_discarded {
                 tx.commit()?;
-                return Ok((false, None));
+                return Ok((false, None, 0));
             }
             // The same exact replay rules the normal edit path
             // applies: a delivery with no distinct edit id whose
@@ -4283,7 +4355,7 @@ impl Store {
                 )?;
                 tx.commit()?;
             }
-            return Ok((false, None));
+            return Ok((false, None, 0));
         }
         if target_exists {
             if stale_edit {
@@ -4732,8 +4804,12 @@ impl Store {
                 target_id,
             )?)
         };
+        // The mark sequence the ack carries: read inside this
+        // transaction, so a merge cannot advance it between the
+        // snapshot and this read.
+        let seq = pending_publish_seq(&tx, session.as_str(), chat_jid.as_str(), target_id)?;
         tx.commit()?;
-        Ok((!stale_edit, snapshot))
+        Ok((!stale_edit, snapshot, seq))
     }
 
     /// Apply a successful edit to a stored message. The body is
@@ -4791,7 +4867,7 @@ impl Store {
         media_update: Option<(MessageKind, Option<&MediaMeta>)>,
         delivery_aware: bool,
         want_snapshot: bool,
-    ) -> Result<(EditOutcome, Option<EditSnapshot>), StoreError> {
+    ) -> Result<(EditOutcome, Option<EditSnapshot>, i64), StoreError> {
         // The media an applied edit carries, serialized before the
         // transaction opens: an edit delivery that describes the
         // edited message's media (a caption edit of a media message
@@ -4891,7 +4967,7 @@ impl Store {
                             None => false,
                         };
                     if !unproven {
-                        return Ok((EditOutcome::Duplicate, None));
+                        return Ok((EditOutcome::Duplicate, None, 0));
                     }
                     carried_alias = true;
                 }
@@ -4960,7 +5036,7 @@ impl Store {
         let Some((stored_edit_ts, stored_body, stored_kind, stored_media_json, stored_edited)) =
             stored_row
         else {
-            return Ok((EditOutcome::Missing, None));
+            return Ok((EditOutcome::Missing, None, 0));
         };
         // The unproven carried alias falls through to here: a
         // delivery whose body already equals the stored body is
@@ -5007,7 +5083,7 @@ impl Store {
                 )?;
             }
             tx.commit()?;
-            return Ok((EditOutcome::Duplicate, None));
+            return Ok((EditOutcome::Duplicate, None, 0));
         }
         // The payload identity of the delivery that produced the
         // stored state, and the key that delivery was accepted
@@ -5168,7 +5244,7 @@ impl Store {
                             )?;
                         }
                         tx.commit()?;
-                        return Ok((EditOutcome::Duplicate, None));
+                        return Ok((EditOutcome::Duplicate, None, 0));
                     }
                 }
             }
@@ -5205,7 +5281,7 @@ impl Store {
                     )? != 0;
                     if superseded {
                         tx.commit()?;
-                        return Ok((EditOutcome::Duplicate, None));
+                        return Ok((EditOutcome::Duplicate, None, 0));
                     }
                 }
             }
@@ -5240,7 +5316,7 @@ impl Store {
                     };
                     if carried_payload_discarded {
                         tx.commit()?;
-                        return Ok((EditOutcome::Duplicate, None));
+                        return Ok((EditOutcome::Duplicate, None, 0));
                     }
                 }
             }
@@ -5306,7 +5382,7 @@ impl Store {
                             )?;
                         }
                         tx.commit()?;
-                        return Ok((EditOutcome::Duplicate, None));
+                        return Ok((EditOutcome::Duplicate, None, 0));
                     }
                 }
             }
@@ -5352,7 +5428,7 @@ impl Store {
                             )?;
                         }
                         tx.commit()?;
-                        return Ok((EditOutcome::Duplicate, None));
+                        return Ok((EditOutcome::Duplicate, None, 0));
                     }
                 }
             }
@@ -5436,7 +5512,7 @@ impl Store {
                         )?;
                     }
                     tx.commit()?;
-                    return Ok((EditOutcome::Duplicate, None));
+                    return Ok((EditOutcome::Duplicate, None, 0));
                 }
             }
         }
@@ -5499,7 +5575,7 @@ impl Store {
                     )?;
                 }
                 tx.commit()?;
-                return Ok((EditOutcome::Stale, None));
+                return Ok((EditOutcome::Stale, None, 0));
             }
         }
         let applied_edit_ts = match edit_ts {
@@ -5608,7 +5684,7 @@ impl Store {
             }
         };
         if changed == 0 {
-            return Ok((EditOutcome::Missing, None));
+            return Ok((EditOutcome::Missing, None, 0));
         }
         // An edit that lands at the stored key displaces the
         // delivery that produced the stored state, whether it
@@ -5813,8 +5889,12 @@ impl Store {
         } else {
             None
         };
+        // The mark sequence the ack carries: read inside this
+        // transaction, so a merge cannot advance it between the
+        // snapshot and this read.
+        let seq = pending_publish_seq(&tx, session.as_str(), chat.as_str(), &target.0)?;
         tx.commit()?;
-        Ok((EditOutcome::Applied, snapshot))
+        Ok((EditOutcome::Applied, snapshot, seq))
     }
 
     /// `apply_edit_inner` as a boolean: true when the target is
@@ -5916,7 +5996,10 @@ impl Store {
     /// edit's own transaction left it, so a caller announcing
     /// the edit publishes that snapshot rather than reading the
     /// row back after the commit, where a later writer's edit
-    /// could already have replaced it.
+    /// could already have replaced it. The third element is the
+    /// target row's publication-mark sequence as this edit's own
+    /// transaction left it, for the publisher to pass back to
+    /// clear_pending_publish; it is 0 when no row was applied.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_edit_delivery_snapshot(
         &self,
@@ -5928,7 +6011,7 @@ impl Store {
         edit_ts: Option<i64>,
         kind: MessageKind,
         media: Option<&MediaMeta>,
-    ) -> Result<(EditOutcome, Option<EditSnapshot>), StoreError> {
+    ) -> Result<(EditOutcome, Option<EditSnapshot>, i64), StoreError> {
         self.apply_edit_inner(
             session,
             chat,
@@ -12496,7 +12579,7 @@ mod tests {
         store.upsert_message(&session, &original).unwrap();
         // The first edit's snapshot is taken inside its own
         // transaction.
-        let (outcome, snapshot) = store
+        let (outcome, snapshot, _seq) = store
             .apply_edit_delivery_snapshot(
                 &session,
                 &chat,
@@ -12543,7 +12626,7 @@ mod tests {
         fallback.kind = MessageKind::Image;
         fallback.media = Some(media_meta("image/png", 200));
         fallback.edit_timestamp_ms = Some(200);
-        let (stored, snapshot) = store
+        let (stored, snapshot, _seq) = store
             .upsert_edited_message_snapshot(&session, &fallback, None)
             .unwrap();
         assert!(stored);
@@ -13654,7 +13737,9 @@ mod tests {
         // identical redelivery reports stored and returns no
         // snapshot, and the publisher clears the mark after the
         // hub send, which the test performs here in its place.
-        let (stored, published) = store.upsert_message_snapshot(&session, &pn_copy).unwrap();
+        // The clear carries the sequence the redelivery
+        // observed, which is the merge's own sequence.
+        let (stored, published, seq) = store.upsert_message_snapshot(&session, &pn_copy).unwrap();
         assert!(stored, "the redelivery is the stored content");
         assert!(
             published.is_none(),
@@ -13668,6 +13753,7 @@ mod tests {
                 Some("caption a"),
                 MessageKind::Image,
                 Some(&media_meta("image/png", 200)),
+                seq,
             )
             .unwrap();
         let pending: i64 = {
@@ -13704,7 +13790,7 @@ mod tests {
         // must surface the JPEG survivor: the persist-only merge
         // marked it pending, and the redelivery differs from the
         // stored row, so the pending snapshot is returned.
-        let (stored, snapshot) = store.upsert_message_snapshot(&session, &pn_copy).unwrap();
+        let (stored, snapshot, _seq) = store.upsert_message_snapshot(&session, &pn_copy).unwrap();
         assert!(!stored, "the redelivery stores nothing new");
         assert_eq!(
             snapshot.as_ref().and_then(|snap| snap.media.as_ref()),
@@ -13761,7 +13847,7 @@ mod tests {
         let mut redelivery = msg("m1", &chat, &sender, 300, Some("caption a"), false);
         redelivery.kind = MessageKind::Image;
         redelivery.media = Some(media_meta("image/png", 200));
-        let (stored, snapshot) = store
+        let (stored, snapshot, seq) = store
             .upsert_message_snapshot(&session, &redelivery)
             .unwrap();
         assert!(!stored, "the redelivery stores nothing new");
@@ -13784,6 +13870,9 @@ mod tests {
             pending, 1,
             "the mark must survive the snapshot call until the publisher clears it after sending"
         );
+        // The clear carries the sequence the redelivery
+        // observed: the mark was set by direct SQL, not by a
+        // merge, so the redelivery observed sequence 0.
         store
             .clear_pending_publish(
                 &session,
@@ -13792,6 +13881,7 @@ mod tests {
                 Some("caption a"),
                 MessageKind::Image,
                 Some(&media_meta("image/gif", 300)),
+                seq,
             )
             .unwrap();
         let pending: i64 = {
@@ -13805,7 +13895,7 @@ mod tests {
             .unwrap()
         };
         assert_eq!(pending, 0, "clearing the mark must clear it");
-        let (_, snapshot) = store
+        let (_, snapshot, _seq) = store
             .upsert_message_snapshot(&session, &redelivery)
             .unwrap();
         assert!(
@@ -14309,6 +14399,8 @@ mod tests {
             )
             .unwrap();
         }
+        // The mark was set by direct SQL, not by a merge, so
+        // its sequence is still 0, which both clears below carry.
         let png = media_meta("image/png", 200);
         store
             .clear_pending_publish(
@@ -14318,6 +14410,7 @@ mod tests {
                 Some("caption a"),
                 MessageKind::Image,
                 Some(&png),
+                0,
             )
             .unwrap();
         let pending: i64 = {
@@ -14343,6 +14436,7 @@ mod tests {
                 Some("caption a"),
                 MessageKind::Image,
                 Some(&jpeg),
+                0,
             )
             .unwrap();
         let pending: i64 = {
@@ -14424,6 +14518,8 @@ mod tests {
         }
         // The actor clears by message.edit_of, the alias id e1.
         // A clear for stale content must still leave the mark.
+        // The mark was set by direct SQL, not by a merge, so
+        // its sequence is still 0, which both clears below carry.
         store
             .clear_pending_publish(
                 &session,
@@ -14432,6 +14528,7 @@ mod tests {
                 Some("v2"),
                 MessageKind::Text,
                 None,
+                0,
             )
             .unwrap();
         let pending: i64 = {
@@ -14456,6 +14553,7 @@ mod tests {
                 Some("v3"),
                 MessageKind::Text,
                 None,
+                0,
             )
             .unwrap();
         let pending: i64 = {
@@ -14475,7 +14573,7 @@ mod tests {
         // A redelivery of the stored content now publishes
         // nothing: the mark is gone, so no spurious republication.
         let redelivery = msg("m1", &chat, &sender, 300, Some("v3"), false);
-        let (stored, snapshot) = store
+        let (stored, snapshot, _seq) = store
             .upsert_message_snapshot(&session, &redelivery)
             .unwrap();
         assert!(stored, "the redelivery is the stored content");
@@ -14526,6 +14624,8 @@ mod tests {
             .unwrap();
         }
         // Publishing the plain e2 delivery clears e2's mark only.
+        // The marks were set by direct SQL, not by a merge, so
+        // their sequence is still 0.
         store
             .clear_pending_publish(
                 &session,
@@ -14534,6 +14634,7 @@ mod tests {
                 Some("ordinary wording"),
                 MessageKind::Text,
                 None,
+                0,
             )
             .unwrap();
         let pending_e2: i64 = {
@@ -16700,7 +16801,7 @@ mod tests {
         // must not depend on decoding the rest of the row: the
         // corrupt sender makes a full row read fail, and the
         // applied edit would lose its announcement with it.
-        let (outcome, snapshot) = store
+        let (outcome, snapshot, _seq) = store
             .apply_edit_delivery_snapshot(
                 &session,
                 &chat,
@@ -23550,7 +23651,7 @@ mod tests {
         delivery.kind = MessageKind::Image;
         delivery.media = Some(media_meta("image/png", 200));
         delivery.sender_alt = Some(lid.clone());
-        let (stored, snapshot) = store.upsert_message_snapshot(&session, &delivery).unwrap();
+        let (stored, snapshot, _seq) = store.upsert_message_snapshot(&session, &delivery).unwrap();
         assert!(!stored, "the refused PNG delivery is not stored");
         let snapshot = snapshot.expect("the merge committed GIF must publish");
         assert_eq!(snapshot.body.as_deref(), Some("caption a"));
@@ -23589,7 +23690,7 @@ mod tests {
         let mut replay = msg("m1", &pn, &pn, 300, Some("caption a"), false);
         replay.kind = MessageKind::Image;
         replay.media = Some(media_meta("image/png", 200));
-        let (stored, snapshot) = store.upsert_message_snapshot(&session, &replay).unwrap();
+        let (stored, snapshot, _seq) = store.upsert_message_snapshot(&session, &replay).unwrap();
         assert!(!stored, "the refused PNG replay is not stored");
         assert!(snapshot.is_none(), "an unchanged replay publishes nothing");
     }
@@ -23632,7 +23733,7 @@ mod tests {
         delivery.kind = MessageKind::Image;
         delivery.media = Some(media_meta("image/png", 200));
         delivery.sender_alt = Some(pn.clone());
-        let (stored, snapshot) = store.upsert_message_snapshot(&session, &delivery).unwrap();
+        let (stored, snapshot, _seq) = store.upsert_message_snapshot(&session, &delivery).unwrap();
         assert!(!stored, "the refused PNG delivery is not stored");
         let snapshot = snapshot.expect("the merge committed GIF must publish");
         assert_eq!(snapshot.body.as_deref(), Some("caption a"));
@@ -23694,7 +23795,7 @@ mod tests {
         delivery.kind = MessageKind::Image;
         delivery.media = Some(media_meta("image/png", 200));
         delivery.sender_alt = Some(pn.clone());
-        let (stored, snapshot) = store.upsert_message_snapshot(&session, &delivery).unwrap();
+        let (stored, snapshot, _seq) = store.upsert_message_snapshot(&session, &delivery).unwrap();
         assert!(!stored, "the refused PNG delivery is not stored");
         assert!(
             snapshot.is_none(),
@@ -23992,7 +24093,7 @@ mod tests {
             let conn = store.lock();
             conn.execute("DROP TRIGGER fail_upsert", []).unwrap();
         }
-        let (stored, snapshot) = store.upsert_message_snapshot(&session, &delivery).unwrap();
+        let (stored, snapshot, _seq) = store.upsert_message_snapshot(&session, &delivery).unwrap();
         assert!(!stored, "the refused PNG delivery is not stored");
         let snapshot = snapshot.expect("the retry must publish the merged GIF");
         assert_eq!(snapshot.media, Some(media_meta("image/gif", 300)));
