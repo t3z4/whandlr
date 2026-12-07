@@ -3986,7 +3986,13 @@ impl Store {
             // edit, whatever the row's own marker says, in its
             // media bearing form as much as its body only form:
             // the body ledger is the only discard record a
-            // pre-upgrade merge could leave. A media form
+            // pre-upgrade merge could leave. The normal edit path
+            // limits the media bearing refusal to records whose
+            // losing copy held no media, so a fresh edit can
+            // restore a discarded caption with new media there;
+            // this path carries no edit id to tell such a fresh
+            // edit from a replay of the discarded body, so the
+            // body record alone refuses it here. A media form
             // record is checked even when the caption already
             // matches: a fresh edit can restore a discarded
             // caption while keeping the survivor's media, and a
@@ -3999,15 +4005,13 @@ impl Store {
                 && tx.query_row(
                     "SELECT EXISTS (SELECT 1 FROM superseded_edits \
                      WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
-                       AND edit_ts = ?4 AND body_hash = ?5 \
-                       AND (?6 = 0 OR media_form = 1))",
+                       AND edit_ts = ?4 AND body_hash = ?5)",
                     params![
                         session.as_str(),
                         chat_jid.as_str(),
                         target_id,
                         order_key,
-                        hash_token(msg.body.as_deref().unwrap_or_default()),
-                        i64::from(msg.media.is_some())
+                        hash_token(msg.body.as_deref().unwrap_or_default())
                     ],
                     |row| row.get::<_, i64>(0),
                 )? != 0;
