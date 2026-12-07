@@ -8215,6 +8215,21 @@ mod tests {
             !store.same_canonical_chat(&session, &lid, &other),
             "a mapped linked id still differs from another number"
         );
+        // Two different non-LID chats can never match through a
+        // pairing, so they compare false without touching the
+        // pairing map: the waiter must not take the store lock
+        // for an event that cannot match.
+        let second_pn = Jid::parse("6288888888888@s.whatsapp.net").unwrap();
+        assert!(
+            !store.same_canonical_chat(&session, &pn, &second_pn),
+            "two different phone numbers name different threads"
+        );
+        let group = Jid::parse("120207012345678901@g.us").unwrap();
+        let other_group = Jid::parse("120207098765432109@g.us").unwrap();
+        assert!(
+            !store.same_canonical_chat(&session, &group, &other_group),
+            "two different groups name different threads"
+        );
     }
 
     #[test]
