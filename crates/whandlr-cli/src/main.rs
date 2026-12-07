@@ -3113,15 +3113,88 @@ fn owner_set_interrupted(dir: &Path, sid: &SessionId, new_owner: &Jid) -> CliRes
 fn prompt_owner_confirmation(prompt: &str) -> CliResult<Option<String>> {
     let guard = OwnerPromptSigintGuard::install();
     print!("{prompt}");
-    std::io::stdout()
-        .flush()
-        .map_err(|e| CliError::general(format!("writing the prompt failed: {e}")))?;
-    let outcome = guard.read_line(libc::STDIN_FILENO);
+    if let Err(e) = std::io::stdout().flush() {
+        // A cancellation recorded before the flush failed still
+        // takes precedence: the attempt is audited, not lost to
+        // the output error.
+        let interrupted = OwnerPromptSigintGuard::interrupted();
+        drop(guard);
+        if interrupted {
+            return Ok(None);
+        }
+        return Err(CliError::general(format!("writing the prompt failed: {e}")));
+    }
+    let input = open_prompt_input();
+    let outcome = guard.read_line(input.fd(), input.nonblocking);
+    drop(input);
+    // Dropping the guard waits until no handler holds the wake
+    // descriptor (see Drop), so every handler that started has
+    // recorded its interruption before the flag is read here.
     drop(guard);
     if OwnerPromptSigintGuard::interrupted() {
         return Ok(None);
     }
     outcome
+}
+
+/// The input for the owner-set prompt: either an independently
+/// opened handle for the controlling terminal, which carries the
+/// nonblocking flag on its own open file description, or stdin
+/// itself when no such handle names the same terminal. The shell's
+/// stdin flags are never changed: a forcibly terminated CLI must
+/// not leave the shell with nonblocking stdin.
+#[cfg(unix)]
+struct PromptInput {
+    file: Option<std::fs::File>,
+    nonblocking: bool,
+}
+
+#[cfg(unix)]
+impl PromptInput {
+    fn fd(&self) -> std::os::unix::io::RawFd {
+        use std::os::unix::io::AsRawFd;
+        match &self.file {
+            Some(file) => file.as_raw_fd(),
+            None => libc::STDIN_FILENO,
+        }
+    }
+}
+
+/// Device number of the terminal `fd` names, or `None` when it
+/// cannot be read. Two descriptors for the same terminal share
+/// the number; a redirected stdin names a different one.
+#[cfg(unix)]
+fn terminal_device(fd: libc::c_int) -> Option<libc::dev_t> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return None;
+    }
+    if st.st_rdev == 0 {
+        None
+    } else {
+        Some(st.st_rdev)
+    }
+}
+
+#[cfg(unix)]
+fn open_prompt_input() -> PromptInput {
+    use std::os::unix::io::FromRawFd;
+    let fd = unsafe { libc::open(b"/dev/tty\0".as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd >= 0 {
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        if terminal_device(fd) == terminal_device(libc::STDIN_FILENO) {
+            return PromptInput {
+                file: Some(file),
+                nonblocking: true,
+            };
+        }
+        // A different terminal than stdin: drop the handle and
+        // read stdin itself, without touching its flags.
+    }
+    PromptInput {
+        file: None,
+        nonblocking: false,
+    }
 }
 
 #[cfg(not(unix))]
@@ -3305,22 +3378,32 @@ impl OwnerPromptSigintGuard {
     /// on the input and on the guard's self-pipe, so a signal
     /// recorded on any thread wakes the wait at once; the pipe
     /// byte is what covers a signal that arrives after the flag
-    /// check but before the wait blocks. The flag is rechecked
-    /// after `poll` reports input and the read runs nonblocking,
-    /// so a line the terminal flushed on Ctrl-C cannot leave the
-    /// read blocked: it fails with EAGAIN and the loop re-polls
-    /// the wake pipe instead. Reads through libc directly:
-    /// `std::io::Stdin::read_line` retries after EINTR, so it
-    /// would resume blocking after the signal instead of noticing
-    /// the interruption. A completed line is only returned when no
-    /// interruption was recorded, so Ctrl-C always wins over a line
-    /// typed at the same moment. Invalid UTF-8 is an ordinary read
-    /// error, like `prompt_line`. Bytes after the newline in the
-    /// same read are dropped: nothing else in this command reads
-    /// stdin.
-    fn read_line(&self, fd: std::os::unix::io::RawFd) -> CliResult<Option<String>> {
+    /// check but before the wait blocks. With no wake pipe the
+    /// wait is bounded instead and the flag is rechecked on every
+    /// timeout, so the read cannot wait forever. The flag is
+    /// rechecked after `poll` reports input and, with `nonblocking`,
+    /// the read runs nonblocking, so a line the terminal flushed on
+    /// Ctrl-C cannot leave the read blocked: it fails with EAGAIN
+    /// and the loop re-polls the wake pipe instead. Reads through
+    /// libc directly: `std::io::Stdin::read_line` retries after
+    /// EINTR, so it would resume blocking after the signal instead
+    /// of noticing the interruption. A completed line is only
+    /// returned when no interruption was recorded, so Ctrl-C always
+    /// wins over a line typed at the same moment. Invalid UTF-8 is
+    /// an ordinary read error, like `prompt_line`. Bytes after the
+    /// newline in the same read are dropped: nothing else in this
+    /// command reads stdin.
+    fn read_line(
+        &self,
+        fd: std::os::unix::io::RawFd,
+        nonblocking: bool,
+    ) -> CliResult<Option<String>> {
         use std::io::ErrorKind;
-        let _nonblock = FdNonblockGuard::set(fd);
+        let _nonblock = if nonblocking {
+            FdNonblockGuard::set(fd)
+        } else {
+            None
+        };
         let mut line: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 64];
         loop {
@@ -3339,7 +3422,14 @@ impl OwnerPromptSigintGuard {
                     revents: 0,
                 },
             ];
-            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+            if self.wake_read < 0 {
+                fds[1].fd = -1;
+                fds[1].events = 0;
+            }
+            // With no wake pipe the wait cannot be woken, so it is
+            // bounded and the flag is rechecked on every timeout.
+            let timeout: libc::c_int = if self.wake_read >= 0 { -1 } else { 100 };
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
             if ready < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == ErrorKind::Interrupted {
@@ -3351,6 +3441,9 @@ impl OwnerPromptSigintGuard {
                 return Err(CliError::general(format!(
                     "waiting for input failed: {err}"
                 )));
+            }
+            if ready == 0 {
+                continue;
             }
             let [input, wake] = &fds;
             if wake.revents & libc::POLLIN != 0 {
@@ -6464,7 +6557,7 @@ mod tests {
             let outcome = if ready_tx.send(me).is_err() {
                 Err(CliError::general("sending the reader thread id failed"))
             } else {
-                guard.read_line(read_fd)
+                guard.read_line(read_fd, true)
             };
             let _ = outcome_tx.send(outcome);
         });
@@ -6521,7 +6614,7 @@ mod tests {
             let outcome = if ready_tx.send(()).is_err() {
                 Err(CliError::general("sending the reader ready signal failed"))
             } else {
-                guard.read_line(read_fd)
+                guard.read_line(read_fd, true)
             };
             let _ = outcome_tx.send(outcome);
         });
@@ -6574,9 +6667,9 @@ mod tests {
         writer.write_all(b"15550100009\n").map_err(bx)?;
         drop(writer);
         let guard = OwnerPromptSigintGuard::install();
-        let line = guard.read_line(read_fd).map_err(bx)?;
+        let line = guard.read_line(read_fd, true).map_err(bx)?;
         assert_eq!(line.as_deref(), Some("15550100009\n"));
-        let eof = guard.read_line(read_fd).map_err(bx)?;
+        let eof = guard.read_line(read_fd, true).map_err(bx)?;
         assert_eq!(eof.as_deref(), Some(""));
         drop(guard);
         unsafe {
