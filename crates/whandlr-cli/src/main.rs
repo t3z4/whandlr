@@ -1830,9 +1830,7 @@ fn daemon_stop_plan_with(
 fn remove_pid_file_if_unchanged(dir: &std::path::Path, expected: &str) -> bool {
     let pid_path = dir.join("daemon.pid");
     match read_file_guarded(&pid_path) {
-        Ok(current) if current.trim() == expected.trim() => {
-            std::fs::remove_file(&pid_path).is_ok()
-        }
+        Ok(current) if current.trim() == expected.trim() => std::fs::remove_file(&pid_path).is_ok(),
         _ => false,
     }
 }
@@ -6761,9 +6759,7 @@ mod tests {
         let locks = "1: POSIX ADVISORY READ 111 00:01:2 0 EOF\n\
                      38: FLOCK ADVISORY WRITE 4242 103:01:224166356 0 EOF\n\
                      39: FLOCK ADVISORY READ 4242 103:01:224166356 0 EOF\n";
-        assert!(daemon_locks_hold_pid(
-            locks, 4242, 0x103, 0x01, 224166356
-        ));
+        assert!(daemon_locks_hold_pid(locks, 4242, 0x103, 0x01, 224166356));
         assert!(
             !daemon_locks_hold_pid(locks, 4243, 0x103, 0x01, 224166356),
             "another pid holding the same file is not this pid"

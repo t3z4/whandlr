@@ -1314,15 +1314,10 @@ mod tests {
 
     #[tokio::test]
     async fn menu_exit_reports_a_refused_daemon_stop() {
-        let actions =
-            FakeActions::with_logs(vec!["log line one".to_owned()]).with_stop_code(1);
-        let (code, text, actions, _) =
-            run_script_with_actions("7\nn\n", actions).await;
+        let actions = FakeActions::with_logs(vec!["log line one".to_owned()]).with_stop_code(1);
+        let (code, text, actions, _) = run_script_with_actions("7\nn\n", actions).await;
         assert_eq!(actions.count("stop_daemon"), 1);
-        assert_ne!(
-            code, 0,
-            "a refused stop must not exit as if it worked"
-        );
+        assert_ne!(code, 0, "a refused stop must not exit as if it worked");
         assert!(
             text.contains("may still be running"),
             "the menu must tell the operator the daemon may still be running: {text}"
