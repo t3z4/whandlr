@@ -1870,6 +1870,7 @@ fn remove_pid_file_if_unchanged(dir: &std::path::Path, expected: &str) -> PidFil
     let pid_path = dir.join("daemon.pid");
     let lock_file = match std::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(dir.join("daemon.lock"))
@@ -2694,6 +2695,7 @@ fn hold_daemon_lock(dir: &std::path::Path) -> Option<std::fs::File> {
     use fs2::FileExt;
     let file = std::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(dir.join("daemon.lock"))
@@ -6835,11 +6837,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn daemon_send_sigterm_delivers_and_reports_a_gone_pid() -> TestResult {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()?;
+        let mut child = std::process::Command::new("sleep").arg("30").spawn()?;
         let pid = i32::try_from(child.id())?;
-        daemon_send_sigterm(pid)?;
+        daemon_send_sigterm(pid).expect("the signal must reach the live sleep child");
         child.wait()?;
         assert_eq!(
             daemon_send_sigterm(pid),
@@ -6931,8 +6931,11 @@ mod tests {
     fn daemon_stop_plan_still_signals_a_persistently_held_lock() -> TestResult {
         let dir = guard_temp_dir("stop-held-lock");
         std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
-        let decision =
-            daemon_stop_plan_with(&dir, |_| DaemonLockState::Held, |_| DaemonIdentity::IsDaemon);
+        let decision = daemon_stop_plan_with(
+            &dir,
+            |_| DaemonLockState::Held,
+            |_| DaemonIdentity::IsDaemon,
+        );
         assert!(
             matches!(decision, DaemonStopDecision::Signal(_)),
             "a lock held for the whole check still authorizes the signal, got {decision:?}"
@@ -6990,11 +6993,8 @@ mod tests {
         // later stop to retry.
         let dir = guard_temp_dir("stop-cannot-verify");
         std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
-        let decision = daemon_stop_plan_with(
-            &dir,
-            |_| DaemonLockState::Held,
-            |_| DaemonIdentity::Unknown,
-        );
+        let decision =
+            daemon_stop_plan_with(&dir, |_| DaemonLockState::Held, |_| DaemonIdentity::Unknown);
         assert_eq!(
             decision,
             DaemonStopDecision::CannotVerify,

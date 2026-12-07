@@ -2873,11 +2873,8 @@ impl Store {
         if !path.exists() {
             return Some(false);
         }
-        let conn = Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .ok()?;
+        let conn =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
         let count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sessions WHERE id = ?1",
@@ -7611,10 +7608,8 @@ mod tests {
 
     #[test]
     fn session_exists_read_only_reads_without_writing() {
-        let dir = std::env::temp_dir().join(format!(
-            "whandlr-store-read-only-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("whandlr-store-read-only-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("whandlr.db");
