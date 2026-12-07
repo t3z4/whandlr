@@ -3254,6 +3254,136 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
+    /// Whether `id` is a stored session, checked without opening
+    /// the store for writing: a read-only open that runs no
+    /// migrations and creates nothing. `Some(false)` when the
+    /// database file is missing, when it holds no sessions table,
+    /// or when the session row is absent; `Some(true)` when the
+    /// row is present; `None` when the check cannot be made (the
+    /// file exists but cannot be read or queried, or it is not a
+    /// regular file), so the caller falls back to a full open.
+    /// Callers must not treat `None` as absent: a WAL database
+    /// whose shared memory is unavailable fails a read-only
+    /// open, and its rows may still be there. The probe creates
+    /// no WAL sidecars: without WAL content it reads the main
+    /// file immutably, and only when a WAL file holds content
+    /// does it open read-only in the usual way.
+    pub fn session_exists_read_only(path: &std::path::Path, id: &SessionId) -> Option<bool> {
+        // A symlink is not a missing database: a dangling link
+        // reports a path error, not an absent session. Only a
+        // confirmed absence reads as missing.
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => return None,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+            Err(_) => return None,
+        }
+        // Open the file without blocking first: a FIFO at this path
+        // would block a plain open forever, and this check runs
+        // while the daemon lock is held. The opened handle is
+        // verified regular before SQLite touches the path, so a
+        // non-regular file is unjudgeable rather than a hang. A
+        // file swapped in between this check and the SQLite open
+        // is the same exposure Store::open already carries.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .ok()?;
+            let meta = file.metadata().ok()?;
+            // A multiply linked database is refused by Store::open,
+            // so the probe defers rather than reporting the session
+            // missing for a path the startup would refuse.
+            if !meta.is_file() || meta.nlink() > 1 {
+                return None;
+            }
+        }
+        // A journal file means the main file may hold uncommitted
+        // pages: no read of it is authoritative, and a read-only
+        // open would fail anyway, so stay undecided without opening.
+        if path.with_extension("db-journal").exists() {
+            return None;
+        }
+        // Without WAL content the main file holds every committed
+        // row, so an immutable open reads it without creating the
+        // -wal and -shm sidecars a read-only open would leave
+        // behind in a writable data directory. With WAL content
+        // the rows live in the WAL too, so only a normal read-only
+        // open sees them; a WAL-blind read must never stand in
+        // for it. A WAL whose index is missing would have its
+        // sidecar created by that open, so the probe stays
+        // undecided instead of writing one. Inspection failures
+        // are undecidable too: only a confirmed absence, or empty
+        // content, selects the immutable path.
+        let wal_has_content = match std::fs::metadata(path.with_extension("db-wal")) {
+            Ok(meta) => meta.len() > 0,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return None,
+        };
+        let conn = if wal_has_content {
+            if !path.with_extension("db-shm").exists() {
+                return None;
+            }
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?
+        } else {
+            // Without a URI the immutable open cannot be built:
+            // stay undecided rather than falling back to a
+            // read-only open that would create sidecars.
+            let uri = Self::path_as_immutable_uri(path)?;
+            Connection::open_with_flags(
+                &uri,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+            )
+            .ok()?
+        };
+        // A valid database with no sessions table cannot hold a
+        // session: say absent, not unjudgeable, or the caller
+        // would initialize the store before refusing a target
+        // that was never stored. A failure here means the file is
+        // not a readable database at all.
+        let has_sessions: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'sessions'",
+                params![],
+                |row| row.get(0),
+            )
+            .ok()?;
+        if has_sessions == 0 {
+            return Some(false);
+        }
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+                params![id.as_str()],
+                |row| row.get(0),
+            )
+            .ok()?;
+        Some(count > 0)
+    }
+
+    /// The path as a SQLite URI filename with `immutable=1`, so a
+    /// probe reads the main file without creating WAL sidecars.
+    /// Only the characters that would end the filename (`?`, `#`)
+    /// or start an escape (`%`) are percent-encoded; other
+    /// characters, including spaces, pass through unchanged.
+    /// Returns `None` when the path is not valid UTF-8, so the
+    /// caller falls back to a plain read-only open.
+    fn path_as_immutable_uri(path: &std::path::Path) -> Option<String> {
+        let raw = path.to_str()?;
+        let mut uri = String::from("file:");
+        for ch in raw.chars() {
+            match ch {
+                '%' | '?' | '#' => uri.push_str(&format!("%{:02X}", ch as u32)),
+                _ => uri.push(ch),
+            }
+        }
+        uri.push_str("?immutable=1");
+        Some(uri)
+    }
+
     pub fn register_session(
         &self,
         id: &SessionId,
@@ -8303,6 +8433,237 @@ mod tests {
             return None;
         }
         Some((store, session, chat, sender))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_exists_read_only_rejects_a_non_regular_store() {
+        // A FIFO at the store path must not hang the check: the
+        // nonblocking open sees it is not a regular file and the
+        // check answers unjudgeable at once.
+        let dir = std::env::temp_dir().join(format!("whandlr-store-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("whandlr.db");
+        std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        let missing = SessionId::new("no-such-session").unwrap();
+        assert_eq!(
+            Store::session_exists_read_only(&path, &missing),
+            None,
+            "a non-regular store path is unjudgeable, not absent"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_exists_read_only_treats_a_dangling_symlink_as_unjudgeable() {
+        // A dangling symlink is not a missing database: the target
+        // path is invalid, and reporting absence would turn a path
+        // error into a session-not-found. The caller must fall back
+        // to the full open, which reports the path error.
+        let dir =
+            std::env::temp_dir().join(format!("whandlr-store-dangling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("whandlr.db");
+        std::os::unix::fs::symlink(dir.join("no-such-target"), &path).unwrap();
+        let missing = SessionId::new("no-such-session").unwrap();
+        assert_eq!(
+            Store::session_exists_read_only(&path, &missing),
+            None,
+            "a dangling symlink store path is unjudgeable, not absent"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_exists_read_only_treats_an_uninitialized_store_as_absent() {
+        // A valid database with no sessions table cannot hold a
+        // session: the read-only check must say absent, not
+        // unjudgeable, or a rejected start would initialize the
+        // store before refusing.
+        let dir =
+            std::env::temp_dir().join(format!("whandlr-store-no-sessions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("whandlr.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute("CREATE TABLE other (id TEXT PRIMARY KEY)", [])
+                .unwrap();
+        }
+        let missing = SessionId::new("no-such-session").unwrap();
+        assert_eq!(
+            Store::session_exists_read_only(&path, &missing),
+            Some(false),
+            "a store without a sessions table holds no session"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_exists_read_only_defers_for_a_hard_linked_store() {
+        // Store::open refuses a database with more than one hard
+        // link, so the probe must defer rather than report the
+        // session missing for a path the startup would refuse.
+        let dir = std::env::temp_dir().join(format!(
+            "whandlr-store-hardlink-probe-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("whandlr.db");
+        {
+            let store = Store::open(&path).unwrap();
+            store
+                .register_session(&SessionId::new("alpha").unwrap(), false)
+                .unwrap();
+        }
+        std::fs::hard_link(&path, dir.join("whandlr-other.db")).unwrap();
+        let missing = SessionId::new("no-such-session").unwrap();
+        assert_eq!(
+            Store::session_exists_read_only(&path, &missing),
+            None,
+            "a hard-linked store path is unjudgeable, not absent"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_exists_read_only_returns_none_for_wal_content_without_an_index() {
+        // A WAL file with content but no -shm index cannot be read
+        // without creating the index: the probe stays undecided
+        // instead of writing a sidecar. The fixture copies the
+        // database and its WAL while the writer is still open, so
+        // the copy keeps un-checkpointed content without an index.
+        let dir =
+            std::env::temp_dir().join(format!("whandlr-store-wal-no-shm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("source.db");
+        let path = dir.join("whandlr.db");
+        let wal_path = dir.join("whandlr.db-wal");
+        {
+            let conn = Connection::open(&src).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL; \
+                 CREATE TABLE sessions (id TEXT PRIMARY KEY); \
+                 INSERT INTO sessions (id) VALUES ('alpha');",
+            )
+            .unwrap();
+            std::fs::copy(&src, &path).unwrap();
+            std::fs::copy(dir.join("source.db-wal"), &wal_path).unwrap();
+        }
+        assert!(
+            wal_path.exists() && wal_path.metadata().unwrap().len() > 0,
+            "the fixture must leave WAL content behind"
+        );
+        assert!(
+            !dir.join("whandlr.db-shm").exists(),
+            "the fixture must leave no index behind"
+        );
+        let present = SessionId::new("alpha").unwrap();
+        assert_eq!(
+            Store::session_exists_read_only(&path, &present),
+            None,
+            "WAL content without an index is unjudgeable"
+        );
+        assert!(
+            !dir.join("whandlr.db-shm").exists(),
+            "the probe must not create the index"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_exists_read_only_creates_no_sidecars_for_a_clean_wal_store() {
+        // A clean WAL-mode database with no sidecars: the probe
+        // must answer from the main file without creating -wal or
+        // -shm, or a refused owner-set would leave files behind
+        // in a data directory that had none.
+        let dir =
+            std::env::temp_dir().join(format!("whandlr-store-clean-wal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("whandlr.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode=WAL; \
+                 CREATE TABLE sessions (id TEXT PRIMARY KEY); \
+                 INSERT INTO sessions (id) VALUES ('alpha');",
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        let _ = std::fs::remove_file(dir.join("whandlr.db-wal"));
+        let _ = std::fs::remove_file(dir.join("whandlr.db-shm"));
+        let missing = SessionId::new("no-such-session").unwrap();
+        assert_eq!(
+            Store::session_exists_read_only(&path, &missing),
+            Some(false),
+            "a missing session is absent in a clean WAL store"
+        );
+        assert!(
+            !dir.join("whandlr.db-wal").exists(),
+            "the probe must not create a wal file"
+        );
+        assert!(
+            !dir.join("whandlr.db-shm").exists(),
+            "the probe must not create a shm file"
+        );
+        let present = SessionId::new("alpha").unwrap();
+        assert_eq!(
+            Store::session_exists_read_only(&path, &present),
+            Some(true),
+            "a committed row is found in a clean WAL store"
+        );
+        assert!(
+            !dir.join("whandlr.db-wal").exists(),
+            "the probe must not create a wal file for a present session either"
+        );
+        assert!(
+            !dir.join("whandlr.db-shm").exists(),
+            "the probe must not create a shm file for a present session either"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_exists_read_only_reads_without_writing() {
+        let dir =
+            std::env::temp_dir().join(format!("whandlr-store-read-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("whandlr.db");
+        let missing = SessionId::new("no-such-session").unwrap();
+        assert_eq!(
+            Store::session_exists_read_only(&path, &missing),
+            Some(false),
+            "a missing database has no sessions"
+        );
+        let session = SessionId::new("alpha").unwrap();
+        {
+            let store = Store::open(&path).unwrap();
+            store.register_session(&session, false).unwrap();
+        }
+        assert_eq!(
+            Store::session_exists_read_only(&path, &session),
+            Some(true),
+            "a registered session is found by the read-only check"
+        );
+        assert_eq!(
+            Store::session_exists_read_only(&path, &missing),
+            Some(false),
+            "an unregistered session is absent in the read-only check"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

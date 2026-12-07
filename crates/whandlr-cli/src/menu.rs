@@ -143,9 +143,14 @@ pub trait MenuActions: Send + Sync {
     fn open_docs(&self);
     /// The last log lines for Doctor & logs.
     fn tail_logs(&self) -> Vec<String>;
-    /// Stop the daemon. Returns an exit code: 0 when the daemon was
-    /// stopped, the stop error's code when nothing was signalled, so
-    /// the menu does not present a refused stop as a clean exit.
+    /// Stop the daemon. Returns 0 when the stop was delivered
+    /// (SIGTERM sent) or the daemon was not running, and the stop
+    /// error's code when the stop was refused and the daemon may
+    /// still be running, so the menu can tell the operator the
+    /// stop did not go through instead of exiting as if it
+    /// worked. Zero here means the request went out, not that
+    /// shutdown has finished: the daemon can still be winding
+    /// down when the menu exits.
     fn stop_daemon(&self) -> i32;
 }
 
@@ -174,13 +179,10 @@ impl FakeActions {
         }
     }
 
-    /// A fake whose `stop_daemon` returns `stop_code` instead of 0.
-    pub fn with_stop_code(stop_code: i32) -> Self {
-        Self {
-            calls: Mutex::new(Vec::new()),
-            logs: Vec::new(),
-            stop_code,
-        }
+    /// A fake whose `stop_daemon` returns `code`.
+    pub fn with_stop_code(mut self, code: i32) -> Self {
+        self.stop_code = code;
+        self
     }
 
     /// Every recorded call, in order, as `name` or `name:argument`.
@@ -822,9 +824,12 @@ fn prompt(out: &mut impl Write, text: &str) {
     let _ = out.flush();
 }
 
-/// Run the interactive main menu until the user exits. Returns the
-/// menu exit code: 0 on a clean exit, or the stop error's code when
-/// the operator asked to stop the daemon and the stop was refused.
+/// Run the interactive main menu until the user exits. Returns 0,
+/// or the stop failure code when the user asked to stop the daemon
+/// and the stop was refused. Zero after a stop means the signal
+/// was delivered or nothing was running, not that shutdown has
+/// finished: the daemon can still be winding down when the menu
+/// exits.
 ///
 /// Input is read line by line; end of input at the main menu exits
 /// quietly with the daemon left running.
@@ -868,7 +873,15 @@ pub async fn run_menu<D: MenuData>(
                 prompt(&mut out, "Leave the daemon running? [Y/n] ");
                 let answer = read_line(&mut input).unwrap_or_default();
                 if answer.trim() == "n" || answer.trim() == "N" {
-                    return actions.stop_daemon();
+                    let code = actions.stop_daemon();
+                    if code != 0 {
+                        let _ = writeln!(
+                            out,
+                            "{}",
+                            style.err("the daemon may still be running; stop it with Ctrl-C in its terminal or retry `whandlr daemon stop`")
+                        );
+                        return code;
+                    }
                 }
                 return 0;
             }
@@ -1262,8 +1275,18 @@ mod tests {
     }
 
     async fn run_script(script: &str) -> (i32, String, FakeActions, FakeMenuData) {
+        run_script_with_actions(
+            script,
+            FakeActions::with_logs(vec!["log line one".to_owned()]),
+        )
+        .await
+    }
+
+    async fn run_script_with_actions(
+        script: &str,
+        actions: FakeActions,
+    ) -> (i32, String, FakeActions, FakeMenuData) {
         let data = FakeMenuData::new();
-        let actions = FakeActions::with_logs(vec!["log line one".to_owned()]);
         let input = Cursor::new(script.as_bytes().to_vec());
         let mut out: Cursor<Vec<u8>> = Cursor::new(Vec::new());
         let code = run_menu(&data, input, &mut out, Style::plain(), &actions).await;
@@ -1273,7 +1296,7 @@ mod tests {
 
     async fn run_script_with_stop_code(script: &str, stop_code: i32) -> (i32, String, FakeActions) {
         let data = FakeMenuData::new();
-        let actions = FakeActions::with_stop_code(stop_code);
+        let actions = FakeActions::default().with_stop_code(stop_code);
         let input = Cursor::new(script.as_bytes().to_vec());
         let mut out: Cursor<Vec<u8>> = Cursor::new(Vec::new());
         let code = run_menu(&data, input, &mut out, Style::plain(), &actions).await;
@@ -1307,6 +1330,21 @@ mod tests {
 
         let (_, _, actions, _) = run_script("7\nn\n").await;
         assert_eq!(actions.count("stop_daemon"), 1);
+    }
+
+    #[tokio::test]
+    async fn menu_exit_reports_a_refused_daemon_stop() {
+        let actions = FakeActions::with_logs(vec!["log line one".to_owned()]).with_stop_code(1);
+        let (code, text, actions, _) = run_script_with_actions("7\nn\n", actions).await;
+        assert_eq!(actions.count("stop_daemon"), 1);
+        assert_ne!(code, 0, "a refused stop must not exit as if it worked");
+        assert!(
+            text.contains("may still be running"),
+            "the menu must tell the operator the daemon may still be running: {text}"
+        );
+
+        let (code, _, _, _) = run_script("7\nn\n").await;
+        assert_eq!(code, 0, "a stop that succeeds still exits 0");
     }
 
     #[tokio::test]
