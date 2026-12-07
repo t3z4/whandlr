@@ -6658,7 +6658,17 @@ mod tests {
         let mut child = std::process::Command::new("sh")
             .args(["-c", "sleep 5", "sh", "", "extra"])
             .spawn()?;
-        let args = daemon_cmdline_args(child.id() as i32).unwrap_or_default();
+        // Spawn returns before the child has exec'd, and its
+        // command line reads empty until it has, so poll briefly
+        // for the command line to appear before asserting on it.
+        let mut args = Vec::new();
+        for _ in 0..50 {
+            args = daemon_cmdline_args(child.id() as i32).unwrap_or_default();
+            if !args.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(
