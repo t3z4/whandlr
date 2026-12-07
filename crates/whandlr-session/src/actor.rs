@@ -1015,8 +1015,7 @@ impl SessionActor {
                             return;
                         }
                     }
-                    let chat_jid =
-                        self.store.canonical_chat(&self.id, &message.chat_jid);
+                    let chat_jid = self.store.canonical_chat(&self.id, &message.chat_jid);
                     let row_id = match &message.edit_of {
                         Some(target) => self
                             .store
