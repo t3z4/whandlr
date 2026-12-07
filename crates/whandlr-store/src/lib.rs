@@ -15279,6 +15279,347 @@ mod tests {
     }
 
     #[test]
+    fn literal_row_match_uses_the_body_key_when_a_merge_raised_the_watermark() {
+        // CodeRabbit review 6220206349 on PR #55: the literal
+        // match compared the watermark, but a merge raises the
+        // survivor's watermark to the newest key of either copy
+        // while keeping the winner's body key, so a retry at the
+        // body's own key no longer recognised the literal row
+        // and applied to the alias target instead. The phone
+        // number copy carries the edit at key 200 and the lid
+        // copy the same body at key 300; after the merge the
+        // survivor holds the body at key 200 under watermark
+        // 300, and the retry at key 200 must still recover it
+        // instead of applying to m2.
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let pn_copy = msg("e2", &pn, &pn, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &pn_copy).unwrap();
+        let lid_copy = msg("e2", &lid, &lid, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &lid_copy).unwrap();
+        let second = msg("m2", &pn, &pn, 100, Some("second original"), false);
+        store.upsert_message(&session, &second).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &pn,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &lid,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(300_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &pn,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &pn,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot =
+            snapshot.expect("the retry at the body key must recover the merged survivor");
+        assert_eq!(
+            snapshot.id.0, "e2",
+            "the recovered snapshot names the literal row, not the alias target"
+        );
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn duplicate_recovery_recovers_the_target_when_the_retry_wrote_it_through_the_alias() {
+        // CodeRabbit review 6220206349 on PR #55: the literal
+        // match shadows the target even when the delivery
+        // itself wrote the target through the alias. The e2 edit
+        // applies first and publishes, so its mark clears; the
+        // m2 edit then carries the same id at a lower key, so
+        // e2 becomes its alias too. A delivery of the e2 edit
+        // addressed at e2 then applies to m2 and marks it,
+        // because its key beats m2's. The retry of that
+        // delivery must recover m2, not the literal row: the
+        // literal row owes nothing, and the delivery earned
+        // m2's announcement itself.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("second original"), false);
+        store.upsert_message(&session, &second).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        store
+            .clear_pending_publish(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                Some("A"),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot
+            .expect("the retry must recover the target its own delivery wrote through the alias");
+        assert_eq!(
+            snapshot.id.0, "m2",
+            "the recovered snapshot names the target, not the literal row"
+        );
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn same_id_retry_recovers_the_literal_row_when_the_alias_target_is_newer() {
+        // CodeRabbit review 6220206349 on PR #55: the ordering
+        // guard refuses a retry as stale before any literal
+        // check runs, so a same-id retry whose address became
+        // an alias for a row with a newer key never recovers
+        // the literal row that still owes its announcement. The
+        // e2 edit lands at key 200 and stays pending; the m2
+        // edit then carries the same id at key 300, so e2
+        // becomes its alias too. The retry at key 200 must
+        // recover e2, not stay silent as stale.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("second original"), false);
+        store.upsert_message(&session, &second).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(300_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the stale-guarded retry must recover the literal row");
+        assert_eq!(
+            snapshot.id.0, "e2",
+            "the recovered snapshot names the literal row, not the newer alias target"
+        );
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn stale_retry_recovers_the_merged_survivor_when_its_body_matches() {
+        // CodeRabbit review 6220206349 on PR #55: a merge can
+        // transfer a pending announcement onto the surviving
+        // row at a newer key, and the exact same-id retry of
+        // the older edit then returns stale with no snapshot,
+        // so repeating it can never publish the survivor. The
+        // phone number copy carries the edit at key 300 and
+        // the lid copy the same body at key 200, both pending;
+        // after the merge the survivor holds the body at key
+        // 300, and the retry at key 200 must recover it.
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let pn_copy = msg("m1", &pn, &pn, 100, Some("original wording"), false);
+        store.upsert_message(&session, &pn_copy).unwrap();
+        let lid_copy = msg("m1", &lid, &lid, 100, Some("original wording"), false);
+        store.upsert_message(&session, &lid_copy).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "A",
+                    None,
+                    Some(300_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the stale retry must recover the merged survivor");
+        assert_eq!(snapshot.id.0, "m1");
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
     fn edit_snapshot_carries_the_canonical_row_id() {
         // CodeRabbit review 6216877804 on PR #55: the
         // acknowledgement must use the row the snapshot came
