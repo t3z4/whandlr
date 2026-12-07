@@ -1,8 +1,9 @@
-// Adversarial tests written by the independent critic for whandlr PR #49.
-// These are NOT part of the judged branch: they live only in the critic's
-// box checkout and are removed after the run. Each test asserts the
-// invariant the design claims; a failure is a reproduced break.
-use whandlr_core::{Jid, MessageId, MessageKind, MediaMeta, NormalizedMessage, SessionId};
+// Adversarial tests written by the independent critic for whandlr PR #49,
+// kept in the branch as the regression suite for the four breaks they
+// reproduce (B30-B33). Each test asserts the invariant the design claims;
+// a failure is a reproduced break.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+use whandlr_core::{Jid, MediaMeta, MessageId, MessageKind, NormalizedMessage, SessionId};
 use whandlr_store::{EditOutcome, Store};
 
 fn msg(
@@ -81,7 +82,10 @@ fn critic_a4_overflow_merge_result_is_never_published_by_a_later_redelivery() {
     delivery.media = Some(media_meta("image/png", 200));
     delivery.sender_alt = Some(lid.clone());
     let stored = store.upsert_message(&session, &delivery).unwrap();
-    assert!(!stored, "the PNG delivery is refused by the merged GIF edit");
+    assert!(
+        !stored,
+        "the PNG delivery is refused by the merged GIF edit"
+    );
     let held = store
         .get_message(&session, &pn, &MessageId("m1".to_owned()))
         .unwrap()
