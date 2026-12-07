@@ -335,7 +335,7 @@ fn literal_row_matches_delivery(
     let Some((body, kind_raw, media_json, literal_body_ts, literal_edited)) = literal else {
         return Ok(false);
     };
-    let key_matches = literal_body_ts == edit_ts || (literal_body_ts == 0 && literal_edited != 0);
+    let key_matches = literal_edited != 0 && (literal_body_ts == edit_ts || literal_body_ts == 0);
     if body.as_deref() != Some(new_body) || !key_matches {
         return Ok(false);
     }
@@ -3926,6 +3926,16 @@ impl Store {
             Some(canonical) if canonical != &msg.id.0 => canonical.as_str(),
             _ => msg.id.0.as_str(),
         };
+        // The writer identity the writes below record: an edit
+        // id naming the address or the target is not a distinct
+        // edit id, the same reading the guards in this function
+        // already use, so it stores as no distinct writer. A
+        // stored distinct id would make a later same-id retry
+        // unable to tell this write through the alias from a
+        // distinct edit merely addressed through it.
+        let stored_edit_id: Option<&str> = edit_id
+            .filter(|id| id.0.as_str() != msg.id.0.as_str() && id.0.as_str() != target_id)
+            .map(|id| id.0.as_str());
         // Recheck the edit ordering guard inside this transaction:
         // the caller's target miss and this write are separate
         // store operations, so another writer may have landed this
@@ -4661,7 +4671,7 @@ impl Store {
                             keyed,
                             i64::from(msg.body.is_none()),
                             msg.id.0.as_str(),
-                            edit_id.map(|id| id.0.as_str()),
+                            stored_edit_id,
                         ],
                     )?;
                 } else {
@@ -4773,7 +4783,7 @@ impl Store {
                                 order_key,
                                 keyed,
                                 msg.id.0.as_str(),
-                                edit_id.map(|id| id.0.as_str())
+                                stored_edit_id
                             ],
                         )?;
                     } else {
@@ -4791,7 +4801,7 @@ impl Store {
                                 order_key,
                                 keyed,
                                 msg.id.0.as_str(),
-                                edit_id.map(|id| id.0.as_str())
+                                stored_edit_id
                             ],
                         )?;
                     }
@@ -4828,7 +4838,7 @@ impl Store {
                     i64::from(msg.media.is_some()),
                     keyed,
                     msg.id.0.as_str(),
-                    edit_id.map(|id| id.0.as_str()),
+                    stored_edit_id,
                 ],
             )?;
         }
@@ -5126,18 +5136,20 @@ impl Store {
                     &media_update,
                 )? {
                     // The target was written by this delivery only
-                    // when the address, the body's key, and the
-                    // delivery's identity all agree: the address
-                    // alone cannot tell a same-id write through
-                    // the alias from a distinct edit merely
-                    // addressed through it, and a later edit
-                    // through the same address leaves a different
-                    // key behind. A same-id retry carries no
-                    // distinct edit id, so the writer's edit id
-                    // must be absent too.
+                    // when the address, the body's key, the
+                    // delivery's identity, and the content all
+                    // agree: the address alone cannot tell a
+                    // same-id write through the alias from a
+                    // distinct edit merely addressed through it,
+                    // a later edit through the same address
+                    // leaves a different key behind, and a
+                    // same-id edit at the same key with a
+                    // different body writes the target too. A
+                    // same-id retry carries no distinct edit id,
+                    // so the writer's edit id must be absent too.
                     let target_written_by_this_delivery: bool = tx
                         .query_row(
-                            "SELECT body_address, body_ts, body_edit_id FROM messages \
+                            "SELECT body_address, body_ts, body_edit_id, body, kind, media_json FROM messages \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                             params![session.as_str(), chat.as_str(), target.0],
                             |row| {
@@ -5145,15 +5157,33 @@ impl Store {
                                     row.get::<_, Option<String>>(0)?,
                                     row.get::<_, i64>(1)?,
                                     row.get::<_, Option<String>>(2)?,
+                                    row.get::<_, Option<String>>(3)?,
+                                    row.get::<_, String>(4)?,
+                                    row.get::<_, Option<String>>(5)?,
                                 ))
                             },
                         )
                         .ok()
-                        .is_some_and(|(address, written_key, written_edit_id)| {
-                            address.as_deref() == Some(original_id.0.as_str())
-                                && written_key == key
-                                && written_edit_id.is_none()
-                        });
+                        .is_some_and(
+                            |(
+                                address,
+                                written_key,
+                                written_edit_id,
+                                written_body,
+                                written_kind,
+                                written_media,
+                            )| {
+                                address.as_deref() == Some(original_id.0.as_str())
+                                    && written_key == key
+                                    && written_edit_id.is_none()
+                                    && written_body.as_deref() == Some(new_body)
+                                    && delivery_media_matches(
+                                        &written_kind,
+                                        written_media.as_deref(),
+                                        &media_update,
+                                    )
+                            },
+                        );
                     if !target_written_by_this_delivery {
                         delete_confirmed_envelope_row(
                             &tx,
