@@ -3218,6 +3218,7 @@ impl Store {
     // cannot clear the merge's mark even when the content is
     // byte-identical, which the content guard alone cannot
     // tell apart from the published content.
+    #[allow(clippy::too_many_arguments)]
     pub fn clear_pending_publish(
         &self,
         session: &SessionId,
