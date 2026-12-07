@@ -5937,6 +5937,159 @@ mod tests {
         Ok(())
     }
 
+    /// A squatted recovery path must not be adopted: pre-create the
+    /// predictable temp names this check used to use, each holding a
+    /// sentinel, and the check must still find the session while
+    /// leaving every squatted path untouched. The old code removed
+    /// the squatted path and recreated it, so the sentinel vanished
+    /// and the copy landed in a directory another local user could
+    /// have pre-created.
+    #[cfg(unix)]
+    #[test]
+    fn recovered_copy_ignores_a_squatted_temp_path() {
+        let cfg = test_cfg("require-squat");
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let data_dir = cfg.data_dir.clone();
+        let id = SessionId::new("require-squat-session").unwrap();
+        {
+            let store = Store::open(&data_dir.join("whandlr.db")).unwrap();
+            store.register_session(&id, false).unwrap();
+        }
+        let pid = std::process::id();
+        let mut squatted = Vec::new();
+        for n in 0..64u64 {
+            let dir =
+                std::env::temp_dir().join(format!("whandlr-required-session-{pid}-{n}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("sentinel.txt"), "squatted").unwrap();
+            squatted.push(dir);
+        }
+        let found = required_session_in_recovered_copy(&data_dir, &id);
+        assert_eq!(
+            found,
+            Some(true),
+            "the check must still find the session despite the squat"
+        );
+        for dir in &squatted {
+            assert!(
+                dir.join("sentinel.txt").exists(),
+                "a squatted recovery path must be left alone: {}",
+                dir.display()
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// The same squat through a symlink: a pre-created link at a
+    /// predictable recovery name must survive the check untouched,
+    /// and nothing may be copied through it into its target.
+    #[cfg(unix)]
+    #[test]
+    fn recovered_copy_ignores_a_squatted_temp_symlink() {
+        let cfg = test_cfg("require-squat-link");
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let data_dir = cfg.data_dir.clone();
+        let id = SessionId::new("require-squat-link-session").unwrap();
+        {
+            let store = Store::open(&data_dir.join("whandlr.db")).unwrap();
+            store.register_session(&id, false).unwrap();
+        }
+        let victim = std::env::temp_dir().join(format!(
+            "whandlr-squat-victim-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("sentinel.txt"), "victim").unwrap();
+        let pid = std::process::id();
+        let mut squatted = Vec::new();
+        for n in 0..16u64 {
+            let link =
+                std::env::temp_dir().join(format!("whandlr-required-session-{pid}-{n}"));
+            let _ = std::fs::remove_file(&link);
+            let _ = std::fs::remove_dir_all(&link);
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            squatted.push(link);
+        }
+        let found = required_session_in_recovered_copy(&data_dir, &id);
+        assert_eq!(
+            found,
+            Some(true),
+            "the check must still find the session despite the squat"
+        );
+        for link in &squatted {
+            assert!(
+                link.is_symlink(),
+                "a squatted recovery symlink must be left alone: {}",
+                link.display()
+            );
+            let _ = std::fs::remove_file(link);
+        }
+        assert!(
+            victim.join("sentinel.txt").exists(),
+            "the squat target must be untouched"
+        );
+        assert!(
+            !victim.join("whandlr.db").exists(),
+            "nothing may be copied through the squatted link"
+        );
+        let _ = std::fs::remove_dir_all(&victim);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// A FIFO at the store path must be refused without blocking:
+    /// copying it would open the FIFO for reading and hang forever.
+    #[cfg(unix)]
+    #[test]
+    fn recovered_copy_refuses_a_fifo_store_without_blocking() {
+        let cfg = test_cfg("require-fifo");
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let data_dir = cfg.data_dir.clone();
+        let db_path = data_dir.join("whandlr.db");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&db_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo must succeed");
+        let id = SessionId::new("require-fifo-missing").unwrap();
+        let outcome = run_bounded(move || required_session_in_recovered_copy(&data_dir, &id));
+        assert_eq!(
+            outcome,
+            Some(None),
+            "a FIFO store must be refused without blocking"
+        );
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    /// The same refusal for a FIFO sidecar: the journal and WAL
+    /// copies hang the same way the main copy does.
+    #[cfg(unix)]
+    #[test]
+    fn recovered_copy_refuses_a_fifo_sidecar_without_blocking() {
+        let cfg = test_cfg("require-fifo-wal");
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let data_dir = cfg.data_dir.clone();
+        let id = SessionId::new("require-fifo-wal-session").unwrap();
+        {
+            let store = Store::open(&data_dir.join("whandlr.db")).unwrap();
+            store.register_session(&id, false).unwrap();
+        }
+        let wal_path = data_dir.join("whandlr.db-wal");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&wal_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo must succeed");
+        let outcome = run_bounded(move || required_session_in_recovered_copy(&data_dir, &id));
+        assert_eq!(
+            outcome,
+            Some(None),
+            "a FIFO sidecar must be refused without blocking"
+        );
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn session_lock_fifo_is_refused_without_blocking() {
@@ -10231,6 +10384,42 @@ mod tests {
         assert!(
             daemon.store().session(&id)?.is_none(),
             "a keep-dir removal must still drop the registry row"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_remove_keep_dir_leaves_a_retry_record() -> TestResult {
+        // Dropping the registry row while keeping the directory
+        // must leave a record in the kept directory: without one
+        // the retained credentials are orphaned, with no way to
+        // find them again for a full deletion retry.
+        let (daemon, cfg, id) = daemon_with_session("remove-keep-dir-record").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        std::fs::write(dir.join("keep.txt"), "pre-existing")?;
+        daemon
+            .remove_session_keep_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        let marker = dir.join(".whandlr-retained");
+        assert!(
+            marker.exists(),
+            "a keep-dir removal must leave a record in the kept directory"
+        );
+        let text = std::fs::read_to_string(&marker)?;
+        assert!(
+            text.contains(id.as_str()),
+            "the record must name the removed session"
+        );
+        assert!(
+            dir.join("keep.txt").exists(),
+            "the record must not disturb the kept contents"
         );
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);

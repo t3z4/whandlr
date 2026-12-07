@@ -5561,6 +5561,9 @@ mod tests {
     struct FakeRest {
         creates: AtomicUsize,
         pair_calls: AtomicUsize,
+        delete_calls: AtomicUsize,
+        last_delete_uri: Mutex<Option<String>>,
+        health_features: Mutex<Option<Vec<String>>>,
         session_gets: AtomicUsize,
         strict_seen: AtomicBool,
         existing_id: Option<String>,
@@ -5578,6 +5581,9 @@ mod tests {
             Self {
                 creates: AtomicUsize::new(0),
                 pair_calls: AtomicUsize::new(0),
+                delete_calls: AtomicUsize::new(0),
+                last_delete_uri: Mutex::new(None),
+                health_features: Mutex::new(None),
                 session_gets: AtomicUsize::new(0),
                 strict_seen: AtomicBool::new(false),
                 existing_id: existing_id.map(ToOwned::to_owned),
@@ -5608,6 +5614,16 @@ mod tests {
             }
         }
 
+        /// Advertise these feature flags from the health endpoint,
+        /// as a daemon new enough to support them. With none set
+        /// the fake models a merge-base daemon, which advertises
+        /// no features.
+        fn serve_health_features(&self, features: &[&str]) {
+            if let Ok(mut slot) = self.health_features.lock() {
+                *slot = Some(features.iter().map(|f| (*f).to_owned()).collect());
+            }
+        }
+
         /// Report this `owner_jid` value in session GET responses,
         /// as a session whose trusted owner is already bound. The
         /// real daemon reports the bound owner masked, so tests pass
@@ -5627,8 +5643,29 @@ mod tests {
         }
     }
 
-    async fn fake_health() -> axum::Json<Value> {
-        axum::Json(json!({ "ok": true, "data": { "status": "ok" } }))
+    async fn fake_health(
+        axum::extract::State(fake): axum::extract::State<Arc<FakeRest>>,
+    ) -> axum::Json<Value> {
+        let mut data = json!({ "status": "ok" });
+        if let Ok(features) = fake.health_features.lock() {
+            if let Some(features) = features.as_ref() {
+                if let Some(map) = data.as_object_mut() {
+                    map.insert("features".to_owned(), json!(features));
+                }
+            }
+        }
+        axum::Json(json!({ "ok": true, "data": data }))
+    }
+
+    async fn fake_delete_session(
+        axum::extract::State(fake): axum::extract::State<Arc<FakeRest>>,
+        uri: axum::http::Uri,
+    ) -> axum::Json<Value> {
+        fake.delete_calls.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut last) = fake.last_delete_uri.lock() {
+            *last = Some(uri.to_string());
+        }
+        axum::Json(json!({ "ok": true, "data": { "removed": "main" } }))
     }
 
     async fn fake_create_session(
@@ -5753,6 +5790,7 @@ mod tests {
             .route("/v1/health", axum::routing::get(fake_health))
             .route("/v1/sessions", axum::routing::post(fake_create_session))
             .route("/v1/sessions/{id}", axum::routing::get(fake_get_session))
+            .route("/v1/sessions/{id}", axum::routing::delete(fake_delete_session))
             .route(
                 "/v1/sessions/{id}/identity",
                 axum::routing::get(fake_identity),
@@ -7792,6 +7830,77 @@ mod tests {
         assert_eq!(
             last.as_ref().and_then(|body| body.get("method")),
             Some(&json!("qr"))
+        );
+        Ok(())
+    }
+
+    /// A daemon whose health response advertises no keep-dir
+    /// capability is a merge-base daemon: it ignores the
+    /// parameter and deletes the whole directory, so the CLI
+    /// must send no deletion at all instead of a request the
+    /// daemon would carry out as a full deletion.
+    #[tokio::test]
+    async fn rest_remove_keep_dir_refuses_a_daemon_without_the_capability() -> TestResult {
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        backend.remove(&sid, true).await;
+        assert_eq!(
+            fake.delete_calls.load(Ordering::SeqCst),
+            0,
+            "no deletion may be sent to a daemon that cannot preserve the directory"
+        );
+        Ok(())
+    }
+
+    /// A daemon advertising the keep-dir capability gets the
+    /// preservation request, with the parameter on the query.
+    #[tokio::test]
+    async fn rest_remove_keep_dir_uses_keep_dir_on_a_capable_daemon() -> TestResult {
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        fake.serve_health_features(&["session_remove_keep_dir"]);
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        backend.remove(&sid, true).await;
+        assert_eq!(
+            fake.delete_calls.load(Ordering::SeqCst),
+            1,
+            "a capable daemon must receive the preservation deletion"
+        );
+        let last = match fake.last_delete_uri.lock() {
+            Ok(last) => last.clone(),
+            Err(_) => None,
+        };
+        assert!(
+            last.as_deref().map(|uri| uri.contains("keep_dir=true")).unwrap_or(false),
+            "the deletion must carry keep_dir=true, got {last:?}"
+        );
+        Ok(())
+    }
+
+    /// A plain removal needs no capability: it goes out as a
+    /// bare delete even to a daemon that advertises nothing.
+    #[tokio::test]
+    async fn rest_remove_without_keep_dir_issues_a_plain_delete() -> TestResult {
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        backend.remove(&sid, false).await;
+        assert_eq!(
+            fake.delete_calls.load(Ordering::SeqCst),
+            1,
+            "a plain removal must still be sent"
+        );
+        let last = match fake.last_delete_uri.lock() {
+            Ok(last) => last.clone(),
+            Err(_) => None,
+        };
+        assert!(
+            last.as_deref().map(|uri| !uri.contains("keep_dir")).unwrap_or(false),
+            "a plain removal must not carry keep_dir, got {last:?}"
         );
         Ok(())
     }
