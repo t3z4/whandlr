@@ -15018,8 +15018,9 @@ mod tests {
         let original = msg("m1", &lid, &lid, 100, Some("v1"), false);
         store.upsert_message(&session, &original).unwrap();
         // Chained-edit shape: the edit id e1 is an alias of m1.
-        // The snapshot variant marks nothing, so any pending
-        // mark below is purely the merge's.
+        // The edit's snapshot marks the row for the ack that
+        // follows the edit's send, so the pending mark below is
+        // the edit's own until the merge renews it.
         let (outcome, _snapshot, observed_seq) = store
             .apply_edit_delivery_snapshot(
                 &session,
@@ -15033,6 +15034,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(outcome, EditOutcome::Applied);
+        assert_eq!(
+            observed_seq, 1,
+            "the edit's snapshot observes the mark it created"
+        );
         let pending_before_merge: i64 = {
             let conn = store.lock();
             conn.query_row(
@@ -15044,8 +15049,8 @@ mod tests {
             .unwrap()
         };
         assert_eq!(
-            pending_before_merge, 0,
-            "the edit itself marks nothing here"
+            pending_before_merge, 1,
+            "the edit's snapshot marks the row for its ack"
         );
         // The pairing is learned (overflow path): the real merge
         // moves the row and the alias to the PN thread and marks
