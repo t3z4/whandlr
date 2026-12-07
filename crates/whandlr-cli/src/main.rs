@@ -6257,11 +6257,13 @@ mod tests {
 
     #[test]
     fn owner_set_pre_check_defers_on_a_session_read_error() -> TestResult {
-        // A store that opens but whose session read fails (here a
-        // sessions table whose stored schema names a column the
-        // session query does not select) is not the missing session
-        // case either: nightly surfaced the failure inside
-        // Daemon::start, so the pre-check must defer.
+        // A store that opens but whose session read fails is not
+        // the missing session case either: nightly surfaced the
+        // failure inside Daemon::start, so the pre-check must
+        // defer. The fixture breaks the probe's id query as well
+        // as the full session read, so the deferral really comes
+        // from the probe's None path, not from a healthy probe
+        // that happens to find the session.
         let dir = guard_temp_dir("owner-set-read-error");
         let db = dir.join("whandlr.db");
         let sid = SessionId::new("owner-set-read-error").map_err(bx)?;
@@ -6287,6 +6289,22 @@ mod tests {
                 slot.copy_from_slice(b"own_jix");
             }
         }
+        // Rename the sessions id column too, so the probe's id
+        // query fails as well: the probe must reach its None path.
+        let id_needle = b"sessions (\n    id TEXT PRIMARY KEY";
+        let id_positions: Vec<usize> = bytes
+            .windows(id_needle.len())
+            .enumerate()
+            .filter(|(_, window)| *window == id_needle)
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(
+            id_positions.len(),
+            1,
+            "the sessions id column must appear exactly once"
+        );
+        let col = id_positions[0] + id_needle.len() - "id TEXT PRIMARY KEY".len();
+        bytes[col..col + 2].copy_from_slice(b"ix");
         std::fs::write(&db, &bytes)?;
         let _ = std::fs::remove_file(dir.join("whandlr.db-wal"));
         let _ = std::fs::remove_file(dir.join("whandlr.db-shm"));
@@ -6299,6 +6317,11 @@ mod tests {
             "the patched schema must make the session read fail"
         );
         drop(store);
+        assert_eq!(
+            Store::session_exists_read_only(&db, &sid),
+            None,
+            "the probe must not decide when its id query fails"
+        );
         let checked = ensure_owner_set_session_exists(&dir, &sid);
         assert!(
             checked.is_ok(),
