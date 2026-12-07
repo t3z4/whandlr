@@ -5732,6 +5732,26 @@ mod tests {
         e.to_string().into()
     }
 
+    /// Wait up to `secs` seconds for `pid` to stop with signal
+    /// `sig`, returning true when it did. Only syscalls, so it
+    /// is safe to call from a forked child.
+    #[cfg(unix)]
+    fn wait_for_stop(pid: libc::pid_t, sig: libc::c_int, secs: u64) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        loop {
+            let mut status = 0;
+            let waited =
+                unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG | libc::WUNTRACED) };
+            if waited == pid {
+                return libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == sig;
+            }
+            if waited < 0 || std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn local_owner_phone_refuses_a_lid_identity_without_a_phone() -> TestResult {
         // An adapter reporting a LID kind JID and no phone number
@@ -8547,6 +8567,194 @@ mod tests {
         assert!(
             libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
             "a background job must fall back to the inherited descriptor, read blocking"
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_read_stops_the_job_when_it_moves_to_the_background() -> TestResult {
+        // A job that starts in the foreground, then moves to
+        // the background (Ctrl-Z, then `bg`), must still stop
+        // on the terminal: the selector chose the poll path
+        // while the job was foreground, and polling never
+        // issues the read that triggers the SIGTTIN stop, so
+        // the job would run until input arrives. The poll
+        // path must recheck foreground ownership while it
+        // waits and, once backgrounded, read the inherited
+        // stdin directly: it is blocking, so the read
+        // triggers the normal terminal-input stop; when the
+        // job is foregrounded again the read restarts and
+        // the typed line still reaches confirmation.
+        // Fork twice: the first child becomes a session
+        // leader and takes the pty as its controlling
+        // terminal; the second child reads in the foreground
+        // group, is stopped and resumed in the background,
+        // and must stop again with SIGTTIN. The children
+        // only call syscalls and exit, so no locks or
+        // allocator state from the test process can be
+        // observed after the fork.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let first = unsafe { libc::fork() };
+        assert!(first >= 0, "forking the session leader failed");
+        if first == 0 {
+            // First child: a new session, with the pty as its
+            // controlling terminal. Its process group becomes
+            // the pty's foreground group. Ignore SIGTTOU so
+            // restoring the foreground group later, while this
+            // group is in the background, does not stop this
+            // child.
+            unsafe {
+                libc::setsid();
+                libc::ioctl(slave, libc::TIOCSCTTY, 0);
+                libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+            }
+            let second = unsafe { libc::fork() };
+            if second == 0 {
+                // Second child: the reader, in the foreground
+                // group. Read stdin from the terminal itself
+                // (dup the slave onto fd 0), and read the poll
+                // path from a second open of the same terminal,
+                // so the nonblocking flag the poll path sets on
+                // its fd does not make stdin nonblocking: the
+                // background blocking read must block and
+                // trigger the stop, not return EAGAIN.
+                unsafe {
+                    libc::dup2(slave, libc::STDIN_FILENO);
+                }
+                let mut name = [0 as libc::c_char; 1024];
+                if unsafe { libc::ttyname_r(slave, name.as_mut_ptr(), name.len()) } != 0 {
+                    unsafe { libc::_exit(6) };
+                }
+                let read_fd =
+                    unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+                if read_fd < 0 {
+                    unsafe { libc::_exit(6) };
+                }
+                let guard = OwnerPromptSigintGuard::install();
+                let outcome = guard.read_line(read_fd, true);
+                let line = match outcome {
+                    Ok(Some(line)) => line,
+                    Ok(None) => unsafe { libc::_exit(5) },
+                    Err(_) => unsafe { libc::_exit(4) },
+                };
+                unsafe {
+                    libc::_exit(if line == "15550100009\n" { 0 } else { 3 });
+                }
+            }
+            // First child: stop the reader (Ctrl-Z), move the
+            // terminal's foreground group away, and resume it
+            // in the background. It must stop again, with
+            // SIGTTIN, instead of polling until input arrives.
+            unsafe {
+                libc::kill(second, libc::SIGTSTP);
+            }
+            if !wait_for_stop(second, libc::SIGTSTP, 5) {
+                unsafe {
+                    libc::kill(second, libc::SIGKILL);
+                    libc::waitpid(second, std::ptr::null_mut(), 0);
+                    libc::_exit(1);
+                }
+            }
+            // A third child in a new group, to take the
+            // terminal's foreground group away from the reader.
+            let third = unsafe { libc::fork() };
+            if third == 0 {
+                unsafe {
+                    libc::setpgid(0, 0);
+                    loop {
+                        libc::pause();
+                    }
+                }
+            }
+            unsafe {
+                libc::setpgid(third, third);
+                libc::tcsetpgrp(slave, third);
+                libc::kill(second, libc::SIGCONT);
+            }
+            if !wait_for_stop(second, libc::SIGTTIN, 5) {
+                // The reader kept polling instead of stopping:
+                // the foreground recheck is missing. Clean up
+                // and fail.
+                unsafe {
+                    libc::kill(second, libc::SIGKILL);
+                    libc::waitpid(second, std::ptr::null_mut(), 0);
+                    libc::kill(third, libc::SIGKILL);
+                    libc::waitpid(third, std::ptr::null_mut(), 0);
+                    libc::_exit(1);
+                }
+            }
+            // Foreground the reader again and resume it: the
+            // blocked read restarts, and the typed line must
+            // still reach confirmation.
+            let typed = "15550100009\n";
+            unsafe {
+                libc::tcsetpgrp(slave, libc::getpgrp());
+                libc::kill(second, libc::SIGCONT);
+                libc::write(master, typed.as_ptr().cast(), typed.len());
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut status = 0;
+            let exited = loop {
+                let waited = unsafe { libc::waitpid(second, &mut status, libc::WNOHANG) };
+                if waited == second {
+                    break libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
+                }
+                if waited < 0 || std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            unsafe {
+                libc::kill(third, libc::SIGKILL);
+                libc::waitpid(third, std::ptr::null_mut(), 0);
+                if !exited {
+                    libc::kill(second, libc::SIGKILL);
+                    libc::waitpid(second, std::ptr::null_mut(), 0);
+                }
+                libc::_exit(if exited { 0 } else { 2 });
+            }
+        }
+        // Bound the wait: a child that never returns must fail
+        // the test instead of hanging the suite.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let status = loop {
+            let mut status = 0;
+            let waited = unsafe { libc::waitpid(first, &mut status, libc::WNOHANG) };
+            if waited == first {
+                break status;
+            }
+            assert!(
+                waited >= 0 && std::time::Instant::now() < deadline,
+                "the background-resume check did not return within 10 seconds"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "a prompt resumed in the background must stop with SIGTTIN and still read the line once foregrounded"
         );
         unsafe {
             libc::close(master);
