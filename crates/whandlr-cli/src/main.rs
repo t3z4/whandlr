@@ -1772,8 +1772,11 @@ async fn cmd_daemon_serve(
 /// The pid file survives daemon crashes, and pids are recycled, so the
 /// pid alone never authorizes a signal: a pid may only be signalled
 /// when the daemon lock for the same data dir is held, which proves a
-/// local daemon is actually running. This decision is the unit the
-/// regression tests exercise; no test ever signals a real process.
+/// local daemon is actually running, and the pid holds that lock,
+/// which proves the recorded pid is the running daemon rather than a
+/// stale record left behind while a replacement is still starting.
+/// This decision is the unit the regression tests exercise; no test
+/// ever signals a real process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DaemonStopDecision {
     /// The lock is held and the pid file names a plausible pid: signal it.
@@ -1789,6 +1792,11 @@ enum DaemonStopDecision {
     /// The lock is held but the pid file is missing or unparseable:
     /// report the situation and signal nothing.
     LockHeldWithoutUsablePid,
+    /// The lock is held but the recorded pid does not hold it: a stale
+    /// pid file from a previous daemon, or a replacement that has not
+    /// published its pid yet. The recorded pid may have been recycled
+    /// to an unrelated process, so signal nothing.
+    PidNotLockHolder,
 }
 
 /// Decide what `daemon stop` may do from the raw pid file contents and
@@ -1822,6 +1830,47 @@ fn daemon_stop_decision(pid_raw: Option<&str>, lock_held: bool) -> DaemonStopDec
     }
 }
 
+/// Whether `pid` holds the daemon lock for `dir` open: the identity
+/// check behind `daemon stop`. The running daemon keeps
+/// `daemon.lock` open for its whole lifetime, so a recorded pid that
+/// does not hold it is not the running daemon, even when the lock is
+/// held by a replacement that has not published its pid yet.
+///
+/// On Linux this inspects `/proc/<pid>/fd` for an entry naming the
+/// lock file. When the check cannot be performed (no `/proc`, or the
+/// descriptors cannot be read), it returns `true` so `daemon stop`
+/// keeps its previous behaviour instead of refusing a legitimate
+/// stop in a restricted environment; a readable descriptor table
+/// without the lock is a definite refusal. Other Unix systems have
+/// no `/proc`, so they keep the lock-held check alone.
+fn pid_holds_daemon_lock(dir: &std::path::Path, pid: i32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let lock_meta = match std::fs::metadata(dir.join("daemon.lock")) {
+            Ok(meta) => meta,
+            Err(_) => return true,
+        };
+        let fds = match std::fs::read_dir(format!("/proc/{pid}/fd")) {
+            Ok(fds) => fds,
+            Err(_) => return true,
+        };
+        for entry in fds.flatten() {
+            if let Ok(meta) = std::fs::metadata(entry.path()) {
+                if meta.dev() == lock_meta.dev() && meta.ino() == lock_meta.ino() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dir, pid);
+        true
+    }
+}
+
 /// Read the local daemon state for `dir` and apply the side effect the
 /// decision calls for before any signal: a stale pid file is removed.
 /// Returns the decision; the caller only signals on
@@ -1832,6 +1881,11 @@ fn daemon_stop_plan(dir: &std::path::Path) -> DaemonStopDecision {
     let decision = daemon_stop_decision(raw.as_deref(), daemon_lock_held(dir));
     if decision == DaemonStopDecision::StalePidFile {
         let _ = std::fs::remove_file(&pid_path);
+    }
+    if let DaemonStopDecision::Signal(pid) = decision {
+        if !pid_holds_daemon_lock(dir, pid) {
+            return DaemonStopDecision::PidNotLockHolder;
+        }
     }
     decision
 }
@@ -1876,6 +1930,9 @@ fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
         ))),
         DaemonStopDecision::LockHeldWithoutUsablePid => Err(CliError::general(
             "a daemon appears to be running (its lock is held) but the pid file is missing or corrupt, so no process was signalled; stop the daemon with Ctrl-C in its terminal",
+        )),
+        DaemonStopDecision::PidNotLockHolder => Err(CliError::general(
+            "a daemon appears to be running (its lock is held) but the recorded pid does not hold the lock, so no process was signalled; try again once the daemon has finished starting, or stop it with Ctrl-C in its terminal",
         )),
     }
 }
