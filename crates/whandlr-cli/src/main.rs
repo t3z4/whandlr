@@ -1120,7 +1120,7 @@ fn state_name(value: &Value) -> Option<String> {
 
 #[derive(Clone)]
 struct Rest {
-    http: std::sync::Arc<std::sync::OnceLock<Result<reqwest::Client, String>>>,
+    http: std::sync::Arc<std::sync::OnceLock<reqwest::Client>>,
     base: String,
     token: Option<String>,
     api_url: String,
@@ -1161,11 +1161,10 @@ fn build_http_client_for(api_url: &str, dir: &Path) -> CliResult<reqwest::Client
 impl Rest {
     /// Build a REST handle. Construction never touches the network or
     /// the TLS material: the HTTP client is built lazily on the first
-    /// REST use (see `client`) and the outcome is cached, so a
-    /// local-only command dispatches without it and a REST command
-    /// still gets the exact build refusal at its first use. The
-    /// `CliResult` return is kept so existing call sites do not
-    /// change; it always succeeds.
+    /// REST use (see `client`), so a local-only command dispatches
+    /// without it and a REST command still gets the exact build
+    /// refusal at its first use. The `CliResult` return is kept so
+    /// existing call sites do not change; it always succeeds.
     fn new(cli: &Cli) -> CliResult<Self> {
         Ok(Self {
             http: std::sync::Arc::new(std::sync::OnceLock::new()),
@@ -1176,16 +1175,19 @@ impl Rest {
         })
     }
 
-    /// The HTTP client, built on first use and cached after that (a
-    /// build failure is cached too, so a command reports the same
-    /// refusal on every attempt instead of retrying the build).
+    /// The HTTP client, built on first use. A successful build is
+    /// cached; a failed build is not, so the next use retries it:
+    /// the daemon can create its certificate after the first
+    /// attempt (the menu autostart waits on exactly that), and a
+    /// command must see the fresh outcome instead of a stale refusal.
     fn client(&self) -> CliResult<&reqwest::Client> {
-        let built = self.http.get_or_init(|| {
-            build_http_client_for(&self.api_url, &self.data_dir).map_err(|err| err.message)
-        });
-        built
-            .as_ref()
-            .map_err(|message| CliError::general(message.clone()))
+        if let Some(client) = self.http.get() {
+            return Ok(client);
+        }
+        match build_http_client_for(&self.api_url, &self.data_dir) {
+            Ok(client) => Ok(self.http.get_or_init(|| client)),
+            Err(err) => Err(err),
+        }
     }
 
     async fn health_ok(&self) -> bool {
