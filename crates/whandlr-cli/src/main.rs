@@ -6704,10 +6704,7 @@ mod tests {
             input.file.is_some(),
             "a pty stdin must select its own tty handle"
         );
-        assert!(
-            input.nonblocking,
-            "the tty handle must be read nonblocking"
-        );
+        assert!(input.nonblocking, "the tty handle must be read nonblocking");
         drop(input);
         let mut fds = [0; 2];
         assert_eq!(
