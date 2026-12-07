@@ -4686,9 +4686,15 @@ impl menu::MenuActions for CliMenuActions {
         }
     }
 
-    fn stop_daemon(&self) {
+    fn stop_daemon(&self) -> i32 {
         let cli = self.cli_like();
-        let _ = cmd_daemon_stop(&cli);
+        match cmd_daemon_stop(&cli) {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("error: {}", err.message);
+                err.code
+            }
+        }
     }
 }
 
@@ -6818,6 +6824,42 @@ mod tests {
             !pid_holds_daemon_lock(&dir, other_pid),
             "an unrelated live process must not count as the lock holder"
         );
+        let _ = other.kill();
+        let _ = other.wait();
+        drop(lock_file);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn menu_stop_daemon_reports_a_refused_stop() -> TestResult {
+        // The B41 stop refusal through the menu's own stop action: a
+        // replacement daemon holds the lock but has not published
+        // its pid yet, so the recorded pid does not hold the lock
+        // and nothing is signalled. The menu action must report the
+        // refusal (exit code 1) instead of discarding it.
+        use fs2::FileExt;
+        use menu::MenuActions;
+        let dir = guard_temp_dir("menu-stop-refused");
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("daemon.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        let mut other = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .map_err(bx)?;
+        std::fs::write(dir.join("daemon.pid"), other.id().to_string())?;
+        let actions = CliMenuActions {
+            data_dir: dir.clone(),
+            api_url: DEFAULT_API_URL.to_owned(),
+            token: None,
+        };
+        assert_eq!(actions.stop_daemon(), EXIT_GENERAL);
         let _ = other.kill();
         let _ = other.wait();
         drop(lock_file);
