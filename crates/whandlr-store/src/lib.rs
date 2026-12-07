@@ -14824,6 +14824,217 @@ mod tests {
         );
     }
 
+    // CodeRabbit review 6216269099, inline comment 4821417036:
+    // the merge drops the phone number copy of an identical
+    // unedited duplicate and moves the LID copy into the phone
+    // number thread in its place. The moved row took sequence
+    // 0 + 1 = 1, so an ack for the deleted row, which carried
+    // sequence 1 from a single earlier merge, matched the
+    // replacement row and cleared the merge's mark although the
+    // merged state was never announced. The move must advance
+    // the replacement row's sequence past the deleted row's, so
+    // a stale ack for the deleted row cannot match it.
+    #[test]
+    fn stale_ack_for_a_deleted_duplicate_must_not_clear_the_replacement_row() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        // The LID copy is stored first (smaller row id), the
+        // phone number copy second: identical unedited
+        // duplicates, so the merge drops the phone number copy.
+        let lid_copy = msg("m1", &lid, &lid, 100, Some("v3"), false);
+        store.upsert_message(&session, &lid_copy).unwrap();
+        let pn_copy = msg("m1", &pn, &pn, 100, Some("v3"), false);
+        store.upsert_message(&session, &pn_copy).unwrap();
+        // The phone number copy was marked once by an earlier
+        // merge: pending with sequence 1, which is what the
+        // actor's snapshot of it observes.
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET pending_publish = 1, pending_publish_seq = 1 \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+            )
+            .unwrap();
+        }
+        // The pairing is learned (overflow path): the merge
+        // drops the phone number copy and moves the LID copy
+        // into the phone number thread in its place.
+        let mut pair = msg("m2", &lid, &pn, 300, Some("pair"), false);
+        pair.sender_alt = Some(lid.clone());
+        store.learn_message_pairings(&session, &pair).unwrap();
+        let moved = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merge must move the LID copy under pn");
+        assert_eq!(moved.body.as_deref(), Some("v3"));
+        let (pending_after_merge, moved_seq): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending_after_merge, 1,
+            "the merge must set a fresh pending mark on the moved row"
+        );
+        assert!(
+            moved_seq > 1,
+            "the moved row's sequence must advance past the deleted row's sequence 1, got {moved_seq}"
+        );
+        // The actor's ack for the deleted row: canonical chat
+        // PN, the row id, the published content, and sequence 1,
+        // observed before the merge. It must not clear the
+        // replacement row's mark: the merged state was never
+        // announced.
+        store
+            .clear_pending_publish(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                Some("v3"),
+                MessageKind::Text,
+                None,
+                1,
+            )
+            .unwrap();
+        let pending_after_clear: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending_after_clear, 1,
+            "a stale ack for the deleted row must leave the replacement row's mark: the merged state was never announced"
+        );
+        // And the ack bound to the sequence the moved row
+        // carries does clear the mark: the fix binds the ack,
+        // it does not disable clearing.
+        store
+            .clear_pending_publish(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                Some("v3"),
+                MessageKind::Text,
+                None,
+                moved_seq,
+            )
+            .unwrap();
+        let pending_after_recovery: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending_after_recovery, 0,
+            "a clear bound to the current sequence must clear the mark"
+        );
+    }
+
+    // CodeRabbit review 6216269099, body-only Trivial: a pending
+    // mark created before the upgrade was migrated to sequence
+    // 0, the same value a fresh row carries, so an ack bound to
+    // a fresh snapshot (sequence 0) could erase that mark
+    // through an alias collision. The migration backfills a
+    // pre-upgrade mark to sequence 1, distinct from fresh, so
+    // the sequence-0 ack cannot match it.
+    #[test]
+    fn legacy_pending_mark_migrates_to_a_nonzero_sequence() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/whandlr-store-legacy-seq-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let db = dir.join("whandlr.db");
+        let session = SessionId::new("alpha").unwrap();
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        {
+            let store = Store::open(&db).unwrap();
+            assert!(store.register_session(&session, false).is_ok());
+            let m1 = msg("m1", &pn, &pn, 100, Some("v3"), false);
+            store.upsert_message(&session, &m1).unwrap();
+            // A pending mark the old build set, before the
+            // sequence column existed.
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET pending_publish = 1 \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+            )
+            .unwrap();
+        }
+        // Roll the schema back to the pre-upgrade shape.
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute("ALTER TABLE messages DROP COLUMN pending_publish_seq", [])
+            .unwrap();
+        drop(raw);
+        // Reopen: the migration adds the column back and
+        // backfills the pre-upgrade mark to sequence 1.
+        let store = Store::open(&db).unwrap();
+        assert!(store.register_session(&session, false).is_ok());
+        let migrated_seq: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            migrated_seq, 1,
+            "a pre-upgrade pending mark must migrate to a nonzero sequence, distinct from a fresh row's 0"
+        );
+        // And the ack a fresh snapshot carries (sequence 0)
+        // cannot clear that migrated mark.
+        store
+            .clear_pending_publish(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                Some("v3"),
+                MessageKind::Text,
+                None,
+                0,
+            )
+            .unwrap();
+        let pending_after_clear: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending_after_clear, 1,
+            "a sequence-0 ack must not clear a migrated pre-upgrade mark"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // CodeRabbit round 43, review 6214627875, lib.rs:5199-5205:
     // the settled-key guard refuses a fresh media edit at a key
     // whose discard names another caption. The stored media here
