@@ -7993,6 +7993,150 @@ mod tests {
     }
 
     #[test]
+    fn merge_transfers_a_pending_announcement_to_the_surviving_row() {
+        // CodeRabbit review 6217891885 on PR #55: when both
+        // copies of a message carry a confirmed edit to the
+        // same body, the phone number copy keeps precedence
+        // and the LID copy is deleted, but its pending
+        // announcement was lost with it. The phone number edit
+        // came through the persist-only route, so its mark is
+        // clear, while the LID edit came through the delivery
+        // route and its publication failed, so its mark is set.
+        // Neither copy announced the body, yet an exact retry
+        // of the LID edit returned Duplicate with no snapshot.
+        // The merge must transfer the pending obligation to
+        // the surviving row before deleting the duplicate.
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let pn_copy = msg("m1", &pn, &pn, 100, Some("original wording"), false);
+        store.upsert_message(&session, &pn_copy).unwrap();
+        let lid_copy = msg("m1", &lid, &lid, 100, Some("original wording"), false);
+        store.upsert_message(&session, &lid_copy).unwrap();
+        // The phone number edit is persist-only: it applies
+        // but marks nothing.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "edited wording",
+                    Some(&MessageId("edit-1".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The LID edit is snapshot-enabled: it marks its row
+        // until the actor publishes it.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "edited wording",
+                    Some(&MessageId("edit-1".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // Learning the pairing merges the threads: the
+        // survivor keeps the edited body, and the pending
+        // obligation moves onto it.
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("edited wording"));
+        // The exact retry of the LID edit must recover the
+        // survivor: neither copy announced the edit.
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "edited wording",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the merged survivor must still owe its announcement");
+        assert_eq!(snapshot.body.as_deref(), Some("edited wording"));
+    }
+
+    #[test]
+    fn merge_keeps_a_clear_mark_clear_when_neither_copy_owes_an_announcement() {
+        // CodeRabbit review 6217891885 on PR #55: the merge
+        // transfer above must not invent an obligation. When
+        // both copies of an edited message came through the
+        // persist-only route, neither mark is set, so the
+        // survivor stays clear and an exact retry stays a
+        // silent duplicate.
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let pn_copy = msg("m1", &pn, &pn, 100, Some("original wording"), false);
+        store.upsert_message(&session, &pn_copy).unwrap();
+        let lid_copy = msg("m1", &lid, &lid, 100, Some("original wording"), false);
+        store.upsert_message(&session, &lid_copy).unwrap();
+        for chat in [&pn, &lid] {
+            assert_eq!(
+                store
+                    .apply_edit_delivery(
+                        &session,
+                        chat,
+                        &MessageId("m1".to_owned()),
+                        "edited wording",
+                        Some(&MessageId("edit-1".to_owned())),
+                        Some(200_000),
+                        MessageKind::Text,
+                        None,
+                    )
+                    .unwrap(),
+                EditOutcome::Applied
+            );
+        }
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "edited wording",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        assert!(
+            snapshot.is_none(),
+            "a merge of two clear copies must not invent a pending announcement"
+        );
+    }
+
+    #[test]
     fn merge_diverged_copies_keep_the_winning_copy_media_with_its_body() {
         let Some((store, session, _group, _sender)) = fixtures() else {
             return;
