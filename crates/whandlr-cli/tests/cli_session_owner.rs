@@ -65,6 +65,30 @@ fn stdout_text(output: &Output) -> String {
 }
 
 #[test]
+fn owner_set_for_a_missing_session_creates_no_store() {
+    // A mistyped session on a fresh data directory must fail
+    // before the store opens: the pre-check refusing the target
+    // must not leave a new database with schema behind.
+    let dir = temp_dir("owner-set-missing-session");
+    let output = run(&dir, false, &["session", "owner-set", SESSION, "15550100009"]);
+    assert!(
+        !output.status.success(),
+        "owner set for a missing session must fail: {}",
+        stdout_text(&output)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        stderr.contains("session not found"),
+        "the failure must say the session was not found: {stderr}"
+    );
+    assert!(
+        !dir.join("whandlr.db").exists(),
+        "refusing a missing session must not create the store"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn offline_owner_is_masked_while_the_daemon_lock_is_held() {
     let dir = temp_dir("owner-lock-held");
     bind_owner(&dir);
