@@ -732,7 +732,10 @@ fn merge_lid_thread(
     // unedited row: inference never outranks a real edit. A row
     // with a confirmed edit of its own (marker 1) is not
     // displaced: the phone number copy keeps precedence when
-    // both copies carry confirmed edits.
+    // both copies carry confirmed edits. The sequence advances
+    // only when the adoption changes published content: an edit
+    // that lands on the same body, kind, and media the phone
+    // number row already holds leaves an in-flight ack valid.
     tx.execute(
         "UPDATE messages SET body = (\
              SELECT dup.body FROM messages AS dup \
@@ -820,7 +823,22 @@ fn merge_lid_thread(
              SELECT dup.edit_ts FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id)), \
              edited = 1, winner_rowid = 0, pending_publish = 1, \
-             pending_publish_seq = pending_publish_seq + 1 \
+             pending_publish_seq = CASE WHEN (\
+             SELECT dup.body FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT messages.body OR (((\
+             SELECT dup.media_from_edit FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 OR (\
+             messages.media_json IS NULL AND (\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT NULL)) AND (\
+             SELECT dup.kind FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT messages.kind) OR (((\
+             SELECT dup.media_from_edit FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 OR \
+             messages.media_json IS NULL) AND (\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT messages.media_json) \
+             THEN pending_publish_seq + 1 ELSE pending_publish_seq END \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND EXISTS (SELECT 1 FROM messages AS dup \
                        WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
@@ -1005,7 +1023,10 @@ fn merge_lid_thread(
     // the winning candidate is the phone number row itself,
     // the merge replaces nothing, so its legacy evidence
     // stays: clearing it would let a later merge record the
-    // surviving payload as discarded.
+    // surviving payload as discarded. The sequence advances only
+    // when the winner's body, kind, or media differs from the
+    // row's: when the phone number row itself wins, an
+    // in-flight ack stays valid.
     tx.execute(
         "UPDATE messages SET body = (\
              SELECT cand.body FROM messages AS cand \
@@ -1265,7 +1286,78 @@ fn merge_lid_thread(
                            THEN cand.winner_rowid ELSE cand.rowid END ASC \
              LIMIT 1), \
              edited = 2, pending_publish = 1, \
-             pending_publish_seq = pending_publish_seq + 1 \
+             pending_publish_seq = CASE WHEN (\
+             SELECT cand.body FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1) IS NOT messages.body OR ((\
+             SELECT cand.media_json FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1) IS NOT NULL AND (\
+             SELECT cand.kind FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1) IS NOT messages.kind) OR ((\
+             SELECT cand.media_json FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1) IS NOT NULL AND (\
+             SELECT cand.media_json FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1) IS NOT messages.media_json) \
+             THEN pending_publish_seq + 1 ELSE pending_publish_seq END \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND messages.edited IN (0, 2) \
            AND EXISTS (SELECT 1 FROM messages AS dup \
@@ -2302,29 +2394,28 @@ impl Store {
         // the mark instance its snapshot observed: every merge
         // write that (re)marks a row advances it, so an ack
         // carrying a pre-merge sequence cannot clear a merge's
-        // mark. A row whose mark predates the column backfills
-        // to sequence 1 when the column first appears, distinct
-        // from the 0 a fresh row carries: a sequence-0 ack bound
-        // to a fresh snapshot must not erase a pre-upgrade mark
-        // through an alias collision. The column and the
-        // backfill commit in one transaction, like the marker
-        // migration, so an interrupted upgrade leaves the column
-        // absent and the next open retries the whole migration.
-        let migration = conn.unchecked_transaction()?;
-        if migration
-            .execute(
-                "ALTER TABLE messages ADD COLUMN pending_publish_seq INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .is_ok()
-        {
-            migration.execute(
-                "UPDATE messages SET pending_publish_seq = 1 \
-                 WHERE pending_publish = 1",
-                [],
-            )?;
-        }
-        migration.commit()?;
+        // mark. A pending mark at sequence 0 is reconciled to 1
+        // on every open, distinct from the 0 a fresh row
+        // carries: a sequence-0 ack bound to a fresh snapshot
+        // must not erase a pre-upgrade mark through an alias
+        // collision. The repair runs on every open, not only
+        // when the column first appears: a build that writes
+        // the migrated database without the sequence (a
+        // rollback to the base version) can leave a fresh
+        // zero-sequence mark behind, and the column already
+        // exists on re-upgrade, so a first-upgrade-only
+        // backfill would skip it. An interrupted upgrade is
+        // safe either way: the next open adds the column if it
+        // is absent and reconciles the marks.
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN pending_publish_seq INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        conn.execute(
+            "UPDATE messages SET pending_publish_seq = 1 \
+             WHERE pending_publish = 1 AND pending_publish_seq = 0",
+            [],
+        )?;
         // Same for the media form flag on the discarded body
         // ledger: records that already exist were all written
         // before the payload ledger existed, so every one of
