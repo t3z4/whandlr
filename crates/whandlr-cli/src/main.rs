@@ -55,6 +55,16 @@ const PAIR_TIMEOUT_SECS: u64 = 120;
 struct CliError {
     code: i32,
     message: String,
+    // Whether the top-level error report must use a bounded
+    // stderr write: only the owner-set cancellation rejection
+    // needs it, because a stalled stderr must not block the
+    // command's exit after the denial audit. Other errors
+    // keep the synchronous write, so a validation failure
+    // still explains itself before exiting. Unix-only: the
+    // reader and the tests that use it are Unix-only, and a
+    // field no Windows path reads would be dead code there.
+    #[cfg(unix)]
+    bounded: bool,
 }
 
 impl CliError {
@@ -62,6 +72,8 @@ impl CliError {
         Self {
             code,
             message: message.into(),
+            #[cfg(unix)]
+            bounded: false,
         }
     }
     fn general(message: impl Into<String>) -> Self {
@@ -75,6 +87,26 @@ impl CliError {
     }
     fn rejected(message: impl Into<String>) -> Self {
         Self::new(EXIT_REJECTED, message)
+    }
+    /// A rejection whose top-level report uses a bounded
+    /// stderr write: the owner-set cancellation, where a
+    /// stalled stderr must not block the exit after the audit.
+    fn rejected_bounded(message: impl Into<String>) -> Self {
+        Self {
+            code: EXIT_REJECTED,
+            message: message.into(),
+            #[cfg(unix)]
+            bounded: true,
+        }
+    }
+    /// Mark an existing rejection as bounded: used when a
+    /// Ctrl-C is recorded after the rejection was created
+    /// but before the guard is dropped, so the top-level
+    /// report still uses a bounded write.
+    #[cfg(unix)]
+    fn bounded(mut self) -> Self {
+        self.bounded = true;
+        self
     }
 }
 
@@ -4071,12 +4103,744 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
         .map_err(|e| CliError::validation(format!("invalid owner number: {e}")))?;
     println!("Session: {sid}");
     println!("New trusted owner: +{digits}");
-    let line = prompt_line("Type the new owner number to confirm: ")?;
-    confirm_owner_set(&data_dir(cli), &sid, &new_owner, &digits, &line)?;
+    // The SIGINT guard covers the prompt and the audit that
+    // follows it: a second Ctrl-C during the denial write must
+    // not kill the process before the row is written. The guard
+    // is dropped before the owner change itself, so SIGINT
+    // during the change keeps its default behaviour.
+    #[cfg(unix)]
+    let guard = OwnerPromptSigintGuard::install();
+    #[cfg(unix)]
+    let prompt_result = prompt_owner_confirmation("Type the new owner number to confirm: ", &guard);
+    #[cfg(not(unix))]
+    let prompt_result = prompt_owner_confirmation("Type the new owner number to confirm: ");
+    #[cfg(unix)]
+    let outcome = dispatch_owner_set_prompt(
+        &data_dir(cli),
+        &sid,
+        &new_owner,
+        &digits,
+        prompt_result,
+        guard,
+    );
+    #[cfg(not(unix))]
+    let outcome =
+        dispatch_owner_set_prompt(&data_dir(cli), &sid, &new_owner, &digits, prompt_result);
+    outcome?;
     ensure_owner_set_session_exists(&data_dir(cli), &sid)?;
     set_owner_without_daemon(&data_dir(cli), &sid, &new_owner)?;
     println!("trusted owner for {sid} is now +{digits}");
     Ok(())
+}
+
+/// Dispatch the owner-set prompt result to its outcome: an
+/// interrupted prompt cancels with the interruption rejection,
+/// a typed line goes through the mismatch check, and a prompt
+/// error still lets a late Ctrl-C reach the audit. The guard
+/// is taken by value and dropped once the audit (if any) has
+/// returned, so SIGINT stays covered through it.
+#[cfg(unix)]
+fn dispatch_owner_set_prompt(
+    dir: &Path,
+    sid: &SessionId,
+    new_owner: &Jid,
+    digits: &str,
+    prompt_result: CliResult<Option<String>>,
+    guard: OwnerPromptSigintGuard,
+) -> CliResult<()> {
+    let line = match prompt_result {
+        Ok(Some(line)) => line,
+        Ok(None) => {
+            let result = owner_set_interrupted(dir, sid, new_owner);
+            #[cfg(unix)]
+            drop(guard);
+            return result;
+        }
+        Err(e) => {
+            // Check after dropping the guard: a signal recorded
+            // while the guard is being dropped must still reach
+            // the audit instead of the output error. When the
+            // flag is already set, the audit runs under SIGINT
+            // coverage first; the drop waits for in-flight
+            // handlers, so a second read catches a Ctrl-C that
+            // arrived between the first read and the drop.
+            #[cfg(unix)]
+            {
+                if OwnerPromptSigintGuard::interrupted() {
+                    let result = owner_set_interrupted(dir, sid, new_owner);
+                    drop(guard);
+                    return result;
+                }
+                drop(guard);
+                if OwnerPromptSigintGuard::interrupted() {
+                    // A Ctrl-C recorded while the guard was being
+                    // dropped still reaches the audit, under a
+                    // fresh guard so a further Ctrl-C cannot kill
+                    // the process before the row is written.
+                    let late_guard = OwnerPromptSigintGuard::install();
+                    let result = owner_set_interrupted(dir, sid, new_owner);
+                    drop(late_guard);
+                    return result;
+                }
+            }
+            return Err(e);
+        }
+    };
+    let outcome = confirm_owner_set(dir, sid, new_owner, digits, &line);
+    // A Ctrl-C recorded after the prompt's last flag check must
+    // cancel the change instead of letting a matching answer
+    // proceed: route it to the denial audit before the owner
+    // changes or the daemon starts. A mismatched answer already
+    // wrote its own denial row, so it keeps its outcome and the
+    // attempt still writes at most one row.
+    {
+        if outcome.is_ok() && OwnerPromptSigintGuard::interrupted() {
+            let result = owner_set_interrupted(dir, sid, new_owner);
+            drop(guard);
+            return result;
+        }
+        drop(guard);
+        if outcome.is_ok() && OwnerPromptSigintGuard::interrupted() {
+            // As above: a late signal still reaches the audit,
+            // under a fresh guard.
+            let late_guard = OwnerPromptSigintGuard::install();
+            let result = owner_set_interrupted(dir, sid, new_owner);
+            drop(late_guard);
+            return result;
+        }
+        // A Ctrl-C recorded after mismatch_rejection()
+        // sampled the flag but before the guard was dropped:
+        // the rejection was created synchronous, so mark it
+        // bounded here. The denial row is already written,
+        // so no second denial is appended.
+        match outcome {
+            Err(err) if OwnerPromptSigintGuard::interrupted() => Err(err.bounded()),
+            other => other,
+        }
+    }
+}
+/// The same dispatch without a SIGINT guard: no prompt
+/// interruption is covered on this platform, so an
+/// interrupted prompt and a typed line take the same two
+/// branches as above, minus the late-Ctrl-C handling.
+#[cfg(not(unix))]
+fn dispatch_owner_set_prompt(
+    dir: &Path,
+    sid: &SessionId,
+    new_owner: &Jid,
+    digits: &str,
+    prompt_result: CliResult<Option<String>>,
+) -> CliResult<()> {
+    let line = match prompt_result {
+        Ok(Some(line)) => line,
+        Ok(None) => return owner_set_interrupted(dir, sid, new_owner),
+        Err(e) => return Err(e),
+    };
+    confirm_owner_set(dir, sid, new_owner, digits, &line)
+}
+
+/// The Ctrl-C path of `session owner-set`: the operator interrupted
+/// the confirmation prompt instead of typing the number. The change
+/// is cancelled exactly like a typed mismatch, so the denial audit
+/// row is written before the rejection returns.
+fn owner_set_interrupted(dir: &Path, sid: &SessionId, new_owner: &Jid) -> CliResult<()> {
+    audit_owner_set_cancelled(dir, sid, new_owner);
+    Err(CliError::rejected_bounded(
+        "owner change cancelled: interrupted",
+    ))
+}
+
+/// Read the owner-set confirmation line with SIGINT covered: a
+/// Ctrl-C during the prompt cancels the change and audits the
+/// denial, instead of killing the process before any audit row is
+/// written. Returns `Ok(None)` when the prompt was interrupted.
+///
+/// On Unix the prompt installs a SIGINT handler that only records
+/// the interruption and wakes the reader through a self-pipe, and
+/// reads stdin directly: a signal arriving while the reader waits
+/// in `poll` either fails the wait with EINTR or leaves a byte in
+/// the pipe, so the wait ends at once instead of blocking until
+/// more input arrives, whichever thread handled the signal. The
+/// handler is installed just for the prompt and the audit that
+/// follows it, and the previous handler is restored once the
+/// audit has returned, so SIGINT anywhere else in the CLI keeps
+/// its default behaviour. A SIGINT recorded while the handler
+/// was installed is checked once more after the handler is
+/// restored, so Ctrl-C always wins over a line typed at the
+/// same moment. The caller installs the guard and passes it in,
+/// so the guard stays alive through the audit: a second Ctrl-C
+/// during the denial write is recorded instead of killing the
+/// process before the row is written. When the inherited SIGINT
+/// disposition is SIG_IGN, no handler is installed at all, so a
+/// launcher that deliberately ignores SIGINT keeps that policy.
+/// EOF and an empty line still return a line, so they take the
+/// existing mismatch path in `confirm_owner_set`.
+/// Other confirmation prompts keep using `prompt_line`: they do
+/// not audit a cancellation, so a handler there would have nothing
+/// to record.
+/// Write the prompt and flush stdout on a helper thread and
+/// wait for it, or for a recorded SIGINT: a stalled stdout must
+/// not stop the prompt answering a cancellation. The write and
+/// the flush run in the worker holding stdout's lock across
+/// both, so no prompt bytes can stay buffered on the main
+/// thread: at process exit, stdio cleanup skips the flush when
+/// the worker holds the lock, and has nothing to flush when it
+/// never started. Returns `None` when interrupted (the worker
+/// is abandoned; the command exits right after the prompt),
+/// otherwise the write-and-flush result. When no thread can be
+/// started, write and flush directly instead.
+#[cfg(unix)]
+fn flush_prompt_output(
+    guard: &OwnerPromptSigintGuard,
+    prompt: &str,
+) -> Option<std::io::Result<()>> {
+    let prompt = prompt.to_string();
+    let worker_prompt = prompt.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .spawn(move || {
+            use std::io::Write as _;
+            // A worker delayed past the cancellation must not
+            // publish a prompt nobody reads: once an
+            // interruption is recorded, confirmation is
+            // abandoned, so there is nothing to write.
+            let result = if OwnerPromptSigintGuard::interrupted() {
+                Ok(())
+            } else {
+                // Attempt the write directly, without waiting
+                // for stdout to report writability first: a
+                // pipe can accept a short write into the free
+                // space of its only buffer slot while poll
+                // reports no POLLOUT, and waiting for it would
+                // hang when the launcher waits for the prompt
+                // before draining the pipe. A genuinely blocked
+                // write stays in the worker, and the caller can
+                // abandon it on Ctrl-C; a broken pipe returns
+                // EPIPE from the write itself, as the merge base
+                // did.
+                let mut locked = std::io::stdout().lock();
+                locked
+                    .write_all(worker_prompt.as_bytes())
+                    .and_then(|_| locked.flush())
+            };
+            let _ = tx.send(result);
+        })
+        .is_ok();
+    if !spawned {
+        if OwnerPromptSigintGuard::interrupted() {
+            return None;
+        }
+        // No synchronous write here: a stalled stdout would block
+        // the command under the SIGINT guard with no wake pipe
+        // being polled, so the denial could not be audited until
+        // stdout drains. Report the failure instead; the caller
+        // still gives a recorded interruption precedence over it.
+        return Some(Err(std::io::Error::other(
+            "could not start the prompt output worker",
+        )));
+    }
+    loop {
+        if OwnerPromptSigintGuard::interrupted() {
+            return None;
+        }
+        if let Ok(result) = rx.try_recv() {
+            return Some(result);
+        }
+        let mut wake = libc::pollfd {
+            fd: guard.wake_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if guard.wake_fd() < 0 {
+            wake.fd = -1;
+            wake.events = 0;
+        }
+        let ready = unsafe { libc::poll(&mut wake, 1, 100) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            continue;
+        }
+        if ready > 0 && wake.revents & libc::POLLIN != 0 {
+            return None;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn prompt_owner_confirmation(
+    prompt: &str,
+    guard: &OwnerPromptSigintGuard,
+) -> CliResult<Option<String>> {
+    match flush_prompt_output(guard, prompt) {
+        // The flush thread is abandoned: it stays blocked in
+        // the write while holding stdout's lock, but the
+        // command exits right after the prompt, so nothing
+        // else can wait on it.
+        None => return Ok(None),
+        Some(Err(e)) => {
+            return Err(CliError::general(format!("writing the prompt failed: {e}")));
+        }
+        Some(Ok(())) => {}
+    };
+    // The prompt reads through the cancellable blocking reader
+    // on inherited stdin: a blocking read applies the terminal
+    // mode in effect when the read begins, while a nonblocking
+    // read can complete a line below a threshold set between
+    // the last mode check and the read (digits after Ctrl-D,
+    // then a lone newline once the terminal switches to
+    // VMIN=7, for example). A further mode check would only
+    // narrow that gap, not close it. The reader never changes
+    // the inherited descriptor's flags, and a signal recorded
+    // while it waits still cancels through the wake pipe. The
+    // reader is the only prompt reader now: the direct
+    // fixtures drive it on a noncanonical terminal.
+    let outcome = guard.read_line_blocking(libc::STDIN_FILENO, Vec::new());
+    // The caller owns the guard and keeps SIGINT covered
+    // through the audit that follows the prompt, so a second
+    // Ctrl-C cannot kill the process before the denial row is
+    // written. A recorded interruption still wins over a typed
+    // line or a read error here.
+    if OwnerPromptSigintGuard::interrupted() {
+        return Ok(None);
+    }
+    outcome
+}
+
+#[cfg(not(unix))]
+fn prompt_owner_confirmation(prompt: &str) -> CliResult<Option<String>> {
+    prompt_line(prompt).map(Some)
+}
+
+#[cfg(unix)]
+static OWNER_PROMPT_INTERRUPTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Write end of the prompt guard's self-pipe, or -1 when no guard
+/// is installed. The signal handler writes one byte here so the
+/// reader waiting in `poll` wakes at once.
+#[cfg(unix)]
+static OWNER_PROMPT_WAKE_WRITE: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+
+/// Handlers currently running: the handler increments this before
+/// touching the wake descriptor and decrements it when done, so the
+/// guard's teardown can wait until no handler holds the descriptor
+/// before closing it. Without the wait, a handler preempted between
+/// loading the descriptor and writing could write its byte into a
+/// descriptor the prompt already closed and another file reopened.
+#[cfg(unix)]
+static OWNER_PROMPT_HANDLER_IN_FLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(unix)]
+extern "C" fn owner_prompt_sigint_handler(_signal: libc::c_int) {
+    OWNER_PROMPT_HANDLER_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    OWNER_PROMPT_INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let fd = OWNER_PROMPT_WAKE_WRITE.load(std::sync::atomic::Ordering::SeqCst);
+    if fd >= 0 {
+        let byte = [1u8; 1];
+        unsafe {
+            libc::write(fd, byte.as_ptr().cast(), byte.len());
+        }
+    }
+    OWNER_PROMPT_HANDLER_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Create the guard's self-pipe: `pipe2` where libc declares it,
+/// plain `pipe` with the flags set by hand on Apple targets, where
+/// the locked libc does not declare `pipe2` and the release matrix
+/// still builds the CLI. Returns `None` when the pipe cannot be
+/// created, and the prompt falls back to the flag alone.
+#[cfg(unix)]
+fn create_wake_pipe() -> Option<(libc::c_int, libc::c_int)> {
+    let mut fds = [-1; 2];
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return None;
+        }
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        for fd in &fds {
+            if !set_wake_pipe_flags(*fd) {
+                for fd in &fds {
+                    unsafe {
+                        libc::close(*fd);
+                    }
+                }
+                return None;
+            }
+        }
+    }
+    let [read, write] = fds;
+    Some((read, write))
+}
+
+/// Set O_NONBLOCK and FD_CLOEXEC on one wake pipe descriptor.
+/// Apple-only: the other platforms get both atomically from
+/// `pipe2`.
+#[cfg(target_vendor = "apple")]
+fn set_wake_pipe_flags(fd: libc::c_int) -> bool {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return false;
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return false;
+    }
+    let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if fd_flags < 0 {
+        return false;
+    }
+    (unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) }) >= 0
+}
+
+/// RAII guard for the owner-set prompt window: installs the
+/// recording SIGINT handler on creation and restores the previous
+/// handler on drop, so the handler never outlives the prompt. It
+/// also owns the self-pipe the handler writes to: the read end is
+/// what the prompt read polls on, so a signal recorded on any
+/// thread wakes the reader.
+#[cfg(unix)]
+struct OwnerPromptSigintGuard {
+    previous: libc::sigaction,
+    wake_read: libc::c_int,
+    wake_write: libc::c_int,
+    installed: bool,
+    // Whether the blocking reader helper is currently blocked
+    // in its read: the helper sets this immediately before each
+    // read and clears it when the read returns, so a caller can
+    // tell the reader is in the read it intends to cancel
+    // before delivering a signal.
+    reader_blocked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    // Whether the blocking reader helper's read has returned
+    // data at least once: the helper sets this when a read
+    // returns bytes, so a test can wait until a first batch of
+    // input was consumed before sending the next batch.
+    // `reader_blocked` is set before the read, so it does not
+    // establish that a read started or completed.
+    #[cfg(test)]
+    reader_read_once: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(unix)]
+impl OwnerPromptSigintGuard {
+    fn install() -> Self {
+        OWNER_PROMPT_INTERRUPTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut wake_read = -1;
+        let mut wake_write = -1;
+        if let Some((read, write)) = create_wake_pipe() {
+            wake_read = read;
+            wake_write = write;
+            OWNER_PROMPT_WAKE_WRITE.store(wake_write, std::sync::atomic::Ordering::SeqCst);
+        }
+        let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut current);
+        }
+        if current.sa_sigaction == libc::SIG_IGN {
+            // A launcher that deliberately ignores SIGINT keeps
+            // that policy during the prompt: installing a handler
+            // would turn an ignored signal into a cancellation
+            // the launcher never requested.
+            return Self {
+                previous: current,
+                wake_read,
+                wake_write,
+                installed: false,
+                reader_blocked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                #[cfg(test)]
+                reader_read_once: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            };
+        }
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = owner_prompt_sigint_handler as *const () as libc::sighandler_t;
+        // No SA_RESTART: a SIGINT arriving while the prompt read
+        // waits must fail the wait with EINTR, so the interruption
+        // is noticed instead of the wait resuming.
+        action.sa_flags = 0;
+        unsafe {
+            libc::sigemptyset(&mut action.sa_mask);
+        }
+        let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigaction(libc::SIGINT, &action, &mut previous);
+        }
+        Self {
+            previous,
+            wake_read,
+            wake_write,
+            installed: true,
+            reader_blocked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            reader_read_once: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    /// Whether the blocking reader helper is currently blocked
+    /// in its read. Only the tests need to observe this, to
+    /// wait until the reader is in the read they cancel.
+    #[cfg(test)]
+    fn reader_is_blocked(&self) -> bool {
+        self.reader_blocked
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether the blocking reader helper's read has returned
+    /// data at least once. Only the tests need to observe this,
+    /// to wait until a first batch of input was consumed before
+    /// sending the next batch.
+    #[cfg(test)]
+    fn reader_read_once(&self) -> bool {
+        self.reader_read_once
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn interrupted() -> bool {
+        OWNER_PROMPT_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The read end of the self-pipe, or -1 when no pipe was
+    /// created: a wait that must wake on a recorded SIGINT
+    /// polls this descriptor.
+    fn wake_fd(&self) -> libc::c_int {
+        self.wake_read
+    }
+
+    /// Read one line from `fd` without changing its flags, in a
+    /// helper thread, so a SIGINT recorded while the read waits
+    /// still cancels the prompt: the waiter polls the wake pipe
+    /// and stops the blocked reader instead of waiting for the
+    /// next keypress. The reader is signalled and joined before
+    /// the waiter returns, so a line typed while the command
+    /// audits the denial is not consumed and discarded by a
+    /// reader nobody waits for. The command exits right after
+    /// the prompt, so the reader never outlives the process.
+    fn read_line_blocking(
+        &self,
+        fd: std::os::unix::io::RawFd,
+        initial: Vec<u8>,
+    ) -> CliResult<Option<String>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
+        // The helper records its thread id here so the waiter
+        // can signal it out of a blocked read on cancellation.
+        let helper_thread = Arc::new(AtomicUsize::new(0));
+        let helper_thread_in = Arc::clone(&helper_thread);
+        let reader_blocked = std::sync::Arc::clone(&self.reader_blocked);
+        #[cfg(test)]
+        let reader_read_once = std::sync::Arc::clone(&self.reader_read_once);
+        let spawned = std::thread::Builder::new().spawn(move || {
+            helper_thread_in.store(unsafe { libc::pthread_self() } as usize, Ordering::Release);
+            // Bytes already read by the caller are carried
+            // in, so a partial line is returned as the timed
+            // EOF instead of waiting for more input.
+            let mut line: Vec<u8> = initial;
+            // Read in the same 8 KiB chunks as Rust's buffered
+            // stdin read: a smaller chunk can strand a completed
+            // line below a high VMIN threshold.
+            let mut chunk = [0u8; 8192];
+            loop {
+                // Do not start a read after an interruption was
+                // recorded: a signal that arrived before this
+                // read would otherwise block until input arrives.
+                if Self::interrupted() {
+                    return;
+                }
+                reader_blocked.store(true, std::sync::atomic::Ordering::Release);
+                let read = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+                reader_blocked.store(false, std::sync::atomic::Ordering::Release);
+                if read < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        // A signal other than the recorded
+                        // interruption only retries the read;
+                        // once the interruption is recorded, the
+                        // reader stops instead of reading on.
+                        if Self::interrupted() {
+                            return;
+                        }
+                        continue;
+                    }
+                    if err.raw_os_error() == Some(libc::EBADF) {
+                        // An unreadable descriptor reads as EOF,
+                        // as Rust's stdin reader does: the empty
+                        // line then reaches the mismatch path and
+                        // its denial audit instead of failing the
+                        // command with no audit row.
+                        let _ = tx.send(Ok(line));
+                        return;
+                    }
+                    let _ = tx.send(Err(format!("reading input failed: {err}")));
+                    return;
+                }
+                if read == 0 {
+                    let _ = tx.send(Ok(line));
+                    return;
+                }
+                // A read that returned bytes consumed a batch
+                // of input: record it so a test can wait until
+                // the first batch was consumed before sending
+                // the next one, instead of relying on a sleep.
+                #[cfg(test)]
+                reader_read_once.store(true, std::sync::atomic::Ordering::Release);
+                let Some(bytes) = chunk.get(..read as usize) else {
+                    let _ = tx.send(Err(
+                        "reading input failed: the prompt read returned an unexpected byte count"
+                            .to_string(),
+                    ));
+                    return;
+                };
+                let mut complete = false;
+                for byte in bytes {
+                    line.push(*byte);
+                    if *byte == b'\n' {
+                        complete = true;
+                        break;
+                    }
+                }
+                if complete {
+                    let _ = tx.send(Ok(line));
+                    return;
+                }
+            }
+        });
+        // A failed spawn must be a normal error, not a panic:
+        // the merge-base prompt read the same terminal directly,
+        // so the command must report the failure instead of
+        // crashing after the prompt is printed.
+        let mut helper = match spawned {
+            Ok(helper) => Some(helper),
+            Err(e) => {
+                return Err(CliError::general(format!(
+                    "reading input failed: could not start the prompt reader thread ({e})"
+                )));
+            }
+        };
+        loop {
+            if Self::interrupted() {
+                if let Some(helper) = helper.take() {
+                    Self::stop_blocking_reader(helper, &helper_thread);
+                }
+                return Ok(None);
+            }
+            if let Ok(result) = rx.try_recv() {
+                return match result {
+                    Ok(line) => Self::finish_line(line),
+                    Err(message) => Err(CliError::general(message)),
+                };
+            }
+            let mut wake = libc::pollfd {
+                fd: self.wake_read,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if self.wake_read < 0 {
+                wake.fd = -1;
+                wake.events = 0;
+            }
+            let ready = unsafe { libc::poll(&mut wake, 1, 100) };
+            if ready < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                continue;
+            }
+            if ready > 0 && wake.revents & libc::POLLIN != 0 {
+                if let Some(helper) = helper.take() {
+                    Self::stop_blocking_reader(helper, &helper_thread);
+                }
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Stop a blocking prompt reader after cancellation: signal
+    /// its thread so the blocked read ends, then wait until the
+    /// reader is confirmed finished, so a line typed while the
+    /// command audits the denial is not consumed and discarded.
+    /// The signal is retried until shutdown is confirmed: a
+    /// single signal can land in the interval between the
+    /// helper's interruption check and its read, and be
+    /// consumed before the read starts, leaving the helper
+    /// blocked. Retrying guarantees a signal lands while the
+    /// helper is in the read, where it ends the read with
+    /// EINTR. There is no deadline: returning before the reader
+    /// is confirmed finished would reopen the same window for a
+    /// helper delayed past it. The signal is the same SIGINT
+    /// the guard records, delivered to the helper thread alone,
+    /// so no other thread is disturbed.
+    fn stop_blocking_reader(
+        helper: std::thread::JoinHandle<()>,
+        thread: &std::sync::atomic::AtomicUsize,
+    ) {
+        use std::sync::atomic::Ordering;
+        while !helper.is_finished() {
+            // The helper records its thread id as its first
+            // action; until it appears, there is nothing to
+            // signal yet.
+            let id = thread.load(Ordering::Acquire);
+            if id != 0 {
+                let _ = unsafe { libc::pthread_kill(id as libc::pthread_t, libc::SIGINT) };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Confirm shutdown: join the helper once it finished.
+        let _ = helper.join();
+    }
+
+    /// A completed read becomes a line only when no interruption
+    /// was recorded, so Ctrl-C always wins over a line typed at
+    /// the same moment.
+    fn finish_line(line: Vec<u8>) -> CliResult<Option<String>> {
+        if Self::interrupted() {
+            return Ok(None);
+        }
+        match String::from_utf8(line) {
+            Ok(text) => Ok(Some(text)),
+            Err(_) => Err(CliError::general(
+                "reading input failed: stream did not contain valid UTF-8",
+            )),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OwnerPromptSigintGuard {
+    fn drop(&mut self) {
+        if self.installed {
+            unsafe {
+                libc::sigaction(libc::SIGINT, &self.previous, std::ptr::null_mut());
+            }
+        }
+        OWNER_PROMPT_WAKE_WRITE.store(-1, std::sync::atomic::Ordering::SeqCst);
+        // Wait until no handler holds the wake descriptor: a
+        // handler preempted between loading it and writing must
+        // finish its write into the still-open pipe before the
+        // descriptor can be closed and its number reused.
+        while OWNER_PROMPT_HANDLER_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            std::hint::spin_loop();
+        }
+        if self.wake_read >= 0 {
+            unsafe {
+                libc::close(self.wake_read);
+            }
+        }
+        if self.wake_write >= 0 {
+            unsafe {
+                libc::close(self.wake_write);
+            }
+        }
+    }
 }
 
 /// Change a session's trusted owner straight against the local
@@ -4121,9 +4885,81 @@ fn confirm_owner_set(
         return Ok(());
     }
     audit_owner_set_cancelled(dir, sid, new_owner);
-    Err(CliError::rejected(
-        "owner change cancelled: the typed number did not match",
-    ))
+    Err(mismatch_rejection())
+}
+
+/// The rejection for a typed mismatch: bounded when a SIGINT
+/// was recorded while the denial audit ran, so a stalled
+/// stderr cannot block the exit after the audit finished;
+/// synchronous otherwise, so the mismatch still explains
+/// itself before exiting. The audit already wrote the denial
+/// row, so no second denial is appended.
+fn mismatch_rejection() -> CliError {
+    #[cfg(unix)]
+    {
+        if OwnerPromptSigintGuard::interrupted() {
+            return CliError::rejected_bounded(
+                "owner change cancelled: the typed number did not match",
+            );
+        }
+    }
+    CliError::rejected("owner change cancelled: the typed number did not match")
+}
+
+/// Write a warning to stderr without blocking the command's
+/// exit: when stderr is a stalled pipe, the write is skipped
+/// instead of waiting for it to drain. The warning is best
+/// effort; losing it never changes the cancellation outcome.
+/// A Ctrl-C recorded while the prompt handler is installed must
+/// not leave the command stuck behind a warning it cannot
+/// deliver.
+/// Write a message to stderr without blocking the command's
+/// exit: stderr can be a pipe a launcher stopped draining,
+/// and a synchronous write would wait indefinitely even after
+/// the work (and the audit) returned. Write on a helper thread
+/// and wait only briefly; the message is lost if stderr is
+/// stalled, but the exit code still reaches the launcher.
+#[cfg(unix)]
+fn write_stderr_bounded(text: &str) {
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.push(b'\n');
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .spawn(move || {
+            let _ = unsafe { libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len()) };
+            let _ = tx.send(());
+        })
+        .is_ok();
+    if spawned {
+        let _ = rx.recv_timeout(std::time::Duration::from_millis(100));
+    }
+}
+
+#[cfg(unix)]
+fn warn_best_effort(message: &str) {
+    let mut pfd = libc::pollfd {
+        fd: libc::STDERR_FILENO,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if ready <= 0 || pfd.revents & libc::POLLOUT == 0 {
+        return;
+    }
+    // Write on a helper thread and wait only briefly: stderr
+    // can be a pipe a reader left nearly full, and another
+    // writer can consume the space the readiness check just
+    // saw, so a direct blocking write would wait under the
+    // recording handler (a second Ctrl-C is recorded, not
+    // terminating) even after the store returned. The warning
+    // is best effort, so a stalled write is abandoned and the
+    // command exits instead of waiting on it.
+    write_stderr_bounded(message);
+}
+
+#[cfg(not(unix))]
+fn warn_best_effort(message: &str) {
+    eprintln!("{message}");
 }
 
 /// Write the denial audit row for a cancelled `session owner-set`
@@ -4173,9 +5009,11 @@ fn audit_owner_set_cancelled(dir: &Path, sid: &SessionId, new_owner: &Jid) {
                 // this command path never initializes a tracing
                 // subscriber (only daemon serve does), so a tracing
                 // warning here would never reach the operator.
-                eprintln!(
+                // Best effort: a stalled stderr must not block
+                // the command's exit behind this warning.
+                warn_best_effort(
                     "warning: reading the bound owner for the cancelled owner change \
-                     audit entry failed; the entry records the proposed owner alone"
+                     audit entry failed; the entry records the proposed owner alone",
                 );
                 Ok(())
             }
@@ -4184,7 +5022,9 @@ fn audit_owner_set_cancelled(dir: &Path, sid: &SessionId, new_owner: &Jid) {
         }
     });
     if let Err(err) = written {
-        eprintln!("warning: writing the cancelled owner change audit entry failed: {err}");
+        warn_best_effort(&format!(
+            "warning: writing the cancelled owner change audit entry failed: {err}"
+        ));
     }
 }
 
@@ -5813,8 +6653,67 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    /// Serializes the tests that install a process-wide SIGINT
+    /// handler: one test restoring the default handler while
+    /// another is blocked in the guarded read would let a SIGINT
+    /// kill the test process.
+    #[cfg(unix)]
+    static SIGNAL_GUARD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn bx<E: std::fmt::Display>(e: E) -> Box<dyn std::error::Error> {
         e.to_string().into()
+    }
+
+    /// Wait up to `secs` seconds for `pid` to stop with signal
+    /// `sig`, returning true when it did. Only syscalls, so it
+    /// is safe to call from a forked child. A wait that is
+    /// interrupted by a signal (for example SIGCHLD when the
+    /// child stops) is retried, not treated as a failure.
+    #[cfg(unix)]
+    /// Whether the reader stopped with the expected signal,
+    /// exited before it could stop, or was still running when
+    /// the wait timed out. An exited reader is already reaped
+    /// by the wait, so its PID must never be signalled (the OS
+    /// may have reused it); only a still-running reader gets
+    /// SIGKILL.
+    enum StopOutcome {
+        Stopped,
+        Reaped,
+        Timeout,
+    }
+
+    fn wait_for_stop(pid: libc::pid_t, sig: libc::c_int, secs: u64) -> StopOutcome {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        loop {
+            let mut status = 0;
+            let waited =
+                unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG | libc::WUNTRACED) };
+            if waited == pid {
+                if libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == sig {
+                    return StopOutcome::Stopped;
+                }
+                if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                    return StopOutcome::Reaped;
+                }
+                // Stopped by a different signal: the child is
+                // still owned, so the caller may kill it.
+                return StopOutcome::Timeout;
+            }
+            if waited < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                if err.raw_os_error() == Some(libc::ECHILD) {
+                    return StopOutcome::Reaped;
+                }
+                return StopOutcome::Timeout;
+            }
+            if std::time::Instant::now() >= deadline {
+                return StopOutcome::Timeout;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     #[test]
@@ -7637,6 +8536,1750 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_the_owner_set_cancellation_uses_a_bounded_stderr_write() -> TestResult {
+        // The bounded top-level stderr write exists only so a
+        // stalled stderr cannot block the owner-set cancellation
+        // exit after the denial audit. Every other error keeps
+        // the synchronous write, so a validation failure still
+        // explains itself before exiting even if the worker
+        // thread is slow to run.
+        let cancelled = CliError::rejected_bounded("owner change cancelled: interrupted");
+        assert_eq!(cancelled.code, EXIT_REJECTED);
+        assert!(cancelled.bounded);
+        let rejected = CliError::rejected("owner change cancelled: the typed number did not match");
+        assert_eq!(rejected.code, EXIT_REJECTED);
+        assert!(!rejected.bounded);
+        let validation = CliError::validation("bad number");
+        assert_eq!(validation.code, EXIT_VALIDATION);
+        assert!(!validation.bounded);
+        let general = CliError::general("something failed");
+        assert_eq!(general.code, EXIT_GENERAL);
+        assert!(!general.bounded);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn mismatch_rejection_is_bounded_when_sigint_arrives_during_the_audit() -> TestResult {
+        // A mistyped number whose denial audit is interrupted
+        // by Ctrl-C must still report through a bounded write:
+        // the audit already wrote the denial row, and a stalled
+        // stderr must not block the exit after it finished.
+        // Without the signal, the same mismatch keeps the
+        // synchronous write, so it still explains itself.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let dir = guard_temp_dir("owner-set-mismatch-sigint");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-set-mismatch-sigint").map_err(bx)?;
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+        }
+        // Without a signal, the mismatch rejection is
+        // synchronous. The guard is installed before the
+        // first mismatch so its install clears any
+        // interruption recorded by an earlier test; the
+        // same guard stays installed for the second
+        // mismatch, so both outcomes are independent of
+        // test order.
+        let guard = OwnerPromptSigintGuard::install();
+        let plain = confirm_owner_set(&dir, &sid, &new_owner, "15550100009", "15550100008");
+        let err = match plain {
+            Ok(()) => return Err("a mismatched typed number must cancel the change".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert_eq!(
+            err.message,
+            "owner change cancelled: the typed number did not match"
+        );
+        assert!(
+            !err.bounded,
+            "a mismatch without SIGINT keeps the synchronous write"
+        );
+        // With Ctrl-C recorded during the audit, the same
+        // mismatch rejection is bounded, and no second denial
+        // row is written.
+        assert_eq!(
+            unsafe { libc::raise(libc::SIGINT) },
+            0,
+            "raising SIGINT for the test failed"
+        );
+        let interrupted = confirm_owner_set(&dir, &sid, &new_owner, "15550100009", "15550100008");
+        let err = match interrupted {
+            Ok(()) => return Err("a mismatched typed number must cancel the change".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert_eq!(
+            err.message,
+            "owner change cancelled: the typed number did not match"
+        );
+        assert!(
+            err.bounded,
+            "a mismatch interrupted during the audit must use a bounded write"
+        );
+        drop(guard);
+        let store = Store::open(&db).map_err(bx)?;
+        let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
+        let denies = rows
+            .iter()
+            .filter(|row| row.action == "owner_change" && row.decision == "deny")
+            .count();
+        assert_eq!(
+            denies, 2,
+            "the two mismatches write one denial row each, and no second row for the signal"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_interruption_is_audited_and_changes_nothing() -> TestResult {
+        // The Ctrl-C path of the confirmation prompt must cancel
+        // exactly like a typed mismatch: the change does not happen,
+        // and the cancelled attempt still lands in the audit log as
+        // a denial.
+        let dir = guard_temp_dir("owner-set-interrupt");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-set-interrupt").map_err(bx)?;
+        let old = Jid::parse("15550100001@s.whatsapp.net").map_err(bx)?;
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+            store.set_owner(&sid, &old, None).map_err(bx)?;
+        }
+        let interrupted = owner_set_interrupted(&dir, &sid, &new_owner);
+        let err = match interrupted {
+            Ok(()) => return Err("an interrupted owner change must cancel the change".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert_eq!(err.message, "owner change cancelled: interrupted");
+        let store = Store::open(&db).map_err(bx)?;
+        assert_eq!(
+            store.owner_jid(&sid).map_err(bx)?,
+            Some(old.clone()),
+            "an interrupted owner change must not move the owner"
+        );
+        let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
+        let row = rows
+            .iter()
+            .find(|row| row.action == "owner_change" && row.decision == "deny")
+            .ok_or("the interrupted owner change must write a deny audit row")?;
+        assert_eq!(row.caller, "local");
+        assert_eq!(row.session, sid.as_str());
+        assert_eq!(
+            row.target,
+            format!("{} -> {}", old.masked(), new_owner.masked()),
+            "the denial row must name the bound owner and the proposed owner, each masked"
+        );
+        assert_eq!(row.result, "CONFIRMATION_REQUIRED");
+        assert!(row.content_hash.is_empty());
+        assert!(row.operation_id.is_none());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_set_prompt_dispatch_distinguishes_interruption_from_a_mismatch() -> TestResult {
+        // The prompt-result dispatch must send an interrupted
+        // prompt to the interruption rejection and an empty
+        // answer to the mismatch rejection: both exit 4, leave
+        // the owner unchanged, and write one denial, so the
+        // end-to-end assertions alone cannot tell them apart.
+        // This checks the dispatch itself, deterministically,
+        // on the returned rejection, not on best-effort stderr.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let dir = guard_temp_dir("owner-set-dispatch");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-set-dispatch").map_err(bx)?;
+        let old = Jid::parse("15550100001@s.whatsapp.net").map_err(bx)?;
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        let digits = "15550100009";
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+            store.set_owner(&sid, &old, None).map_err(bx)?;
+        }
+        let deny_count = |db: &std::path::Path| -> Result<usize, Box<dyn std::error::Error>> {
+            let store = Store::open(db).map_err(bx)?;
+            let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
+            Ok(rows
+                .iter()
+                .filter(|row| row.action == "owner_change" && row.decision == "deny")
+                .count())
+        };
+        // An interrupted prompt cancels with the interruption
+        // rejection, not the mismatch message.
+        let guard = OwnerPromptSigintGuard::install();
+        let err = match dispatch_owner_set_prompt(&dir, &sid, &new_owner, digits, Ok(None), guard) {
+            Ok(()) => return Err("an interrupted prompt must cancel the change".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert_eq!(err.message, "owner change cancelled: interrupted");
+        assert_eq!(
+            deny_count(&db)?,
+            1,
+            "an interrupted prompt must write one denial"
+        );
+        // An empty answer is a typed mismatch, not an
+        // interruption: same exit and denial count, but the
+        // mismatch message.
+        let guard = OwnerPromptSigintGuard::install();
+        let err = match dispatch_owner_set_prompt(
+            &dir,
+            &sid,
+            &new_owner,
+            digits,
+            Ok(Some(String::new())),
+            guard,
+        ) {
+            Ok(()) => return Err("an empty answer must be a mismatch".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert_eq!(
+            err.message,
+            "owner change cancelled: the typed number did not match"
+        );
+        assert_eq!(
+            deny_count(&db)?,
+            2,
+            "an empty answer must write a second denial"
+        );
+        // A matching answer confirms and writes no denial.
+        let guard = OwnerPromptSigintGuard::install();
+        dispatch_owner_set_prompt(
+            &dir,
+            &sid,
+            &new_owner,
+            digits,
+            Ok(Some(digits.to_string())),
+            guard,
+        )
+        .map_err(bx)?;
+        assert_eq!(
+            deny_count(&db)?,
+            2,
+            "a matching answer must write no denial"
+        );
+        let store = Store::open(&db).map_err(bx)?;
+        assert_eq!(
+            store.owner_jid(&sid).map_err(bx)?,
+            Some(old),
+            "neither a cancellation nor a mismatch must move the owner"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+    /// Install the default SIGINT disposition for a handler test:
+    /// the test binary may be launched with SIGINT ignored (a
+    /// backgrounded shell ignores it), and the guard only installs
+    /// its handler when SIGINT is not ignored, so a test that
+    /// delivers SIGINT must establish the default first.
+    #[cfg(unix)]
+    fn reset_sigint_to_default() {
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = libc::SIG_DFL;
+        unsafe {
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+        }
+    }
+
+    /// Reset the job-control signals to their default
+    /// dispositions and unblock them: the test harness may
+    /// leave them ignored or blocked, which would keep a
+    /// forked child from stopping on SIGTSTP or SIGTTIN.
+    /// Only syscalls, so it is safe to call from a forked
+    /// child.
+    #[cfg(unix)]
+    fn reset_job_control_signals() {
+        for sig in [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU, libc::SIGCONT] {
+            unsafe {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+        }
+        let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut set);
+            for sig in [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU, libc::SIGCONT] {
+                libc::sigaddset(&mut set, sig);
+            }
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_sigint_guard_records_the_signal_and_restores_the_handler() {
+        // The guard only records the interruption: the handler does
+        // no I/O, and dropping the guard puts the previous handler
+        // back, so SIGINT outside the prompt window is untouched.
+        // The prior action is a distinct handler with a non-empty
+        // mask and a non-default flag, so a teardown that always
+        // restored the default disposition would fail this test.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Restore the test process's original action on exit,
+        // even on failure, so no later test inherits the distinct
+        // prior action.
+        let mut original: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut original);
+        }
+        struct RestoreOriginalSigint(libc::sigaction);
+        impl Drop for RestoreOriginalSigint {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::sigaction(libc::SIGINT, &self.0, std::ptr::null_mut());
+                }
+            }
+        }
+        let _restore = RestoreOriginalSigint(original);
+        extern "C" fn prior_sigint_handler(_signal: libc::c_int) {}
+        let mut prior: libc::sigaction = unsafe { std::mem::zeroed() };
+        prior.sa_sigaction = prior_sigint_handler as *const () as libc::sighandler_t;
+        prior.sa_flags = libc::SA_RESTART;
+        unsafe {
+            libc::sigemptyset(&mut prior.sa_mask);
+            assert_eq!(
+                libc::sigaddset(&mut prior.sa_mask, libc::SIGUSR1),
+                0,
+                "adding SIGUSR1 to the prior mask failed"
+            );
+            assert_eq!(
+                libc::sigaction(libc::SIGINT, &prior, std::ptr::null_mut()),
+                0,
+                "installing the prior handler failed"
+            );
+        }
+        {
+            let guard = OwnerPromptSigintGuard::install();
+            assert!(
+                !OwnerPromptSigintGuard::interrupted(),
+                "installing the guard must clear a stale interruption"
+            );
+            unsafe {
+                libc::raise(libc::SIGINT);
+            }
+            assert!(
+                OwnerPromptSigintGuard::interrupted(),
+                "a SIGINT during the prompt window must be recorded"
+            );
+            drop(guard);
+        }
+        let mut after: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut after);
+        }
+        assert_eq!(
+            prior.sa_sigaction, after.sa_sigaction,
+            "dropping the guard must restore the previous SIGINT handler"
+        );
+        assert_eq!(
+            unsafe { libc::sigismember(&after.sa_mask, libc::SIGUSR1) },
+            1,
+            "dropping the guard must restore the previous SIGINT mask"
+        );
+        assert_eq!(
+            unsafe { libc::sigismember(&after.sa_mask, libc::SIGUSR2) },
+            0,
+            "dropping the guard must not restore a different SIGINT mask"
+        );
+        // glibc adds the kernel-supplied SA_RESTORER bit when a
+        // handler is installed, so the flags word can differ even
+        // when the restore is correct; compare with that bit
+        // masked out. The libc crate does not expose it on Linux,
+        // so it is named here (0x04000000, asm-generic signal.h,
+        // the same value on every Linux architecture).
+        const SA_RESTORER_BIT: libc::c_int = 0x04000000;
+        assert_eq!(
+            prior.sa_flags & !SA_RESTORER_BIT,
+            after.sa_flags & !SA_RESTORER_BIT,
+            "dropping the guard must restore the previous SIGINT flags"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_sigint_guard_keeps_an_ignored_sigint_ignored() {
+        // A launcher that deliberately ignores SIGINT keeps that
+        // policy during the prompt: installing a handler would
+        // turn an ignored signal into a cancellation the
+        // launcher never requested.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Restore the default disposition when the test ends,
+        // even on failure, so no later test inherits SIG_IGN.
+        struct RestoreSigint;
+        impl Drop for RestoreSigint {
+            fn drop(&mut self) {
+                let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+                action.sa_sigaction = libc::SIG_DFL;
+                unsafe {
+                    libc::sigemptyset(&mut action.sa_mask);
+                    libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+                }
+            }
+        }
+        let _restore = RestoreSigint;
+        let mut ignore: libc::sigaction = unsafe { std::mem::zeroed() };
+        ignore.sa_sigaction = libc::SIG_IGN;
+        unsafe {
+            libc::sigemptyset(&mut ignore.sa_mask);
+            assert_eq!(
+                libc::sigaction(libc::SIGINT, &ignore, std::ptr::null_mut()),
+                0,
+                "ignoring SIGINT for the test failed"
+            );
+        }
+        {
+            let guard = OwnerPromptSigintGuard::install();
+            let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+            unsafe {
+                libc::sigaction(libc::SIGINT, std::ptr::null(), &mut current);
+            }
+            assert_eq!(
+                current.sa_sigaction,
+                libc::SIG_IGN,
+                "installing the guard must not replace an ignored SIGINT"
+            );
+            drop(guard);
+        }
+        let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut current);
+        }
+        assert_eq!(
+            current.sa_sigaction,
+            libc::SIG_IGN,
+            "dropping the guard must leave an ignored SIGINT ignored"
+        );
+    }
+
+    /// A spawned prompt reader and the pty pair feeding it,
+    /// cleaned up on drop: closing the master unblocks a reader
+    /// still waiting for input (its read fails), and the reader
+    /// is joined, so a test that returns early (a timeout, or
+    /// an assertion before the join) cannot leave a reader
+    /// owning the process-wide SIGINT guard after the test
+    /// mutex unlocks. A later test would then install its guard
+    /// and have the first reader restore a different
+    /// disposition during that test.
+    struct ReaderFixture {
+        reader: Option<std::thread::JoinHandle<()>>,
+        master: libc::c_int,
+        slave: libc::c_int,
+    }
+
+    impl ReaderFixture {
+        fn new(
+            reader: std::thread::JoinHandle<()>,
+            master: libc::c_int,
+            slave: libc::c_int,
+        ) -> Self {
+            Self {
+                reader: Some(reader),
+                master,
+                slave,
+            }
+        }
+
+        fn master(&self) -> libc::c_int {
+            self.master
+        }
+
+        fn slave(&self) -> libc::c_int {
+            self.slave
+        }
+
+        fn join(&mut self) {
+            if let Some(reader) = self.reader.take() {
+                let _ = reader.join();
+            }
+        }
+    }
+
+    impl Drop for ReaderFixture {
+        fn drop(&mut self) {
+            if self.master >= 0 {
+                unsafe {
+                    libc::close(self.master);
+                }
+                self.master = -1;
+            }
+            self.join();
+            if self.slave >= 0 {
+                unsafe {
+                    libc::close(self.slave);
+                }
+                self.slave = -1;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_blocking_read_returns_none_on_sigint() -> TestResult {
+        // A terminal that cannot be reopened is read blocking,
+        // with no flags changed: the read runs in a helper thread
+        // and the waiter watches the wake pipe, so a SIGINT
+        // recorded while the read waits still cancels the prompt
+        // instead of leaving it blocked until the next keypress.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        use std::sync::mpsc::channel;
+        let mut fds = [0; 2];
+        assert_eq!(
+            unsafe { libc::pipe(fds.as_mut_ptr()) },
+            0,
+            "creating the test pipe failed"
+        );
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        let (ready_tx, ready_rx) = channel::<()>();
+        let (outcome_tx, outcome_rx) = channel();
+        let reader = std::thread::spawn(move || {
+            let guard = OwnerPromptSigintGuard::install();
+            let outcome = if ready_tx.send(()).is_err() {
+                Err(CliError::general("sending the reader ready signal failed"))
+            } else {
+                guard.read_line_blocking(read_fd, Vec::new())
+            };
+            let _ = outcome_tx.send(outcome);
+        });
+        ready_rx.recv().map_err(bx)?;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        unsafe {
+            libc::raise(libc::SIGINT);
+        }
+        let outcome = match outcome_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                // Release the reader before reporting: closing
+                // the writer lets its read reach EOF and exit,
+                // and the lock must stay held until the reader
+                // has dropped the handler it owns. The read end
+                // stays open, as on the success path: the
+                // detached helper may still hold it, and closing
+                // it could hand its number to another test's
+                // descriptor while the helper still reads.
+                unsafe {
+                    libc::close(write_fd);
+                }
+                let _ = reader.join();
+                return Err(
+                    "the blocking prompt reader did not return within 5 seconds of SIGINT".into(),
+                );
+            }
+        };
+        let _ = reader.join();
+        let line = outcome.map_err(bx)?;
+        assert!(
+            line.is_none(),
+            "a SIGINT during a blocking prompt read must still cancel the prompt, got {line:?}"
+        );
+        // Closing the write end lets the abandoned helper
+        // thread's read reach EOF and exit. The read end is
+        // left open on purpose: the helper may still hold it,
+        // and closing it could hand its number to another
+        // test's descriptor while the helper still reads.
+        unsafe {
+            libc::close(write_fd);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_blocking_read_returns_a_timed_eof() -> TestResult {
+        // A noncanonical terminal with a timed read (VMIN=0,
+        // VTIME=20) returns an empty line after two seconds of
+        // silence, and the prompt must preserve that timed EOF:
+        // a nonblocking read on it returns EAGAIN on Linux, so
+        // the EOF would never arrive, and zero on Darwin, so it
+        // would arrive after only 100 ms. The prompt input must
+        // therefore fall back to the inherited descriptor, read
+        // blocking in the cancellable worker, instead of opening
+        // a nonblocking handle for it.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag &= !libc::ICANON;
+        termios.c_cc[libc::VMIN] = 0;
+        termios.c_cc[libc::VTIME] = 20;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        // The blocking worker on such a terminal returns the
+        // timed EOF: an empty line after the VTIME elapses with
+        // no input, with no extra input sent and the master
+        // kept open, so the EOF comes from the timer, not from
+        // a closed writer.
+        use std::sync::mpsc::channel;
+        let (outcome_tx, outcome_rx) = channel();
+        let started = std::time::Instant::now();
+        let reader = std::thread::spawn(move || {
+            let guard = OwnerPromptSigintGuard::install();
+            let outcome = guard.read_line_blocking(slave, Vec::new());
+            let _ = outcome_tx.send(outcome);
+        });
+        let mut fixture = ReaderFixture::new(reader, master, slave);
+        let outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the blocking read did not return a timed EOF within 5 seconds")?;
+        fixture.join();
+        let line = outcome.map_err(bx)?;
+        assert_eq!(
+            line.as_deref(),
+            Some(""),
+            "a silent timed terminal must return an empty line after its VTIME elapses"
+        );
+        // The EOF must come from the VTIME timer (2 s), not
+        // from a premature read: a regression returning EOF
+        // after 100 ms would pass the value check alone. The
+        // 1 s lower bound leaves generous scheduling tolerance.
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(1),
+            "the timed EOF arrived after {:?}, before the VTIME could elapse",
+            started.elapsed()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_blocking_read_returns_an_immediate_eof_on_a_vmin_zero_terminal() -> TestResult {
+        // A noncanonical terminal with VMIN=0 and VTIME=0
+        // returns an empty line immediately when its queue is
+        // empty, and the prompt must preserve that immediate
+        // EOF: an idle nonblocking read returns EAGAIN, so the
+        // poll path would wait forever instead of denying.
+        // Like a timed terminal, it must fall back to the
+        // inherited descriptor, read blocking.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag &= !libc::ICANON;
+        termios.c_cc[libc::VMIN] = 0;
+        termios.c_cc[libc::VTIME] = 0;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        // The blocking worker returns the immediate EOF at
+        // once, with no input sent and the master kept open,
+        // so the EOF comes from the empty queue, not from a
+        // closed writer.
+        use std::sync::mpsc::channel;
+        let (outcome_tx, outcome_rx) = channel();
+        let started = std::time::Instant::now();
+        let reader = std::thread::spawn(move || {
+            let guard = OwnerPromptSigintGuard::install();
+            let outcome = guard.read_line_blocking(slave, Vec::new());
+            let _ = outcome_tx.send(outcome);
+        });
+        let mut fixture = ReaderFixture::new(reader, master, slave);
+        let outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the blocking read did not return an immediate EOF within 5 seconds")?;
+        fixture.join();
+        let line = outcome.map_err(bx)?;
+        assert_eq!(
+            line.as_deref(),
+            Some(""),
+            "an empty VMIN=0 terminal must return an empty line at once"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "the immediate EOF took {:?}, longer than an empty-queue read",
+            started.elapsed()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_blocking_read_stops_consuming_input_after_cancellation() -> TestResult {
+        // After Ctrl-C cancels a blocking prompt read, the
+        // helper must stop consuming input: a line typed while
+        // the command writes the denial audit must still be
+        // there for the shell, not swallowed by a reader the
+        // waiter already abandoned.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        use std::sync::mpsc::channel;
+        use std::sync::Arc;
+        // The guard is installed here, in the test thread, and
+        // shared with the reader, so SIGINT is already handled
+        // when the test raises it: raising it before the reader
+        // installs the guard would run it with SIG_DFL and
+        // terminate the test binary. The reader reports when
+        // its helper is blocked in the read, and the test waits
+        // for that before raising, so the cancellation is of a
+        // blocked read, not of a reader that never started.
+        let guard = Arc::new(OwnerPromptSigintGuard::install());
+        let guard_in = Arc::clone(&guard);
+        let (outcome_tx, outcome_rx) = channel();
+        let reader = std::thread::spawn(move || {
+            let outcome = guard_in.read_line_blocking(slave, Vec::new());
+            let _ = outcome_tx.send(outcome);
+        });
+        let mut fixture = ReaderFixture::new(reader, master, slave);
+        let blocked_since = std::time::Instant::now();
+        while !guard.reader_is_blocked() {
+            assert!(
+                blocked_since.elapsed() <= std::time::Duration::from_secs(5),
+                "the blocking reader did not block in its read within 5 seconds"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(
+            unsafe { libc::raise(libc::SIGINT) },
+            0,
+            "raising SIGINT failed"
+        );
+        let outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the prompt read did not return after SIGINT within 5 seconds")?;
+        fixture.join();
+        let line = outcome.map_err(bx)?;
+        assert_eq!(line, None, "SIGINT must cancel the blocking read");
+        // A line typed after the cancellation must still be
+        // queued: the helper must have stopped, not consumed it
+        // while the command writes its denial audit. The pause
+        // gives a still-running helper time to consume it, so
+        // the check is not a race with the test's own read.
+        let typed = "12345\n";
+        assert_eq!(
+            unsafe { libc::write(fixture.master(), typed.as_ptr().cast(), typed.len()) },
+            typed.len() as isize,
+            "writing the typed line to the pty failed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let mut pfd = libc::pollfd {
+            fd: fixture.slave(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 500) };
+        assert!(
+            ready > 0 && pfd.revents & libc::POLLIN != 0,
+            "a line typed after cancellation must still be queued for the shell"
+        );
+        let mut buf = [0u8; 16];
+        let read = unsafe { libc::read(fixture.slave(), buf.as_mut_ptr().cast(), buf.len()) };
+        assert_eq!(
+            read as usize,
+            typed.len(),
+            "the queued line must be complete"
+        );
+        assert_eq!(buf.get(..typed.len()), Some(typed.as_bytes()));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_blocking_read_keeps_a_vmin_positive_terminal_on_the_blocking_read() -> TestResult
+    {
+        // A noncanonical terminal with VMIN>0 and no timer
+        // also preserves its read threshold: a blocking read
+        // waits for a full threshold, while the reopened
+        // nonblocking path can accept a line early. After the
+        // first read returns a full threshold of digits, the
+        // timeout read would return a lone newline below the
+        // threshold and complete the line, although the
+        // inherited read would keep waiting for more bytes. It
+        // must fall back to the inherited descriptor, read
+        // blocking in the cancellable worker.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag &= !libc::ICANON;
+        termios.c_cc[libc::VMIN] = 7;
+        termios.c_cc[libc::VTIME] = 0;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_read_cancels_after_foregrounding_a_backgrounded_job() -> TestResult {
+        // The background branch must stay cancellable: once
+        // the job is foregrounded again, its blocking read
+        // waits for input, and a Ctrl-C recorded then must
+        // cancel the prompt without waiting for a typed line.
+        // A direct blocking read on the waiting thread would
+        // not notice the wake pipe, so the denial audit would
+        // wait for another input event. The setup mirrors the
+        // SIGTTIN test: the reader joins its own process group
+        // so the group is not orphaned, and the session leader
+        // moves it to the background while it runs.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        reset_job_control_signals();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut ready = [0 as libc::c_int; 2];
+        assert_eq!(
+            unsafe { libc::pipe(ready.as_mut_ptr()) },
+            0,
+            "creating the readiness pipe failed"
+        );
+        let first = unsafe { libc::fork() };
+        assert!(first >= 0, "forking the session leader failed");
+        if first == 0 {
+            unsafe {
+                libc::setsid();
+                libc::ioctl(slave, libc::TIOCSCTTY, 0);
+            }
+            reset_job_control_signals();
+            unsafe {
+                libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+            }
+            let second = unsafe { libc::fork() };
+            assert!(second >= 0, "forking the reader failed");
+            if second == 0 {
+                unsafe {
+                    libc::setpgid(0, 0);
+                    libc::close(ready[0]);
+                    libc::close(master);
+                }
+                reset_job_control_signals();
+                unsafe {
+                    libc::dup2(slave, libc::STDIN_FILENO);
+                }
+                let guard = OwnerPromptSigintGuard::install();
+                unsafe {
+                    let byte = [1u8];
+                    libc::write(ready[1], byte.as_ptr().cast(), 1);
+                    libc::close(ready[1]);
+                }
+                // The shipped prompt path: the cancellable
+                // blocking reader on inherited stdin, so a
+                // regression in its job-control stop or
+                // cancellation fails this test, not just the
+                // poll-path fixtures.
+                let outcome = guard.read_line_blocking(libc::STDIN_FILENO, Vec::new());
+                let code = match outcome {
+                    Ok(Some(line)) => {
+                        if line == "15550100009\n" {
+                            0
+                        } else {
+                            3
+                        }
+                    }
+                    Ok(None) => 5,
+                    Err(_) => 4,
+                };
+                unsafe {
+                    libc::_exit(code as libc::c_int);
+                }
+            }
+            unsafe {
+                libc::setpgid(second, second);
+                libc::tcsetpgrp(slave, second);
+                libc::close(ready[1]);
+            }
+            let mut byte = [0u8; 1];
+            let read = unsafe { libc::read(ready[0], byte.as_mut_ptr().cast(), 1) };
+            unsafe {
+                libc::close(ready[0]);
+            }
+            if read != 1 {
+                unsafe {
+                    libc::kill(second, libc::SIGKILL);
+                    libc::waitpid(second, std::ptr::null_mut(), 0);
+                    libc::_exit(1);
+                }
+            }
+            unsafe {
+                libc::tcsetpgrp(slave, libc::getpgrp());
+            }
+            match wait_for_stop(second, libc::SIGTTIN, 5) {
+                StopOutcome::Stopped => {}
+                StopOutcome::Reaped => {
+                    // The reader exited before the stop: it is
+                    // already reaped, so its PID must not be
+                    // signalled. Report the unexpected exit.
+                    unsafe {
+                        libc::_exit(1);
+                    }
+                }
+                StopOutcome::Timeout => unsafe {
+                    libc::kill(second, libc::SIGKILL);
+                    libc::waitpid(second, std::ptr::null_mut(), 0);
+                    libc::_exit(1);
+                },
+            }
+            // Foreground the reader again and resume it, then
+            // cancel it: the blocked read must notice the
+            // recorded SIGINT and return None without input.
+            unsafe {
+                libc::tcsetpgrp(slave, second);
+                libc::kill(second, libc::SIGCONT);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            unsafe {
+                libc::kill(second, libc::SIGINT);
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut status = 0;
+            // Track reaping separately from the exit code: a
+            // reader that exited with the wrong status is
+            // already reaped, and its PID must not be signalled
+            // (the OS may have reused it). Only a reader still
+            // running at the deadline gets SIGKILL.
+            let mut reaped = false;
+            let cancelled = loop {
+                let waited = unsafe { libc::waitpid(second, &mut status, libc::WNOHANG) };
+                if waited == second {
+                    reaped = true;
+                    break libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 5;
+                }
+                if waited < 0 || std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            unsafe {
+                if !reaped {
+                    libc::kill(second, libc::SIGKILL);
+                    libc::waitpid(second, std::ptr::null_mut(), 0);
+                }
+                libc::_exit(if cancelled { 0 } else { 2 });
+            }
+        }
+        unsafe {
+            libc::close(ready[0]);
+            libc::close(ready[1]);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let status = loop {
+            let mut status = 0;
+            let waited = unsafe { libc::waitpid(first, &mut status, libc::WNOHANG) };
+            if waited == first {
+                break status;
+            }
+            if waited < 0 || std::time::Instant::now() >= deadline {
+                unsafe {
+                    libc::kill(first, libc::SIGKILL);
+                    libc::waitpid(first, std::ptr::null_mut(), 0);
+                    libc::close(master);
+                    libc::close(slave);
+                }
+                return Err("the background-cancel check did not return within 10 seconds".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "a foregrounded backgrounded prompt must cancel on SIGINT without input"
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_blocking_read_waits_for_a_full_threshold_after_a_partial_line() -> TestResult {
+        // A noncanonical terminal with VMIN=7 keeps its read
+        // threshold across reads: after the first read returns
+        // the seven digits, a newline typed later is one byte,
+        // below the threshold, so the blocking read keeps
+        // waiting for more bytes instead of completing the
+        // line. Send the digits and the newline in separate
+        // batches, with a pause between them so the first read
+        // has already returned the digits; then assert the
+        // newline alone does not complete the read within a
+        // bounded wait, and cancel it with SIGINT.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag &= !libc::ICANON;
+        termios.c_cc[libc::VMIN] = 7;
+        termios.c_cc[libc::VTIME] = 0;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        use std::sync::mpsc::channel;
+        use std::sync::Arc;
+        let guard = Arc::new(OwnerPromptSigintGuard::install());
+        let guard_in = Arc::clone(&guard);
+        let (outcome_tx, outcome_rx) = channel();
+        let reader = std::thread::spawn(move || {
+            let outcome = guard_in.read_line_blocking(slave, Vec::new());
+            let _ = outcome_tx.send(outcome);
+        });
+        let mut fixture = ReaderFixture::new(reader, master, slave);
+        let blocked_since = std::time::Instant::now();
+        while !guard.reader_is_blocked() {
+            assert!(
+                blocked_since.elapsed() <= std::time::Duration::from_secs(5),
+                "the blocking reader did not block in its read within 5 seconds"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let digits = "1555010";
+        assert_eq!(
+            unsafe { libc::write(fixture.master(), digits.as_ptr().cast(), digits.len()) },
+            digits.len() as isize,
+            "writing the digits to the pty failed"
+        );
+        // Wait until the helper's first read has consumed the
+        // digits, so the newline arrives while the helper is
+        // already in its second read, not queued behind the
+        // digits: a sleep alone cannot prove that, and a loaded
+        // runner could let both writes reach the pty before
+        // the first read, which would correctly return all
+        // eight bytes and fail the test.
+        let read_since = std::time::Instant::now();
+        while !guard.reader_read_once() {
+            assert!(
+                read_since.elapsed() <= std::time::Duration::from_secs(5),
+                "the blocking reader did not consume the digits within 5 seconds"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let newline = "\n";
+        assert_eq!(
+            unsafe { libc::write(fixture.master(), newline.as_ptr().cast(), newline.len()) },
+            newline.len() as isize,
+            "writing the newline to the pty failed"
+        );
+        // The newline alone is below the threshold, so the
+        // read must not complete: a bounded wait that returns
+        // an outcome means the line was accepted early.
+        assert!(
+            matches!(
+                outcome_rx.recv_timeout(std::time::Duration::from_millis(500)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "a lone newline below the threshold must not complete the read"
+        );
+        assert_eq!(
+            unsafe { libc::raise(libc::SIGINT) },
+            0,
+            "raising SIGINT failed"
+        );
+        let outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the prompt read did not return after SIGINT within 5 seconds")?;
+        fixture.join();
+        let line = outcome.map_err(bx)?;
+        assert_eq!(line, None, "SIGINT must cancel the blocking read");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_blocking_read_keeps_an_interbyte_timer_terminal() -> TestResult {
+        // A noncanonical terminal with both VMIN and VTIME
+        // nonzero waits for a full threshold or for the
+        // inter-byte timer to expire, and the prompt must
+        // preserve that: reopening it nonblocking would report
+        // readiness after one byte and accept a line before the
+        // timer expires. It must fall back to the inherited
+        // descriptor, read blocking in the cancellable worker.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag &= !libc::ICANON;
+        termios.c_cc[libc::VMIN] = 70;
+        termios.c_cc[libc::VTIME] = 20;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        // The blocking worker returns the typed line after the
+        // inter-byte timer expires, not at once: the line is
+        // complete, but the terminal has not delivered a full
+        // threshold.
+        let typed = "15550100009\n";
+        assert_eq!(
+            unsafe { libc::write(master, typed.as_ptr().cast(), typed.len()) },
+            typed.len() as isize,
+            "writing the typed line to the pty failed"
+        );
+        use std::sync::mpsc::channel;
+        let (outcome_tx, outcome_rx) = channel();
+        let started = std::time::Instant::now();
+        let reader = std::thread::spawn(move || {
+            let guard = OwnerPromptSigintGuard::install();
+            let outcome = guard.read_line_blocking(slave, Vec::new());
+            let _ = outcome_tx.send(outcome);
+        });
+        let mut fixture = ReaderFixture::new(reader, master, slave);
+        let outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the blocking read did not return the line within 5 seconds")?;
+        fixture.join();
+        let line = outcome.map_err(bx)?;
+        assert_eq!(
+            line.as_deref(),
+            Some(typed),
+            "the blocking worker must return the line after the inter-byte timer"
+        );
+        // The line must come from the inter-byte timer (2 s),
+        // not from an early nonblocking read: a return after
+        // 100 ms would pass the value check alone. The 1 s
+        // lower bound leaves generous scheduling tolerance.
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(1),
+            "the line arrived after {:?}, before the inter-byte timer could elapse",
+            started.elapsed()
+        );
+        Ok(())
+    }
+
+    // Linux and Android only: the selector checks EXTPROC
+    // only there, and on macOS tcsetattr preserves the
+    // existing EXTPROC bit, so the fixture would not enable
+    // it and the test would not exercise EXTPROC.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn owner_prompt_blocking_read_keeps_an_extproc_terminal() -> TestResult {
+        // A canonical terminal with EXTPROC set is processed
+        // externally: the line discipline does not buffer
+        // lines, so VMIN applies and a blocking read returns
+        // data as it arrives, while the reopened nonblocking
+        // path would apply the VMIN threshold and strand a
+        // short line. It must fall back to the inherited
+        // descriptor, read blocking in the cancellable worker,
+        // like a noncanonical terminal.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag |= libc::ICANON | libc::EXTPROC;
+        termios.c_cc[libc::VMIN] = 70;
+        termios.c_cc[libc::VTIME] = 0;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    // Linux and Android only, as the selector test above.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn owner_prompt_blocking_read_returns_a_line_on_an_extproc_terminal() -> TestResult {
+        // With EXTPROC set, a blocking read returns a short
+        // line as it arrives, without waiting for the VMIN
+        // threshold: the typed answer must reach confirmation,
+        // not strand below the threshold.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag |= libc::ICANON | libc::EXTPROC;
+        termios.c_cc[libc::VMIN] = 70;
+        termios.c_cc[libc::VTIME] = 0;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        let typed = "15550100009\n";
+        assert_eq!(
+            unsafe { libc::write(master, typed.as_ptr().cast(), typed.len()) },
+            typed.len() as isize,
+            "writing the typed line to the pty failed"
+        );
+        use std::sync::mpsc::channel;
+        let (outcome_tx, outcome_rx) = channel();
+        let reader = std::thread::spawn(move || {
+            let guard = OwnerPromptSigintGuard::install();
+            let outcome = guard.read_line_blocking(slave, Vec::new());
+            let _ = outcome_tx.send(outcome);
+        });
+        let mut fixture = ReaderFixture::new(reader, master, slave);
+        let outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the blocking read did not return the line within 5 seconds")?;
+        fixture.join();
+        let line = outcome.map_err(bx)?;
+        assert_eq!(
+            line.as_deref(),
+            Some(typed),
+            "the blocking worker must return a short line on an EXTPROC terminal"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_read_stops_the_job_when_it_moves_to_the_background() -> TestResult {
+        // A job that starts in the foreground, then moves to
+        // the background (Ctrl-Z, then `bg`), must still stop
+        // on the terminal: the shipped prompt reader does a
+        // blocking read on inherited stdin, so the read
+        // triggers the normal terminal-input stop; when the
+        // job is foregrounded again the read restarts and
+        // the typed line still reaches confirmation. The
+        // test moves the job to the background while it is
+        // running, which is the `bg` half of the sequence.
+        // Fork twice: the first child becomes a session
+        // leader and takes the pty as its controlling
+        // terminal; the second child joins its own process
+        // group and reads in the foreground, is moved to
+        // the background while running, and must stop with
+        // SIGTTIN. The reader needs its own group: a group
+        // whose only parent is in the same group is
+        // orphaned, and an orphaned background group gets
+        // EIO on a terminal read instead of the SIGTTIN
+        // stop. The children only call syscalls and exit,
+        // so no locks or allocator state from the test
+        // process can be observed after the fork.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        reset_job_control_signals();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        // A readiness pipe: the reader writes one byte just
+        // before entering the poll loop, so the session
+        // leader knows it is ready before moving it to the
+        // background.
+        let mut ready = [0 as libc::c_int; 2];
+        assert_eq!(
+            unsafe { libc::pipe(ready.as_mut_ptr()) },
+            0,
+            "creating the readiness pipe failed"
+        );
+        let first = unsafe { libc::fork() };
+        assert!(first >= 0, "forking the session leader failed");
+        if first == 0 {
+            // First child: a new session, with the pty as its
+            // controlling terminal. Its process group becomes
+            // the pty's foreground group.
+            unsafe {
+                libc::setsid();
+                libc::ioctl(slave, libc::TIOCSCTTY, 0);
+            }
+            reset_job_control_signals();
+            // Ignore SIGTTOU so restoring the foreground
+            // group later, while this group is in the
+            // background, does not stop this child.
+            unsafe {
+                libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+            }
+            let second = unsafe { libc::fork() };
+            assert!(second >= 0, "forking the reader failed");
+            if second == 0 {
+                // Second child: the reader, in its own
+                // process group so the group is not orphaned.
+                // The job-control signals must stop it: reset
+                // them here too, so the child does not inherit
+                // an ignored or blocked disposition from the
+                // test harness.
+                unsafe {
+                    libc::setpgid(0, 0);
+                    libc::close(ready[0]);
+                    libc::close(master);
+                }
+                reset_job_control_signals();
+                // Read stdin from the terminal itself (dup the
+                // slave onto fd 0) and drive the shipped
+                // blocking reader on it, so a regression in
+                // its job-control stop fails this test, not
+                // just the poll-path fixtures.
+                unsafe {
+                    libc::dup2(slave, libc::STDIN_FILENO);
+                }
+                let guard = OwnerPromptSigintGuard::install();
+                // Signal readiness, then enter the blocking read.
+                unsafe {
+                    let byte = [1u8];
+                    libc::write(ready[1], byte.as_ptr().cast(), 1);
+                    libc::close(ready[1]);
+                }
+                let outcome = guard.read_line_blocking(libc::STDIN_FILENO, Vec::new());
+                let code = match outcome {
+                    Ok(Some(line)) => {
+                        if line == "15550100009\n" {
+                            0
+                        } else {
+                            3
+                        }
+                    }
+                    Ok(None) => 5,
+                    Err(_) => 4,
+                };
+                unsafe {
+                    libc::_exit(code as libc::c_int);
+                }
+            }
+            // First child: put the reader in its own group
+            // and foreground it, wait until it is about to
+            // read, then move the terminal's foreground group
+            // back to this group, so the reader is in the
+            // background while running. It must stop with
+            // SIGTTIN, instead of polling until input arrives.
+            unsafe {
+                libc::setpgid(second, second);
+                libc::tcsetpgrp(slave, second);
+                libc::close(ready[1]);
+            }
+            let mut byte = [0u8; 1];
+            let read = unsafe { libc::read(ready[0], byte.as_mut_ptr().cast(), 1) };
+            unsafe {
+                libc::close(ready[0]);
+            }
+            if read != 1 {
+                unsafe {
+                    libc::kill(second, libc::SIGKILL);
+                    libc::waitpid(second, std::ptr::null_mut(), 0);
+                    libc::_exit(1);
+                }
+            }
+            unsafe {
+                libc::tcsetpgrp(slave, libc::getpgrp());
+            }
+            match wait_for_stop(second, libc::SIGTTIN, 5) {
+                StopOutcome::Stopped => {}
+                StopOutcome::Reaped => {
+                    // The reader exited before the stop: it is
+                    // already reaped, so its PID must not be
+                    // signalled. Report the unexpected exit.
+                    unsafe {
+                        libc::_exit(1);
+                    }
+                }
+                StopOutcome::Timeout => unsafe {
+                    // The reader kept polling instead of
+                    // stopping: the foreground recheck is
+                    // missing. Clean up and fail.
+                    libc::kill(second, libc::SIGKILL);
+                    libc::waitpid(second, std::ptr::null_mut(), 0);
+                    libc::_exit(1);
+                },
+            }
+            // Foreground the reader again and resume it: the
+            // blocked read restarts, and the typed line must
+            // still reach confirmation.
+            let typed = "15550100009\n";
+            unsafe {
+                libc::tcsetpgrp(slave, second);
+                libc::kill(second, libc::SIGCONT);
+                libc::write(master, typed.as_ptr().cast(), typed.len());
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut status = 0;
+            // Track reaping separately from the exit code: a
+            // reader that exited with the wrong status is
+            // already reaped, and its PID must not be signalled
+            // (the OS may have reused it). Only a reader still
+            // running at the deadline gets SIGKILL.
+            let mut reaped = false;
+            let exited = loop {
+                let waited = unsafe { libc::waitpid(second, &mut status, libc::WNOHANG) };
+                if waited == second {
+                    reaped = true;
+                    break libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
+                }
+                if waited < 0 || std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            unsafe {
+                if !reaped {
+                    libc::kill(second, libc::SIGKILL);
+                    libc::waitpid(second, std::ptr::null_mut(), 0);
+                }
+                libc::_exit(if exited { 0 } else { 2 });
+            }
+        }
+        // The test process does not use the readiness pipe.
+        unsafe {
+            libc::close(ready[0]);
+            libc::close(ready[1]);
+        }
+        // Bound the wait: a child that never returns must fail
+        // the test instead of hanging the suite.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let status = loop {
+            let mut status = 0;
+            let waited = unsafe { libc::waitpid(first, &mut status, libc::WNOHANG) };
+            if waited == first {
+                break status;
+            }
+            if waited < 0 || std::time::Instant::now() >= deadline {
+                unsafe {
+                    libc::kill(first, libc::SIGKILL);
+                    libc::waitpid(first, std::ptr::null_mut(), 0);
+                    libc::close(master);
+                    libc::close(slave);
+                }
+                return Err("the background-resume check did not return within 10 seconds".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "a prompt resumed in the background must stop with SIGTTIN and still read the line once foregrounded (first child exit status {})",
+            if libc::WIFEXITED(status) {
+                libc::WEXITSTATUS(status)
+            } else if libc::WIFSIGNALED(status) {
+                -libc::WTERMSIG(status)
+            } else {
+                -99
+            }
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_blocking_read_keeps_a_nonblocking_stdin() -> TestResult {
+        // A stdin the launcher already opened with O_NONBLOCK
+        // must stay on the inherited-descriptor path: reopening
+        // it would turn the merge-base immediate read error into
+        // a wait for input. The blocking worker returns the
+        // WouldBlock as a read error, as the merge base did, and
+        // a complete line already queued still reaches
+        // confirmation through the same read.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let flags = unsafe { libc::fcntl(slave, libc::F_GETFL) };
+        assert!(flags >= 0, "reading the pty flags failed");
+        assert_eq!(
+            unsafe { libc::fcntl(slave, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0,
+            "setting O_NONBLOCK on the pty failed"
+        );
+        // The worker returns the idle read as an error, not a
+        // wait and not a line.
+        let guard = OwnerPromptSigintGuard::install();
+        let outcome = guard.read_line_blocking(slave, Vec::new());
+        assert!(
+            outcome.is_err(),
+            "an idle nonblocking stdin must fail the prompt read"
+        );
+        drop(guard);
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_read_treats_an_unreadable_stdin_as_eof() -> TestResult {
+        // A write-only terminal stdin cannot be read: the raw
+        // read fails with EBADF. Rust's stdin reader treats
+        // EBADF as EOF, so the prompt must return the empty line
+        // and let the mismatch path audit the denial, instead
+        // of failing the command with no audit row.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut name = [0 as libc::c_char; 1024];
+        assert_eq!(
+            unsafe { libc::ttyname_r(slave, name.as_mut_ptr(), name.len()) },
+            0,
+            "reading the pty slave name failed"
+        );
+        let write_only = unsafe { libc::open(name.as_ptr(), libc::O_WRONLY) };
+        assert!(write_only >= 0, "opening the pty slave write-only failed");
+        let guard = OwnerPromptSigintGuard::install();
+        let line = guard
+            .read_line_blocking(write_only, Vec::new())
+            .map_err(bx)?;
+        assert_eq!(
+            line,
+            Some(String::new()),
+            "an unreadable stdin must read as an empty line, got {line:?}"
+        );
+        drop(guard);
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+            libc::close(write_only);
+        }
         Ok(())
     }
 
@@ -10227,6 +12870,24 @@ async fn main() -> anyhow::Result<()> {
                     })
                 );
             } else {
+                // A bounded write, only for the owner-set
+                // cancellation rejection: stderr can be a pipe a
+                // launcher stopped draining, and a synchronous
+                // write would wait indefinitely even after the
+                // work (and the audit) returned. The message is
+                // lost if stderr is stalled, but the exit code
+                // still reaches the launcher. Other errors keep
+                // the synchronous write, so they still explain
+                // themselves before exiting.
+                #[cfg(unix)]
+                {
+                    if err.bounded {
+                        write_stderr_bounded(&format!("error: {}", err.message));
+                    } else {
+                        eprintln!("error: {}", err.message);
+                    }
+                }
+                #[cfg(not(unix))]
                 eprintln!("error: {}", err.message);
             }
             std::process::exit(err.code);

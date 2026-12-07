@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ fix a Ctrl-C during the `session owner-set` confirmation prompt killing the process before any audit row was written: on Unix, the interrupted attempt is now cancelled and a denial is attempted, like a typed mismatch
 + fix `whandlr session owner` showing the full owner number from the local store when the daemon was running on a custom port: the offline view now masks the owner unless local state says the daemon is stopped
 + fix a failed `whandlr session add` deleting a session directory that pre-existed the run, and `session owner-set` refusing a target session on a store with an unrecovered journal: the failed-add cleanup now drops only the registry row, and the owner-set check reads the session from a throwaway recovered copy first
 + fix session removal with directory preservation against an older daemon that ignores the preservation flag: the CLI now refuses instead of letting the daemon delete the whole directory, and a preserved directory keeps a .whandlr-retained record naming the removed session where the directory allows it, so the leftover credentials can be found for a full deletion later
