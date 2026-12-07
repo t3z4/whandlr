@@ -6964,13 +6964,35 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn daemon_send_sigterm_delivers_and_reports_a_gone_pid() -> TestResult {
+        use std::os::unix::process::ExitStatusExt;
         let mut child = std::process::Command::new("sleep").arg("30").spawn()?;
         let pid = i32::try_from(child.id())?;
         assert!(
             daemon_send_sigterm(pid).is_ok(),
             "the signal must reach the live sleep child"
         );
-        child.wait()?;
+        // A bounded wait, so a regression that merely checks
+        // liveness cannot pass by the child exiting on its own
+        // after 30 seconds: the exit status must report SIGTERM,
+        // and a child that never exits is killed and reaped.
+        let mut status = None;
+        for _ in 0..50 {
+            if let Some(exited) = child.try_wait()? {
+                status = Some(exited);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let Some(status) = status else {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the child did not exit after SIGTERM");
+        };
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGTERM),
+            "the child must die by SIGTERM, not exit on its own"
+        );
         assert_eq!(
             daemon_send_sigterm(pid),
             Err(SignalFailure::Absent),
