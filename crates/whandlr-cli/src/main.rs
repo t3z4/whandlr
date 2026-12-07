@@ -6503,6 +6503,43 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn daemon_stop_plan_removes_a_stale_pid_file_when_the_lock_file_exists_unlocked() -> TestResult {
+        let dir = guard_temp_dir("stop-stale-unlocked");
+        std::fs::write(dir.join("daemon.lock"), b"")?;
+        std::fs::write(dir.join("daemon.pid"), "999999")?;
+        let decision = daemon_stop_plan(&dir);
+        assert_eq!(decision, DaemonStopDecision::StalePidFile);
+        assert!(
+            !dir.join("daemon.pid").exists(),
+            "the stale pid file must be removed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn daemon_stop_plan_keeps_the_pid_file_when_the_lock_file_is_a_link() -> TestResult {
+        // A linked lock file is refused by the guarded daemon open,
+        // so stop cannot serialize its cleanup against startup
+        // through it: it must not delete a record that may belong
+        // to a daemon starting through the link's target.
+        let dir = guard_temp_dir("stop-lock-link");
+        let target = dir.join("daemon.lock.target");
+        std::fs::write(&target, b"")?;
+        std::os::unix::fs::symlink(&target, dir.join("daemon.lock"))?;
+        std::fs::write(dir.join("daemon.pid"), "999999")?;
+        let decision = daemon_stop_plan(&dir);
+        assert_eq!(decision, DaemonStopDecision::StalePidFile);
+        assert!(
+            dir.join("daemon.pid").exists(),
+            "without a hold on the lock, the pid file must stay"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn rest_pair_backend_drives_the_daemon_pairing_endpoints() -> TestResult {
         let fake = Arc::new(FakeRest::new(None, "pairing"));
