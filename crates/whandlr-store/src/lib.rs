@@ -320,9 +320,7 @@ fn literal_row_matches_delivery(
     let Some((body, kind_raw, media_json, literal_body_ts)) = literal else {
         return Ok(false);
     };
-    if body.as_deref() != Some(new_body)
-        || (literal_body_ts != edit_ts && literal_body_ts != 0)
-    {
+    if body.as_deref() != Some(new_body) || (literal_body_ts != edit_ts && literal_body_ts != 0) {
         return Ok(false);
     }
     Ok(delivery_media_matches(
@@ -5043,7 +5041,13 @@ impl Store {
         if edit_id.is_none() && target != original_id {
             if let Some(key) = edit_ts {
                 if literal_row_matches_delivery(
-                    &tx, session, chat, original_id, new_body, key, &media_update,
+                    &tx,
+                    session,
+                    chat,
+                    original_id,
+                    new_body,
+                    key,
+                    &media_update,
                 )? {
                     let target_written_by_this_delivery: bool = tx
                         .query_row(
@@ -5062,13 +5066,8 @@ impl Store {
                             chat.as_str(),
                             &original_id.0,
                         )?;
-                        let recovery = duplicate_recovery(
-                            &tx,
-                            session,
-                            chat,
-                            original_id,
-                            want_snapshot,
-                        )?;
+                        let recovery =
+                            duplicate_recovery(&tx, session, chat, original_id, want_snapshot)?;
                         tx.commit()?;
                         return Ok((EditOutcome::Duplicate, recovery));
                     }
@@ -5457,7 +5456,8 @@ impl Store {
                                 &addressed.0,
                             )?;
                         }
-                        let recovery = duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
+                        let recovery =
+                            duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
                         tx.commit()?;
                         return Ok((EditOutcome::Duplicate, recovery));
                     }
@@ -5600,7 +5600,8 @@ impl Store {
                                 &addressed.0,
                             )?;
                         }
-                        let recovery = duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
+                        let recovery =
+                            duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
                         tx.commit()?;
                         return Ok((EditOutcome::Duplicate, recovery));
                     }
@@ -5647,7 +5648,8 @@ impl Store {
                                 &addressed.0,
                             )?;
                         }
-                        let recovery = duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
+                        let recovery =
+                            duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
                         tx.commit()?;
                         return Ok((EditOutcome::Duplicate, recovery));
                     }
@@ -5757,14 +5759,12 @@ impl Store {
                 // silent, and a distinct-id stale edit keeps
                 // its silent refusal.
                 if edit_id.is_none() {
-                    let survivor: Option<(Option<String>, String, Option<String>, i64)> =
-                        tx.query_row(
+                    let survivor: Option<(Option<String>, String, Option<String>, i64)> = tx
+                        .query_row(
                             "SELECT body, kind, media_json, pending_publish FROM messages \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                             params![session.as_str(), chat.as_str(), target.0],
-                            |row| {
-                                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-                            },
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                         )
                         .ok();
                     if let Some((stored_body, stored_kind, stored_media, pending)) = survivor {
@@ -5784,9 +5784,8 @@ impl Store {
                                     &addressed.0,
                                 )?;
                             }
-                            let recovery = duplicate_recovery(
-                                &tx, session, chat, target, want_snapshot,
-                            )?;
+                            let recovery =
+                                duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
                             tx.commit()?;
                             return Ok((EditOutcome::Duplicate, recovery));
                         }
