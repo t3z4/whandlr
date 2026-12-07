@@ -284,9 +284,18 @@ fn delivery_media_matches(
     stored_media.as_ref() == media.as_deref()
 }
 
-/// A literal row's stored body, kind, media, body key, and edit
-/// marker, as the literal match reads them.
-type LiteralRow = (Option<String>, String, Option<String>, i64, i64);
+/// A literal row's stored body, kind, media, body key, edit
+/// marker, body writer, and key flag, as the literal match reads
+/// them.
+type LiteralRow = (
+    Option<String>,
+    String,
+    Option<String>,
+    i64,
+    i64,
+    Option<String>,
+    Option<i64>,
+);
 
 /// Whether the literal row a no-id delivery addresses still holds
 /// exactly the delivery: the same body at the same body key, and
@@ -306,6 +315,16 @@ type LiteralRow = (Option<String>, String, Option<String>, i64, i64);
 /// unedited: a plain row never received an edit, so its body
 /// cannot be the delivery's replay, and matching it would
 /// suppress a first edit that should apply through the alias.
+/// Two more shapes never match. A row the merge inferred as a
+/// winner (edited 2) holds a body no edit accepted, so it
+/// cannot be any delivery's replay. A row whose recorded writer
+/// is a distinct edit was written by that edit, not by a
+/// same-id delivery, so a no-id retry is a different delivery
+/// even when body and key coincide; only a same-id write, or a
+/// legacy row whose writer was never recorded, can match. A
+/// recorded key of 0 is a key, not an unknown key: the keyed
+/// flag tells a recorded 0 apart from a genuinely unknown legacy
+/// key, so only the unknown key falls back to matching any key.
 fn literal_row_matches_delivery(
     tx: &rusqlite::Connection,
     session: &SessionId,
@@ -318,7 +337,7 @@ fn literal_row_matches_delivery(
     use rusqlite::OptionalExtension;
     let literal: Option<LiteralRow> = tx
         .query_row(
-            "SELECT body, kind, media_json, body_ts, edited FROM messages \
+            "SELECT body, kind, media_json, body_ts, edited, body_edit_id, edit_keyed FROM messages \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
             params![session.as_str(), chat.as_str(), original_id.0],
             |row| {
@@ -328,15 +347,31 @@ fn literal_row_matches_delivery(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
                 ))
             },
         )
         .optional()?;
-    let Some((body, kind_raw, media_json, literal_body_ts, literal_edited)) = literal else {
+    let Some((
+        body,
+        kind_raw,
+        media_json,
+        literal_body_ts,
+        literal_edited,
+        literal_body_edit_id,
+        literal_keyed,
+    )) = literal
+    else {
         return Ok(false);
     };
-    let key_matches = literal_edited != 0 && (literal_body_ts == edit_ts || literal_body_ts == 0);
-    if body.as_deref() != Some(new_body) || !key_matches {
+    let key_known = literal_keyed.unwrap_or(0) != 0;
+    let key_matches = (literal_edited == 1 || literal_edited == -1)
+        && ((key_known && literal_body_ts == edit_ts) || !key_known);
+    if body.as_deref() != Some(new_body)
+        || !key_matches
+        || literal_body_edit_id.is_some()
+    {
         return Ok(false);
     }
     Ok(delivery_media_matches(
@@ -1838,7 +1873,11 @@ fn merge_lid_thread(
     // delete. Only a twin with the same body transfers: when the
     // bodies differ the LID edit's content is discarded, so its
     // obligation dies with it, and the survivor keeps the mark
-    // its own edit earned. Two clear copies stay clear.
+    // its own edit earned. Two clear copies stay clear. The twin
+    // must also hold the same kind and media: a survivor with the
+    // same caption but different media keeps a different payload,
+    // so the LID obligation does not describe it and must not
+    // make it eligible for replay.
     tx.execute(
         "UPDATE messages SET pending_publish = 1 \
          WHERE session = ?1 AND chat_jid = ?3 AND pending_publish = 0 \
@@ -1846,7 +1885,9 @@ fn merge_lid_thread(
                        WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
                          AND dup.id = messages.id \
                          AND dup.pending_publish = 1 \
-                         AND dup.body IS messages.body)",
+                         AND dup.body IS messages.body \
+                         AND dup.kind IS messages.kind \
+                         AND dup.media_json IS messages.media_json)",
         params![session, lid, pn],
     )?;
     tx.execute(
@@ -5067,6 +5108,23 @@ impl Store {
             }),
             None => None,
         };
+        // The identity of the delivery being applied, when it
+        // describes media: the payload a later edit at this key
+        // would displace. Media-less deliveries carry no payload
+        // identity and clear the stored one when they apply: the
+        // row's caption and media can then be a combination no
+        // single delivery carried, and no payload may be recorded
+        // as discarded on their behalf. It is computed before the
+        // transaction opens because the literal check below needs
+        // it to tell a payload this retry wrote from one an
+        // earlier media edit left standing.
+        let delivery_payload_hash: Option<String> = media_update.as_ref().map(|(kind, _)| {
+            edit_payload_hash(
+                Some(new_body),
+                kind_str(*kind),
+                media_json.as_ref().and_then(|json| json.as_deref()),
+            )
+        });
         let resolved = self.canonical_chat(session, chat);
         let chat = &resolved;
         let conn = self.lock();
@@ -5093,10 +5151,27 @@ impl Store {
         // below, so both see the normalized id: a retry passed
         // as its own id takes the literal path, and an id equal
         // to the target never reaches the alias block as a
-        // distinct id.
+        // distinct id. One shape keeps its id: an id the alias
+        // table records against the literal address is a distinct
+        // edit that landed there, even when the address has since
+        // resolved to a new target, so dropping it would let the
+        // retry apply over the new target instead of stopping as
+        // the recorded edit's duplicate.
         let edit_id = if delivery_aware {
             match edit_id {
-                Some(id) if id == target || id == original_id => None,
+                Some(id) if id == original_id => None,
+                Some(id) if id == target => {
+                    let recorded: bool = tx
+                        .query_row(
+                            "SELECT EXISTS (SELECT 1 FROM message_aliases \
+                             WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3 AND canonical_id = ?4)",
+                            params![session.as_str(), chat.as_str(), id.0, original_id.0],
+                            |row| row.get::<_, i64>(0),
+                        )
+                        .unwrap_or(0)
+                        != 0;
+                    if recorded { Some(id) } else { None }
+                }
                 other => other,
             }
         } else {
@@ -5137,19 +5212,27 @@ impl Store {
                 )? {
                     // The target was written by this delivery only
                     // when the address, the body's key, the
-                    // delivery's identity, and the content all
-                    // agree: the address alone cannot tell a
-                    // same-id write through the alias from a
-                    // distinct edit merely addressed through it,
+                    // delivery's identity, the content, and the
+                    // payload all agree: the address alone cannot
+                    // tell a same-id write through the alias from
+                    // a distinct edit merely addressed through it,
                     // a later edit through the same address
                     // leaves a different key behind, and a
                     // same-id edit at the same key with a
                     // different body writes the target too. A
                     // same-id retry carries no distinct edit id,
                     // so the writer's edit id must be absent too.
+                    // The payload is the last proof: when the
+                    // target's payload was written together with
+                    // its body, at the same key, the retry must
+                    // carry that payload, so a text retry cannot
+                    // claim a media-bearing edit on the target;
+                    // a payload an earlier delivery left standing
+                    // at another key still belongs to the text
+                    // form that kept it.
                     let target_written_by_this_delivery: bool = tx
                         .query_row(
-                            "SELECT body_address, body_ts, body_edit_id, body, kind, media_json FROM messages \
+                            "SELECT body_address, body_ts, body_edit_id, body, kind, media_json, edit_payload_hash, edit_payload_ts FROM messages \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                             params![session.as_str(), chat.as_str(), target.0],
                             |row| {
@@ -5160,6 +5243,8 @@ impl Store {
                                     row.get::<_, Option<String>>(3)?,
                                     row.get::<_, String>(4)?,
                                     row.get::<_, Option<String>>(5)?,
+                                    row.get::<_, Option<String>>(6)?,
+                                    row.get::<_, Option<i64>>(7)?,
                                 ))
                             },
                         )
@@ -5172,6 +5257,8 @@ impl Store {
                                 written_body,
                                 written_kind,
                                 written_media,
+                                written_payload_hash,
+                                written_payload_ts,
                             )| {
                                 address.as_deref() == Some(original_id.0.as_str())
                                     && written_key == key
@@ -5182,6 +5269,14 @@ impl Store {
                                         written_media.as_deref(),
                                         &media_update,
                                     )
+                                    && match &written_payload_hash {
+                                        None => true,
+                                        Some(hash) => {
+                                            written_payload_ts != Some(key)
+                                                || delivery_payload_hash.as_deref()
+                                                    == Some(hash.as_str())
+                                        }
+                                    }
                             },
                         );
                     if !target_written_by_this_delivery {
@@ -5432,20 +5527,6 @@ impl Store {
             Some((hash, ts)) => (Some(hash.clone()), *ts),
             None => (None, None),
         };
-        // The identity of the delivery being applied, when it
-        // describes media: the payload a later edit at this key
-        // would displace. Media-less deliveries carry no payload
-        // identity and clear the stored one when they apply: the
-        // row's caption and media can then be a combination no
-        // single delivery carried, and no payload may be recorded
-        // as discarded on their behalf.
-        let delivery_payload_hash: Option<String> = media_update.as_ref().map(|(kind, _)| {
-            edit_payload_hash(
-                Some(new_body),
-                kind_str(*kind),
-                media_json.as_ref().and_then(|json| json.as_deref()),
-            )
-        });
         // A same id delivery (it carries no distinct edit id)
         // whose key and body both match what is already stored is
         // an exact replay of the edit that produced the current
