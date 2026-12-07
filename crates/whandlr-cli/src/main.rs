@@ -7118,10 +7118,14 @@ mod tests {
         // refuse, so a local-only command can dispatch first. The
         // refusal moves to the first REST use, with the same error.
         let rest = Rest::new(&cli_for("https://127.0.0.1:9741")).map_err(bx)?;
-        let err = rest
-            .require_daemon()
-            .await
-            .expect_err("an HTTPS client without a daemon certificate must refuse");
+        let err = match rest.require_daemon().await {
+            Ok(()) => {
+                return Err(
+                    "an HTTPS client without a daemon certificate must refuse".into(),
+                );
+            }
+            Err(err) => err,
+        };
         assert!(
             err.message.contains("no daemon certificate was found"),
             "the refusal must name the missing certificate: {}",
@@ -7130,10 +7134,10 @@ mod tests {
         // Plain HTTP loopback never needs a certificate, so its first
         // REST use reaches the daemon check instead.
         let http = Rest::new(&cli_for("http://127.0.0.1:9741")).map_err(bx)?;
-        let err = http
-            .require_daemon()
-            .await
-            .expect_err("no daemon answers on plain HTTP either");
+        let err = match http.require_daemon().await {
+            Ok(()) => return Err("no daemon answers on plain HTTP either".into()),
+            Err(err) => err,
+        };
         assert!(
             err.message.contains("daemon is not running"),
             "plain HTTP must fail on the absent daemon, not the certificate: {}",
@@ -7144,10 +7148,10 @@ mod tests {
         // reaches the daemon check.
         let _ = tls::ensure_tls_material(&dir, "127.0.0.1:9741").map_err(bx)?;
         let rest = Rest::new(&cli_for("https://127.0.0.1:9741")).map_err(bx)?;
-        let err = rest
-            .require_daemon()
-            .await
-            .expect_err("no daemon answers on HTTPS either");
+        let err = match rest.require_daemon().await {
+            Ok(()) => return Err("no daemon answers on HTTPS either".into()),
+            Err(err) => err,
+        };
         assert!(
             err.message.contains("daemon is not running"),
             "with a certificate the failure must be the absent daemon: {}",
@@ -7205,9 +7209,12 @@ mod tests {
                 },
             }),
         };
-        let err = run(&cli)
-            .await
-            .expect_err("owner-set must fail in a non-interactive test run");
+        let err = match run(&cli).await {
+            Ok(()) => {
+                return Err("owner-set must fail in a non-interactive test run".into());
+            }
+            Err(err) => err,
+        };
         assert!(
             !err.message.contains("no daemon certificate was found"),
             "owner-set must not fail building the REST client: {}",
@@ -7234,19 +7241,24 @@ mod tests {
             token: None,
             command: Some(command),
         };
-        let err = run(&cli_for(Command::Session {
+        let result = run(&cli_for(Command::Session {
             action: SessionCommand::Start {
                 id: "main".to_owned(),
             },
         }))
-        .await
-        .expect_err("session start must fail without a daemon certificate");
+        .await;
+        let err = match result {
+            Ok(()) => {
+                return Err("session start must fail without a daemon certificate".into());
+            }
+            Err(err) => err,
+        };
         assert!(
             err.message.contains("no daemon certificate was found"),
             "session start must keep the certificate refusal: {}",
             err.message
         );
-        let err = run(&cli_for(Command::Chats {
+        let result = run(&cli_for(Command::Chats {
             action: ChatsCommand::List {
                 session: "main".to_owned(),
                 only_unread: false,
@@ -7255,8 +7267,13 @@ mod tests {
                 cursor: None,
             },
         }))
-        .await
-        .expect_err("chats list must fail without a daemon certificate");
+        .await;
+        let err = match result {
+            Ok(()) => {
+                return Err("chats list must fail without a daemon certificate".into());
+            }
+            Err(err) => err,
+        };
         assert!(
             err.message.contains("no daemon certificate was found"),
             "chats list must keep the certificate refusal: {}",
