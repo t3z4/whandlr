@@ -5208,13 +5208,8 @@ impl Store {
                                 &addressed.0,
                             )?;
                         }
-                        let recovery = duplicate_recovery(
-                            &tx,
-                            session,
-                            chat,
-                            target,
-                            want_snapshot,
-                        )?;
+                        let recovery =
+                            duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
                         tx.commit()?;
                         return Ok((EditOutcome::Duplicate, recovery));
                     }
@@ -5252,13 +5247,8 @@ impl Store {
                         |row| row.get::<_, i64>(0),
                     )? != 0;
                     if superseded {
-                        let recovery = duplicate_recovery(
-                            &tx,
-                            session,
-                            chat,
-                            target,
-                            want_snapshot,
-                        )?;
+                        let recovery =
+                            duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
                         tx.commit()?;
                         return Ok((EditOutcome::Duplicate, recovery));
                     }
@@ -5294,13 +5284,8 @@ impl Store {
                         None => false,
                     };
                     if carried_payload_discarded {
-                        let recovery = duplicate_recovery(
-                            &tx,
-                            session,
-                            chat,
-                            target,
-                            want_snapshot,
-                        )?;
+                        let recovery =
+                            duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
                         tx.commit()?;
                         return Ok((EditOutcome::Duplicate, recovery));
                     }
@@ -5367,13 +5352,8 @@ impl Store {
                                 &addressed.0,
                             )?;
                         }
-                        let recovery = duplicate_recovery(
-                            &tx,
-                            session,
-                            chat,
-                            target,
-                            want_snapshot,
-                        )?;
+                        let recovery =
+                            duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
                         tx.commit()?;
                         return Ok((EditOutcome::Duplicate, recovery));
                     }
@@ -5420,13 +5400,8 @@ impl Store {
                                 &addressed.0,
                             )?;
                         }
-                        let recovery = duplicate_recovery(
-                            &tx,
-                            session,
-                            chat,
-                            target,
-                            want_snapshot,
-                        )?;
+                        let recovery =
+                            duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
                         tx.commit()?;
                         return Ok((EditOutcome::Duplicate, recovery));
                     }
