@@ -14111,6 +14111,83 @@ mod tests {
         );
     }
 
+    // CodeRabbit round 44, review 6215042527, lib.rs:3189: the
+    // actor clears pending_publish by row id after the hub send,
+    // but the row can change between the persist call and that
+    // clear: an overflow write can commit a newer merge on the
+    // same row in between, and the older event then clears the
+    // newer merge's mark. The clear must only fire when the row
+    // still holds the published body, kind, and media.
+    #[test]
+    fn clear_pending_publish_requires_the_published_content() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let mut original = msg("m1", &chat, &sender, 150, Some("caption a"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(media_meta("image/jpeg", 100));
+        store.upsert_message(&session, &original).unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET pending_publish = 1 \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![chat.as_str()],
+            )
+            .unwrap();
+        }
+        let png = media_meta("image/png", 200);
+        store
+            .clear_pending_publish(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                Some("caption a"),
+                MessageKind::Image,
+                Some(&png),
+            )
+            .unwrap();
+        let pending: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![chat.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending, 1,
+            "a clear for different content must leave the mark: the row changed after the publish"
+        );
+        let jpeg = media_meta("image/jpeg", 100);
+        store
+            .clear_pending_publish(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                Some("caption a"),
+                MessageKind::Image,
+                Some(&jpeg),
+            )
+            .unwrap();
+        let pending: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![chat.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending, 0,
+            "a clear for the published content must clear the mark"
+        );
+    }
+
     // CodeRabbit round 43, review 6214627875, lib.rs:5199-5205:
     // the settled-key guard refuses a fresh media edit at a key
     // whose discard names another caption. The stored media here
