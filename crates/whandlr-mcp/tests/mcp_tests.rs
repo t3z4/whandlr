@@ -1813,11 +1813,7 @@ async fn mcp_session_view_masks_the_changed_owner_for_a_session_token() {
         let owner_jid = match tool {
             "session_list" => structured["sessions"]
                 .as_array()
-                .and_then(|sessions| {
-                    sessions
-                        .iter()
-                        .find(|entry| entry["account_id"] == ACCOUNT)
-                })
+                .and_then(|sessions| sessions.iter().find(|entry| entry["account_id"] == ACCOUNT))
                 .map(|entry| entry["owner_jid"].clone()),
             "session_get_health" => Some(structured["session"]["owner_jid"].clone()),
             _ => Some(structured["owner_jid"].clone()),
