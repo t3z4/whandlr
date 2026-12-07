@@ -4127,13 +4127,23 @@ impl Store {
             // caption, so it stays refused on the body alone:
             // that is the A3 invariant, and the no-id form is the
             // only one that can reach this check as a replay.
+            // The no-id override applies only to a caption
+            // restoration, a delivery whose body differs from the
+            // stored body: a media only change to the current
+            // caption is judged by the settled-key guard and the
+            // payload ledger, not by the body alone, so a first
+            // different media at a settled key still applies
+            // when the ledger names another payload. A body-only
+            // discard still refuses the media bearing form of
+            // its own caption, because no payload exists to tell
+            // the delivery apart from the discarded one.
             let body_discarded = msg.body.is_some()
                 && (stored_body != msg.body || msg.media.is_some())
                 && tx.query_row(
                     "SELECT EXISTS (SELECT 1 FROM superseded_edits \
                      WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
                        AND edit_ts = ?4 AND body_hash = ?5 \
-                       AND (?6 = 0 OR ?7 = 1 OR media_form = 1))",
+                       AND (?6 = 0 OR (?7 = 1 AND ?8 = 1) OR media_form = 1))",
                     params![
                         session.as_str(),
                         chat_jid.as_str(),
@@ -4142,6 +4152,7 @@ impl Store {
                         hash_token(msg.body.as_deref().unwrap_or_default()),
                         i64::from(msg.media.is_some()),
                         i64::from(edit_id.is_none()),
+                        i64::from(stored_body != msg.body),
                     ],
                     |row| row.get::<_, i64>(0),
                 )? != 0;
