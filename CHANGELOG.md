@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ fix a same-id edit retry recovering another row's pending content when its address later became an alias for that row: the recovery now checks the literal row the retry addresses first, and only when that row still holds the retry's body and key, so the retry publishes the literal row instead of the row the address now resolves to, and when the literal row already published the retry recovers nothing instead of clearing the other row's mark
 + fix a message wait taking the store lock for chats that cannot match through a pairing: two different non-linked-id chats now compare false without locking, so a wait examining a non-matching event never blocks on the store connection while a merge holds it
 + fix a linked id filtered message wait discarding an event whose chat exactly matches its filter: the waiter now judges both chats under one store view, so a pairing learned between two separate reads cannot split the match, and an exact match holds without consulting the pairing map at all
 + fix a linked id filtered message wait timing out after the pairing was learned: the waiter now compares canonical chat identities on each arrival, so a wait on the linked id matches an event published under the phone number chat, including a wait that started before the pairing was learned

@@ -262,6 +262,92 @@ fn duplicate_recovery(
     )?))
 }
 
+/// Whether the literal row a no-id delivery addresses still holds
+/// exactly the delivery: the same body at the same key, and the
+/// same kind and media when the delivery describes them. A no-id
+/// delivery's identity is its address (its id is the edited
+/// message's id), so a literal row holding its content proves the
+/// delivery is that row's replay even when the address has since
+/// become an alias for another row, and the other row's state
+/// cannot claim it: the alias came from a different edit, whose
+/// own id names the row it landed on.
+fn literal_row_matches_delivery(
+    tx: &rusqlite::Connection,
+    session: &SessionId,
+    chat: &Jid,
+    original_id: &MessageId,
+    new_body: &str,
+    edit_ts: i64,
+    media_update: &Option<(MessageKind, Option<&MediaMeta>)>,
+) -> Result<bool, StoreError> {
+    use rusqlite::OptionalExtension;
+    let literal: Option<(Option<String>, String, Option<String>, i64)> = tx
+        .query_row(
+            "SELECT body, kind, media_json, edit_ts FROM messages \
+             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+            params![session.as_str(), chat.as_str(), original_id.0],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((body, kind_raw, media_json, literal_ts)) = literal else {
+        return Ok(false);
+    };
+    if body.as_deref() != Some(new_body) || literal_ts != edit_ts {
+        return Ok(false);
+    }
+    if let Some((kind, media)) = media_update {
+        let stored_media: Option<MediaMeta> = media_json
+            .as_deref()
+            .and_then(|text| serde_json::from_str(text).ok());
+        if kind_parse(&kind_raw) != *kind || stored_media.as_ref() != media.as_deref() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The recovery a duplicate with no distinct edit id grants: the
+/// literal row first, when it still holds the delivery, else the
+/// resolved target as before. A no-id delivery is addressed at its
+/// row literally, so when that row matches the delivery the
+/// recovery belongs to it even when the address has since become
+/// an alias for another row: recovering the target would publish
+/// the target's content under the literal identity and clear a
+/// mark the literal edit never earned. The literal match shadows
+/// the target even when the literal row owes nothing: its mark
+/// already cleared, so the retry is a plain no-op, and the
+/// target's announcement is not this delivery's to collect, it
+/// still publishes on its own edit's retry. When no literal row
+/// holds the delivery (an address that only ever named an alias,
+/// as in a chained edit), the target recovery stands.
+#[allow(clippy::too_many_arguments)]
+fn duplicate_recovery_for_no_id_delivery(
+    tx: &rusqlite::Connection,
+    session: &SessionId,
+    chat: &Jid,
+    original_id: &MessageId,
+    target: &MessageId,
+    new_body: &str,
+    edit_ts: i64,
+    media_update: &Option<(MessageKind, Option<&MediaMeta>)>,
+    want_snapshot: bool,
+) -> Result<Option<EditSnapshot>, StoreError> {
+    if target != original_id
+        && literal_row_matches_delivery(
+            tx,
+            session,
+            chat,
+            original_id,
+            new_body,
+            edit_ts,
+            media_update,
+        )?
+    {
+        return duplicate_recovery(tx, session, chat, original_id, want_snapshot);
+    }
+    duplicate_recovery(tx, session, chat, target, want_snapshot)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error(transparent)]
@@ -5297,8 +5383,17 @@ impl Store {
                                 &addressed.0,
                             )?;
                         }
-                        let recovery =
-                            duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
+                        let recovery = duplicate_recovery_for_no_id_delivery(
+                            &tx,
+                            session,
+                            chat,
+                            original_id,
+                            target,
+                            new_body,
+                            edit_ts,
+                            &media_update,
+                            want_snapshot,
+                        )?;
                         tx.commit()?;
                         return Ok((EditOutcome::Duplicate, recovery));
                     }
@@ -5441,8 +5536,17 @@ impl Store {
                                 &addressed.0,
                             )?;
                         }
-                        let recovery =
-                            duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
+                        let recovery = duplicate_recovery_for_no_id_delivery(
+                            &tx,
+                            session,
+                            chat,
+                            original_id,
+                            target,
+                            new_body,
+                            edit_ts,
+                            &media_update,
+                            want_snapshot,
+                        )?;
                         tx.commit()?;
                         return Ok((EditOutcome::Duplicate, recovery));
                     }
@@ -5489,8 +5593,17 @@ impl Store {
                                 &addressed.0,
                             )?;
                         }
-                        let recovery =
-                            duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
+                        let recovery = duplicate_recovery_for_no_id_delivery(
+                            &tx,
+                            session,
+                            chat,
+                            original_id,
+                            target,
+                            new_body,
+                            edit_ts,
+                            &media_update,
+                            want_snapshot,
+                        )?;
                         tx.commit()?;
                         return Ok((EditOutcome::Duplicate, recovery));
                     }
@@ -5575,7 +5688,17 @@ impl Store {
                             &addressed.0,
                         )?;
                     }
-                    let recovery = duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
+                    let recovery = duplicate_recovery_for_no_id_delivery(
+                        &tx,
+                        session,
+                        chat,
+                        original_id,
+                        target,
+                        new_body,
+                        edit_ts,
+                        &media_update,
+                        want_snapshot,
+                    )?;
                     tx.commit()?;
                     return Ok((EditOutcome::Duplicate, recovery));
                 }
@@ -14959,6 +15082,199 @@ mod tests {
             "the recovered snapshot names the literal row"
         );
         assert_eq!(snapshot.body.as_deref(), Some("edited ordinary"));
+    }
+
+    #[test]
+    fn duplicate_recovery_recovers_the_literal_row_for_a_same_id_retry_whose_address_became_an_alias() {
+        // CodeRabbit review 6219727402 on PR #55: a same-id
+        // retry carries no distinct edit id, so the early
+        // duplicate branch cannot recognise it, and the exact
+        // replay site recovers the row the address now resolves
+        // to instead of the literal row the retry addresses.
+        // The edit of the ordinary row e2 lands first as a
+        // same-id edit (no distinct edit id); then the edit of
+        // m2 carries the same id as the ordinary row, so e2
+        // becomes an alias for m2 as well, and both edits carry
+        // the same body and key. The retry of the e2 edit is an
+        // exact replay of the literal row's state, so it must
+        // recover e2, not m2: recovering m2 would publish m2's
+        // content under the e2 identity and clear a mark the
+        // e2 edit never earned, while the e2 edit itself would
+        // stay silent forever, its recovery path now reading
+        // the cleared m2 row.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("second original"), false);
+        store.upsert_message(&session, &second).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "A",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the same-id retry must recover the still pending row");
+        assert_eq!(
+            snapshot.id.0, "e2",
+            "the recovered snapshot names the literal row, not the row the address now resolves to"
+        );
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+        // The e2 retry must not consume m2's announcement: the
+        // m2 edit's own retry still recovers m2 afterwards.
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("m2".to_owned()),
+                "A",
+                Some(&MessageId("e2".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the m2 edit must still recover its own row");
+        assert_eq!(snapshot.id.0, "m2");
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn duplicate_recovery_withholds_the_target_snapshot_when_the_literal_row_already_published() {
+        // CodeRabbit review 6219727402 on PR #55, companion to
+        // the test above: the literal match shadows the target
+        // even when the literal row owes nothing. The e2 edit
+        // publishes, so its mark clears; the m2 edit then
+        // carries the same id, body and key, so e2 becomes its
+        // alias too. A retry of the e2 edit is still e2's
+        // replay, and e2 owes nothing, so it recovers nothing:
+        // granting m2's snapshot would clear a mark the e2 edit
+        // never earned, and m2's announcement would never
+        // publish. The m2 edit's own retry still recovers m2
+        // afterwards, proving the mark survived.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("second original"), false);
+        store.upsert_message(&session, &second).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        store
+            .clear_pending_publish(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                Some("A"),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "A",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        assert!(
+            snapshot.is_none(),
+            "a published literal row owes nothing, and the target's announcement is not this retry's to collect"
+        );
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("m2".to_owned()),
+                "A",
+                Some(&MessageId("e2".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the m2 edit must still recover its own row");
+        assert_eq!(snapshot.id.0, "m2");
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
     }
 
     #[test]
