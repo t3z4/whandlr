@@ -875,7 +875,7 @@ fn merge_lid_thread(
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT messages.media_json OR messages.pending_publish_seq = 0) \
              THEN MAX(pending_publish_seq, (\
              SELECT dup.pending_publish_seq FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id, (\
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), (\
              SELECT MAX(allc.pending_publish_seq) FROM messages AS allc \
              WHERE allc.session = ?1 AND allc.id = messages.id)) + 1 ELSE pending_publish_seq END \
          WHERE session = ?1 AND chat_jid = ?3 \
@@ -1043,7 +1043,7 @@ fn merge_lid_thread(
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
                AND dup.id = messages.id AND dup.body IS messages.body \
                AND dup.edited = 0 \
-             ORDER BY dup.rowid ASC LIMIT 1, (\
+             ORDER BY dup.rowid ASC LIMIT 1), (\
              SELECT MAX(allc.pending_publish_seq) FROM messages AS allc \
              WHERE allc.session = ?1 AND allc.id = messages.id)) + 1 ELSE pending_publish_seq END \
          WHERE session = ?1 AND chat_jid = ?3 \
@@ -1537,7 +1537,7 @@ fn merge_lid_thread(
              LIMIT 1), (\
              SELECT dup.pending_publish_seq FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
-               AND dup.id = messages.id, (\
+               AND dup.id = messages.id), (\
              SELECT MAX(allc.pending_publish_seq) FROM messages AS allc \
              WHERE allc.session = ?1 AND allc.id = messages.id)) + 1 ELSE pending_publish_seq END \
          WHERE session = ?1 AND chat_jid = ?3 \
