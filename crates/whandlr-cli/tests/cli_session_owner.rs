@@ -158,8 +158,7 @@ fn offline_owner_is_masked_when_the_lock_cannot_be_judged() {
     // the test user's privileges, and it creates no file outside the
     // temporary directory. An absolute target would let a privileged
     // test user create the target and acquire the lock there.
-    std::os::unix::fs::symlink("daemon.lock", dir.join("daemon.lock"))
-        .expect("link daemon.lock");
+    std::os::unix::fs::symlink("daemon.lock", dir.join("daemon.lock")).expect("link daemon.lock");
 
     let text = run(&dir, false, &["session", "owner", SESSION]);
     assert!(

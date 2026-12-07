@@ -7650,8 +7650,7 @@ mod tests {
         // A FIFO at the store path must not hang the check: the
         // nonblocking open sees it is not a regular file and the
         // check answers unjudgeable at once.
-        let dir =
-            std::env::temp_dir().join(format!("whandlr-store-fifo-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("whandlr-store-fifo-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("whandlr.db");
