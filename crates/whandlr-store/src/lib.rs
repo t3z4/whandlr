@@ -1704,6 +1704,29 @@ fn merge_lid_thread(
          FROM messages WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid, pn],
     )?;
+    // A pending announcement must survive the collapse below:
+    // when both copies carry a confirmed edit to the same body,
+    // the phone number copy keeps precedence, so the insert above
+    // ignores the LID copy and the delete below removes it. When
+    // the LID copy's edit came through the delivery route and its
+    // publication failed, its mark is set while the surviving
+    // phone number row's mark is clear, and deleting the LID copy
+    // would lose the obligation although neither copy announced
+    // the body. The mark moves onto the survivor before the
+    // delete. Only a twin with the same body transfers: when the
+    // bodies differ the LID edit's content is discarded, so its
+    // obligation dies with it, and the survivor keeps the mark
+    // its own edit earned. Two clear copies stay clear.
+    tx.execute(
+        "UPDATE messages SET pending_publish = 1 \
+         WHERE session = ?1 AND chat_jid = ?3 AND pending_publish = 0 \
+           AND EXISTS (SELECT 1 FROM messages AS dup \
+                       WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+                         AND dup.id = messages.id \
+                         AND dup.pending_publish = 1 \
+                         AND dup.body IS messages.body)",
+        params![session, lid, pn],
+    )?;
     tx.execute(
         "DELETE FROM messages WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid],
