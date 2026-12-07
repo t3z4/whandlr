@@ -6161,8 +6161,8 @@ mod tests {
                 .truncate(false)
                 .write(true)
                 .open(&lock_path)
-                .expect("open daemon.lock");
-            lock_file.try_lock_exclusive().expect("hold the lock");
+                .unwrap();
+            lock_file.try_lock_exclusive().unwrap();
             let _ = tx.send(());
             // A display probe holds the lock for microseconds; 5 ms
             // is already far longer than any probe, yet far shorter
