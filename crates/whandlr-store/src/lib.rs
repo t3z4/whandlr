@@ -17400,7 +17400,8 @@ mod tests {
         store.upsert_message(&session, &ordinary).unwrap();
         let second = msg("m2", &chat, &sender, 100, Some("B"), false);
         store.upsert_message(&session, &second).unwrap();
-        // A text A at key 200 on literal e2, still pending.
+        // A text A at explicit key 0 on literal e2, still
+        // pending: the literal row holds the retry's own key.
         assert_eq!(
             store
                 .apply_edit_delivery_snapshot(
@@ -17409,7 +17410,7 @@ mod tests {
                     &MessageId("e2".to_owned()),
                     "A",
                     None,
-                    Some(200_000),
+                    Some(0),
                     MessageKind::Text,
                     None,
                 )
