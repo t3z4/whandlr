@@ -8312,8 +8312,28 @@ mod tests {
         unsafe {
             libc::close(ready[1]);
         }
+        // Bound the readiness read: a child that stalls
+        // before signalling must fail the test instead of
+        // hanging it, and the child must be reaped.
+        let mut pollfd = libc::pollfd {
+            fd: ready[0],
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready_poll = unsafe { libc::poll(&mut pollfd, 1, 5000) };
         let mut byte = [0u8; 1];
-        let read = unsafe { libc::read(ready[0], byte.as_mut_ptr().cast(), 1) };
+        let read = if ready_poll > 0 && pollfd.revents & libc::POLLIN != 0 {
+            unsafe { libc::read(ready[0], byte.as_mut_ptr().cast(), 1) }
+        } else {
+            unsafe {
+                libc::kill(child, libc::SIGKILL);
+                libc::waitpid(child, std::ptr::null_mut(), 0);
+                libc::close(ready[0]);
+                libc::close(master);
+                libc::close(slave);
+            }
+            return Err("the reader did not signal readiness within 5 seconds".into());
+        };
         unsafe {
             libc::close(ready[0]);
         }
@@ -8343,10 +8363,15 @@ mod tests {
             if waited == child {
                 break status;
             }
-            assert!(
-                waited >= 0 && std::time::Instant::now() < deadline,
-                "the reader did not return a timed EOF within 5 seconds"
-            );
+            if waited < 0 || std::time::Instant::now() >= deadline {
+                unsafe {
+                    libc::kill(child, libc::SIGKILL);
+                    libc::waitpid(child, std::ptr::null_mut(), 0);
+                    libc::close(master);
+                    libc::close(slave);
+                }
+                return Err("the reader did not return a timed EOF within 5 seconds".into());
+            }
             std::thread::sleep(std::time::Duration::from_millis(1));
         };
         assert!(
@@ -8776,10 +8801,15 @@ mod tests {
             if waited == first {
                 break status;
             }
-            assert!(
-                waited >= 0 && std::time::Instant::now() < deadline,
-                "the background-cancel check did not return within 10 seconds"
-            );
+            if waited < 0 || std::time::Instant::now() >= deadline {
+                unsafe {
+                    libc::kill(first, libc::SIGKILL);
+                    libc::waitpid(first, std::ptr::null_mut(), 0);
+                    libc::close(master);
+                    libc::close(slave);
+                }
+                return Err("the background-cancel check did not return within 10 seconds".into());
+            }
             std::thread::sleep(std::time::Duration::from_millis(1));
         };
         assert!(
@@ -9457,10 +9487,15 @@ mod tests {
             if waited == first {
                 break status;
             }
-            assert!(
-                waited >= 0 && std::time::Instant::now() < deadline,
-                "the background-resume check did not return within 10 seconds"
-            );
+            if waited < 0 || std::time::Instant::now() >= deadline {
+                unsafe {
+                    libc::kill(first, libc::SIGKILL);
+                    libc::waitpid(first, std::ptr::null_mut(), 0);
+                    libc::close(master);
+                    libc::close(slave);
+                }
+                return Err("the background-resume check did not return within 10 seconds".into());
+            }
             std::thread::sleep(std::time::Duration::from_millis(1));
         };
         assert!(
