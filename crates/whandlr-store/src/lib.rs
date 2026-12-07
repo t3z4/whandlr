@@ -3770,6 +3770,15 @@ impl Store {
         // recorded below, so its redelivery no-ops on the alias
         // check instead of being re-evaluated.
         let order_key = msg.edit_order_key();
+        // Whether this delivery carries an explicit edit key:
+        // the fallback's ordering key is derived from the
+        // message timestamp when no edit timestamp rides along,
+        // so keyedness is the edit timestamp's presence, not
+        // the derived key. The merge discard scan records a
+        // body only for a keyed edit, so a fallback accept at
+        // an explicit key must say so, exactly as the normal
+        // edit path does.
+        let keyed = i64::from(msg.edit_timestamp_ms.is_some());
         let mut exact_replay = false;
         let mut replay_record: Option<String> = None;
         let mut kept_body: Option<String> = None;
@@ -4205,7 +4214,7 @@ impl Store {
                     tx.execute(
                         "UPDATE messages SET body = ?4, edited = 1, \
                          edit_ts = MAX(edit_ts, ?5), body_ts = ?5, kind = ?6, media_json = ?7, \
-                         edit_payload_hash = ?8, edit_payload_ts = ?5, \
+                         edit_payload_hash = ?8, edit_payload_ts = ?5, edit_keyed = ?9, \
                          media_from_edit = 1, media_legacy = 0 \
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                         params![
@@ -4217,6 +4226,7 @@ impl Store {
                             kind_str(msg.kind),
                             media_json,
                             delivery_payload_hash,
+                            keyed,
                         ],
                     )?;
                 } else {
@@ -4329,15 +4339,16 @@ impl Store {
                     } else {
                         tx.execute(
                             "UPDATE messages SET body = ?4, edited = 1, \
-                             edit_ts = MAX(edit_ts, ?5), body_ts = ?5, edit_payload_hash = NULL, \
-                             edit_payload_ts = NULL, media_legacy = 0 \
+                             edit_ts = MAX(edit_ts, ?5), body_ts = ?5, edit_keyed = ?6, \
+                             edit_payload_hash = NULL, edit_payload_ts = NULL, media_legacy = 0 \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                             params![
                                 session.as_str(),
                                 chat_jid.as_str(),
                                 target_id,
                                 body,
-                                order_key
+                                order_key,
+                                keyed
                             ],
                         )?;
                     }
@@ -4355,8 +4366,8 @@ impl Store {
                 "INSERT INTO messages \
                  (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
                   is_from_me, quoted_id, read_flag, edited, edit_ts, body_ts, \
-                  edit_payload_hash, edit_payload_ts, media_from_edit) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12, ?13, ?12, ?14)",
+                  edit_payload_hash, edit_payload_ts, media_from_edit, edit_keyed) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12, ?13, ?12, ?14, ?15)",
                 params![
                     session.as_str(),
                     chat_jid.as_str(),
@@ -4372,6 +4383,7 @@ impl Store {
                     order_key,
                     delivery_payload_hash,
                     i64::from(msg.media.is_some()),
+                    keyed,
                 ],
             )?;
         }
