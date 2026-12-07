@@ -1780,9 +1780,7 @@ fn daemon_stop_decision(pid_raw: Option<&str>, lock_held: bool) -> DaemonStopDec
 /// Returns the decision; the caller only signals on
 /// [`DaemonStopDecision::Signal`].
 fn daemon_stop_plan(dir: &std::path::Path) -> DaemonStopDecision {
-    daemon_stop_plan_with(dir, daemon_lock_held, |pid| {
-        daemon_pid_identity(dir, pid)
-    })
+    daemon_stop_plan_with(dir, daemon_lock_held, |pid| daemon_pid_identity(dir, pid))
 }
 
 /// The stop plan with its two local observations injected, so tests
@@ -6508,8 +6506,7 @@ mod tests {
     fn daemon_stop_plan_still_signals_a_persistently_held_lock() -> TestResult {
         let dir = guard_temp_dir("stop-held-lock");
         std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
-        let decision =
-            daemon_stop_plan_with(&dir, |_| true, |_| DaemonIdentity::IsDaemon);
+        let decision = daemon_stop_plan_with(&dir, |_| true, |_| DaemonIdentity::IsDaemon);
         assert!(
             matches!(decision, DaemonStopDecision::Signal(_)),
             "a lock held for the whole check still authorizes the signal, got {decision:?}"
@@ -6542,11 +6539,7 @@ mod tests {
         // later stop to retry.
         let dir = guard_temp_dir("stop-cannot-verify");
         std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
-        let decision = daemon_stop_plan_with(
-            &dir,
-            |_| true,
-            |_| DaemonIdentity::Unknown,
-        );
+        let decision = daemon_stop_plan_with(&dir, |_| true, |_| DaemonIdentity::Unknown);
         assert_eq!(
             decision,
             DaemonStopDecision::CannotVerify,
