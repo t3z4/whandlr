@@ -2870,8 +2870,10 @@ impl Store {
     /// whose shared memory is unavailable fails a read-only
     /// open, and its rows may still be there.
     pub fn session_exists_read_only(path: &std::path::Path, id: &SessionId) -> Option<bool> {
-        if !path.exists() {
-            return Some(false);
+        match path.try_exists() {
+            Ok(false) => return Some(false),
+            Ok(true) => {}
+            Err(_) => return None,
         }
         let conn =
             Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
