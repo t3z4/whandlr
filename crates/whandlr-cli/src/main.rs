@@ -3244,6 +3244,19 @@ fn ensure_owner_set_session_exists(dir: &Path, sid: &SessionId) -> CliResult<()>
     }
 }
 
+/// Warn when a session command falls back to the local registry
+/// because the REST client itself could not be built (for example
+/// a missing daemon certificate): no health request was sent, so
+/// the daemon may still be running and the local answer is a
+/// fallback, not the daemon's.
+fn warn_local_fallback_on_client_error(rest: &Rest) {
+    if let Err(err) = rest.client() {
+        eprintln!(
+            "warning: the daemon could not be checked over REST ({err}); showing the local registry instead"
+        );
+    }
+}
+
 async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResult<()> {
     match action {
         SessionCommand::Add { id, autostart } => {
@@ -3261,6 +3274,7 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 print_value(cli, &value, render_sessions);
                 Ok(())
             } else {
+                warn_local_fallback_on_client_error(rest);
                 let store = open_store(cli)?;
                 let records = store
                     .list_sessions()
@@ -3279,6 +3293,7 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 );
                 let value = json!({
                     "ok": true,
+                    "source": "local",
                     "data": { "items": page.items, "next_cursor": page.next_cursor },
                 });
                 print_value(cli, &value, render_sessions);
@@ -3292,13 +3307,18 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 print_value(cli, &value, render_sessions);
                 Ok(())
             } else {
+                warn_local_fallback_on_client_error(rest);
                 let store = open_store(cli)?;
                 let record = store
                     .session(&sid)
                     .map_err(|e| CliError::general(format!("reading session failed: {e}")))?;
                 match record {
                     Some(record) => {
-                        let value = json!({ "ok": true, "data": session_record_json(&record) });
+                        let value = json!({
+                            "ok": true,
+                            "source": "local",
+                            "data": session_record_json(&record)
+                        });
                         print_value(cli, &value, render_sessions);
                         Ok(())
                     }
@@ -3337,6 +3357,7 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 }
                 Ok(())
             } else {
+                warn_local_fallback_on_client_error(rest);
                 let store = open_store(cli)?;
                 let owner = store
                     .owner_jid(&sid)
@@ -3346,15 +3367,19 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                     .map_err(|e| CliError::general(format!("reading the owner lid failed: {e}")))?;
                 if cli.json {
                     // This branch reads the store directly with the
-                    // daemon stopped, so it is genuinely local-only
-                    // and may show the full owner number to the
-                    // operator. The LID is masked even here, the
-                    // same way audit targets are, because the local
-                    // owner view has no use for it in full. When the
-                    // daemon is running, the branch above goes through
-                    // REST and the owner arrives already masked.
+                    // daemon unreachable, so it is genuinely
+                    // local-only and may show the full owner number
+                    // to the operator. The LID is masked even here,
+                    // the same way audit targets are, because the
+                    // local owner view has no use for it in full.
+                    // When the daemon is running, the branch above
+                    // goes through REST and the owner arrives already
+                    // masked. The JSON carries the source so
+                    // automation can tell the local answer apart
+                    // from the daemon's.
                     let value = json!({
                         "ok": true,
+                        "source": "local",
                         "data": {
                             "session": sid.as_str(),
                             "owner_jid": owner.as_ref().map(|j| j.as_str()),
