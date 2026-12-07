@@ -17520,9 +17520,7 @@ mod tests {
         // row. The bypass rejects the target because the
         // fallback stores the keyed flag clear, even though the
         // recorded key is a real stanza-derived key.
-        let Some((store, session, chat, sender)) = fixtures() else {
-            return;
-        };
+        let (store, session, chat, sender) = fixtures().expect("edit recovery fixtures");
         let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
         store.upsert_message(&session, &ordinary).unwrap();
         let second = msg("m2", &chat, &sender, 100, Some("B"), false);
@@ -17609,9 +17607,7 @@ mod tests {
         // check and overwrites m2, even though the literal row
         // still holds that delivery's body at its key with its
         // media.
-        let Some((store, session, chat, sender)) = fixtures() else {
-            return;
-        };
+        let (store, session, chat, sender) = fixtures().expect("edit recovery fixtures");
         let png = MediaMeta {
             kind: MessageKind::Image,
             mime: Some("image/png".to_owned()),
@@ -17704,9 +17700,7 @@ mod tests {
         // retry through the literal row then passes the
         // target-written gate and recovers the alias target,
         // clearing its mark while the literal row stays pending.
-        let Some((store, session, chat, sender)) = fixtures() else {
-            return;
-        };
+        let (store, session, chat, sender) = fixtures().expect("edit recovery fixtures");
         let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
         store.upsert_message(&session, &ordinary).unwrap();
         let second = msg("m2", &chat, &sender, 100, Some("B"), false);
@@ -17819,9 +17813,7 @@ mod tests {
         // repeated retries. A recorded stanza-derived key is a
         // key: only a keyless write, with no recorded key at
         // all, stays refused.
-        let Some((store, session, _group, _sender)) = fixtures() else {
-            return;
-        };
+        let (store, session, _group, _sender) = fixtures().expect("edit recovery fixtures");
         let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
         let lid = Jid::parse("27170734866654@lid").unwrap();
         let pn_copy = msg("m1", &pn, &pn, 100, Some("original wording"), false);
@@ -17876,6 +17868,241 @@ mod tests {
         assert_eq!(outcome, EditOutcome::Duplicate);
         let snapshot = snapshot.expect("the stale retry must recover the merged survivor");
         assert_eq!(snapshot.id.0, "m1");
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn a_text_retry_does_not_collect_a_target_whose_body_write_supplied_media() {
+        // CodeRabbit review 6224394281 on PR #55: literal e2
+        // owes a text-only A at key 200999. After e2 becomes
+        // an alias for m2, a fallback edit writes A/PNG at key
+        // 200999 to m2, and a captionless PNG edit at key
+        // 300000 replaces m2's payload record while leaving
+        // its body key and writer intact. The text retry then
+        // passes the recorded-key check, and the payload check
+        // sees 300000 instead of 200999, so it recovers m2 and
+        // leaves e2 pending, even though the body at key
+        // 200999 was written by a media-bearing delivery, not
+        // by the text retry.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let png = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        };
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("B"), false);
+        store.upsert_message(&session, &second).unwrap();
+        // A text-only A at key 200999 on literal e2, still
+        // pending.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_999),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // An edit of m2 addressed with e2 as its edit id makes
+        // e2 an alias for m2 and leaves m2 holding B at key 100.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // A fallback edit without an edit timestamp writes
+        // A/PNG at the stanza-derived key 200999 through the
+        // alias to m2.
+        let mut media_edit = msg("e2", &chat, &sender, 200, Some("A"), false);
+        media_edit.kind = MessageKind::Image;
+        media_edit.media = Some(png.clone());
+        assert!(
+            store
+                .upsert_edited_message(&session, &media_edit, None)
+                .unwrap(),
+            "the fallback media write through the alias must store"
+        );
+        // A captionless PNG edit at key 300000 replaces m2's
+        // payload record but leaves its body key and writer.
+        let mut captionless = msg("e2", &chat, &sender, 200, None, false);
+        captionless.kind = MessageKind::Image;
+        captionless.media = Some(png.clone());
+        captionless.edit_timestamp_ms = Some(300_000);
+        assert!(
+            store
+                .upsert_edited_message(&session, &captionless, None)
+                .unwrap(),
+            "the captionless fallback write must store"
+        );
+        // The target still owes the announcement of the media
+        // delivery it accepted.
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET pending_publish = 1 \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm2'",
+                rusqlite::params![chat.as_str()],
+            )
+            .unwrap();
+        }
+        // The text retry recovers the literal row that still
+        // holds its text form, not the media-bearing target.
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_999),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot =
+            snapshot.expect("the text retry must recover the literal row that still holds it");
+        assert_eq!(
+            snapshot.id.0, "e2",
+            "the recovered snapshot names the literal row, not the media-bearing target"
+        );
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn a_text_retry_collects_a_target_whose_payload_was_replaced_at_the_same_key() {
+        // The payload check must not stop a text retry when
+        // the target's body was written by that text delivery
+        // and only its payload record was replaced at the same
+        // key: literal e2 owes a text-only A at key 200000,
+        // the fallback writes that text delivery to m2 through
+        // the alias, and a captionless PNG edit at the same key
+        // replaces m2's payload record. The retry must recover
+        // m2, since the body write supplied no media.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let png = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        };
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("B"), false);
+        store.upsert_message(&session, &second).unwrap();
+        // A text-only A at key 200000 on literal e2, still
+        // pending.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // An edit of m2 addressed with e2 as its edit id makes
+        // e2 an alias for m2 and leaves m2 holding B at key 100.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // The same text delivery reaches m2 through the
+        // fallback at key 200000.
+        let mut text_edit = msg("e2", &chat, &sender, 200, Some("A"), false);
+        text_edit.edit_timestamp_ms = Some(200_000);
+        assert!(
+            store
+                .upsert_edited_message(&session, &text_edit, None)
+                .unwrap(),
+            "the fallback text write through the alias must store"
+        );
+        // A captionless PNG edit at the same key replaces m2's
+        // payload record but leaves its body key and writer.
+        let mut captionless = msg("e2", &chat, &sender, 200, None, false);
+        captionless.kind = MessageKind::Image;
+        captionless.media = Some(png.clone());
+        captionless.edit_timestamp_ms = Some(200_000);
+        assert!(
+            store
+                .upsert_edited_message(&session, &captionless, None)
+                .unwrap(),
+            "the captionless fallback write must store"
+        );
+        // The target still owes the announcement of the text
+        // delivery it accepted.
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET pending_publish = 1 \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm2'",
+                rusqlite::params![chat.as_str()],
+            )
+            .unwrap();
+        }
+        // The text retry recovers the target that accepted it.
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the retry must recover the target that accepted it");
+        assert_eq!(
+            snapshot.id.0, "m2",
+            "the recovered snapshot names the target, not the literal row"
+        );
         assert_eq!(snapshot.body.as_deref(), Some("A"));
     }
 
