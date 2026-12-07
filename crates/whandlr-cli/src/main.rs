@@ -3181,7 +3181,7 @@ fn open_prompt_input() -> PromptInput {
     use std::os::unix::io::FromRawFd;
     let fd = unsafe {
         libc::open(
-            b"/dev/tty\0".as_ptr().cast(),
+            c"/dev/tty".as_ptr(),
             libc::O_RDONLY | libc::O_CLOEXEC,
         )
     };
