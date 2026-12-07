@@ -794,36 +794,141 @@ pub struct Daemon {
 /// recovered there, and the original keeps its journal when the
 /// session turns out absent. The -shm index is process-shared
 /// memory and is never copied; the copy rebuilds it from the WAL
-/// on open. The copy lives under the system temp dir and is
-/// removed right after the check; it briefly holds the same rows
-/// the data directory holds, for the same local user only.
+/// on open. The copy lives in a fresh owner-only directory under
+/// the system temp dir, created exclusively with an unpredictable
+/// name, and is removed when the check returns; it briefly holds
+/// the same rows the data directory holds, for the same local
+/// user only.
 /// Returns `None` when the copy cannot be built or opened, so the
 /// caller keeps refusing the start.
 fn required_session_in_recovered_copy(data_dir: &Path, required: &SessionId) -> Option<bool> {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "whandlr-required-session-{}-{n}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).ok()?;
+    let dir = create_recovery_dir()?;
     let db_path = data_dir.join("whandlr.db");
-    let copy_db = dir.join("whandlr.db");
+    if !is_regular_file_nonblocking(&db_path) {
+        return None;
+    }
+    let copy_db = dir.0.join("whandlr.db");
     std::fs::copy(&db_path, &copy_db).ok()?;
     for suffix in ["db-journal", "db-wal"] {
         let sidecar = db_path.with_extension(suffix);
-        if sidecar.exists() && std::fs::copy(&sidecar, copy_db.with_extension(suffix)).is_err() {
-            let _ = std::fs::remove_dir_all(&dir);
-            return None;
+        if sidecar.exists() {
+            if !is_regular_file_nonblocking(&sidecar) {
+                return None;
+            }
+            if std::fs::copy(&sidecar, copy_db.with_extension(suffix)).is_err() {
+                return None;
+            }
         }
     }
-    let found = Store::open(&copy_db)
+    Store::open(&copy_db)
         .ok()
         .and_then(|store| store.session(required).ok())
-        .map(|row| row.is_some());
-    let _ = std::fs::remove_dir_all(&dir);
-    found
+        .map(|row| row.is_some())
+}
+
+/// A throwaway recovery directory, removed when it drops, so a
+/// panic or an early return cannot leave the copied store behind.
+struct RecoveryDir(std::path::PathBuf);
+
+impl Drop for RecoveryDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Create a fresh recovery directory under the system temp dir:
+/// an exclusive, owner-only directory with an unpredictable name.
+/// A pre-existing path is never adopted or removed: creation
+/// fails when the name is taken, and the caller tries another
+/// name. The mode is set at creation and tightened right after,
+/// so no umask can leave the directory readable by another
+/// local user before the copy lands in it.
+fn create_recovery_dir() -> Option<RecoveryDir> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..16 {
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "whandlr-required-session-{}-{n}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        #[cfg(unix)]
+        let created = {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)
+        };
+        #[cfg(not(unix))]
+        let created = std::fs::create_dir(&dir);
+        match created {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                        .is_err()
+                    {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return None;
+                    }
+                }
+                return Some(RecoveryDir(dir));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Whether `path` is a regular file, checked without blocking:
+/// opening a FIFO for reading would block forever, so the open
+/// uses O_NONBLOCK and the opened handle is verified regular,
+/// the same guard the read-only probe in whandlr-store uses.
+/// Anything else (missing, a symlink to a FIFO, a device, a
+/// directory) reads as not regular, so the caller refuses
+/// instead of hanging in a copy.
+#[cfg(unix)]
+fn is_regular_file_nonblocking(path: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    file.metadata().map(|meta| meta.is_file()).unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_regular_file_nonblocking(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file())
+        .unwrap_or(false)
+}
+
+/// Record a keep-dir retention in the kept directory itself:
+/// the session id, the reason, and the time, so a later full
+/// deletion can find the orphaned directory and know which
+/// removed session it belonged to. A directory that was swapped
+/// for a symlink is never written through: the marker goes only
+/// into a real directory.
+fn leave_retained_marker(dir: &Path, id: &SessionId) {
+    let is_real_dir = matches!(std::fs::symlink_metadata(dir), Ok(meta) if meta.is_dir());
+    if !is_real_dir {
+        return;
+    }
+    let retained_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = std::fs::write(
+        dir.join(".whandlr-retained"),
+        format!(
+            "session: {}\nretained_by: session_remove_keep_dir\nretained_unix: {retained_unix}\n",
+            id.as_str()
+        ),
+    );
 }
 
 impl Daemon {
@@ -1650,7 +1755,10 @@ impl Daemon {
     /// the failed-add cleanup for a session directory that
     /// pre-existed the run: only the registry row and in-memory
     /// state go, so a directory that may hold another session's
-    /// credentials survives. A caller that created the directory
+    /// credentials survives. A `.whandlr-retained` record is left
+    /// in the kept directory naming the removed session, so the
+    /// leftover credentials can be found again for a full
+    /// deletion retry. A caller that created the directory
     /// itself must use `remove_session` instead.
     pub async fn remove_session_keep_dir(
         &self,
@@ -1723,6 +1831,16 @@ impl Daemon {
             }
         }
         self.store.remove_session(id)?;
+        // A keep-dir removal leaves the directory on disk with no
+        // registry row behind: record the retention in the
+        // directory itself, so the leftover credentials can be
+        // found again for a full deletion retry instead of sitting
+        // orphaned with no trace of which session they belonged
+        // to. Best effort: an unwritable directory must not fail
+        // a removal that already dropped the row.
+        if keep_dir {
+            leave_retained_marker(&self.session_dir(id), id);
+        }
         lock(&self.pairing_attempts).remove(id);
         lock(&self.policies).remove(id);
         lock(&self.hub).remove(id);
