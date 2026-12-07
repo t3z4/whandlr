@@ -6291,6 +6291,9 @@ mod tests {
         }
         // Rename the sessions id column too, so the probe's id
         // query fails as well: the probe must reach its None path.
+        // The schema text appears twice in the file, the live row
+        // and a stale copy on a freelist page, so every occurrence
+        // is renamed, the way the own_jid rename above does it.
         let id_needle = b"sessions (\n    id TEXT PRIMARY KEY";
         let id_positions: Vec<usize> = bytes
             .windows(id_needle.len())
@@ -6298,13 +6301,16 @@ mod tests {
             .filter(|(_, window)| *window == id_needle)
             .map(|(at, _)| at)
             .collect();
-        assert_eq!(
-            id_positions.len(),
-            1,
-            "the sessions id column must appear exactly once"
+        assert!(
+            !id_positions.is_empty(),
+            "the schema text must name the sessions id column"
         );
-        let col = id_positions[0] + id_needle.len() - "id TEXT PRIMARY KEY".len();
-        bytes[col..col + 2].copy_from_slice(b"ix");
+        for at in id_positions {
+            let col = at + id_needle.len() - "id TEXT PRIMARY KEY".len();
+            if let Some(slot) = bytes.get_mut(col..col + 2) {
+                slot.copy_from_slice(b"ix");
+            }
+        }
         std::fs::write(&db, &bytes)?;
         let _ = std::fs::remove_file(dir.join("whandlr.db-wal"));
         let _ = std::fs::remove_file(dir.join("whandlr.db-shm"));
