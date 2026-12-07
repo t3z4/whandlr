@@ -153,7 +153,12 @@ fn offline_owner_is_masked_when_the_lock_cannot_be_judged() {
     // not running and the lock state alone decides this.
     let dir = temp_dir("owner-lock-indeterminate");
     bind_owner(&dir);
-    std::os::unix::fs::symlink("/nonexistent-whandlr-lock", dir.join("daemon.lock"))
+    // A self-referential symlink inside the test directory: opening
+    // it fails with too many levels of symbolic links regardless of
+    // the test user's privileges, and it creates no file outside the
+    // temporary directory. An absolute target would let a privileged
+    // test user create the target and acquire the lock there.
+    std::os::unix::fs::symlink("daemon.lock", dir.join("daemon.lock"))
         .expect("link daemon.lock");
 
     let text = run(&dir, false, &["session", "owner", SESSION]);
