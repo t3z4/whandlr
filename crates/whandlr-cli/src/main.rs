@@ -1769,14 +1769,31 @@ fn daemon_stop_decision(pid_raw: Option<&str>, lock_held: bool) -> DaemonStopDec
     }
 }
 
+/// Whether the daemon lock is held by a persistent holder. Display
+/// probes such as `session owner` briefly take the lock to tell a
+/// running daemon from a stopped one, so a single observation can
+/// catch a probe mid-flight and mistake it for a running daemon.
+/// A probe lets go within microseconds; a running daemon holds the
+/// lock for its lifetime, so a second look after a short delay
+/// tells them apart.
+fn daemon_lock_held_persistently(dir: &std::path::Path) -> bool {
+    if !daemon_lock_held(dir) {
+        return false;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    daemon_lock_held(dir)
+}
+
 /// Read the local daemon state for `dir` and apply the side effect the
 /// decision calls for before any signal: a stale pid file is removed.
+/// The lock observation is the persistent one above, so a display
+/// probe holding the lock for a moment can never authorize a signal.
 /// Returns the decision; the caller only signals on
 /// [`DaemonStopDecision::Signal`].
 fn daemon_stop_plan(dir: &std::path::Path) -> DaemonStopDecision {
     let pid_path = dir.join("daemon.pid");
     let raw = read_file_guarded(&pid_path).ok();
-    let decision = daemon_stop_decision(raw.as_deref(), daemon_lock_held(dir));
+    let decision = daemon_stop_decision(raw.as_deref(), daemon_lock_held_persistently(dir));
     if decision == DaemonStopDecision::StalePidFile {
         let _ = std::fs::remove_file(&pid_path);
     }
