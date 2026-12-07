@@ -548,15 +548,44 @@ pub fn merge_seq(persisted: u64, memory: u64) -> u64 {
 /// Edits are applied with the delivery's own stanza timestamp as
 /// the ordering key, so an edit that was made earlier cannot
 /// overwrite a later edit whichever path persists it first.
-/// Returns `Ok(false)` when nothing was stored (the bodyless
-/// edit case), `Ok(true)` when the message is in the store.
-/// Shared by the actor's event route and the adapter channel
-/// overflow fallback, so both paths persist edits the same way.
+/// Returns the message to publish, or `None` when nothing may be
+/// published (a bodyless edit, or a delivery the store refused).
+/// For an applied edit the message to publish is the delivery
+/// with its body, kind, and media taken from the stored row, so
+/// subscribers receive the message as the store holds it: a text
+/// form edit of an image stores the new caption and keeps the
+/// image, and the event must announce that image, not the text
+/// form as received. Shared by the actor's event route and the
+/// adapter channel overflow fallback, so both paths persist
+/// edits the same way.
 fn persist_incoming_message(
     store: &Store,
     session: &SessionId,
     message: &NormalizedMessage,
-) -> Result<bool, whandlr_store::StoreError> {
+) -> Result<Option<NormalizedMessage>, whandlr_store::StoreError> {
+    persist_incoming_message_impl(store, session, message, true)
+}
+
+/// The persist half of `persist_incoming_message` for the
+/// overflow fallback, which publishes nothing: the edit writes
+/// run through the outcome only store entry points, so they do
+/// not perform or depend on the snapshot read the publishing
+/// route needs.
+fn persist_incoming_message_only(
+    store: &Store,
+    session: &SessionId,
+    message: &NormalizedMessage,
+) -> Result<(), whandlr_store::StoreError> {
+    persist_incoming_message_impl(store, session, message, false)?;
+    Ok(())
+}
+
+fn persist_incoming_message_impl(
+    store: &Store,
+    session: &SessionId,
+    message: &NormalizedMessage,
+    want_snapshot: bool,
+) -> Result<Option<NormalizedMessage>, whandlr_store::StoreError> {
     if let Some(edit_of) = &message.edit_of {
         let body = match message.body.as_deref() {
             Some(body) => body,
@@ -567,7 +596,7 @@ fn persist_incoming_message(
                     target = %edit_of.0,
                     "incoming secret encrypted edit cannot be decrypted without the edited message secret; edit not applied"
                 );
-                return Ok(false);
+                return Ok(None);
             }
         };
         let edit_id = if edit_of == &message.id {
@@ -576,21 +605,58 @@ fn persist_incoming_message(
             Some(&message.id)
         };
         store.learn_message_pairings(session, message)?;
-        match store.apply_edit_detailed(
-            session,
-            &message.chat_jid,
-            edit_of,
-            body,
-            edit_id,
-            Some(message.edit_order_key()),
-        )? {
-            whandlr_store::EditOutcome::Applied => return Ok(true),
+        // The delivery describes the edited message in full, media
+        // included, and the store applies the delivery's kind and
+        // media alongside the body when it carries them. What
+        // subscribers receive is the message as the edit's own
+        // transaction left it, which the store returns with the
+        // outcome: a delivery that carries no media description
+        // leaves the stored kind and media standing, and the
+        // event announces those, not the form the delivery
+        // arrived in, and never a later edit's content picked up
+        // by a separate read.
+        let (outcome, snapshot) = if want_snapshot {
+            store.apply_edit_delivery_snapshot(
+                session,
+                &message.chat_jid,
+                edit_of,
+                body,
+                edit_id,
+                Some(message.edit_order_key()),
+                message.kind,
+                message.media.as_ref(),
+            )?
+        } else {
+            (
+                store.apply_edit_delivery(
+                    session,
+                    &message.chat_jid,
+                    edit_of,
+                    body,
+                    edit_id,
+                    Some(message.edit_order_key()),
+                    message.kind,
+                    message.media.as_ref(),
+                )?,
+                None,
+            )
+        };
+        match outcome {
+            whandlr_store::EditOutcome::Applied => {
+                // Without a snapshot (the persist only route)
+                // the delivery itself stands in; that route
+                // publishes nothing, so the value is discarded.
+                return Ok(match snapshot {
+                    Some(stored) => Some(event_message(message, &stored)),
+                    None => Some(message.clone()),
+                });
+            }
             // A stale or duplicate edit changed nothing in the
             // store, so the delivery is not published either:
             // subscribers must not see a body the store refused
             // or already had.
-            whandlr_store::EditOutcome::Stale => return Ok(false),
-            whandlr_store::EditOutcome::Duplicate => return Ok(false),
+            whandlr_store::EditOutcome::Stale => return Ok(None),
+            whandlr_store::EditOutcome::Duplicate => return Ok(None),
             whandlr_store::EditOutcome::Missing => {}
         }
         let mut fallback = message.clone();
@@ -599,16 +665,64 @@ fn persist_incoming_message(
         // One store operation, one transaction: the insert, the
         // edited marker and the alias commit together, so the
         // fallback row can never be left unmarked. The fallback
-        // reports whether this edit's body was stored: a refusal
-        // (a newer edit landed in between, or this edit already
-        // landed) publishes nothing, exactly like the stale path
-        // above.
-        return store.upsert_edited_message(session, &fallback, edit_id);
+        // reports whether this edit's body was stored, with the
+        // row as its transaction left it: a refusal (a newer edit
+        // landed in between, or this edit already landed)
+        // publishes nothing, exactly like the stale path above.
+        let (stored, snapshot) = if want_snapshot {
+            store.upsert_edited_message_snapshot(session, &fallback, edit_id)?
+        } else {
+            (
+                store.upsert_edited_message(session, &fallback, edit_id)?,
+                None,
+            )
+        };
+        if stored {
+            return Ok(match snapshot {
+                Some(row) => Some(event_message(message, &row)),
+                None => Some(message.clone()),
+            });
+        }
+        return Ok(None);
     }
-    // A plain delivery publishes only when its body is the body
-    // now stored: a replay whose body a marked edit rejected must
-    // not be published with a body the store does not hold.
-    store.upsert_message(session, message)
+    // A plain delivery publishes only when its body, kind, and
+    // media are the ones now stored: a replay whose content a
+    // marked edit rejected must not be published with content
+    // the store does not hold. A delivery the store did not
+    // take whole can still have changed the stored content (a
+    // redelivery completing a marked row's inherited media
+    // description): that committed enrichment publishes with
+    // the stored content, like an applied edit.
+    let (stored, enriched) = if want_snapshot {
+        store.upsert_message_snapshot(session, message)?
+    } else {
+        (store.upsert_message(session, message)?, None)
+    };
+    if stored {
+        return Ok(Some(message.clone()));
+    }
+    if let Some(snapshot) = enriched {
+        return Ok(Some(event_message(message, &snapshot)));
+    }
+    Ok(None)
+}
+
+/// The message to publish for an applied edit: the delivery,
+/// with its body, kind, and media taken from the row as the
+/// edit's own transaction left it, so every content field
+/// subscribers read is the stored one for this edit. The
+/// delivery's own identity (its id, its edit reference, its
+/// timestamps) stands, so the event names the edit it always
+/// named.
+fn event_message(
+    delivered: &NormalizedMessage,
+    stored: &whandlr_store::EditSnapshot,
+) -> NormalizedMessage {
+    let mut published = delivered.clone();
+    published.body = stored.body.clone();
+    published.kind = stored.kind;
+    published.media = stored.media.clone();
+    published
 }
 
 pub fn initial_state_from_persisted(persisted: Option<&str>) -> SessionState {
@@ -836,7 +950,8 @@ impl SessionActor {
     fn handle_event(&mut self, event: NormalizedEvent) {
         match event.kind {
             EventKind::MessageNew => {
-                if let Some(message) = &event.message {
+                let mut event = event;
+                if let Some(message) = event.message.clone() {
                     // Store first: an event whose message cannot
                     // be persisted is not published, so subscribers
                     // never see a message the store does not have.
@@ -844,9 +959,12 @@ impl SessionActor {
                     // it is not published either: subscribers
                     // cannot rely on the store for an event that
                     // names a message the store never recorded.
-                    match persist_incoming_message(&self.store, &self.id, message) {
-                        Ok(true) => {}
-                        Ok(false) => return,
+                    // What is published is the message as the
+                    // store holds it, which the persist step
+                    // returns.
+                    match persist_incoming_message(&self.store, &self.id, &message) {
+                        Ok(Some(stored)) => event.message = Some(stored),
+                        Ok(None) => return,
                         Err(err) => {
                             let kind = match &err {
                                 whandlr_store::StoreError::Sqlite(_) => "sqlite",
@@ -988,7 +1106,7 @@ impl SessionActor {
                         // row, drop an edit of a marked message,
                         // and store a bodyless envelope the actor
                         // route suppresses.
-                        let _ = persist_incoming_message(&sink_store, &sink_session, message);
+                        let _ = persist_incoming_message_only(&sink_store, &sink_session, message);
                     }
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -2512,7 +2630,9 @@ mod tests {
             edit_of: Some(MessageId("m1".to_owned())),
             edit_timestamp_ms: None,
         };
-        assert!(!persist_incoming_message(&store, &id, &bodyless).unwrap());
+        assert!(persist_incoming_message(&store, &id, &bodyless)
+            .unwrap()
+            .is_none());
         let chats = store.list_chats(&id, 10, false, None).unwrap();
         assert_eq!(
             chats.len(),
@@ -2675,6 +2795,543 @@ mod tests {
             .unwrap()
             .expect("the target must be stored");
         assert_eq!(fetched.body.as_deref(), Some("edited wording"));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn media_event(
+        id: &SessionId,
+        chat: &Jid,
+        msg_id: &str,
+        caption: Option<&str>,
+        kind: MessageKind,
+        media: Option<whandlr_core::MediaMeta>,
+        edit_of: Option<&str>,
+        ts: i64,
+    ) -> NormalizedEvent {
+        let message = NormalizedMessage {
+            id: MessageId(msg_id.to_owned()),
+            chat_jid: chat.clone(),
+            sender_jid: chat.clone(),
+            timestamp_unix: ts,
+            kind,
+            body: caption.map(str::to_owned),
+            media,
+            is_from_me: false,
+            quoted_id: None,
+            sender_alt: None,
+            recipient_alt: None,
+            edit_of: edit_of.map(|target| MessageId(target.to_owned())),
+            edit_timestamp_ms: None,
+        };
+        let mut event = NormalizedEvent::new(id.clone(), EventKind::MessageNew, ts);
+        event.message = Some(message);
+        event
+    }
+
+    fn image_meta(size: u64, mime: &str) -> whandlr_core::MediaMeta {
+        whandlr_core::MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some(mime.to_owned()),
+            size_bytes: Some(size),
+            file_name: None,
+        }
+    }
+
+    fn video_meta(size: u64, mime: &str) -> whandlr_core::MediaMeta {
+        whandlr_core::MediaMeta {
+            kind: MessageKind::Video,
+            mime: Some(mime.to_owned()),
+            size_bytes: Some(size),
+            file_name: None,
+        }
+    }
+
+    #[test]
+    fn actor_media_edit_publishes_the_media_the_store_keeps() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let mut rx = actor.hub.subscribe();
+        actor.handle_event(media_event(
+            &id,
+            &chat,
+            "m1",
+            Some("old caption"),
+            MessageKind::Image,
+            Some(image_meta(100, "image/jpeg")),
+            None,
+            100,
+        ));
+        assert!(rx.try_recv().is_ok(), "the original must publish");
+        // A protocol edit of the media message: the envelope
+        // carries the new caption and the edited message's own
+        // media description, here of a different kind than the
+        // original, so the kind assertion below can catch a
+        // stale stored kind. The published event must match what
+        // the store keeps for the message, media included: a
+        // subscriber that fetches the stored message after this
+        // event must see the same media the event announced.
+        actor.handle_event(media_event(
+            &id,
+            &chat,
+            "edit-1",
+            Some("new caption"),
+            MessageKind::Video,
+            Some(video_meta(200, "video/mp4")),
+            Some("m1"),
+            200,
+        ));
+        let published = rx.try_recv().expect("the applied edit must publish");
+        let announced = published.message.expect("the event carries a message");
+        let fetched = store
+            .get_message(&id, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("new caption"));
+        assert_eq!(
+            announced.body, fetched.body,
+            "the published caption must be the stored caption"
+        );
+        assert_eq!(
+            announced.kind, fetched.kind,
+            "the published kind must be the stored kind"
+        );
+        assert_eq!(
+            announced.media, fetched.media,
+            "the published media must be the stored media"
+        );
+        assert_eq!(
+            fetched.media,
+            Some(video_meta(200, "video/mp4")),
+            "the store must keep the edited message's media"
+        );
+        assert_eq!(
+            fetched.kind,
+            MessageKind::Video,
+            "the store must keep the edited message's kind"
+        );
+    }
+
+    #[test]
+    fn actor_text_form_edit_publishes_the_stored_kind_and_media() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let mut rx = actor.hub.subscribe();
+        actor.handle_event(media_event(
+            &id,
+            &chat,
+            "m1",
+            Some("old caption"),
+            MessageKind::Image,
+            Some(image_meta(100, "image/jpeg")),
+            None,
+            100,
+        ));
+        assert!(rx.try_recv().is_ok(), "the original must publish");
+        // A text form edit of the image: the delivery carries
+        // the new caption and no media description, so the store
+        // keeps the image and its media. The published event
+        // must announce the message as the store holds it, kind
+        // and media included, not the text form delivery as
+        // received.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-1",
+            Some("new caption"),
+            Some("m1"),
+            200,
+        ));
+        let published = rx.try_recv().expect("the applied edit must publish");
+        let announced = published.message.expect("the event carries a message");
+        let fetched = store
+            .get_message(&id, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("new caption"));
+        assert_eq!(fetched.kind, MessageKind::Image);
+        assert_eq!(
+            announced.kind, fetched.kind,
+            "the published kind must be the stored kind"
+        );
+        assert_eq!(
+            announced.media, fetched.media,
+            "the published media must be the stored media"
+        );
+        assert_eq!(
+            announced.body, fetched.body,
+            "the published caption must be the stored caption"
+        );
+    }
+
+    #[test]
+    fn actor_plain_redelivery_publishes_a_committed_metadata_enrichment() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let mut rx = actor.hub.subscribe();
+        // An image with a size but no file name, then a caption
+        // edit: the media stays the inherited original's.
+        actor.handle_event(media_event(
+            &id,
+            &chat,
+            "m1",
+            Some("caption a"),
+            MessageKind::Image,
+            Some(image_meta(100, "image/jpeg")),
+            None,
+            100,
+        ));
+        assert!(rx.try_recv().is_ok(), "the original must publish");
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-1",
+            Some("caption b"),
+            Some("m1"),
+            200,
+        ));
+        assert!(rx.try_recv().is_ok(), "the caption edit must publish");
+        // A plain redelivery of the edited message whose media
+        // description supplies the file name but omits the size:
+        // the store commits the enrichment (the file name lands,
+        // the size stands), and the enriched stored content is
+        // what subscribers must receive.
+        let mut enriched = image_meta(100, "image/jpeg");
+        enriched.size_bytes = None;
+        enriched.file_name = Some("photo.jpg".to_owned());
+        actor.handle_event(media_event(
+            &id,
+            &chat,
+            "m1",
+            Some("caption b"),
+            MessageKind::Image,
+            Some(enriched),
+            None,
+            300,
+        ));
+        let published = rx.try_recv().expect("a committed enrichment must publish");
+        let announced = published.message.expect("the event carries a message");
+        let fetched = store
+            .get_message(&id, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        let stored_media = fetched.media.expect("the stored message has media");
+        assert_eq!(stored_media.file_name.as_deref(), Some("photo.jpg"));
+        assert_eq!(stored_media.size_bytes, Some(100));
+        assert_eq!(
+            announced.media,
+            Some(stored_media),
+            "the published media must be the enriched stored media"
+        );
+    }
+
+    #[test]
+    fn actor_same_id_media_edit_publishes_the_media_the_store_keeps() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let mut rx = actor.hub.subscribe();
+        actor.handle_event(media_event(
+            &id,
+            &chat,
+            "m1",
+            Some("old caption"),
+            MessageKind::Image,
+            Some(image_meta(100, "image/jpeg")),
+            None,
+            100,
+        ));
+        assert!(rx.try_recv().is_ok(), "the original must publish");
+        // The same id form of a media edit: the delivery is the
+        // edited form of the message under its own id, carrying
+        // the edited media description alongside the new caption.
+        actor.handle_event(media_event(
+            &id,
+            &chat,
+            "m1",
+            Some("new caption"),
+            MessageKind::Image,
+            Some(image_meta(200, "image/png")),
+            Some("m1"),
+            200,
+        ));
+        let published = rx.try_recv().expect("the applied edit must publish");
+        let announced = published.message.expect("the event carries a message");
+        let fetched = store
+            .get_message(&id, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("new caption"));
+        assert_eq!(
+            announced.media, fetched.media,
+            "the published media must be the stored media"
+        );
+        assert_eq!(
+            fetched.media,
+            Some(image_meta(200, "image/png")),
+            "the store must keep the edited message's media"
+        );
+    }
+
+    #[test]
+    fn actor_plain_replay_does_not_roll_back_an_applied_media_edit() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let mut rx = actor.hub.subscribe();
+        actor.handle_event(media_event(
+            &id,
+            &chat,
+            "m1",
+            Some("old caption"),
+            MessageKind::Image,
+            Some(image_meta(100, "image/jpeg")),
+            None,
+            100,
+        ));
+        assert!(rx.try_recv().is_ok(), "the original must publish");
+        actor.handle_event(media_event(
+            &id,
+            &chat,
+            "edit-1",
+            Some("new caption"),
+            MessageKind::Image,
+            Some(image_meta(200, "image/png")),
+            Some("m1"),
+            200,
+        ));
+        assert!(rx.try_recv().is_ok(), "the applied edit must publish");
+        // A plain redelivery of the pre-edit original: the store
+        // protects the edited caption, and the edited media must
+        // stand with it. Nothing may be published for the replay,
+        // and the stored record must not come back mixed (edited
+        // caption paired with the pre-edit media).
+        actor.handle_event(media_event(
+            &id,
+            &chat,
+            "m1",
+            Some("old caption"),
+            MessageKind::Image,
+            Some(image_meta(100, "image/jpeg")),
+            None,
+            100,
+        ));
+        assert!(rx.try_recv().is_err(), "the replay must not be published");
+        let fetched = store
+            .get_message(&id, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("new caption"));
+        assert_eq!(
+            fetched.media,
+            Some(image_meta(200, "image/png")),
+            "the replay must not roll back the media the edit stored"
+        );
+    }
+
+    #[test]
+    fn actor_media_only_replay_with_an_unchanged_caption_is_not_published() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let mut rx = actor.hub.subscribe();
+        actor.handle_event(media_event(
+            &id,
+            &chat,
+            "m1",
+            Some("same caption"),
+            MessageKind::Image,
+            Some(image_meta(100, "image/jpeg")),
+            None,
+            100,
+        ));
+        assert!(rx.try_recv().is_ok(), "the original must publish");
+        // An edit that changes only the media: the caption is
+        // untouched, so a body only comparison cannot tell the
+        // edited message from the original.
+        actor.handle_event(media_event(
+            &id,
+            &chat,
+            "edit-1",
+            Some("same caption"),
+            MessageKind::Image,
+            Some(image_meta(200, "image/png")),
+            Some("m1"),
+            200,
+        ));
+        assert!(rx.try_recv().is_ok(), "the applied edit must publish");
+        // A plain redelivery of the original: its caption matches
+        // the stored caption, but its media is the pre-edit media
+        // the store no longer holds, so it must not be published.
+        actor.handle_event(media_event(
+            &id,
+            &chat,
+            "m1",
+            Some("same caption"),
+            MessageKind::Image,
+            Some(image_meta(100, "image/jpeg")),
+            None,
+            100,
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "a replay whose media the store does not hold must not be published"
+        );
+        let fetched = store
+            .get_message(&id, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(
+            fetched.media,
+            Some(image_meta(200, "image/png")),
+            "the store must keep the edited media"
+        );
+    }
+
+    #[test]
+    fn actor_same_id_media_only_edit_at_the_same_key_still_applies() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let mut rx = actor.hub.subscribe();
+        actor.handle_event(media_event(
+            &id,
+            &chat,
+            "m1",
+            Some("same caption"),
+            MessageKind::Image,
+            Some(image_meta(100, "image/jpeg")),
+            None,
+            100,
+        ));
+        assert!(rx.try_recv().is_ok(), "the original must publish");
+        actor.handle_event(media_event(
+            &id,
+            &chat,
+            "m1",
+            Some("same caption"),
+            MessageKind::Image,
+            Some(image_meta(200, "image/png")),
+            Some("m1"),
+            200,
+        ));
+        assert!(rx.try_recv().is_ok(), "the first edit must publish");
+        // A second same id edit in the same second, with the same
+        // caption but different media: the ordering key and the
+        // caption match the first edit, but the media does not, so
+        // it is a distinct edit, not an exact replay, and it must
+        // apply and publish.
+        actor.handle_event(media_event(
+            &id,
+            &chat,
+            "m1",
+            Some("same caption"),
+            MessageKind::Image,
+            Some(image_meta(300, "image/gif")),
+            Some("m1"),
+            200,
+        ));
+        assert!(
+            rx.try_recv().is_ok(),
+            "a media only edit at the same key must publish"
+        );
+        let fetched = store
+            .get_message(&id, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(
+            fetched.media,
+            Some(image_meta(300, "image/gif")),
+            "the store must keep the second edit's media"
+        );
+    }
+
+    #[test]
+    fn actor_redelivered_media_only_edit_does_not_roll_back_the_newer_media() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let mut rx = actor.hub.subscribe();
+        actor.handle_event(media_event(
+            &id,
+            &chat,
+            "m1",
+            Some("same caption"),
+            MessageKind::Image,
+            Some(image_meta(100, "image/jpeg")),
+            None,
+            100,
+        ));
+        assert!(rx.try_recv().is_ok(), "the original must publish");
+        // Two media only edits in the same second, same caption:
+        // both are distinct edits and both apply.
+        actor.handle_event(media_event(
+            &id,
+            &chat,
+            "m1",
+            Some("same caption"),
+            MessageKind::Image,
+            Some(image_meta(200, "image/png")),
+            Some("m1"),
+            200,
+        ));
+        assert!(rx.try_recv().is_ok(), "the first edit must publish");
+        actor.handle_event(media_event(
+            &id,
+            &chat,
+            "m1",
+            Some("same caption"),
+            MessageKind::Image,
+            Some(image_meta(300, "image/gif")),
+            Some("m1"),
+            200,
+        ));
+        assert!(rx.try_recv().is_ok(), "the second edit must publish");
+        // A redelivery of the first edit: its payload was
+        // discarded when the second edit replaced it at the same
+        // key, so it must be refused, not applied again over the
+        // newer media.
+        actor.handle_event(media_event(
+            &id,
+            &chat,
+            "m1",
+            Some("same caption"),
+            MessageKind::Image,
+            Some(image_meta(200, "image/png")),
+            Some("m1"),
+            200,
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "a redelivered discarded edit must not be published"
+        );
+        let fetched = store
+            .get_message(&id, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(
+            fetched.media,
+            Some(image_meta(300, "image/gif")),
+            "the store must keep the newer edit's media"
+        );
     }
 
     #[test]
@@ -3083,7 +3740,9 @@ mod tests {
             edit_of: Some(MessageId("m9".to_owned())),
             edit_timestamp_ms: None,
         };
-        assert!(persist_incoming_message(&store, &id, &edit).unwrap());
+        assert!(persist_incoming_message(&store, &id, &edit)
+            .unwrap()
+            .is_some());
         let fetched = store
             .get_message(&id, &chat, &MessageId("m9".to_owned()))
             .unwrap()
@@ -3095,9 +3754,35 @@ mod tests {
         bodyless.id = MessageId("edit-9".to_owned());
         bodyless.body = None;
         bodyless.edit_of = Some(MessageId("m9".to_owned()));
-        assert!(!persist_incoming_message(&store, &id, &bodyless).unwrap());
+        assert!(persist_incoming_message(&store, &id, &bodyless)
+            .unwrap()
+            .is_none());
         let messages = store.list_messages(&id, &chat, 10, None).unwrap();
         assert_eq!(messages.len(), 1, "a bodyless envelope must store nothing");
+        // The persist only entry point the overflow sink itself
+        // calls routes the same cases the same way: a missing
+        // target edit lands under its target, and a bodyless
+        // envelope stores nothing.
+        let mut edit2 = edit.clone();
+        edit2.id = MessageId("edit-8".to_owned());
+        edit2.edit_of = Some(MessageId("m10".to_owned()));
+        edit2.body = Some("second unseen wording".to_owned());
+        persist_incoming_message_only(&store, &id, &edit2).unwrap();
+        let fetched = store
+            .get_message(&id, &chat, &MessageId("m10".to_owned()))
+            .unwrap()
+            .expect("the persist only edit must be stored under the target id");
+        assert_eq!(fetched.body.as_deref(), Some("second unseen wording"));
+        let mut bodyless2 = edit2.clone();
+        bodyless2.id = MessageId("edit-10".to_owned());
+        bodyless2.body = None;
+        persist_incoming_message_only(&store, &id, &bodyless2).unwrap();
+        let messages = store.list_messages(&id, &chat, 10, None).unwrap();
+        assert_eq!(
+            messages.len(),
+            2,
+            "a bodyless envelope must store nothing on the persist only route either"
+        );
     }
 
     #[test]
