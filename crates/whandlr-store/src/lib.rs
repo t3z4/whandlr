@@ -297,6 +297,7 @@ CREATE TABLE IF NOT EXISTS messages (
     edit_payload_ts INTEGER,
     edit_keyed INTEGER,
     media_from_edit INTEGER NOT NULL DEFAULT 0,
+    pending_publish INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session, chat_jid, id)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_chat_ts
@@ -794,7 +795,7 @@ fn merge_lid_thread(
              edit_ts = MAX(edit_ts, (\
              SELECT dup.edit_ts FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id)), \
-             edited = 1, winner_rowid = 0 \
+             edited = 1, winner_rowid = 0, pending_publish = 1 \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND EXISTS (SELECT 1 FROM messages AS dup \
                        WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
@@ -1197,7 +1198,7 @@ fn merge_lid_thread(
              ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
                            THEN cand.winner_rowid ELSE cand.rowid END ASC \
              LIMIT 1), \
-             edited = 2 \
+             edited = 2, pending_publish = 1 \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND messages.edited IN (0, 2) \
            AND EXISTS (SELECT 1 FROM messages AS dup \
@@ -1610,7 +1611,7 @@ fn merge_lid_thread(
     // order the divergence rule above compares, so a later merge
     // could take a later stored copy over the first stored one.
     tx.execute(
-        "UPDATE messages SET chat_jid = ?3 \
+        "UPDATE messages SET chat_jid = ?3, pending_publish = 1 \
          WHERE session = ?1 AND chat_jid = ?2 \
            AND id NOT IN (SELECT id FROM messages \
                           WHERE session = ?1 AND chat_jid = ?3)",
@@ -1620,10 +1621,10 @@ fn merge_lid_thread(
         "INSERT OR IGNORE INTO messages \
          (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
           is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid, body_ts, \
-          edit_payload_hash, edit_payload_ts, media_from_edit) \
+          edit_payload_hash, edit_payload_ts, media_from_edit, pending_publish) \
          SELECT session, ?3, id, sender_jid, ts, kind, body, media_json, \
           is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid, body_ts, \
-          edit_payload_hash, edit_payload_ts, media_from_edit \
+          edit_payload_hash, edit_payload_ts, media_from_edit, 1 \
          FROM messages WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid, pn],
     )?;
@@ -2186,6 +2187,16 @@ impl Store {
         // marker alone: a keyless edit leaves the same marker
         // and watermark as an explicit zero key edit.
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN edit_keyed INTEGER", []);
+        // Same for whether a merge changed this row's surviving
+        // content without any live subscriber being told: a row
+        // a thread merge moved or rewrote while its delivery was
+        // persisted only, never published. A later snapshot call
+        // that finds the flag set publishes the row once and
+        // clears it; any call that publishes the row clears it.
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN pending_publish INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         // Same for the media form flag on the discarded body
         // ledger: records that already exist were all written
         // before the payload ledger existed, so every one of
@@ -3424,15 +3435,16 @@ impl Store {
         // leaves the caption equal, and a body only comparison
         // would report that delivery as stored when its media was
         // refused.
-        let (surviving_body, surviving_kind, surviving_media_json): (
-            Option<String>,
-            String,
-            Option<String>,
-        ) = tx.query_row(
-            "SELECT body, kind, media_json FROM messages \
+        let (
+            surviving_body,
+            surviving_kind,
+            surviving_media_json,
+            surviving_pending,
+        ): (Option<String>, String, Option<String>, i64) = tx.query_row(
+            "SELECT body, kind, media_json, pending_publish FROM messages \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
             params![session.as_str(), chat_jid.as_str(), msg.id.0],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
         let surviving_media: Option<MediaMeta> = surviving_media_json
             .as_deref()
@@ -3504,11 +3516,31 @@ impl Store {
             kind: kind_parse(&surviving_kind),
             media: surviving_media,
         };
-        let enriched = if want_snapshot && !stored && prior_snapshot.as_ref() != Some(&after) {
+        // A merge can commit a survivor change while no live
+        // subscriber is told about it: the delivery that taught
+        // the pairing was persisted only, and a later redelivery
+        // of the refused body reads the already merged row, so
+        // the comparison above sees no change in this call. The
+        // merge marks such a row, and the mark is what this call
+        // publishes: the redelivery is the only live chance to
+        // surface the merged survivor, and the mark is cleared
+        // below once the row is published.
+        let pending = surviving_pending != 0;
+        let enriched = if want_snapshot
+            && !stored
+            && (prior_snapshot.as_ref() != Some(&after) || pending)
+        {
             Some(after)
         } else {
             None
         };
+        if want_snapshot && pending && (stored || enriched.is_some()) {
+            tx.execute(
+                "UPDATE messages SET pending_publish = 0 \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                params![session.as_str(), chat_jid.as_str(), msg.id.0],
+            )?;
+        }
         tx.commit()?;
         Ok((stored, enriched))
     }
@@ -4522,6 +4554,13 @@ impl Store {
                 target_id,
             )?)
         };
+        if snapshot.is_some() {
+            tx.execute(
+                "UPDATE messages SET pending_publish = 0 \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                params![session.as_str(), chat_jid.as_str(), target_id],
+            )?;
+        }
         tx.commit()?;
         Ok((!stale_edit, snapshot))
     }
@@ -5469,6 +5508,13 @@ impl Store {
         } else {
             None
         };
+        if snapshot.is_some() {
+            tx.execute(
+                "UPDATE messages SET pending_publish = 0 \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                params![session.as_str(), chat.as_str(), target.0],
+            )?;
+        }
         tx.commit()?;
         Ok((EditOutcome::Applied, snapshot))
     }
