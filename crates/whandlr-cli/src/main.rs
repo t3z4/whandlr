@@ -6933,7 +6933,6 @@ mod tests {
         // unit tests below stop at `read_line` or call
         // `owner_set_interrupted` directly; this one proves the
         // whole path, prompt to audit, in a single invocation.
-        let bx = |e: Box<dyn std::error::Error>| e;
         let bin = std::env::current_exe()
             .map_err(bx)?
             .parent()
