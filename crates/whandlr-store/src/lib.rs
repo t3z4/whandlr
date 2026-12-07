@@ -13562,7 +13562,7 @@ mod tests {
         let lid = Jid::parse("27170734866654@lid").unwrap();
         // LID original, then a keyless caption edit to B: the
         // caption is accepted with no key at all.
-        let original = msg("m1", &lid, &lid, 100, Some("x"), false);
+        let mut original = msg("m1", &lid, &lid, 100, Some("x"), false);
         original.kind = MessageKind::Image;
         original.media = Some(media_meta("image/jpeg", 100));
         store.upsert_message(&session, &original).unwrap();
@@ -13618,7 +13618,7 @@ mod tests {
             "the retained caption must stay keyless"
         );
         // PN copy A/GIF at 200, confirmed, wins the merge.
-        let pn_original = msg("m1", &pn, &pn, 100, Some("c0"), false);
+        let mut pn_original = msg("m1", &pn, &pn, 100, Some("c0"), false);
         pn_original.kind = MessageKind::Image;
         pn_original.media = Some(media_meta("image/jpeg", 100));
         store.upsert_message(&session, &pn_original).unwrap();
