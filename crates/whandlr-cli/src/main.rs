@@ -3445,6 +3445,20 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 // and the owner stays masked.
                 let daemon_known_stopped = matches!(&health, RestHealth::Down);
                 let store = open_store(cli)?;
+                // A missing local session says nothing about the
+                // daemon's owner when the daemon state is
+                // unverified: report the probe error instead of a
+                // "not bound yet" answer, the way `session status`
+                // does for a local miss. An existing session
+                // without an owner keeps the unbound result below.
+                if let RestHealth::Unknown(message) = &health {
+                    let record = store
+                        .session(&sid)
+                        .map_err(|e| CliError::general(format!("reading session failed: {e}")))?;
+                    if record.is_none() {
+                        return Err(CliError::general(message.clone()));
+                    }
+                }
                 let owner = store
                     .owner_jid(&sid)
                     .map_err(|e| CliError::general(format!("reading the owner failed: {e}")))?;
