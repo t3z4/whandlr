@@ -6132,6 +6132,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
+    /// A recovery directory left behind by a dead process is swept
+    /// when the next check creates its own: the stale snapshot
+    /// must be gone afterwards, and the check must still find the
+    /// session.
+    #[cfg(unix)]
+    #[test]
+    fn recovered_copy_sweeps_a_stale_snapshot_from_a_dead_process() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+        let stale = std::env::temp_dir().join(format!(
+            "whandlr-required-session-{dead_pid}-0-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("whandlr.db"), "stale").unwrap();
+        let cfg = test_cfg("require-sweep");
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let data_dir = cfg.data_dir.clone();
+        let id = SessionId::new("require-sweep-session").unwrap();
+        {
+            let store = Store::open(&data_dir.join("whandlr.db")).unwrap();
+            store.register_session(&id, false).unwrap();
+        }
+        let found = required_session_in_recovered_copy(&data_dir, &id);
+        assert_eq!(
+            found,
+            Some(true),
+            "the check must still find the session"
+        );
+        assert!(
+            !stale.exists(),
+            "a stale snapshot from a dead process must be swept"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
     /// A FIFO at the store path must be refused without blocking:
     /// copying it would open the FIFO for reading and hang forever.
     #[cfg(unix)]
@@ -10514,6 +10551,39 @@ mod tests {
         assert!(
             dir.join("keep.txt").exists(),
             "the record must not disturb the kept contents"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_remove_keep_dir_never_writes_through_a_linked_marker() -> TestResult {
+        // A pre-planted symlink at the marker path must survive a
+        // keep-dir removal untouched: writing through it would
+        // clobber whatever it points at.
+        let (daemon, cfg, id) = daemon_with_session("remove-keep-dir-link").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "victim")?;
+        std::os::unix::fs::symlink(&victim, dir.join(".whandlr-retained"))?;
+        daemon
+            .remove_session_keep_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        assert_eq!(
+            std::fs::read_to_string(&victim)?,
+            "victim",
+            "the removal must not write through a linked marker"
+        );
+        assert!(
+            dir.join(".whandlr-retained").is_symlink(),
+            "the linked marker must be left alone"
         );
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
