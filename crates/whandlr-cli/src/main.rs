@@ -3359,19 +3359,22 @@ fn open_prompt_input() -> PromptInput {
 /// matches stdin's, so it is the same terminal instance, not
 /// another terminal that happens to share the path or the
 /// device number.
-/// Whether `fd` is a noncanonical terminal with no minimum
-/// read size (`VMIN=0`): a blocking read on it returns an empty
-/// line at once when its queue is empty, or after the VTIME
-/// elapses when one is set. A descriptor that is not a
-/// terminal, or whose termios cannot be read, does not need the
-/// blocking read.
+/// Whether `fd` is a noncanonical terminal whose read timing
+/// must be preserved: no minimum read size (`VMIN=0`), so a
+/// blocking read returns an empty line at once when its queue
+/// is empty or after the VTIME elapses when one is set, or a
+/// set inter-byte timer (`VTIME>0` with `VMIN>0`), so a
+/// blocking read waits for a full threshold or for the timer to
+/// expire. A descriptor that is not a terminal, or whose
+/// termios cannot be read, does not need the blocking read.
 #[cfg(unix)]
 fn terminal_needs_blocking_read(fd: libc::c_int) -> bool {
     let mut termios: libc::termios = unsafe { std::mem::zeroed() };
     if unsafe { libc::tcgetattr(fd, &mut termios) } != 0 {
         return false;
     }
-    termios.c_lflag & libc::ICANON == 0 && termios.c_cc[libc::VMIN] == 0
+    termios.c_lflag & libc::ICANON == 0
+        && (termios.c_cc[libc::VMIN] == 0 || termios.c_cc[libc::VTIME] > 0)
 }
 
 #[cfg(unix)]
@@ -3392,14 +3395,32 @@ fn open_prompt_input_for(fd: libc::c_int) -> PromptInput {
             nonblocking: false,
         };
     }
+    // A stdin the launcher already opened with O_NONBLOCK
+    // stays on the inherited descriptor: reopening it would
+    // turn the merge-base immediate read error into a wait for
+    // input. The blocking worker returns the WouldBlock as a
+    // read error, as the merge base did, and a complete line
+    // already queued still reaches confirmation through the
+    // same read. The flags on the inherited descriptor are
+    // left unchanged.
+    if flags & libc::O_NONBLOCK != 0 {
+        return PromptInput {
+            file: None,
+            nonblocking: false,
+        };
+    }
     // A noncanonical terminal with VMIN=0 returns an empty
     // line from a blocking read at once when its queue is
-    // empty, or after the VTIME elapses when one is set, and
-    // the prompt must preserve that: an idle nonblocking read
-    // returns EAGAIN on Linux, so the EOF would never arrive,
-    // and zero on Darwin, so a timed EOF would arrive after
-    // only 100 ms. Fall back to the inherited descriptor,
-    // read blocking in the cancellable worker, without setting
+    // empty, or after the VTIME elapses when one is set, and a
+    // terminal with VTIME set waits for a full threshold or
+    // for the inter-byte timer to expire; the prompt must
+    // preserve both. An idle nonblocking read returns EAGAIN
+    // on Linux, so the EOF would never arrive, and zero on
+    // Darwin, so a timed EOF would arrive after only 100 ms,
+    // while poll reports readiness after one byte when VTIME
+    // is set, so a line would be accepted before the timer
+    // expires. Fall back to the inherited descriptor, read
+    // blocking in the cancellable worker, without setting
     // O_NONBLOCK on it.
     if terminal_needs_blocking_read(fd) {
         return PromptInput {
@@ -3993,21 +4014,17 @@ impl OwnerPromptSigintGuard {
     /// consumed before the read starts, leaving the helper
     /// blocked. Retrying guarantees a signal lands while the
     /// helper is in the read, where it ends the read with
-    /// EINTR. The wait is bounded as a safety valve: if the
-    /// reader does not finish, the command still exits, and the
-    /// window ends with the process. The signal is the same
-    /// SIGINT the guard records, delivered to the helper thread
-    /// alone, so no other thread is disturbed.
+    /// EINTR. There is no deadline: returning before the reader
+    /// is confirmed finished would reopen the same window for a
+    /// helper delayed past it. The signal is the same SIGINT
+    /// the guard records, delivered to the helper thread alone,
+    /// so no other thread is disturbed.
     fn stop_blocking_reader(
         helper: std::thread::JoinHandle<()>,
         thread: &std::sync::atomic::AtomicUsize,
     ) {
         use std::sync::atomic::Ordering;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !helper.is_finished() {
-            if std::time::Instant::now() >= deadline {
-                break;
-            }
             // The helper records its thread id as its first
             // action; until it appears, there is nothing to
             // signal yet.
@@ -4018,11 +4035,7 @@ impl OwnerPromptSigintGuard {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         // Confirm shutdown: join the helper once it finished.
-        // If the deadline passed first, the handle is dropped
-        // and the reader stays detached, as before.
-        if helper.is_finished() {
-            let _ = helper.join();
-        }
+        let _ = helper.join();
     }
 
     /// A completed read becomes a line only when no interruption
@@ -8022,10 +8035,7 @@ mod tests {
             "creating the test pty failed"
         );
         let flags = unsafe { libc::fcntl(slave, libc::F_GETFL) };
-        assert!(
-            flags >= 0,
-            "reading the pty flags failed"
-        );
+        assert!(flags >= 0, "reading the pty flags failed");
         assert_eq!(
             unsafe { libc::fcntl(slave, libc::F_SETFL, flags | libc::O_NONBLOCK) },
             0,
