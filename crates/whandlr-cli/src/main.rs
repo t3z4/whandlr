@@ -6155,13 +6155,16 @@ mod tests {
         std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
         let (tx, rx) = std::sync::mpsc::channel();
         let lock_path = dir.join("daemon.lock");
-        let holder = std::thread::spawn(move || -> TestResult {
+        let holder = std::thread::spawn(move || -> Result<(), String> {
             let lock_file = std::fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
                 .write(true)
-                .open(&lock_path)?;
-            lock_file.try_lock_exclusive()?;
+                .open(&lock_path)
+                .map_err(|err| err.to_string())?;
+            lock_file
+                .try_lock_exclusive()
+                .map_err(|err| err.to_string())?;
             let _ = tx.send(());
             // A display probe holds the lock for microseconds; 5 ms
             // is already far longer than any probe, yet far shorter
@@ -6175,7 +6178,10 @@ mod tests {
         rx.recv_timeout(std::time::Duration::from_secs(5))
             .map_err(bx)?;
         let decision = daemon_stop_plan(&dir);
-        holder.join().map_err(|_| bx("lock holder thread panicked"))??;
+        holder
+            .join()
+            .map_err(|_| bx("lock holder thread panicked"))?
+            .map_err(bx)?;
         assert_eq!(
             decision,
             DaemonStopDecision::StalePidFile,
