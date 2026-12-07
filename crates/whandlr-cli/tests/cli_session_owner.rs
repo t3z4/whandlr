@@ -16,7 +16,7 @@
     clippy::indexing_slicing
 )]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use fs2::FileExt;
@@ -40,14 +40,14 @@ fn temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn bind_owner(dir: &PathBuf) {
+fn bind_owner(dir: &Path) {
     let store = Store::open(&dir.join("whandlr.db")).expect("open store");
     let sid = SessionId::new(SESSION).expect("session id");
     let owner = Jid::parse(OWNER_JID).expect("owner jid");
     store.set_owner(&sid, &owner, None).expect("bind owner");
 }
 
-fn run(dir: &PathBuf, json: bool, args: &[&str]) -> Output {
+fn run(dir: &Path, json: bool, args: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_whandlr"));
     command.arg("--data-dir").arg(dir);
     // Port 9 answers nothing, so the health check fails and the
@@ -74,6 +74,7 @@ fn offline_owner_is_masked_while_the_daemon_lock_is_held() {
         // lock reads as a running daemon from its side too.
         let lock_file = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .write(true)
             .open(dir.join("daemon.lock"))
             .expect("open daemon.lock");
