@@ -3892,16 +3892,15 @@ fn ensure_owner_set_session_exists(dir: &Path, sid: &SessionId) -> CliResult<()>
         DaemonLockState::Held | DaemonLockState::Indeterminate => return Ok(()),
         DaemonLockState::Free => {}
     }
-    let store = match Store::open(&dir.join("whandlr.db")) {
-        Ok(store) => store,
-        Err(_) => return Ok(()),
-    };
-    match store.session(sid) {
-        Ok(Some(_)) => Ok(()),
-        Ok(None) => Err(CliError::general(
+    // A missing store holds no session: refuse without opening
+    // it, or the check itself would create the database it is
+    // refusing to use. An unjudgeable store defers, so the daemon
+    // start reports the path error instead.
+    match Store::session_exists_read_only(&dir.join("whandlr.db"), sid) {
+        Some(false) => Err(CliError::general(
             "changing the trusted owner failed: session not found",
         )),
-        Err(_) => Ok(()),
+        _ => Ok(()),
     }
 }
 
