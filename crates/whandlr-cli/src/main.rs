@@ -5837,7 +5837,10 @@ mod tests {
             .route("/v1/health", axum::routing::get(fake_health))
             .route("/v1/sessions", axum::routing::post(fake_create_session))
             .route("/v1/sessions/{id}", axum::routing::get(fake_get_session))
-            .route("/v1/sessions/{id}", axum::routing::delete(fake_delete_session))
+            .route(
+                "/v1/sessions/{id}",
+                axum::routing::delete(fake_delete_session),
+            )
             .route(
                 "/v1/sessions/{id}/identity",
                 axum::routing::get(fake_identity),
@@ -7921,7 +7924,9 @@ mod tests {
             Err(_) => None,
         };
         assert!(
-            last.as_deref().map(|uri| uri.contains("keep_dir=true")).unwrap_or(false),
+            last.as_deref()
+                .map(|uri| uri.contains("keep_dir=true"))
+                .unwrap_or(false),
             "the deletion must carry keep_dir=true, got {last:?}"
         );
         Ok(())
@@ -7946,7 +7951,9 @@ mod tests {
             Err(_) => None,
         };
         assert!(
-            last.as_deref().map(|uri| !uri.contains("keep_dir")).unwrap_or(false),
+            last.as_deref()
+                .map(|uri| !uri.contains("keep_dir"))
+                .unwrap_or(false),
             "a plain removal must not carry keep_dir, got {last:?}"
         );
         Ok(())

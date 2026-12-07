@@ -6055,16 +6055,18 @@ mod tests {
         Ok(())
     }
 
-    /// A squatted recovery path must not be adopted: pre-create the
-    /// predictable temp names this check used to use, each holding a
-    /// sentinel, and the check must still find the session while
-    /// leaving every squatted path untouched. The old code removed
-    /// the squatted path and recreated it, so the sentinel vanished
-    /// and the copy landed in a directory another local user could
-    /// have pre-created.
+    /// Squatted recovery paths must not be adopted: pre-create the
+    /// predictable temp names this check used to use, directories
+    /// holding a sentinel and symlinks to a victim directory, and
+    /// the check must still find the session while leaving every
+    /// squatted path untouched. The old code removed the squatted
+    /// path and recreated it, so the sentinel vanished and the
+    /// copy landed in a directory another local user could have
+    /// pre-created. One test holds both squats so the two cannot
+    /// race each other through the shared per-process temp names.
     #[cfg(unix)]
     #[test]
-    fn recovered_copy_ignores_a_squatted_temp_path() {
+    fn recovered_copy_ignores_squatted_temp_paths() {
         let cfg = test_cfg("require-squat");
         std::fs::create_dir_all(&cfg.data_dir).unwrap();
         let data_dir = cfg.data_dir.clone();
@@ -6074,45 +6076,13 @@ mod tests {
             store.register_session(&id, false).unwrap();
         }
         let pid = std::process::id();
-        let mut squatted = Vec::new();
+        let mut squatted_dirs = Vec::new();
         for n in 0..64u64 {
-            let dir =
-                std::env::temp_dir().join(format!("whandlr-required-session-{pid}-{n}"));
+            let dir = std::env::temp_dir().join(format!("whandlr-required-session-{pid}-{n}"));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("sentinel.txt"), "squatted").unwrap();
-            squatted.push(dir);
-        }
-        let found = required_session_in_recovered_copy(&data_dir, &id);
-        assert_eq!(
-            found,
-            Some(true),
-            "the check must still find the session despite the squat"
-        );
-        for dir in &squatted {
-            assert!(
-                dir.join("sentinel.txt").exists(),
-                "a squatted recovery path must be left alone: {}",
-                dir.display()
-            );
-            let _ = std::fs::remove_dir_all(dir);
-        }
-        let _ = std::fs::remove_dir_all(&data_dir);
-    }
-
-    /// The same squat through a symlink: a pre-created link at a
-    /// predictable recovery name must survive the check untouched,
-    /// and nothing may be copied through it into its target.
-    #[cfg(unix)]
-    #[test]
-    fn recovered_copy_ignores_a_squatted_temp_symlink() {
-        let cfg = test_cfg("require-squat-link");
-        std::fs::create_dir_all(&cfg.data_dir).unwrap();
-        let data_dir = cfg.data_dir.clone();
-        let id = SessionId::new("require-squat-link-session").unwrap();
-        {
-            let store = Store::open(&data_dir.join("whandlr.db")).unwrap();
-            store.register_session(&id, false).unwrap();
+            squatted_dirs.push(dir);
         }
         let victim = std::env::temp_dir().join(format!(
             "whandlr-squat-victim-{}",
@@ -6120,15 +6090,13 @@ mod tests {
         ));
         std::fs::create_dir_all(&victim).unwrap();
         std::fs::write(victim.join("sentinel.txt"), "victim").unwrap();
-        let pid = std::process::id();
-        let mut squatted = Vec::new();
-        for n in 0..16u64 {
-            let link =
-                std::env::temp_dir().join(format!("whandlr-required-session-{pid}-{n}"));
+        let mut squatted_links = Vec::new();
+        for n in 64..80u64 {
+            let link = std::env::temp_dir().join(format!("whandlr-required-session-{pid}-{n}"));
             let _ = std::fs::remove_file(&link);
             let _ = std::fs::remove_dir_all(&link);
             std::os::unix::fs::symlink(&victim, &link).unwrap();
-            squatted.push(link);
+            squatted_links.push(link);
         }
         let found = required_session_in_recovered_copy(&data_dir, &id);
         assert_eq!(
@@ -6136,7 +6104,15 @@ mod tests {
             Some(true),
             "the check must still find the session despite the squat"
         );
-        for link in &squatted {
+        for dir in &squatted_dirs {
+            assert!(
+                dir.join("sentinel.txt").exists(),
+                "a squatted recovery path must be left alone: {}",
+                dir.display()
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        for link in &squatted_links {
             assert!(
                 link.is_symlink(),
                 "a squatted recovery symlink must be left alone: {}",

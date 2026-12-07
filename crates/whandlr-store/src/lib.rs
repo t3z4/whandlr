@@ -7786,8 +7786,10 @@ mod tests {
         // Store::open refuses a database with more than one hard
         // link, so the probe must defer rather than report the
         // session missing for a path the startup would refuse.
-        let dir =
-            std::env::temp_dir().join(format!("whandlr-store-hardlink-probe-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "whandlr-store-hardlink-probe-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("whandlr.db");
