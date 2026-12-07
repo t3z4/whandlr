@@ -3406,285 +3406,6 @@ fn prompt_owner_confirmation(
     outcome
 }
 
-/// The input for the owner-set prompt: either an independently
-/// opened handle for the controlling terminal, which carries the
-/// nonblocking flag on its own open file description, or stdin
-/// itself when no such handle names the same terminal. The shell's
-/// stdin flags are never changed: a forcibly terminated CLI must
-/// not leave the shell with nonblocking stdin.
-#[cfg(test)]
-#[cfg(unix)]
-struct PromptInput {
-    file: Option<std::fs::File>,
-    nonblocking: bool,
-}
-
-/// Device number of the terminal `fd` names, or `None` when it
-/// cannot be read. Two descriptors for the same terminal share
-/// the number; a redirected stdin names a different one.
-#[cfg(unix)]
-/// The identity of the device node `fd` refers to: the
-/// filesystem and inode of the node itself plus the device
-/// number it names. The device number alone is not enough:
-/// Linux can reuse PTY device numbers across independent devpts
-/// instances, so two different terminals can report the same
-/// number while living on different device nodes.
-#[cfg(test)]
-#[cfg(unix)]
-fn terminal_identity(fd: libc::c_int) -> Option<(libc::dev_t, libc::ino_t, libc::dev_t)> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut st) } != 0 {
-        return None;
-    }
-    if st.st_rdev == 0 {
-        None
-    } else {
-        Some((st.st_dev, st.st_ino, st.st_rdev))
-    }
-}
-
-/// Open the terminal `fd` names by the path `ttyname` reports
-/// for it, so the returned descriptor is a separate open file
-/// description for the same terminal: O_NONBLOCK on it never
-/// touches the shell's stdin flags. The flags are requested at
-/// open time, so the handle never proceeds without them, and
-/// O_NOCTTY keeps the open from acquiring a controlling
-/// terminal. A PTY master reports the ptmx path: opening it
-/// would allocate a different master that never sees the typed
-/// line, so a master stdin is read directly instead. The
-/// reopened handle is only used when its device node identity
-/// matches stdin's, so it is the same terminal instance, not
-/// another terminal that happens to share the path or the
-/// device number.
-/// Whether `fd` is a noncanonical terminal whose read timing
-/// must be preserved: a blocking read waits for the VMIN
-/// threshold, and for the inter-byte timer to expire when VTIME
-/// is set, while the reopened nonblocking path can return a
-/// partial line early. A descriptor that is not a terminal, or
-/// whose termios cannot be read, does not need the blocking
-/// read. Canonical terminals need no special handling: the line
-/// Whether the calling process group is in the background
-/// of `fd`'s terminal: the terminal's foreground process
-/// group is not the command's own group. A background job
-/// must not poll for input: only a blocking read from the
-/// controlling terminal triggers the SIGTTIN stop the shell
-/// uses to report that the job needs the terminal. When
-/// the foreground group cannot be read (no controlling
-/// terminal), the check is skipped and the job is treated
-/// as foreground.
-#[cfg(test)]
-#[cfg(unix)]
-fn is_background_terminal(fd: libc::c_int) -> bool {
-    let foreground = unsafe { libc::tcgetpgrp(fd) };
-    foreground >= 0 && foreground != unsafe { libc::getpgrp() }
-}
-
-/// discipline delivers complete lines, and VMIN/VTIME do not
-/// apply to them. On Linux, a canonical terminal with EXTPROC
-/// set is processed externally, so the line discipline does
-/// not buffer lines and VMIN applies: it needs the blocking
-/// read too.
-#[cfg(unix)]
-/// Whether a terminal is noncanonical with VMIN == 0: a
-/// blocking read returns zero after the VTIME elapses (or
-/// immediately when VTIME is 0), but an idle poll never
-/// attempts that read, so the EOF would never arrive. A
-/// noncanonical terminal with VMIN > 0 is not included: the
-/// poll path already preserves its delivery threshold, and a
-/// blocking read would wait for the same threshold.
-#[cfg(test)]
-fn terminal_has_zero_vmin(fd: libc::c_int) -> bool {
-    let mut termios: libc::termios = unsafe { std::mem::zeroed() };
-    if unsafe { libc::tcgetattr(fd, &mut termios) } != 0 {
-        return false;
-    }
-    termios.c_lflag & libc::ICANON == 0 && termios.c_cc[libc::VMIN] == 0
-}
-
-#[cfg(test)]
-#[cfg(unix)]
-fn terminal_needs_blocking_read(fd: libc::c_int) -> bool {
-    let mut termios: libc::termios = unsafe { std::mem::zeroed() };
-    if unsafe { libc::tcgetattr(fd, &mut termios) } != 0 {
-        return false;
-    }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let extproc = termios.c_lflag & libc::EXTPROC != 0;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let extproc = false;
-    termios.c_lflag & libc::ICANON == 0 || extproc
-}
-
-/// Whether a descriptor is a PTY master: TIOCGPTN succeeds
-/// only on a master. A master is read directly, never
-/// reopened by path, since opening its path allocates a
-/// different master that never sees the typed line. The
-/// check is by terminal role, not path spelling, so a ptmx
-/// node outside /dev/ptmx and /dev/pts/ptmx is still caught.
-/// Linux-only: other Unix targets keep the path-spelling
-/// exclusion in the selector below.
-#[cfg(test)]
-#[cfg(target_os = "linux")]
-fn is_pty_master(fd: libc::c_int) -> bool {
-    let mut ptn: libc::c_uint = 0;
-    unsafe { libc::ioctl(fd, libc::TIOCGPTN, &mut ptn) == 0 }
-}
-
-#[cfg(test)]
-#[cfg(unix)]
-fn open_prompt_input_for(fd: libc::c_int) -> PromptInput {
-    use std::os::unix::io::FromRawFd;
-    // Preserve the inherited descriptor's access mode: a
-    // write-only or ioctl-only terminal stdin cannot supply
-    // confirmation at the merge base, so reopening its path
-    // for reading would turn it into a source of approval the
-    // launcher never granted. Only a readable mode (read-only
-    // or read-write) may select a handle; anything else falls
-    // back to stdin itself.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    let access = flags & libc::O_ACCMODE;
-    if flags < 0 || (access != libc::O_RDONLY && access != libc::O_RDWR) {
-        return PromptInput {
-            file: None,
-            nonblocking: false,
-        };
-    }
-    // A stdin the launcher already opened with O_NONBLOCK
-    // stays on the inherited descriptor: reopening it would
-    // turn the merge-base immediate read error into a wait for
-    // input. The blocking worker returns the WouldBlock as a
-    // read error, as the merge base did, and a complete line
-    // already queued still reaches confirmation through the
-    // same read. The flags on the inherited descriptor are
-    // left unchanged.
-    if flags & libc::O_NONBLOCK != 0 {
-        return PromptInput {
-            file: None,
-            nonblocking: false,
-        };
-    }
-    // A noncanonical terminal must keep its read timing: a
-    // blocking read waits for the VMIN threshold, and for the
-    // inter-byte timer to expire when VTIME is set, while a
-    // reopened nonblocking read can return a partial line
-    // early, whether the threshold is VMIN=0 (an idle
-    // nonblocking read returns EAGAIN on Linux, so the EOF
-    // would never arrive, and zero on Darwin, so a timed EOF
-    // would arrive after only 100 ms), VTIME set (poll reports
-    // readiness after one byte, so a line would be accepted
-    // before the timer expires), or VMIN>0 with no timer (a
-    // lone newline below the threshold would complete a partly
-    // read line, although the inherited read keeps waiting).
-    // Fall back to the inherited descriptor, read blocking in
-    // the cancellable worker, without setting O_NONBLOCK on
-    // it. Ordinary canonical terminals need no special
-    // handling: the line discipline delivers complete lines.
-    // A canonical terminal with EXTPROC set is the exception:
-    // it is processed externally, so it falls back above.
-    if terminal_needs_blocking_read(fd) {
-        return PromptInput {
-            file: None,
-            nonblocking: false,
-        };
-    }
-    // A background job must not poll for input: a read from
-    // the controlling terminal by a background process group
-    // triggers SIGTTIN and stops the job, which is how the
-    // shell reports that the job needs the terminal. Polling
-    // only checks for bytes and never triggers the stop, so
-    // the job would run until input arrives. When the
-    // terminal's foreground process group is not the
-    // command's own group, fall back to the inherited
-    // descriptor, read blocking in the cancellable worker,
-    // and let the driver enforce job control. When the
-    // foreground group cannot be read (no controlling
-    // terminal), the check is skipped.
-    if is_background_terminal(fd) {
-        return PromptInput {
-            file: None,
-            nonblocking: false,
-        };
-    }
-    let mut name = [0 as libc::c_char; 1024];
-    if unsafe { libc::ttyname_r(fd, name.as_mut_ptr(), name.len()) } != 0 {
-        return PromptInput {
-            file: None,
-            nonblocking: false,
-        };
-    }
-    // A PTY master is read directly: reopening its path
-    // would allocate a different master that never sees the
-    // typed line. Detect the master by terminal role
-    // (TIOCGPTN), not by path spelling, so a ptmx node
-    // outside /dev/ptmx and /dev/pts/ptmx is still caught.
-    // The path spellings below stay as a fallback for
-    // targets without the role check.
-    #[cfg(target_os = "linux")]
-    if is_pty_master(fd) {
-        return PromptInput {
-            file: None,
-            nonblocking: false,
-        };
-    }
-    // A PTY master reports the ptmx path, under either
-    // spelling: opening it would allocate a different master
-    // that never sees the typed line, so a master stdin is
-    // read directly instead.
-    if unsafe { libc::strcmp(name.as_ptr(), c"/dev/ptmx".as_ptr()) } == 0
-        || unsafe { libc::strcmp(name.as_ptr(), c"/dev/pts/ptmx".as_ptr()) } == 0
-    {
-        return PromptInput {
-            file: None,
-            nonblocking: false,
-        };
-    }
-    // `/dev/tty` is an alias for the session's controlling
-    // terminal, not a stable identity: reopening it can select
-    // a different terminal than the inherited descriptor when
-    // the controlling terminal changed, and both report the
-    // same device number, so the check below cannot tell them
-    // apart. `/dev/tty0` is the same kind of alias for the
-    // active virtual console: reopening it after a console
-    // switch selects the new console, not the one stdin was
-    // opened on. `/dev/console` is the system console, which
-    // likewise selects the foreground virtual console at open
-    // time. Fall back to the inherited descriptor instead.
-    if unsafe { libc::strcmp(name.as_ptr(), c"/dev/tty".as_ptr()) } == 0
-        || unsafe { libc::strcmp(name.as_ptr(), c"/dev/tty0".as_ptr()) } == 0
-        || unsafe { libc::strcmp(name.as_ptr(), c"/dev/console".as_ptr()) } == 0
-    {
-        return PromptInput {
-            file: None,
-            nonblocking: false,
-        };
-    }
-    let tty = unsafe {
-        libc::open(
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY,
-        )
-    };
-    if tty < 0 {
-        return PromptInput {
-            file: None,
-            nonblocking: false,
-        };
-    }
-    let file = unsafe { std::fs::File::from_raw_fd(tty) };
-    if unsafe { libc::isatty(tty) } != 1 || terminal_identity(tty) != terminal_identity(fd) {
-        // Not the same terminal after all: drop the handle and
-        // fall back to stdin itself, without touching its flags.
-        return PromptInput {
-            file: None,
-            nonblocking: false,
-        };
-    }
-    PromptInput {
-        file: Some(file),
-        nonblocking: true,
-    }
-}
-
 #[cfg(not(unix))]
 fn prompt_owner_confirmation(prompt: &str) -> CliResult<Option<String>> {
     prompt_line(prompt).map(Some)
@@ -3776,44 +3497,6 @@ fn set_wake_pipe_flags(fd: libc::c_int) -> bool {
         return false;
     }
     (unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) }) >= 0
-}
-
-/// RAII guard that sets O_NONBLOCK on `fd` for the prompt read
-/// and restores its flags on drop. The terminal flushes the unread
-/// line when Ctrl-C generates SIGINT, so a blocking read started
-/// after `poll` reported input could wait forever on a line that
-/// no longer exists; with O_NONBLOCK that read fails at once with
-/// EAGAIN and the loop re-polls the wake pipe instead.
-#[cfg(test)]
-#[cfg(unix)]
-struct FdNonblockGuard {
-    fd: libc::c_int,
-    flags: libc::c_int,
-}
-
-#[cfg(test)]
-#[cfg(unix)]
-impl FdNonblockGuard {
-    fn set(fd: libc::c_int) -> Option<Self> {
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags < 0 {
-            return None;
-        }
-        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-            return None;
-        }
-        Some(Self { fd, flags })
-    }
-}
-
-#[cfg(test)]
-#[cfg(unix)]
-impl Drop for FdNonblockGuard {
-    fn drop(&mut self) {
-        unsafe {
-            libc::fcntl(self.fd, libc::F_SETFL, self.flags);
-        }
-    }
 }
 
 /// RAII guard for the owner-set prompt window: installs the
@@ -3926,247 +3609,6 @@ impl OwnerPromptSigintGuard {
     /// polls this descriptor.
     fn wake_fd(&self) -> libc::c_int {
         self.wake_read
-    }
-
-    #[cfg(test)]
-    /// Read one line from `fd` for the owner-set prompt, returning
-    /// `Ok(None)` when SIGINT interrupted the read. With
-    /// `nonblocking` the descriptor is read through `poll` with
-    /// `O_NONBLOCK`; without it the read runs in a helper thread
-    /// and the waiter watches the wake pipe, so a signal recorded
-    /// while the read waits still cancels the prompt instead of
-    /// leaving it blocked until the next keypress.
-    /// `production` is true only for the owner-set prompt
-    /// itself: the selector chose the poll path because the
-    /// terminal was canonical, so any terminal mode that now
-    /// needs a blocking read is a change and must give way to
-    /// the blocking reader. Direct test callers pass false:
-    /// they intentionally poll a noncanonical terminal, and
-    /// only a mode change after entry gives way there.
-    fn read_line(
-        &self,
-        fd: std::os::unix::io::RawFd,
-        nonblocking: bool,
-        production: bool,
-    ) -> CliResult<Option<String>> {
-        if nonblocking {
-            self.read_line_poll(fd, production)
-        } else {
-            self.read_line_blocking(fd, Vec::new())
-        }
-    }
-
-    #[cfg(test)]
-    /// Read one line from `fd` with `O_NONBLOCK`, returning
-    /// `Ok(None)` when SIGINT interrupted the read. Waits in `poll`
-    /// on the input and on the guard's self-pipe, so a signal
-    /// recorded on any thread wakes the wait at once; the pipe
-    /// byte is what covers a signal that arrives after the flag
-    /// check but before the wait blocks. With no wake pipe the
-    /// wait is bounded instead and the flag is rechecked on every
-    /// timeout, so the read cannot wait forever. The flag is
-    /// rechecked after `poll` reports input and the read runs
-    /// nonblocking, so a line the terminal flushed on Ctrl-C
-    /// cannot leave the read blocked: it fails with EAGAIN and
-    /// the loop re-polls the wake pipe instead. Reads through
-    /// libc directly: `std::io::Stdin::read_line` retries after
-    /// EINTR, so it would resume blocking after the signal instead
-    /// of noticing the interruption. Invalid UTF-8 is an ordinary
-    /// read error, like `prompt_line`. Bytes after the newline in
-    /// the same read are dropped: nothing else in this command
-    /// reads stdin.
-    fn read_line_poll(
-        &self,
-        fd: std::os::unix::io::RawFd,
-        production: bool,
-    ) -> CliResult<Option<String>> {
-        use std::io::ErrorKind;
-        let _nonblock = FdNonblockGuard::set(fd);
-        // Whether the terminal needed a blocking read when the
-        // poll started: a mode change to a noncanonical
-        // terminal must give way to the blocking reader, but a
-        // terminal that already needed one at entry (for
-        // example a high-VMIN terminal the poll path was given
-        // directly) keeps its delivery threshold on the poll
-        // path.
-        let blocking_at_entry = terminal_needs_blocking_read(fd);
-        let mut line: Vec<u8> = Vec::new();
-        // Read in the same 8 KiB chunks as Rust's buffered stdin
-        // read: a smaller chunk can strand a completed line on a
-        // noncanonical terminal whose VMIN exceeds the remainder
-        // left queued, since the next poll waits for a full
-        // threshold again while the newline is already queued.
-        let mut chunk = [0u8; 8192];
-        loop {
-            if Self::interrupted() {
-                return Ok(None);
-            }
-            let mut fds = [
-                libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: self.wake_read,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
-            if self.wake_read < 0 {
-                fds[1].fd = -1;
-                fds[1].events = 0;
-            }
-            // The wait is bounded even with a wake pipe: a
-            // terminal can hold bytes below its VMIN threshold
-            // that poll never reports as ready, so a timeout must
-            // still attempt a read (the descriptor is
-            // nonblocking, so the attempt cannot block). Without
-            // the attempt, a completed line stranded below the
-            // threshold would never be returned.
-            let timeout: libc::c_int = 100;
-            let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
-            if ready < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == ErrorKind::Interrupted {
-                    if Self::interrupted() {
-                        return Ok(None);
-                    }
-                    continue;
-                }
-                return Err(CliError::general(format!(
-                    "waiting for input failed: {err}"
-                )));
-            }
-            // The terminal mode can change while the prompt
-            // waits: if it now needs a blocking read, a
-            // nonblocking read could complete a line below
-            // the new VMIN threshold (a lone newline after
-            // Ctrl-D digits, for example), so the poll path
-            // must give way to the blocking reader, carrying
-            // any bytes already read. For a production call
-            // the selector already chose the poll path for a
-            // canonical terminal, so any blocking mode now is
-            // a change, even one that landed after selection
-            // but before the entry snapshot. A direct caller
-            // that intentionally polls a noncanonical terminal
-            // keeps its threshold at entry, and only a mode
-            // change after entry gives way there. This is
-            // checked after every poll, whether it reported
-            // input or timed out, so a mode change cannot
-            // slip in between readiness and the read.
-            if (production || !blocking_at_entry) && terminal_needs_blocking_read(fd) {
-                return self.read_line_blocking(libc::STDIN_FILENO, line);
-            }
-            if ready > 0 {
-                let [input, wake] = &fds;
-                if wake.revents & libc::POLLIN != 0 {
-                    return Ok(None);
-                }
-                if input.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) == 0 {
-                    continue;
-                }
-            }
-            // A timeout with nothing read yet is not a stranded
-            // line: the terminal has not delivered a full
-            // threshold, so reading now would approve on bytes
-            // the inherited blocking read would not yet deliver.
-            // Only a line already partly read may be completed
-            // by a read after a timeout.
-            //
-            // The job may have moved to the background after
-            // the prompt started (Ctrl-Z then `bg`): polling
-            // never issues the read that triggers the SIGTTIN
-            // stop, so the job would run until input arrives.
-            // Recheck foreground ownership on every idle
-            // timeout and, once backgrounded, read the
-            // inherited stdin through the cancellable blocking
-            // reader: the read still triggers the normal
-            // terminal-input stop, but a SIGINT recorded while
-            // the job is foregrounded again cancels the prompt
-            // instead of waiting for input. A direct blocking
-            // read here would not notice the wake pipe, so the
-            // denial audit would wait for another input event.
-            // Queued input is still read by the poll path,
-            // matching the merge-base blocking read, which
-            // also returns queued bytes without a stop.
-            //
-            // The terminal mode can change while the prompt
-            // waits, too (another process reconfigures it):
-            // a switch to VMIN=0 with VTIME set makes a
-            // blocking read return zero after the timer, but
-            // an idle poll never attempts that read, so the
-            // timed EOF would never arrive. Recheck the mode
-            // on every idle timeout and switch to the
-            // cancellable blocking reader when it now needs
-            // one, preserving the timed EOF. Only VMIN == 0
-            // switches: a noncanonical terminal with VMIN > 0
-            // keeps its delivery threshold on the poll path,
-            // and a blocking read would wait for the same
-            // threshold. Bytes already read are carried into
-            // the blocking reader, so a partial line is
-            // returned as the timed EOF instead of waiting
-            // for more input that never arrives.
-            if ready == 0 && line.is_empty() && is_background_terminal(fd) {
-                return self.read_line_blocking(libc::STDIN_FILENO, Vec::new());
-            }
-            if ready == 0 && terminal_has_zero_vmin(fd) {
-                return self.read_line_blocking(libc::STDIN_FILENO, line);
-            }
-            if ready == 0 && line.is_empty() {
-                continue;
-            }
-            // Recheck before reading: a signal that arrived after
-            // poll reported input must cancel instead of blocking
-            // on a line the terminal may already have flushed.
-            if Self::interrupted() {
-                return Ok(None);
-            }
-            let read = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
-            if read < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == ErrorKind::Interrupted {
-                    if Self::interrupted() {
-                        return Ok(None);
-                    }
-                    continue;
-                }
-                if err.kind() == ErrorKind::WouldBlock {
-                    // The line poll reported was flushed before the
-                    // read ran: loop back and re-poll the wake pipe.
-                    continue;
-                }
-                if err.raw_os_error() == Some(libc::EBADF) {
-                    // An unreadable descriptor reads as EOF, as
-                    // Rust's stdin reader does: the empty line
-                    // then reaches the mismatch path and its
-                    // denial audit instead of failing the command
-                    // with no audit row.
-                    break;
-                }
-                return Err(CliError::general(format!("reading input failed: {err}")));
-            }
-            if read == 0 {
-                break;
-            }
-            let Some(bytes) = chunk.get(..read as usize) else {
-                return Err(CliError::general(
-                    "reading input failed: the prompt read returned an unexpected byte count",
-                ));
-            };
-            let mut complete = false;
-            for byte in bytes {
-                line.push(*byte);
-                if *byte == b'\n' {
-                    complete = true;
-                    break;
-                }
-            }
-            if complete {
-                break;
-            }
-        }
-        Self::finish_line(line)
     }
 
     /// Read one line from `fd` without changing its flags, in a
@@ -7867,255 +7309,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn owner_prompt_read_returns_none_when_sigint_interrupts_it() -> TestResult {
-        // A real SIGINT delivered to the thread blocked in the
-        // prompt read must fail the read with EINTR and cancel the
-        // prompt, not resume blocking.
-        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reset_sigint_to_default();
-        use std::sync::mpsc::channel;
-        let mut fds = [0; 2];
-        assert_eq!(
-            unsafe { libc::pipe(fds.as_mut_ptr()) },
-            0,
-            "creating the test pipe failed"
-        );
-        let (read_fd, write_fd) = (fds[0], fds[1]);
-        let (ready_tx, ready_rx) = channel::<libc::pthread_t>();
-        let (outcome_tx, outcome_rx) = channel();
-        let reader = std::thread::spawn(move || {
-            let guard = OwnerPromptSigintGuard::install();
-            let me = unsafe { libc::pthread_self() };
-            let outcome = if ready_tx.send(me).is_err() {
-                Err(CliError::general("sending the reader thread id failed"))
-            } else {
-                guard.read_line(read_fd, true, false)
-            };
-            let _ = outcome_tx.send(outcome);
-        });
-        let reader_thread = ready_rx.recv().map_err(bx)?;
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        assert_eq!(
-            unsafe { libc::pthread_kill(reader_thread, libc::SIGINT) },
-            0,
-            "signalling the reader thread failed"
-        );
-        // Await the outcome with a bound instead of joining
-        // outright: if the wakeup regresses, the reader never
-        // returns, and the test must fail instead of hanging the
-        // suite.
-        let outcome = match outcome_rx.recv_timeout(std::time::Duration::from_secs(5)) {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                // Release the reader before reporting: closing
-                // the writer lets its read reach EOF and exit,
-                // and the lock must stay held until the reader
-                // has dropped the handler it owns.
-                unsafe {
-                    libc::close(write_fd);
-                }
-                let _ = reader.join();
-                unsafe {
-                    libc::close(read_fd);
-                }
-                return Err("the prompt reader did not return within 5 seconds of SIGINT".into());
-            }
-        };
-        let _ = reader.join();
-        unsafe {
-            libc::close(read_fd);
-            libc::close(write_fd);
-        }
-        let line = outcome.map_err(bx)?;
-        assert!(
-            line.is_none(),
-            "a SIGINT during the prompt read must cancel the prompt, got {line:?}"
-        );
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn owner_prompt_read_returns_none_when_sigint_arrives_on_another_thread() -> TestResult {
-        // The self-pipe must wake the prompt reader even when
-        // SIGINT is handled on a different thread: the handler
-        // writes a byte to the pipe, and the reader's poll sees it.
-        // A flag alone would leave the reader blocked until more
-        // input arrives.
-        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reset_sigint_to_default();
-        use std::sync::mpsc::channel;
-        let mut fds = [0; 2];
-        assert_eq!(
-            unsafe { libc::pipe(fds.as_mut_ptr()) },
-            0,
-            "creating the test pipe failed"
-        );
-        let (read_fd, write_fd) = (fds[0], fds[1]);
-        let (ready_tx, ready_rx) = channel::<()>();
-        let (outcome_tx, outcome_rx) = channel();
-        let reader = std::thread::spawn(move || {
-            let guard = OwnerPromptSigintGuard::install();
-            let outcome = if ready_tx.send(()).is_err() {
-                Err(CliError::general("sending the reader ready signal failed"))
-            } else {
-                guard.read_line(read_fd, true, false)
-            };
-            let _ = outcome_tx.send(outcome);
-        });
-        ready_rx.recv().map_err(bx)?;
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        // Raise on this thread, not the reader: the handler runs
-        // here, and only the self-pipe wakes the blocked reader.
-        unsafe {
-            libc::raise(libc::SIGINT);
-        }
-        // Await the outcome with a bound instead of joining
-        // outright: if the wakeup regresses, the reader never
-        // returns, and the test must fail instead of hanging the
-        // suite.
-        let outcome = match outcome_rx.recv_timeout(std::time::Duration::from_secs(5)) {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                // Release the reader before reporting: closing
-                // the writer lets its read reach EOF and exit,
-                // and the lock must stay held until the reader
-                // has dropped the handler it owns.
-                unsafe {
-                    libc::close(write_fd);
-                }
-                let _ = reader.join();
-                unsafe {
-                    libc::close(read_fd);
-                }
-                return Err("the prompt reader did not return within 5 seconds of SIGINT".into());
-            }
-        };
-        let _ = reader.join();
-        unsafe {
-            libc::close(read_fd);
-            libc::close(write_fd);
-        }
-        let line = outcome.map_err(bx)?;
-        assert!(
-            line.is_none(),
-            "a SIGINT handled on another thread must still cancel the prompt, got {line:?}"
-        );
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn owner_prompt_blocking_read_returns_none_on_sigint() -> TestResult {
-        // A terminal that cannot be reopened is read blocking,
-        // with no flags changed: the read runs in a helper thread
-        // and the waiter watches the wake pipe, so a SIGINT
-        // recorded while the read waits still cancels the prompt
-        // instead of leaving it blocked until the next keypress.
-        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reset_sigint_to_default();
-        use std::sync::mpsc::channel;
-        let mut fds = [0; 2];
-        assert_eq!(
-            unsafe { libc::pipe(fds.as_mut_ptr()) },
-            0,
-            "creating the test pipe failed"
-        );
-        let (read_fd, write_fd) = (fds[0], fds[1]);
-        let (ready_tx, ready_rx) = channel::<()>();
-        let (outcome_tx, outcome_rx) = channel();
-        let reader = std::thread::spawn(move || {
-            let guard = OwnerPromptSigintGuard::install();
-            let outcome = if ready_tx.send(()).is_err() {
-                Err(CliError::general("sending the reader ready signal failed"))
-            } else {
-                guard.read_line(read_fd, false, false)
-            };
-            let _ = outcome_tx.send(outcome);
-        });
-        ready_rx.recv().map_err(bx)?;
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        unsafe {
-            libc::raise(libc::SIGINT);
-        }
-        let outcome = match outcome_rx.recv_timeout(std::time::Duration::from_secs(5)) {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                // Release the reader before reporting: closing
-                // the writer lets its read reach EOF and exit,
-                // and the lock must stay held until the reader
-                // has dropped the handler it owns. The read end
-                // stays open, as on the success path: the
-                // detached helper may still hold it, and closing
-                // it could hand its number to another test's
-                // descriptor while the helper still reads.
-                unsafe {
-                    libc::close(write_fd);
-                }
-                let _ = reader.join();
-                return Err(
-                    "the blocking prompt reader did not return within 5 seconds of SIGINT".into(),
-                );
-            }
-        };
-        let _ = reader.join();
-        let line = outcome.map_err(bx)?;
-        assert!(
-            line.is_none(),
-            "a SIGINT during a blocking prompt read must still cancel the prompt, got {line:?}"
-        );
-        // Closing the write end lets the abandoned helper
-        // thread's read reach EOF and exit. The read end is
-        // left open on purpose: the helper may still hold it,
-        // and closing it could hand its number to another
-        // test's descriptor while the helper still reads.
-        unsafe {
-            libc::close(write_fd);
-        }
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn owner_prompt_read_returns_a_typed_line_and_eof() -> TestResult {
-        // The guarded read still returns ordinary input unchanged:
-        // a typed line, and an empty line at EOF, so EOF keeps
-        // taking the mismatch path in `confirm_owner_set`.
-        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        use std::io::Write as _;
-        use std::os::unix::io::FromRawFd;
-        let mut fds = [0; 2];
-        assert_eq!(
-            unsafe { libc::pipe(fds.as_mut_ptr()) },
-            0,
-            "creating the test pipe failed"
-        );
-        let (read_fd, write_fd) = (fds[0], fds[1]);
-        let mut writer = unsafe { std::fs::File::from_raw_fd(write_fd) };
-        writer.write_all(b"15550100009\n").map_err(bx)?;
-        drop(writer);
-        let guard = OwnerPromptSigintGuard::install();
-        let line = guard.read_line(read_fd, true, false).map_err(bx)?;
-        assert_eq!(line.as_deref(), Some("15550100009\n"));
-        let eof = guard.read_line(read_fd, true, false).map_err(bx)?;
-        assert_eq!(eof.as_deref(), Some(""));
-        drop(guard);
-        unsafe {
-            libc::close(read_fd);
-        }
-        Ok(())
-    }
-
     /// A spawned prompt reader and the pty pair feeding it,
     /// cleaned up on drop: closing the master unblocks a reader
     /// still waiting for input (its read fails), and the reader
@@ -8179,165 +7372,80 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn owner_prompt_read_returns_a_long_line_on_a_high_vmin_terminal() -> TestResult {
-        // A noncanonical terminal with a high VMIN must not
-        // strand a completed line: with VMIN=70 and 69 digits
-        // plus a newline queued, the first read must consume
-        // the whole line instead of leaving a remainder below
-        // the threshold that no later poll reports as ready.
+    fn owner_prompt_blocking_read_returns_none_on_sigint() -> TestResult {
+        // A terminal that cannot be reopened is read blocking,
+        // with no flags changed: the read runs in a helper thread
+        // and the waiter watches the wake pipe, so a SIGINT
+        // recorded while the read waits still cancels the prompt
+        // instead of leaving it blocked until the next keypress.
         let _signal_lock = SIGNAL_GUARD_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         reset_sigint_to_default();
-        let mut master = 0;
-        let mut slave = 0;
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            },
-            0,
-            "creating the test pty failed"
-        );
-        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
-        assert_eq!(
-            unsafe { libc::tcgetattr(slave, &mut termios) },
-            0,
-            "reading the pty termios failed"
-        );
-        termios.c_lflag &= !libc::ICANON;
-        termios.c_cc[libc::VMIN] = 70;
-        termios.c_cc[libc::VTIME] = 0;
-        assert_eq!(
-            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
-            0,
-            "setting the pty termios failed"
-        );
-        let typed = "1".repeat(69) + "\n";
-        assert_eq!(
-            unsafe { libc::write(master, typed.as_ptr().cast(), typed.len()) },
-            typed.len() as isize,
-            "writing the typed line to the pty failed"
-        );
         use std::sync::mpsc::channel;
+        let mut fds = [0; 2];
+        assert_eq!(
+            unsafe { libc::pipe(fds.as_mut_ptr()) },
+            0,
+            "creating the test pipe failed"
+        );
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        let (ready_tx, ready_rx) = channel::<()>();
         let (outcome_tx, outcome_rx) = channel();
         let reader = std::thread::spawn(move || {
             let guard = OwnerPromptSigintGuard::install();
-            let outcome = guard.read_line(slave, true, false);
+            let outcome = if ready_tx.send(()).is_err() {
+                Err(CliError::general("sending the reader ready signal failed"))
+            } else {
+                guard.read_line_blocking(read_fd, Vec::new())
+            };
             let _ = outcome_tx.send(outcome);
         });
-        let mut fixture = ReaderFixture::new(reader, master, slave);
-        // Bound the wait instead of joining outright: if the
-        // read strands the line below the VMIN threshold, the
-        // test must fail instead of hanging the suite.
-        let outcome = outcome_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .map_err(|_| "the prompt read did not return a long line within 5 seconds")?;
-        fixture.join();
+        ready_rx.recv().map_err(bx)?;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        unsafe {
+            libc::raise(libc::SIGINT);
+        }
+        let outcome = match outcome_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                // Release the reader before reporting: closing
+                // the writer lets its read reach EOF and exit,
+                // and the lock must stay held until the reader
+                // has dropped the handler it owns. The read end
+                // stays open, as on the success path: the
+                // detached helper may still hold it, and closing
+                // it could hand its number to another test's
+                // descriptor while the helper still reads.
+                unsafe {
+                    libc::close(write_fd);
+                }
+                let _ = reader.join();
+                return Err(
+                    "the blocking prompt reader did not return within 5 seconds of SIGINT".into(),
+                );
+            }
+        };
+        let _ = reader.join();
         let line = outcome.map_err(bx)?;
-        assert_eq!(
-            line.as_deref(),
-            Some(typed.as_str()),
-            "a completed line below the VMIN threshold must still be returned"
-        );
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn owner_prompt_read_waits_for_a_line_below_vmin() -> TestResult {
-        // A completed line shorter than VMIN must not be
-        // delivered: the inherited blocking read would still be
-        // waiting for a full threshold, and the prompt must not
-        // approve on bytes it would not yet deliver. Only a line
-        // already partly read may be completed after a poll
-        // timeout.
-        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reset_sigint_to_default();
-        let mut master = 0;
-        let mut slave = 0;
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            },
-            0,
-            "creating the test pty failed"
-        );
-        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
-        assert_eq!(
-            unsafe { libc::tcgetattr(slave, &mut termios) },
-            0,
-            "reading the pty termios failed"
-        );
-        termios.c_lflag &= !libc::ICANON;
-        termios.c_cc[libc::VMIN] = 70;
-        termios.c_cc[libc::VTIME] = 0;
-        assert_eq!(
-            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
-            0,
-            "setting the pty termios failed"
-        );
-        let typed = "12345\n";
-        assert_eq!(
-            unsafe { libc::write(master, typed.as_ptr().cast(), typed.len()) },
-            typed.len() as isize,
-            "writing the typed line to the pty failed"
-        );
-        use std::sync::mpsc::channel;
-        use std::sync::Arc;
-        // The guard is installed here, in the test thread, and
-        // shared with the reader, so SIGINT is already handled
-        // when the test raises it.
-        let guard = Arc::new(OwnerPromptSigintGuard::install());
-        let guard_in = Arc::clone(&guard);
-        let (outcome_tx, outcome_rx) = channel();
-        let reader = std::thread::spawn(move || {
-            let outcome = guard_in.read_line(slave, true, false);
-            let _ = outcome_tx.send(outcome);
-        });
-        let mut fixture = ReaderFixture::new(reader, master, slave);
-        // The line is below VMIN, so no poll reports it; the
-        // read must still be waiting after several poll
-        // timeouts.
-        std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(
-            matches!(
-                outcome_rx.try_recv(),
-                Err(std::sync::mpsc::TryRecvError::Empty)
-            ),
-            "a line below VMIN must not be returned yet"
+            line.is_none(),
+            "a SIGINT during a blocking prompt read must still cancel the prompt, got {line:?}"
         );
-        // Cancellation still works from the wait.
-        assert_eq!(
-            unsafe { libc::raise(libc::SIGINT) },
-            0,
-            "raising SIGINT failed"
-        );
-        let outcome = outcome_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .map_err(|_| "the prompt read did not return after SIGINT within 5 seconds")?;
-        fixture.join();
-        let line = outcome.map_err(bx)?;
-        assert_eq!(line, None, "SIGINT must cancel the waiting read");
+        // Closing the write end lets the abandoned helper
+        // thread's read reach EOF and exit. The read end is
+        // left open on purpose: the helper may still hold it,
+        // and closing it could hand its number to another
+        // test's descriptor while the helper still reads.
+        unsafe {
+            libc::close(write_fd);
+        }
         Ok(())
     }
 
     #[cfg(unix)]
     #[test]
-    fn open_prompt_input_keeps_a_timed_terminal_on_the_blocking_read() -> TestResult {
+    fn owner_prompt_blocking_read_returns_a_timed_eof() -> TestResult {
         // A noncanonical terminal with a timed read (VMIN=0,
         // VTIME=20) returns an empty line after two seconds of
         // silence, and the prompt must preserve that timed EOF:
@@ -8380,11 +7488,6 @@ mod tests {
             0,
             "setting the pty termios failed"
         );
-        let input = open_prompt_input_for(slave);
-        assert!(
-            input.file.is_none() && !input.nonblocking,
-            "a timed terminal must fall back to the inherited descriptor, read blocking"
-        );
         // The blocking worker on such a terminal returns the
         // timed EOF: an empty line after the VTIME elapses with
         // no input, with no extra input sent and the master
@@ -8395,7 +7498,7 @@ mod tests {
         let started = std::time::Instant::now();
         let reader = std::thread::spawn(move || {
             let guard = OwnerPromptSigintGuard::install();
-            let outcome = guard.read_line(slave, false, false);
+            let outcome = guard.read_line_blocking(slave, Vec::new());
             let _ = outcome_tx.send(outcome);
         });
         let mut fixture = ReaderFixture::new(reader, master, slave);
@@ -8423,521 +7526,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn owner_prompt_read_keeps_a_timed_eof_when_the_terminal_mode_changes() -> TestResult {
-        // The terminal mode can change while the prompt waits:
-        // a switch to VMIN=0 with VTIME set makes a blocking
-        // read return zero after the timer, but an idle poll
-        // never attempts that read, so the timed EOF would
-        // never arrive. The poll loop must recheck the mode
-        // on every idle timeout and switch to the cancellable
-        // blocking reader when it now needs one, preserving
-        // the timed EOF. The reader starts canonical (the poll
-        // path), the test reconfigures the terminal to
-        // VMIN=0/VTIME=20 while it waits, and the reader must
-        // return the empty line after the timer elapses.
-        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reset_sigint_to_default();
-        let mut master = 0;
-        let mut slave = 0;
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            },
-            0,
-            "creating the test pty failed"
-        );
-        let mut ready = [0 as libc::c_int; 2];
-        assert_eq!(
-            unsafe { libc::pipe(ready.as_mut_ptr()) },
-            0,
-            "creating the readiness pipe failed"
-        );
-        let child = unsafe { libc::fork() };
-        assert!(child >= 0, "forking the reader failed");
-        if child == 0 {
-            unsafe {
-                libc::setsid();
-                libc::ioctl(slave, libc::TIOCSCTTY, 0);
-                libc::close(ready[0]);
-                libc::close(master);
-                libc::dup2(slave, libc::STDIN_FILENO);
-            }
-            let mut name = [0 as libc::c_char; 1024];
-            if unsafe { libc::ttyname_r(slave, name.as_mut_ptr(), name.len()) } != 0 {
-                unsafe { libc::_exit(6) };
-            }
-            let read_fd = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
-            if read_fd < 0 {
-                unsafe { libc::_exit(6) };
-            }
-            let guard = OwnerPromptSigintGuard::install();
-            unsafe {
-                let byte = [1u8];
-                libc::write(ready[1], byte.as_ptr().cast(), 1);
-                libc::close(ready[1]);
-            }
-            let outcome = guard.read_line(read_fd, true, false);
-            let code = match outcome {
-                Ok(Some(line)) => {
-                    if line.is_empty() {
-                        0
-                    } else {
-                        3
-                    }
-                }
-                Ok(None) => 5,
-                Err(_) => 4,
-            };
-            unsafe {
-                libc::_exit(code as libc::c_int);
-            }
-        }
-        unsafe {
-            libc::close(ready[1]);
-        }
-        // Bound the readiness read: a child that stalls
-        // before signalling must fail the test instead of
-        // hanging it, and the child must be reaped.
-        let mut pollfd = libc::pollfd {
-            fd: ready[0],
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ready_poll = unsafe { libc::poll(&mut pollfd, 1, 5000) };
-        let mut byte = [0u8; 1];
-        let read = if ready_poll > 0 && pollfd.revents & libc::POLLIN != 0 {
-            unsafe { libc::read(ready[0], byte.as_mut_ptr().cast(), 1) }
-        } else {
-            unsafe {
-                libc::kill(child, libc::SIGKILL);
-                libc::waitpid(child, std::ptr::null_mut(), 0);
-                libc::close(ready[0]);
-                libc::close(master);
-                libc::close(slave);
-            }
-            return Err("the reader did not signal readiness within 5 seconds".into());
-        };
-        unsafe {
-            libc::close(ready[0]);
-        }
-        assert_eq!(read, 1, "the reader did not signal readiness");
-        // Reconfigure the terminal while the reader waits: a
-        // canonical terminal becomes a timed one, so the poll
-        // path must give way to the blocking reader.
-        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
-        assert_eq!(
-            unsafe { libc::tcgetattr(slave, &mut termios) },
-            0,
-            "reading the pty termios failed"
-        );
-        termios.c_lflag &= !libc::ICANON;
-        termios.c_cc[libc::VMIN] = 0;
-        termios.c_cc[libc::VTIME] = 20;
-        assert_eq!(
-            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
-            0,
-            "setting the pty termios failed"
-        );
-        let started = std::time::Instant::now();
-        let deadline = started + std::time::Duration::from_secs(5);
-        let status = loop {
-            let mut status = 0;
-            let waited = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
-            if waited == child {
-                break status;
-            }
-            if waited < 0 || std::time::Instant::now() >= deadline {
-                unsafe {
-                    libc::kill(child, libc::SIGKILL);
-                    libc::waitpid(child, std::ptr::null_mut(), 0);
-                    libc::close(master);
-                    libc::close(slave);
-                }
-                return Err("the reader did not return a timed EOF within 5 seconds".into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        };
-        assert!(
-            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-            "a terminal that becomes timed must return an empty line after its VTIME elapses"
-        );
-        assert!(
-            started.elapsed() >= std::time::Duration::from_secs(1),
-            "the timed EOF arrived after {:?}, before the VTIME could elapse",
-            started.elapsed()
-        );
-        unsafe {
-            libc::close(master);
-            libc::close(slave);
-        }
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn owner_prompt_read_keeps_a_threshold_when_the_terminal_mode_changes_mid_line() -> TestResult {
-        // The terminal mode can change after the prompt has
-        // read part of a line: the operator types the digits
-        // and Ctrl-D, which delivers them without a newline,
-        // then the terminal switches to noncanonical mode
-        // with VMIN=7. A lone newline typed next must not
-        // complete the line: the merge-base blocking read
-        // waits for seven bytes in that read, so the prompt
-        // must switch to the blocking reader with the digits
-        // already collected, and only return once a full
-        // threshold arrives. A nonblocking read would take
-        // the newline at once and approve before the
-        // terminal would deliver the answer.
-        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reset_sigint_to_default();
-        let mut master = 0;
-        let mut slave = 0;
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            },
-            0,
-            "creating the test pty failed"
-        );
-        let mut ready = [0 as libc::c_int; 2];
-        assert_eq!(
-            unsafe { libc::pipe(ready.as_mut_ptr()) },
-            0,
-            "creating the readiness pipe failed"
-        );
-        let child = unsafe { libc::fork() };
-        assert!(child >= 0, "forking the reader failed");
-        if child == 0 {
-            unsafe {
-                libc::setsid();
-                libc::ioctl(slave, libc::TIOCSCTTY, 0);
-                libc::close(ready[0]);
-                libc::close(master);
-                libc::dup2(slave, libc::STDIN_FILENO);
-            }
-            let mut name = [0 as libc::c_char; 1024];
-            if unsafe { libc::ttyname_r(slave, name.as_mut_ptr(), name.len()) } != 0 {
-                unsafe { libc::_exit(6) };
-            }
-            let read_fd = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
-            if read_fd < 0 {
-                unsafe { libc::_exit(6) };
-            }
-            let guard = OwnerPromptSigintGuard::install();
-            unsafe {
-                let byte = [1u8];
-                libc::write(ready[1], byte.as_ptr().cast(), 1);
-                libc::close(ready[1]);
-            }
-            let outcome = guard.read_line(read_fd, true, false);
-            let code = match outcome {
-                Ok(Some(line)) => {
-                    if line == "1234567\n" {
-                        0
-                    } else {
-                        3
-                    }
-                }
-                Ok(None) => 5,
-                Err(_) => 4,
-            };
-            unsafe {
-                libc::_exit(code as libc::c_int);
-            }
-        }
-        unsafe {
-            libc::close(ready[1]);
-        }
-        let mut pollfd = libc::pollfd {
-            fd: ready[0],
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ready_poll = unsafe { libc::poll(&mut pollfd, 1, 5000) };
-        let mut byte = [0u8; 1];
-        let read = if ready_poll > 0 && pollfd.revents & libc::POLLIN != 0 {
-            unsafe { libc::read(ready[0], byte.as_mut_ptr().cast(), 1) }
-        } else {
-            unsafe {
-                libc::kill(child, libc::SIGKILL);
-                libc::waitpid(child, std::ptr::null_mut(), 0);
-                libc::close(ready[0]);
-                libc::close(master);
-                libc::close(slave);
-            }
-            return Err("the reader did not signal readiness within 5 seconds".into());
-        };
-        unsafe {
-            libc::close(ready[0]);
-        }
-        assert_eq!(read, 1, "the reader did not signal readiness");
-        // Type the digits and Ctrl-D: canonical mode delivers
-        // them without a newline, so the prompt holds a
-        // partial line.
-        let digits = b"1234567";
-        assert_eq!(
-            unsafe { libc::write(master, digits.as_ptr().cast(), digits.len()) },
-            digits.len() as isize,
-            "writing the digits to the pty failed"
-        );
-        let ctrl_d = [0x04u8];
-        assert_eq!(
-            unsafe { libc::write(master, ctrl_d.as_ptr().cast(), 1) },
-            1,
-            "writing Ctrl-D to the pty failed"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        // Switch the terminal to noncanonical mode with a
-        // seven-byte threshold while the partial line waits.
-        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
-        assert_eq!(
-            unsafe { libc::tcgetattr(slave, &mut termios) },
-            0,
-            "reading the pty termios failed"
-        );
-        termios.c_lflag &= !libc::ICANON;
-        termios.c_cc[libc::VMIN] = 7;
-        termios.c_cc[libc::VTIME] = 0;
-        assert_eq!(
-            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
-            0,
-            "setting the pty termios failed"
-        );
-        // A lone newline is below the new threshold: the
-        // reader must still be waiting after several poll
-        // timeouts.
-        let newline = b"\n";
-        assert_eq!(
-            unsafe { libc::write(master, newline.as_ptr().cast(), 1) },
-            1,
-            "writing the newline to the pty failed"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let mut status = 0;
-        let waited = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
-        assert_eq!(
-            waited, 0,
-            "a lone newline below the new VMIN must not complete the line yet"
-        );
-        // Six more bytes make a full threshold with the
-        // newline: the blocking read returns, and the line
-        // completes at the newline.
-        let rest = b"890123";
-        assert_eq!(
-            unsafe { libc::write(master, rest.as_ptr().cast(), rest.len()) },
-            rest.len() as isize,
-            "writing the remaining bytes to the pty failed"
-        );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let status = loop {
-            let mut status = 0;
-            let waited = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
-            if waited == child {
-                break status;
-            }
-            if waited < 0 || std::time::Instant::now() >= deadline {
-                unsafe {
-                    libc::kill(child, libc::SIGKILL);
-                    libc::waitpid(child, std::ptr::null_mut(), 0);
-                    libc::close(master);
-                    libc::close(slave);
-                }
-                return Err(
-                    "the reader did not return after a full threshold within 5 seconds".into(),
-                );
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        };
-        assert!(
-            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-            "a line completed only after a full threshold must return the typed digits and newline"
-        );
-        unsafe {
-            libc::close(master);
-            libc::close(slave);
-        }
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn owner_prompt_read_switches_to_the_blocking_reader_for_a_production_call() -> TestResult {
-        // A production call must switch to the blocking reader
-        // whenever the terminal mode now needs one, even when
-        // the mode was already noncanonical when the poll
-        // reader sampled it: the selector chose the poll path
-        // for a canonical terminal, so a blocking mode at
-        // entry is a change that landed between selection
-        // and the read, and the entry snapshot must not
-        // suppress the fallback. Set VMIN=70/VTIME=20 before
-        // the reader starts, type a short line, and assert
-        // the reader waits for the inter-byte timer (at least
-        // one second) instead of returning the queued bytes
-        // at once through the poll path.
-        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reset_sigint_to_default();
-        let mut master = 0;
-        let mut slave = 0;
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            },
-            0,
-            "creating the test pty failed"
-        );
-        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
-        assert_eq!(
-            unsafe { libc::tcgetattr(slave, &mut termios) },
-            0,
-            "reading the pty termios failed"
-        );
-        termios.c_lflag &= !libc::ICANON;
-        termios.c_cc[libc::VMIN] = 70;
-        termios.c_cc[libc::VTIME] = 20;
-        assert_eq!(
-            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
-            0,
-            "setting the pty termios failed"
-        );
-        let mut ready = [0 as libc::c_int; 2];
-        assert_eq!(
-            unsafe { libc::pipe(ready.as_mut_ptr()) },
-            0,
-            "creating the readiness pipe failed"
-        );
-        let child = unsafe { libc::fork() };
-        assert!(child >= 0, "forking the reader failed");
-        if child == 0 {
-            unsafe {
-                libc::setsid();
-                libc::ioctl(slave, libc::TIOCSCTTY, 0);
-                libc::close(ready[0]);
-                libc::close(master);
-                libc::dup2(slave, libc::STDIN_FILENO);
-            }
-            let mut name = [0 as libc::c_char; 1024];
-            if unsafe { libc::ttyname_r(slave, name.as_mut_ptr(), name.len()) } != 0 {
-                unsafe { libc::_exit(6) };
-            }
-            let read_fd = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
-            if read_fd < 0 {
-                unsafe { libc::_exit(6) };
-            }
-            let guard = OwnerPromptSigintGuard::install();
-            unsafe {
-                let byte = [1u8];
-                libc::write(ready[1], byte.as_ptr().cast(), 1);
-                libc::close(ready[1]);
-            }
-            let started = std::time::Instant::now();
-            let outcome = guard.read_line(read_fd, true, true);
-            let elapsed = started.elapsed();
-            let code = match outcome {
-                Ok(Some(line)) => {
-                    if line != "yes\n" {
-                        3
-                    } else if elapsed < std::time::Duration::from_secs(1) {
-                        6
-                    } else {
-                        0
-                    }
-                }
-                Ok(None) => 5,
-                Err(_) => 4,
-            };
-            unsafe {
-                libc::_exit(code as libc::c_int);
-            }
-        }
-        unsafe {
-            libc::close(ready[1]);
-        }
-        let mut pollfd = libc::pollfd {
-            fd: ready[0],
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ready_poll = unsafe { libc::poll(&mut pollfd, 1, 5000) };
-        let mut byte = [0u8; 1];
-        let read = if ready_poll > 0 && pollfd.revents & libc::POLLIN != 0 {
-            unsafe { libc::read(ready[0], byte.as_mut_ptr().cast(), 1) }
-        } else {
-            unsafe {
-                libc::kill(child, libc::SIGKILL);
-                libc::waitpid(child, std::ptr::null_mut(), 0);
-                libc::close(ready[0]);
-                libc::close(master);
-                libc::close(slave);
-            }
-            return Err("the reader did not signal readiness within 5 seconds".into());
-        };
-        unsafe {
-            libc::close(ready[0]);
-        }
-        assert_eq!(read, 1, "the reader did not signal readiness");
-        let line = b"yes\n";
-        assert_eq!(
-            unsafe { libc::write(master, line.as_ptr().cast(), line.len()) },
-            line.len() as isize,
-            "writing the line to the pty failed"
-        );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let status = loop {
-            let mut status = 0;
-            let waited = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
-            if waited == child {
-                break status;
-            }
-            if waited < 0 || std::time::Instant::now() >= deadline {
-                unsafe {
-                    libc::kill(child, libc::SIGKILL);
-                    libc::waitpid(child, std::ptr::null_mut(), 0);
-                    libc::close(master);
-                    libc::close(slave);
-                }
-                return Err("the reader did not return the line within 5 seconds".into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        };
-        assert!(
-            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-            "a production call on a terminal that already needs a blocking read must wait for the inter-byte timer, got exit status {}",
-            libc::WEXITSTATUS(status)
-        );
-        unsafe {
-            libc::close(master);
-            libc::close(slave);
-        }
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn open_prompt_input_keeps_a_vmin_zero_terminal_on_the_blocking_read() -> TestResult {
+    fn owner_prompt_blocking_read_returns_an_immediate_eof_on_a_vmin_zero_terminal() -> TestResult {
         // A noncanonical terminal with VMIN=0 and VTIME=0
         // returns an empty line immediately when its queue is
         // empty, and the prompt must preserve that immediate
@@ -8978,11 +7567,6 @@ mod tests {
             0,
             "setting the pty termios failed"
         );
-        let input = open_prompt_input_for(slave);
-        assert!(
-            input.file.is_none() && !input.nonblocking,
-            "a VMIN=0 terminal must fall back to the inherited descriptor, read blocking"
-        );
         // The blocking worker returns the immediate EOF at
         // once, with no input sent and the master kept open,
         // so the EOF comes from the empty queue, not from a
@@ -8992,7 +7576,7 @@ mod tests {
         let started = std::time::Instant::now();
         let reader = std::thread::spawn(move || {
             let guard = OwnerPromptSigintGuard::install();
-            let outcome = guard.read_line(slave, false, false);
+            let outcome = guard.read_line_blocking(slave, Vec::new());
             let _ = outcome_tx.send(outcome);
         });
         let mut fixture = ReaderFixture::new(reader, master, slave);
@@ -9055,7 +7639,7 @@ mod tests {
         let guard_in = Arc::clone(&guard);
         let (outcome_tx, outcome_rx) = channel();
         let reader = std::thread::spawn(move || {
-            let outcome = guard_in.read_line(slave, false, false);
+            let outcome = guard_in.read_line_blocking(slave, Vec::new());
             let _ = outcome_tx.send(outcome);
         });
         let mut fixture = ReaderFixture::new(reader, master, slave);
@@ -9113,7 +7697,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn open_prompt_input_keeps_a_vmin_positive_terminal_on_the_blocking_read() -> TestResult {
+    fn owner_prompt_blocking_read_keeps_a_vmin_positive_terminal_on_the_blocking_read() -> TestResult {
         // A noncanonical terminal with VMIN>0 and no timer
         // also preserves its read threshold: a blocking read
         // waits for a full threshold, while the reopened
@@ -9156,11 +7740,6 @@ mod tests {
             unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
             0,
             "setting the pty termios failed"
-        );
-        let input = open_prompt_input_for(slave);
-        assert!(
-            input.file.is_none() && !input.nonblocking,
-            "a VMIN>0 terminal must fall back to the inherited descriptor, read blocking"
         );
         unsafe {
             libc::close(master);
@@ -9231,21 +7810,18 @@ mod tests {
                 unsafe {
                     libc::dup2(slave, libc::STDIN_FILENO);
                 }
-                let mut name = [0 as libc::c_char; 1024];
-                if unsafe { libc::ttyname_r(slave, name.as_mut_ptr(), name.len()) } != 0 {
-                    unsafe { libc::_exit(6) };
-                }
-                let read_fd = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
-                if read_fd < 0 {
-                    unsafe { libc::_exit(6) };
-                }
                 let guard = OwnerPromptSigintGuard::install();
                 unsafe {
                     let byte = [1u8];
                     libc::write(ready[1], byte.as_ptr().cast(), 1);
                     libc::close(ready[1]);
                 }
-                let outcome = guard.read_line(read_fd, true, false);
+                // The shipped prompt path: the cancellable
+                // blocking reader on inherited stdin, so a
+                // regression in its job-control stop or
+                // cancellation fails this test, not just the
+                // poll-path fixtures.
+                let outcome = guard.read_line_blocking(libc::STDIN_FILENO, Vec::new());
                 let code = match outcome {
                     Ok(Some(line)) => {
                         if line == "15550100009\n" {
@@ -9420,7 +7996,7 @@ mod tests {
         let guard_in = Arc::clone(&guard);
         let (outcome_tx, outcome_rx) = channel();
         let reader = std::thread::spawn(move || {
-            let outcome = guard_in.read_line(slave, false, false);
+            let outcome = guard_in.read_line_blocking(slave, Vec::new());
             let _ = outcome_tx.send(outcome);
         });
         let mut fixture = ReaderFixture::new(reader, master, slave);
@@ -9485,7 +8061,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn open_prompt_input_keeps_an_interbyte_timer_terminal_on_the_blocking_read() -> TestResult {
+    fn owner_prompt_blocking_read_keeps_an_interbyte_timer_terminal() -> TestResult {
         // A noncanonical terminal with both VMIN and VTIME
         // nonzero waits for a full threshold or for the
         // inter-byte timer to expire, and the prompt must
@@ -9526,11 +8102,6 @@ mod tests {
             0,
             "setting the pty termios failed"
         );
-        let input = open_prompt_input_for(slave);
-        assert!(
-            input.file.is_none() && !input.nonblocking,
-            "a VMIN/VTIME terminal must fall back to the inherited descriptor, read blocking"
-        );
         // The blocking worker returns the typed line after the
         // inter-byte timer expires, not at once: the line is
         // complete, but the terminal has not delivered a full
@@ -9546,7 +8117,7 @@ mod tests {
         let started = std::time::Instant::now();
         let reader = std::thread::spawn(move || {
             let guard = OwnerPromptSigintGuard::install();
-            let outcome = guard.read_line(slave, false, false);
+            let outcome = guard.read_line_blocking(slave, Vec::new());
             let _ = outcome_tx.send(outcome);
         });
         let mut fixture = ReaderFixture::new(reader, master, slave);
@@ -9578,7 +8149,7 @@ mod tests {
     // it and the test would not exercise EXTPROC.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
-    fn open_prompt_input_keeps_an_extproc_terminal_on_the_blocking_read() -> TestResult {
+    fn owner_prompt_blocking_read_keeps_an_extproc_terminal() -> TestResult {
         // A canonical terminal with EXTPROC set is processed
         // externally: the line discipline does not buffer
         // lines, so VMIN applies and a blocking read returns
@@ -9619,11 +8190,6 @@ mod tests {
             unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
             0,
             "setting the pty termios failed"
-        );
-        let input = open_prompt_input_for(slave);
-        assert!(
-            input.file.is_none() && !input.nonblocking,
-            "an EXTPROC terminal must fall back to the inherited descriptor, read blocking"
         );
         unsafe {
             libc::close(master);
@@ -9683,7 +8249,7 @@ mod tests {
         let (outcome_tx, outcome_rx) = channel();
         let reader = std::thread::spawn(move || {
             let guard = OwnerPromptSigintGuard::install();
-            let outcome = guard.read_line(slave, false, false);
+            let outcome = guard.read_line_blocking(slave, Vec::new());
             let _ = outcome_tx.send(outcome);
         });
         let mut fixture = ReaderFixture::new(reader, master, slave);
@@ -9702,126 +8268,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn open_prompt_input_keeps_a_background_job_on_the_blocking_read() -> TestResult {
-        // A job started in the background must not poll for
-        // input: a read from the controlling terminal by a
-        // background process group triggers SIGTTIN and stops
-        // the job, which is how the shell reports that the job
-        // needs the terminal. Polling only checks for bytes and
-        // never triggers the stop, so the job would run until
-        // input arrives. The selector must fall back to the
-        // inherited descriptor, read blocking in the
-        // cancellable worker, when the terminal's foreground
-        // process group is not the command's own group.
-        // Fork twice: the first child becomes a session leader
-        // and takes the pty as its controlling terminal, so
-        // the pty's foreground group is the first child's
-        // group; the second child joins a new group, so it is
-        // a background group for that pty, and checks the
-        // selector there. The children only call syscalls and
-        // exit, so no locks or allocator state from the test
-        // process can be observed after the fork.
-        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reset_sigint_to_default();
-        let mut master = 0;
-        let mut slave = 0;
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            },
-            0,
-            "creating the test pty failed"
-        );
-        let first = unsafe { libc::fork() };
-        assert!(first >= 0, "forking the session leader failed");
-        if first == 0 {
-            // First child: a new session, with the pty as its
-            // controlling terminal. Its process group becomes
-            // the pty's foreground group.
-            unsafe {
-                libc::setsid();
-                libc::ioctl(slave, libc::TIOCSCTTY, 0);
-            }
-            let second = unsafe { libc::fork() };
-            if second == 0 {
-                // Second child: a new process group in the same
-                // session, so it is a background group for the
-                // pty. Check the selector and exit with the
-                // result; only syscalls, no allocation.
-                unsafe {
-                    libc::setpgid(0, 0);
-                }
-                let input = open_prompt_input_for(slave);
-                let fell_back = input.file.is_none() && !input.nonblocking;
-                unsafe {
-                    libc::_exit(if fell_back { 0 } else { 1 });
-                }
-            }
-            // First child: reap the second and forward its
-            // exit status.
-            let mut status = 0;
-            unsafe {
-                libc::waitpid(second, &mut status, 0);
-                libc::_exit(if libc::WIFEXITED(status) {
-                    libc::WEXITSTATUS(status)
-                } else {
-                    2
-                });
-            }
-        }
-        // Bound the wait: a child that never returns must fail
-        // the test instead of hanging the suite.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let status = loop {
-            let mut status = 0;
-            let waited = unsafe { libc::waitpid(first, &mut status, libc::WNOHANG) };
-            if waited == first {
-                break status;
-            }
-            assert!(
-                waited >= 0 && std::time::Instant::now() < deadline,
-                "the background-job check did not return within 5 seconds"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        };
-        assert!(
-            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-            "a background job must fall back to the inherited descriptor, read blocking"
-        );
-        unsafe {
-            libc::close(master);
-            libc::close(slave);
-        }
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn owner_prompt_read_stops_the_job_when_it_moves_to_the_background() -> TestResult {
         // A job that starts in the foreground, then moves to
         // the background (Ctrl-Z, then `bg`), must still stop
-        // on the terminal: the selector chose the poll path
-        // while the job was foreground, and polling never
-        // issues the read that triggers the SIGTTIN stop, so
-        // the job would run until input arrives. The poll
-        // path must recheck foreground ownership while it
-        // waits and, once backgrounded, read the inherited
-        // stdin directly: it is blocking, so the read
+        // on the terminal: the shipped prompt reader does a
+        // blocking read on inherited stdin, so the read
         // triggers the normal terminal-input stop; when the
         // job is foregrounded again the read restarts and
         // the typed line still reaches confirmation. The
         // test moves the job to the background while it is
-        // running, which is the `bg` half of the sequence:
-        // the recheck runs on every idle timeout regardless
-        // of how the job got there.
+        // running, which is the `bg` half of the sequence.
         // Fork twice: the first child becomes a session
         // leader and takes the pty as its controlling
         // terminal; the second child joins its own process
@@ -9897,31 +8353,21 @@ mod tests {
                 }
                 reset_job_control_signals();
                 // Read stdin from the terminal itself (dup the
-                // slave onto fd 0), and read the poll path from
-                // a second open of the same terminal, so the
-                // nonblocking flag the poll path sets on its fd
-                // does not make stdin nonblocking: the
-                // background blocking read must block and
-                // trigger the stop, not return EAGAIN.
+                // slave onto fd 0) and drive the shipped
+                // blocking reader on it, so a regression in
+                // its job-control stop fails this test, not
+                // just the poll-path fixtures.
                 unsafe {
                     libc::dup2(slave, libc::STDIN_FILENO);
                 }
-                let mut name = [0 as libc::c_char; 1024];
-                if unsafe { libc::ttyname_r(slave, name.as_mut_ptr(), name.len()) } != 0 {
-                    unsafe { libc::_exit(6) };
-                }
-                let read_fd = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
-                if read_fd < 0 {
-                    unsafe { libc::_exit(6) };
-                }
                 let guard = OwnerPromptSigintGuard::install();
-                // Signal readiness, then enter the poll loop.
+                // Signal readiness, then enter the blocking read.
                 unsafe {
                     let byte = [1u8];
                     libc::write(ready[1], byte.as_ptr().cast(), 1);
                     libc::close(ready[1]);
                 }
-                let outcome = guard.read_line(read_fd, true, false);
+                let outcome = guard.read_line_blocking(libc::STDIN_FILENO, Vec::new());
                 let code = match outcome {
                     Ok(Some(line)) => {
                         if line == "15550100009\n" {
@@ -10063,7 +8509,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn open_prompt_input_keeps_a_nonblocking_stdin_on_the_inherited_descriptor() -> TestResult {
+    fn owner_prompt_blocking_read_keeps_a_nonblocking_stdin() -> TestResult {
         // A stdin the launcher already opened with O_NONBLOCK
         // must stay on the inherited-descriptor path: reopening
         // it would turn the merge-base immediate read error into
@@ -10097,15 +8543,10 @@ mod tests {
             0,
             "setting O_NONBLOCK on the pty failed"
         );
-        let input = open_prompt_input_for(slave);
-        assert!(
-            input.file.is_none() && !input.nonblocking,
-            "an already-nonblocking stdin must fall back to the inherited descriptor"
-        );
         // The worker returns the idle read as an error, not a
         // wait and not a line.
         let guard = OwnerPromptSigintGuard::install();
-        let outcome = guard.read_line(slave, false, false);
+        let outcome = guard.read_line_blocking(slave, Vec::new());
         assert!(
             outcome.is_err(),
             "an idle nonblocking stdin must fail the prompt read"
@@ -10114,202 +8555,6 @@ mod tests {
         unsafe {
             libc::close(master);
             libc::close(slave);
-        }
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn open_prompt_input_selects_a_pty_stdin_handle() -> TestResult {
-        // The prompt must read a PTY stdin through its own tty
-        // handle, not stdin itself: only the separate handle
-        // carries the nonblocking flag without touching the
-        // shell's stdin flags. A pipe is not a terminal, so it
-        // must fall back to a blocking read of stdin itself.
-        let mut master = 0;
-        let mut slave = 0;
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            },
-            0,
-            "creating the test pty failed"
-        );
-        let input = open_prompt_input_for(slave);
-        assert!(
-            input.file.is_some(),
-            "a pty stdin must select its own tty handle"
-        );
-        assert!(input.nonblocking, "the tty handle must be read nonblocking");
-        drop(input);
-        let mut fds = [0; 2];
-        assert_eq!(
-            unsafe { libc::pipe(fds.as_mut_ptr()) },
-            0,
-            "creating the test pipe failed"
-        );
-        let (read_fd, write_fd) = (fds[0], fds[1]);
-        let pipe_input = open_prompt_input_for(read_fd);
-        assert!(
-            pipe_input.file.is_none(),
-            "a pipe stdin must not select a tty handle"
-        );
-        assert!(
-            !pipe_input.nonblocking,
-            "a pipe stdin must be read blocking"
-        );
-        unsafe {
-            libc::close(master);
-            libc::close(slave);
-            libc::close(read_fd);
-            libc::close(write_fd);
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn open_prompt_input_reads_a_pty_master_directly() -> TestResult {
-        // A PTY master stdin must be read directly, never
-        // reopened by path: opening its path allocates a
-        // different master that never sees the typed line.
-        // The master is detected by terminal role (TIOCGPTN),
-        // not by path spelling, so a ptmx node outside the
-        // standard spellings is still caught.
-        let mut master = 0;
-        let mut slave = 0;
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            },
-            0,
-            "creating the test pty failed"
-        );
-        assert!(
-            is_pty_master(master),
-            "a pty master must be detected by terminal role"
-        );
-        assert!(
-            !is_pty_master(slave),
-            "a pty slave must not be detected as a master"
-        );
-        let input = open_prompt_input_for(master);
-        assert!(
-            input.file.is_none(),
-            "a pty master stdin must fall back to the inherited descriptor"
-        );
-        unsafe {
-            libc::close(master);
-            libc::close(slave);
-        }
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn open_prompt_input_keeps_a_write_only_terminal_unreadable() -> TestResult {
-        // A terminal stdin opened write-only cannot supply
-        // confirmation at the merge base, so the prompt must
-        // not reopen its path for reading: it must fall back
-        // to stdin itself instead of turning a write-only
-        // descriptor into a source of approval.
-        let mut master = 0;
-        let mut slave = 0;
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            },
-            0,
-            "creating the test pty failed"
-        );
-        let mut name = [0 as libc::c_char; 1024];
-        assert_eq!(
-            unsafe { libc::ttyname_r(slave, name.as_mut_ptr(), name.len()) },
-            0,
-            "reading the pty slave name failed"
-        );
-        let write_only = unsafe { libc::open(name.as_ptr(), libc::O_WRONLY) };
-        assert!(write_only >= 0, "opening the pty slave write-only failed");
-        let input = open_prompt_input_for(write_only);
-        assert!(
-            input.file.is_none(),
-            "a write-only terminal stdin must not select a readable tty handle"
-        );
-        assert!(
-            !input.nonblocking,
-            "a write-only terminal stdin must fall back to a blocking read"
-        );
-        unsafe {
-            libc::close(master);
-            libc::close(slave);
-            libc::close(write_only);
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn open_prompt_input_rejects_an_ioctl_only_terminal_stdin() -> TestResult {
-        // Access mode 3 is ioctl-only: the kernel grants it
-        // neither read nor write. It still passes isatty and
-        // ttyname_r resolves its path, so the reopen check must
-        // reject it like a write-only descriptor instead of
-        // turning it into a readable handle. Linux only: Darwin
-        // rejects an open with access mode 3 outright.
-        let mut master = 0;
-        let mut slave = 0;
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            },
-            0,
-            "creating the test pty failed"
-        );
-        let mut name = [0 as libc::c_char; 1024];
-        assert_eq!(
-            unsafe { libc::ttyname_r(slave, name.as_mut_ptr(), name.len()) },
-            0,
-            "reading the pty slave name failed"
-        );
-        let ioctl_only = unsafe { libc::open(name.as_ptr(), 3) };
-        assert!(ioctl_only >= 0, "opening the pty slave ioctl-only failed");
-        let input = open_prompt_input_for(ioctl_only);
-        assert!(
-            input.file.is_none(),
-            "an ioctl-only terminal stdin must not select a readable tty handle"
-        );
-        assert!(
-            !input.nonblocking,
-            "an ioctl-only terminal stdin must fall back to a blocking read"
-        );
-        unsafe {
-            libc::close(master);
-            libc::close(slave);
-            libc::close(ioctl_only);
         }
         Ok(())
     }
@@ -10350,7 +8595,7 @@ mod tests {
         let write_only = unsafe { libc::open(name.as_ptr(), libc::O_WRONLY) };
         assert!(write_only >= 0, "opening the pty slave write-only failed");
         let guard = OwnerPromptSigintGuard::install();
-        let line = guard.read_line(write_only, false, false).map_err(bx)?;
+        let line = guard.read_line_blocking(write_only, Vec::new()).map_err(bx)?;
         assert_eq!(
             line,
             Some(String::new()),
