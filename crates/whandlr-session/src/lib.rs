@@ -6219,11 +6219,7 @@ mod tests {
             store.register_session(&id, false).unwrap();
         }
         let found = required_session_in_recovered_copy(&data_dir, &id);
-        assert_eq!(
-            found,
-            Some(true),
-            "the check must still find the session"
-        );
+        assert_eq!(found, Some(true), "the check must still find the session");
         assert!(
             !stale.exists(),
             "a stale snapshot from a dead process must be swept"
