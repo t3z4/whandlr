@@ -1940,7 +1940,9 @@ fn daemon_send_sigterm(pid: i32) -> Result<(), SignalFailure> {
 /// since the plan read it means a daemon may have started since,
 /// so the stop is refused with retry guidance instead of
 /// reporting that no daemon is running. The menu maps only the
-/// confirmed-absence error to a zero exit.
+/// confirmed-absence error to a zero exit. Unix only: the signal
+/// path that calls it does not exist on other platforms.
+#[cfg(unix)]
 fn daemon_stop_absent_error(pid: i32, removal: PidFileRemoval) -> CliError {
     match removal {
         PidFileRemoval::Replaced => CliError::general(
@@ -2289,11 +2291,12 @@ fn daemon_pid_alive(dir: &std::path::Path) -> bool {
     };
     #[cfg(unix)]
     {
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
+        // A direct signal check, not a subprocess: the caller may
+        // hold the daemon lock while asking, and a spawned `kill`
+        // waits without a timeout, so a stalled spawn could eat
+        // the startup retry budget. Only a delivered signal (0)
+        // counts as alive, matching the old `kill -0` exit status.
+        unsafe { libc::kill(pid, 0) == 0 }
     }
     #[cfg(not(unix))]
     {
@@ -2659,7 +2662,10 @@ enum DaemonIdentity {
 /// a refusal, but where the command line is a lossy rendering,
 /// the `ps` fallback on Unix without /proc or KERN_PROCARGS2,
 /// it may be a daemon whose option value held a space, so it is
-/// unknown, not proof the pid file is stale.
+/// unknown, not proof the pid file is stale. Unix only: the
+/// identity check that calls it does not exist on other
+/// platforms.
+#[cfg(unix)]
 fn daemon_identity_for_unmatched_args(lossy_cmdline: bool) -> DaemonIdentity {
     if lossy_cmdline {
         DaemonIdentity::Unknown
@@ -3604,17 +3610,22 @@ async fn cmd_pairing_wizard(cli: &Cli, id: &str, autostart: bool, is_add: bool) 
     // An offline owner read holds daemon.lock briefly while it
     // decides whether to mask the owner; that transient hold must
     // not make the wizard choose the REST backend for whatever
-    // answers at the configured API URL. Require the lock to still
-    // be held a short delay later, the way the stop plan tells a
-    // display probe from a daemon: a real daemon holds it
-    // persistently, a probe releases it at once. A live pid alone
-    // still counts, so no delay is needed when the pid file names
-    // a live process. The health check runs once, in
-    // require_daemon below: a daemon that answered it must not
+    // answers at the configured API URL. A live pid in this
+    // directory's pid file is a daemon for this directory, so REST
+    // is selected at once. A lock held with no live pid may be a
+    // display probe holding it briefly, or a daemon that has not
+    // published its pid yet: wait for it to free, up to half a
+    // second, and only then trust the lock. A probe releases it
+    // at once; a real daemon holds it. The health check runs once,
+    // in require_daemon below: a daemon that answered it must not
     // have to answer again before pairing starts.
     let mut daemon_running = local_daemon_running(&data_dir(cli));
     if daemon_running && !daemon_pid_alive(&data_dir(cli)) {
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let mut waited = 0;
+        while daemon_lock_held(&data_dir(cli)) && waited < 50 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            waited += 1;
+        }
         daemon_running = local_daemon_running(&data_dir(cli));
     }
     let backend = if daemon_running {
@@ -6936,6 +6947,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn daemon_stop_absent_error_refuses_a_replaced_record() {
         let replaced = daemon_stop_absent_error(4242, PidFileRemoval::Replaced);
@@ -7213,6 +7225,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn daemon_identity_for_unmatched_args_keeps_a_lossy_parse_unknown() {
         assert_eq!(
