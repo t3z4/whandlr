@@ -6946,7 +6946,6 @@ mod tests {
         let db = dir.join("whandlr.db");
         let sid = SessionId::new("owner-set-pty-interrupt").map_err(bx)?;
         let old = Jid::parse("15550100001@s.whatsapp.net").map_err(bx)?;
-        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
         {
             let store = Store::open(&db).map_err(bx)?;
             store.register_session(&sid, false).map_err(bx)?;
@@ -6982,8 +6981,7 @@ mod tests {
         .into_iter()
         .map(|arg| std::ffi::CString::new(arg).map_err(bx))
         .collect::<Result<Vec<std::ffi::CString>, Box<dyn std::error::Error>>>()?;
-        let mut argv: Vec<*const libc::c_char> =
-            args.iter().map(|arg| arg.as_ptr()).collect();
+        let mut argv: Vec<*const libc::c_char> = args.iter().map(|arg| arg.as_ptr()).collect();
         argv.push(std::ptr::null_mut());
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "forking the test child failed");
@@ -6999,7 +6997,10 @@ mod tests {
                 let mut action: libc::sigaction = std::mem::zeroed();
                 action.sa_sigaction = libc::SIG_DFL;
                 libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
-                libc::execv(argv[0], argv.as_ptr());
+                let Some(&prog) = argv.first() else {
+                    libc::_exit(127);
+                };
+                libc::execv(prog, argv.as_ptr());
                 libc::_exit(127);
             }
         }
@@ -7028,7 +7029,9 @@ mod tests {
             if ready > 0 && pfd.revents & libc::POLLIN != 0 {
                 let read = unsafe { libc::read(master, chunk.as_mut_ptr().cast(), chunk.len()) };
                 if read > 0 {
-                    output.extend_from_slice(&chunk[..read as usize]);
+                    if let Some(bytes) = chunk.get(..read as usize) {
+                        output.extend_from_slice(bytes);
+                    }
                 }
             }
         }
