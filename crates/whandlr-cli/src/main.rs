@@ -3052,11 +3052,42 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
         .map_err(|e| CliError::validation(format!("invalid owner number: {e}")))?;
     println!("Session: {sid}");
     println!("New trusted owner: +{digits}");
-    let line = match prompt_owner_confirmation("Type the new owner number to confirm: ")? {
-        Some(line) => line,
-        None => return owner_set_interrupted(&data_dir(cli), &sid, &new_owner),
+    // The SIGINT guard covers the prompt and the audit that
+    // follows it: a second Ctrl-C during the denial write must
+    // not kill the process before the row is written. The guard
+    // is dropped before the owner change itself, so SIGINT
+    // during the change keeps its default behaviour.
+    #[cfg(unix)]
+    let guard = OwnerPromptSigintGuard::install();
+    #[cfg(unix)]
+    let prompt_result = prompt_owner_confirmation("Type the new owner number to confirm: ", &guard);
+    #[cfg(not(unix))]
+    let prompt_result = prompt_owner_confirmation("Type the new owner number to confirm: ");
+    let line = match prompt_result {
+        Ok(Some(line)) => line,
+        Ok(None) => {
+            let result = owner_set_interrupted(&data_dir(cli), &sid, &new_owner);
+            #[cfg(unix)]
+            drop(guard);
+            return result;
+        }
+        Err(e) => {
+            // Check after dropping the guard: a signal recorded
+            // while the guard is being dropped must still reach
+            // the audit instead of the output error.
+            #[cfg(unix)]
+            drop(guard);
+            #[cfg(unix)]
+            if OwnerPromptSigintGuard::interrupted() {
+                return owner_set_interrupted(&data_dir(cli), &sid, &new_owner);
+            }
+            return Err(e);
+        }
     };
-    confirm_owner_set(&data_dir(cli), &sid, &new_owner, &digits, &line)?;
+    let outcome = confirm_owner_set(&data_dir(cli), &sid, &new_owner, &digits, &line);
+    #[cfg(unix)]
+    drop(guard);
+    outcome?;
     ensure_owner_set_session_exists(&data_dir(cli), &sid)?;
     let daemon = Daemon::start(daemon_config(cli, Adapter::Upstream))
         .await
@@ -3099,13 +3130,20 @@ fn owner_set_interrupted(dir: &Path, sid: &SessionId, new_owner: &Jid) -> CliRes
 /// in `poll` either fails the wait with EINTR or leaves a byte in
 /// the pipe, so the wait ends at once instead of blocking until
 /// more input arrives, whichever thread handled the signal. The
-/// handler is installed just for the prompt and the previous
-/// handler is restored when the prompt returns, so SIGINT anywhere
-/// else in the CLI keeps its default behaviour. A SIGINT recorded
-/// while the handler was installed is checked once more after the
-/// handler is restored, so Ctrl-C always wins over a line typed
-/// at the same moment. EOF and an empty line still return a line,
-/// so they take the existing mismatch path in `confirm_owner_set`.
+/// handler is installed just for the prompt and the audit that
+/// follows it, and the previous handler is restored once the
+/// audit has returned, so SIGINT anywhere else in the CLI keeps
+/// its default behaviour. A SIGINT recorded while the handler
+/// was installed is checked once more after the handler is
+/// restored, so Ctrl-C always wins over a line typed at the
+/// same moment. The caller installs the guard and passes it in,
+/// so the guard stays alive through the audit: a second Ctrl-C
+/// during the denial write is recorded instead of killing the
+/// process before the row is written. When the inherited SIGINT
+/// disposition is SIG_IGN, no handler is installed at all, so a
+/// launcher that deliberately ignores SIGINT keeps that policy.
+/// EOF and an empty line still return a line, so they take the
+/// existing mismatch path in `confirm_owner_set`.
 /// Other confirmation prompts keep using `prompt_line`: they do
 /// not audit a cancellation, so a handler there would have nothing
 /// to record.
@@ -3150,9 +3188,14 @@ fn flush_prompt_output(
         if OwnerPromptSigintGuard::interrupted() {
             return None;
         }
-        use std::io::Write as _;
-        let mut out = std::io::stdout();
-        return Some(out.write_all(prompt.as_bytes()).and_then(|_| out.flush()));
+        // No synchronous write here: a stalled stdout would block
+        // the command under the SIGINT guard with no wake pipe
+        // being polled, so the denial could not be audited until
+        // stdout drains. Report the failure instead; the caller
+        // still gives a recorded interruption precedence over it.
+        return Some(Err(std::io::Error::other(
+            "could not start the prompt output worker",
+        )));
     }
     loop {
         if OwnerPromptSigintGuard::interrupted() {
@@ -3185,22 +3228,17 @@ fn flush_prompt_output(
 }
 
 #[cfg(unix)]
-fn prompt_owner_confirmation(prompt: &str) -> CliResult<Option<String>> {
-    let guard = OwnerPromptSigintGuard::install();
-    match flush_prompt_output(&guard, prompt) {
+fn prompt_owner_confirmation(
+    prompt: &str,
+    guard: &OwnerPromptSigintGuard,
+) -> CliResult<Option<String>> {
+    match flush_prompt_output(guard, prompt) {
         // The flush thread is abandoned: it stays blocked in
         // the write while holding stdout's lock, but the
         // command exits right after the prompt, so nothing
         // else can wait on it.
         None => return Ok(None),
         Some(Err(e)) => {
-            // Check after dropping the guard: a signal recorded
-            // while the guard is being dropped must still reach
-            // the audit instead of the output error.
-            drop(guard);
-            if OwnerPromptSigintGuard::interrupted() {
-                return Ok(None);
-            }
             return Err(CliError::general(format!("writing the prompt failed: {e}")));
         }
         Some(Ok(())) => {}
@@ -3208,10 +3246,11 @@ fn prompt_owner_confirmation(prompt: &str) -> CliResult<Option<String>> {
     let input = open_prompt_input();
     let outcome = guard.read_line(input.fd(), input.nonblocking);
     drop(input);
-    // Dropping the guard waits until no handler holds the wake
-    // descriptor (see Drop), so every handler that started has
-    // recorded its interruption before the flag is read here.
-    drop(guard);
+    // The caller owns the guard and keeps SIGINT covered
+    // through the audit that follows the prompt, so a second
+    // Ctrl-C cannot kill the process before the denial row is
+    // written. A recorded interruption still wins over a typed
+    // line or a read error here.
     if OwnerPromptSigintGuard::interrupted() {
         return Ok(None);
     }
@@ -3480,6 +3519,7 @@ struct OwnerPromptSigintGuard {
     previous: libc::sigaction,
     wake_read: libc::c_int,
     wake_write: libc::c_int,
+    installed: bool,
 }
 
 #[cfg(unix)]
@@ -3492,6 +3532,22 @@ impl OwnerPromptSigintGuard {
             wake_read = read;
             wake_write = write;
             OWNER_PROMPT_WAKE_WRITE.store(wake_write, std::sync::atomic::Ordering::SeqCst);
+        }
+        let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut current);
+        }
+        if current.sa_sigaction == libc::SIG_IGN {
+            // A launcher that deliberately ignores SIGINT keeps
+            // that policy during the prompt: installing a handler
+            // would turn an ignored signal into a cancellation
+            // the launcher never requested.
+            return Self {
+                previous: current,
+                wake_read,
+                wake_write,
+                installed: false,
+            };
         }
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         action.sa_sigaction = owner_prompt_sigint_handler as *const () as libc::sighandler_t;
@@ -3510,6 +3566,7 @@ impl OwnerPromptSigintGuard {
             previous,
             wake_read,
             wake_write,
+            installed: true,
         }
     }
 
@@ -3666,7 +3723,7 @@ impl OwnerPromptSigintGuard {
     /// so it never outlives the process.
     fn read_line_blocking(&self, fd: std::os::unix::io::RawFd) -> CliResult<Option<String>> {
         let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
-        std::thread::spawn(move || {
+        let spawned = std::thread::Builder::new().spawn(move || {
             let mut line: Vec<u8> = Vec::new();
             let mut chunk = [0u8; 64];
             loop {
@@ -3704,6 +3761,15 @@ impl OwnerPromptSigintGuard {
                 }
             }
         });
+        // A failed spawn must be a normal error, not a panic:
+        // the merge-base prompt read the same terminal directly,
+        // so the command must report the failure instead of
+        // crashing after the prompt is printed.
+        if let Err(e) = spawned {
+            return Err(CliError::general(format!(
+                "reading input failed: could not start the prompt reader thread ({e})"
+            )));
+        }
         loop {
             if Self::interrupted() {
                 return Ok(None);
@@ -3756,8 +3822,10 @@ impl OwnerPromptSigintGuard {
 #[cfg(unix)]
 impl Drop for OwnerPromptSigintGuard {
     fn drop(&mut self) {
-        unsafe {
-            libc::sigaction(libc::SIGINT, &self.previous, std::ptr::null_mut());
+        if self.installed {
+            unsafe {
+                libc::sigaction(libc::SIGINT, &self.previous, std::ptr::null_mut());
+            }
         }
         OWNER_PROMPT_WAKE_WRITE.store(-1, std::sync::atomic::Ordering::SeqCst);
         // Wait until no handler holds the wake descriptor: a
@@ -6820,7 +6888,8 @@ mod tests {
                 libc::sigaction(libc::SIGINT, std::ptr::null(), &mut current);
             }
             assert_eq!(
-                current.sa_sigaction, libc::SIG_IGN,
+                current.sa_sigaction,
+                libc::SIG_IGN,
                 "installing the guard must not replace an ignored SIGINT"
             );
             drop(guard);
@@ -6830,7 +6899,8 @@ mod tests {
             libc::sigaction(libc::SIGINT, std::ptr::null(), &mut current);
         }
         assert_eq!(
-            current.sa_sigaction, libc::SIG_IGN,
+            current.sa_sigaction,
+            libc::SIG_IGN,
             "dropping the guard must leave an ignored SIGINT ignored"
         );
     }
