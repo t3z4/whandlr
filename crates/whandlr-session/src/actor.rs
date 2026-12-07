@@ -3710,6 +3710,183 @@ mod tests {
     }
 
     #[test]
+    fn chained_edit_redelivery_recovers_a_pending_row() {
+        // CodeRabbit review 6217503213 on PR #55: the test
+        // above subscribes before the chained edit lands, so it
+        // would pass even if the store suppressed every chained
+        // duplicate, because the first delivery publishes and
+        // the retry only has to stay silent. This case commits
+        // the chained edit with no hub receiver, so its row
+        // keeps the mark; the retry must then publish it once,
+        // and the next retry stays silent.
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "m1",
+            Some("original wording"),
+            None,
+            100,
+        ));
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-1",
+            Some("edited wording"),
+            Some("m1"),
+            200,
+        ));
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-2",
+            Some("twice edited"),
+            Some("edit-1"),
+            300,
+        ));
+        let mut rx = actor.hub.subscribe();
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-2",
+            Some("twice edited"),
+            Some("edit-1"),
+            300,
+        ));
+        let published = rx
+            .try_recv()
+            .expect("the retry of a pending chained edit must publish it");
+        assert_eq!(
+            published
+                .message
+                .as_ref()
+                .and_then(|message| message.body.as_deref()),
+            Some("twice edited"),
+            "the recovered chained edit must announce the stored body"
+        );
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-2",
+            Some("twice edited"),
+            Some("edit-1"),
+            300,
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "a further redelivery of the recovered chained edit must stay silent"
+        );
+    }
+
+    #[test]
+    fn recovered_edit_after_a_merge_publishes_under_the_canonical_chat() {
+        // CodeRabbit review 6217503213 on PR #55: after a
+        // LID to phone number merge the stored row belongs to
+        // the phone number thread, but the recovered event
+        // kept the delivered LID chat while the acknowledgement
+        // already used the canonical phone number chat. A
+        // subscriber waiting on the phone number thread never
+        // matched the event, and the mark cleared on the send,
+        // so the update stayed invisible until the history was
+        // reloaded. The recovered event must name the thread
+        // the row lives in.
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        actor.handle_event(message_event_ts(
+            &id,
+            &lid,
+            "m1",
+            Some("original wording"),
+            None,
+            100,
+        ));
+        // A bodyless edit under the LID thread carrying the
+        // phone number form as sender_alt teaches the pairing
+        // and merges the threads; the row moves to the phone
+        // number thread.
+        let bodyless = NormalizedMessage {
+            id: MessageId("edit-9".to_owned()),
+            chat_jid: lid.clone(),
+            sender_jid: lid.clone(),
+            timestamp_unix: 200,
+            kind: MessageKind::Text,
+            body: None,
+            media: None,
+            is_from_me: false,
+            quoted_id: None,
+            sender_alt: Some(pn.clone()),
+            recipient_alt: None,
+            edit_of: Some(MessageId("m1".to_owned())),
+            edit_timestamp_ms: None,
+        };
+        let mut event = NormalizedEvent::new(id.clone(), EventKind::MessageNew, 200);
+        event.message = Some(bodyless);
+        actor.handle_event(event);
+        let chats = store.list_chats(&id, 10, false, None).unwrap();
+        assert_eq!(
+            chats.len(),
+            1,
+            "the pairing must merge the threads before the edit lands"
+        );
+        assert_eq!(chats[0].jid, pn);
+        // The readable edit lands under the LID address with no
+        // hub receiver, so its row keeps the mark.
+        actor.handle_event(message_event_ts(
+            &id,
+            &lid,
+            "edit-1",
+            Some("edited wording"),
+            Some("m1"),
+            300,
+        ));
+        let mut rx = actor.hub.subscribe();
+        actor.handle_event(message_event_ts(
+            &id,
+            &lid,
+            "edit-1",
+            Some("edited wording"),
+            Some("m1"),
+            300,
+        ));
+        let published = rx
+            .try_recv()
+            .expect("the retry of a pending merged edit must publish it");
+        assert_eq!(
+            published.message.as_ref().map(|message| &message.chat_jid),
+            Some(&pn),
+            "the recovered event must name the thread the row lives in"
+        );
+        assert_eq!(
+            published
+                .message
+                .as_ref()
+                .and_then(|message| message.body.as_deref()),
+            Some("edited wording"),
+            "the recovered edit must announce the stored body"
+        );
+        actor.handle_event(message_event_ts(
+            &id,
+            &lid,
+            "edit-1",
+            Some("edited wording"),
+            Some("m1"),
+            300,
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "a further redelivery of the recovered merged edit must stay silent"
+        );
+    }
+
+    #[test]
     fn ordinary_row_acknowledgement_is_not_redirected_through_an_edit_alias() {
         // CodeRabbit review 6216124266 on PR #55: an ordinary
         // row can share its id with an edit alias, so an

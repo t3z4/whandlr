@@ -14540,6 +14540,79 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_recovery_recovers_an_exact_retry_whose_address_became_an_alias() {
+        // CodeRabbit review 6217503213 on PR #55: an ordinary
+        // row can share its id with an edit alias, and the
+        // address can gain that second meaning after the edit
+        // lands. The edit of the ordinary row e2 lands first,
+        // while e2 names no alias yet; then the edit of m2
+        // carries the same id as the ordinary row, so e2
+        // becomes an alias for m2 as well. The exact retry of
+        // the e2 edit still addresses the literal row e2, which
+        // is still pending, so it must recover that row even
+        // though the address now resolves to m2: the edit id's
+        // own alias names the literal row the delivery
+        // addresses. A redelivery whose edit alias names a
+        // different row than the address it carries stays
+        // silent, as the test above pins.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("second original"), false);
+        store.upsert_message(&session, &second).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "edited ordinary",
+                    Some(&MessageId("edit-e2".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "edited second",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "edited ordinary",
+                Some(&MessageId("edit-e2".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the exact retry must recover the still pending row");
+        assert_eq!(snapshot.id.0, "e2", "the recovered snapshot names the literal row");
+        assert_eq!(snapshot.body.as_deref(), Some("edited ordinary"));
+    }
+
+    #[test]
     fn edit_snapshot_carries_the_canonical_row_id() {
         // CodeRabbit review 6216877804 on PR #55: the
         // acknowledgement must use the row the snapshot came
