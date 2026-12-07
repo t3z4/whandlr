@@ -15186,7 +15186,6 @@ mod tests {
         assert_eq!(seq_after, 1, "the fresh mark's sequence must stand");
     }
 
-
     // CodeRabbit review 6215756294 on this branch: the alias
     // resolve above must not steal a clear meant for an ordinary
     // row whose id also names an edit alias of another row. A
