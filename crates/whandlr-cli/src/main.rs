@@ -6335,13 +6335,16 @@ mod tests {
         );
         let (read_fd, write_fd) = (fds[0], fds[1]);
         let (ready_tx, ready_rx) = channel::<libc::pthread_t>();
+        let (outcome_tx, outcome_rx) = channel();
         let reader = std::thread::spawn(move || {
             let guard = OwnerPromptSigintGuard::install();
             let me = unsafe { libc::pthread_self() };
-            if ready_tx.send(me).is_err() {
-                return Err(CliError::general("sending the reader thread id failed"));
-            }
-            guard.read_line(read_fd)
+            let outcome = if ready_tx.send(me).is_err() {
+                Err(CliError::general("sending the reader thread id failed"))
+            } else {
+                guard.read_line(read_fd)
+            };
+            let _ = outcome_tx.send(outcome);
         });
         let reader_thread = ready_rx.recv().map_err(bx)?;
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -6350,7 +6353,14 @@ mod tests {
             0,
             "signalling the reader thread failed"
         );
-        let outcome = reader.join().map_err(|_| "the reader thread panicked")?;
+        // Await the outcome with a bound instead of joining
+        // outright: if the wakeup regresses, the reader never
+        // returns, and the test must fail instead of hanging the
+        // suite.
+        let outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the prompt reader did not return within 5 seconds of SIGINT")?;
+        let _ = reader.join();
         unsafe {
             libc::close(read_fd);
             libc::close(write_fd);
@@ -6383,12 +6393,15 @@ mod tests {
         );
         let (read_fd, write_fd) = (fds[0], fds[1]);
         let (ready_tx, ready_rx) = channel::<()>();
+        let (outcome_tx, outcome_rx) = channel();
         let reader = std::thread::spawn(move || {
             let guard = OwnerPromptSigintGuard::install();
-            if ready_tx.send(()).is_err() {
-                return Err(CliError::general("sending the reader ready signal failed"));
-            }
-            guard.read_line(read_fd)
+            let outcome = if ready_tx.send(()).is_err() {
+                Err(CliError::general("sending the reader ready signal failed"))
+            } else {
+                guard.read_line(read_fd)
+            };
+            let _ = outcome_tx.send(outcome);
         });
         ready_rx.recv().map_err(bx)?;
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -6397,7 +6410,14 @@ mod tests {
         unsafe {
             libc::raise(libc::SIGINT);
         }
-        let outcome = reader.join().map_err(|_| "the reader thread panicked")?;
+        // Await the outcome with a bound instead of joining
+        // outright: if the wakeup regresses, the reader never
+        // returns, and the test must fail instead of hanging the
+        // suite.
+        let outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the prompt reader did not return within 5 seconds of SIGINT")?;
+        let _ = reader.join();
         unsafe {
             libc::close(read_fd);
             libc::close(write_fd);
