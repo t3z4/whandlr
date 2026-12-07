@@ -7338,11 +7338,16 @@ impl Store {
         // the owner LID; a wrong kind value is treated as no LID, so
         // it is never persisted.
         let lid = lid.filter(|lid| lid.kind() == JidKind::Lid);
-        let conn = self.lock();
+        let mut conn = self.lock();
         // Every write of the owner change runs in one transaction:
         // a failure partway must not leave the new owner number
-        // persisted next to the previous owner's LID.
-        let tx = conn.unchecked_transaction()?;
+        // persisted next to the previous owner's LID. The
+        // transaction is immediate, as in
+        // `append_audit_with_previous_owner`: a deferred
+        // transaction's read snapshot could go stale when another
+        // connection commits first, and the write would then fail
+        // instead of applying the change.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let previous = Self::owner_jid_in_tx(&tx, session)?;
         Self::set_owner_in_tx(&tx, session, pn, lid, previous.as_deref())?;
         tx.commit()?;
@@ -7360,8 +7365,11 @@ impl Store {
     /// keeps the stored LID for the bound owner and stores none
     /// for a different owner.
     pub fn set_owner_deriving_lid(&self, session: &SessionId, pn: &Jid) -> Result<(), StoreError> {
-        let conn = self.lock();
-        let tx = conn.unchecked_transaction()?;
+        let mut conn = self.lock();
+        // Immediate, as in `set_owner`: the derivation reads and
+        // the owner write must not be separated by another
+        // connection's commit.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let lid = Self::lid_for_pn_unambiguous_tx(&tx, session, pn)?;
         let lid = lid.filter(|lid| lid.kind() == JidKind::Lid);
         let previous = Self::owner_jid_in_tx(&tx, session)?;
