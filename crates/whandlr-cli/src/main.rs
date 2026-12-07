@@ -3663,7 +3663,12 @@ impl OwnerPromptSigintGuard {
         use std::io::ErrorKind;
         let _nonblock = FdNonblockGuard::set(fd);
         let mut line: Vec<u8> = Vec::new();
-        let mut chunk = [0u8; 64];
+        // Read in the same 8 KiB chunks as Rust's buffered stdin
+        // read: a smaller chunk can strand a completed line on a
+        // noncanonical terminal whose VMIN exceeds the remainder
+        // left queued, since the next poll waits for a full
+        // threshold again while the newline is already queued.
+        let mut chunk = [0u8; 8192];
         loop {
             if Self::interrupted() {
                 return Ok(None);
@@ -3684,9 +3689,14 @@ impl OwnerPromptSigintGuard {
                 fds[1].fd = -1;
                 fds[1].events = 0;
             }
-            // With no wake pipe the wait cannot be woken, so it is
-            // bounded and the flag is rechecked on every timeout.
-            let timeout: libc::c_int = if self.wake_read >= 0 { -1 } else { 100 };
+            // The wait is bounded even with a wake pipe: a
+            // terminal can hold bytes below its VMIN threshold
+            // that poll never reports as ready, so a timeout must
+            // still attempt a read (the descriptor is
+            // nonblocking, so the attempt cannot block). Without
+            // the attempt, a completed line stranded below the
+            // threshold would never be returned.
+            let timeout: libc::c_int = 100;
             let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
             if ready < 0 {
                 let err = std::io::Error::last_os_error();
@@ -3700,15 +3710,14 @@ impl OwnerPromptSigintGuard {
                     "waiting for input failed: {err}"
                 )));
             }
-            if ready == 0 {
-                continue;
-            }
-            let [input, wake] = &fds;
-            if wake.revents & libc::POLLIN != 0 {
-                return Ok(None);
-            }
-            if input.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) == 0 {
-                continue;
+            if ready > 0 {
+                let [input, wake] = &fds;
+                if wake.revents & libc::POLLIN != 0 {
+                    return Ok(None);
+                }
+                if input.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) == 0 {
+                    continue;
+                }
             }
             // Recheck before reading: a signal that arrived after
             // poll reported input must cancel instead of blocking
@@ -3774,7 +3783,11 @@ impl OwnerPromptSigintGuard {
         let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
         let spawned = std::thread::Builder::new().spawn(move || {
             let mut line: Vec<u8> = Vec::new();
-            let mut chunk = [0u8; 64];
+            // Read in the same 8 KiB chunks as Rust's buffered
+            // stdin read, for the same VMIN reason as the poll
+            // path: a smaller chunk can strand a completed line
+            // below a high VMIN threshold.
+            let mut chunk = [0u8; 8192];
             loop {
                 let read = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
                 if read < 0 {
