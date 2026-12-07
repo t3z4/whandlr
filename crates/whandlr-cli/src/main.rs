@@ -3206,21 +3206,29 @@ fn read_owner_confirmation_line(
         if read == 0 {
             break;
         }
-        let bytes = &chunk[..read as usize];
-        match bytes.iter().position(|byte| *byte == b'\n') {
-            Some(end) => {
-                line.extend_from_slice(&bytes[..=end]);
+        let Some(bytes) = chunk.get(..read as usize) else {
+            return Err(CliError::general(
+                "reading input failed: the prompt read returned an unexpected byte count",
+            ));
+        };
+        let mut complete = false;
+        for byte in bytes {
+            line.push(*byte);
+            if *byte == b'\n' {
+                complete = true;
                 break;
             }
-            None => line.extend_from_slice(bytes),
+        }
+        if complete {
+            break;
         }
     }
     if OwnerPromptSigintGuard::interrupted(interrupted) {
         return Ok(None);
     }
-    String::from_utf8(line).map(Some).map_err(|_| {
-        CliError::general("reading input failed: stream did not contain valid UTF-8")
-    })
+    String::from_utf8(line)
+        .map(Some)
+        .map_err(|_| CliError::general("reading input failed: stream did not contain valid UTF-8"))
 }
 
 /// The typed confirmation step of `session owner-set`, split out
@@ -6235,9 +6243,9 @@ mod tests {
         let reader = std::thread::spawn(move || {
             let _guard = OwnerPromptSigintGuard::install();
             let me = unsafe { libc::pthread_self() };
-            ready_tx
-                .send(me)
-                .expect("sending the reader thread id failed");
+            if ready_tx.send(me).is_err() {
+                return Err(CliError::general("sending the reader thread id failed"));
+            }
             read_owner_confirmation_line(read_fd, &OWNER_PROMPT_INTERRUPTED)
         });
         let reader_thread = ready_rx.recv().map_err(bx)?;
@@ -6247,9 +6255,7 @@ mod tests {
             0,
             "signalling the reader thread failed"
         );
-        let outcome = reader
-            .join()
-            .map_err(|_| "the reader thread panicked")?;
+        let outcome = reader.join().map_err(|_| "the reader thread panicked")?;
         unsafe {
             libc::close(read_fd);
             libc::close(write_fd);
