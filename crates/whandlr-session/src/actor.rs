@@ -3790,19 +3790,34 @@ mod tests {
             Some("shared wording"),
             "the recovered edit must announce the stored body"
         );
-        // Both marks are cleared now: a further plain redelivery
-        // of the ordinary row stays silent too.
+        // Both marks are cleared now: a further redelivery of
+        // the recovered edit stays silent, and a plain delivery
+        // carrying a different body for the edited ordinary row
+        // is refused and publishes nothing while its mark is
+        // cleared.
         actor.handle_event(message_event_ts(
             &id,
             &chat,
             "e2",
             Some("shared wording"),
+            Some("m2"),
+            200,
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "a further redelivery of the recovered edit must stay silent"
+        );
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "e2",
+            Some("other wording"),
             None,
             100,
         ));
         assert!(
             rx.try_recv().is_err(),
-            "a further plain redelivery must stay silent"
+            "the cleared ordinary row must not publish a refused body"
         );
     }
 
