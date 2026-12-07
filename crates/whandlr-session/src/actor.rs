@@ -3589,9 +3589,7 @@ mod tests {
             Some("m1"),
             200,
         ));
-        let published = rx
-            .try_recv()
-            .expect("the interrupted edit must surface on redelivery");
+        let published = rx.try_recv().expect("the interrupted edit must surface on redelivery");
         assert_eq!(
             published
                 .message
