@@ -3412,6 +3412,25 @@ impl OwnerPromptSigintGuard {
     }
 
     /// Read one line from `fd` for the owner-set prompt, returning
+    /// `Ok(None)` when SIGINT interrupted the read. With
+    /// `nonblocking` the descriptor is read through `poll` with
+    /// `O_NONBLOCK`; without it the read runs in a helper thread
+    /// and the waiter watches the wake pipe, so a signal recorded
+    /// while the read waits still cancels the prompt instead of
+    /// leaving it blocked until the next keypress.
+    fn read_line(
+        &self,
+        fd: std::os::unix::io::RawFd,
+        nonblocking: bool,
+    ) -> CliResult<Option<String>> {
+        if nonblocking {
+            self.read_line_poll(fd)
+        } else {
+            self.read_line_blocking(fd)
+        }
+    }
+
+    /// Read one line from `fd` with `O_NONBLOCK`, returning
     /// `Ok(None)` when SIGINT interrupted the read. Waits in `poll`
     /// on the input and on the guard's self-pipe, so a signal
     /// recorded on any thread wakes the wait at once; the pipe
@@ -3419,29 +3438,19 @@ impl OwnerPromptSigintGuard {
     /// check but before the wait blocks. With no wake pipe the
     /// wait is bounded instead and the flag is rechecked on every
     /// timeout, so the read cannot wait forever. The flag is
-    /// rechecked after `poll` reports input and, with `nonblocking`,
-    /// the read runs nonblocking, so a line the terminal flushed on
-    /// Ctrl-C cannot leave the read blocked: it fails with EAGAIN
-    /// and the loop re-polls the wake pipe instead. Reads through
+    /// rechecked after `poll` reports input and the read runs
+    /// nonblocking, so a line the terminal flushed on Ctrl-C
+    /// cannot leave the read blocked: it fails with EAGAIN and
+    /// the loop re-polls the wake pipe instead. Reads through
     /// libc directly: `std::io::Stdin::read_line` retries after
     /// EINTR, so it would resume blocking after the signal instead
-    /// of noticing the interruption. A completed line is only
-    /// returned when no interruption was recorded, so Ctrl-C always
-    /// wins over a line typed at the same moment. Invalid UTF-8 is
-    /// an ordinary read error, like `prompt_line`. Bytes after the
-    /// newline in the same read are dropped: nothing else in this
-    /// command reads stdin.
-    fn read_line(
-        &self,
-        fd: std::os::unix::io::RawFd,
-        nonblocking: bool,
-    ) -> CliResult<Option<String>> {
+    /// of noticing the interruption. Invalid UTF-8 is an ordinary
+    /// read error, like `prompt_line`. Bytes after the newline in
+    /// the same read are dropped: nothing else in this command
+    /// reads stdin.
+    fn read_line_poll(&self, fd: std::os::unix::io::RawFd) -> CliResult<Option<String>> {
         use std::io::ErrorKind;
-        let _nonblock = if nonblocking {
-            FdNonblockGuard::set(fd)
-        } else {
-            None
-        };
+        let _nonblock = FdNonblockGuard::set(fd);
         let mut line: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 64];
         loop {
@@ -3532,6 +3541,93 @@ impl OwnerPromptSigintGuard {
                 break;
             }
         }
+        Self::finish_line(line)
+    }
+
+    /// Read one line from `fd` without changing its flags, in a
+    /// helper thread, so a SIGINT recorded while the read waits
+    /// still cancels the prompt: the waiter polls the wake pipe
+    /// and abandons the blocked reader instead of waiting for
+    /// the next keypress. The reader is abandoned on
+    /// interruption; the command exits right after the prompt,
+    /// so it never outlives the process.
+    fn read_line_blocking(&self, fd: std::os::unix::io::RawFd) -> CliResult<Option<String>> {
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
+        std::thread::spawn(move || {
+            let mut line: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 64];
+            loop {
+                let read = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+                if read < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    let _ = tx.send(Err(format!("reading input failed: {err}")));
+                    return;
+                }
+                if read == 0 {
+                    let _ = tx.send(Ok(line));
+                    return;
+                }
+                let Some(bytes) = chunk.get(..read as usize) else {
+                    let _ = tx.send(Err(
+                        "reading input failed: the prompt read returned an unexpected byte count"
+                            .to_string(),
+                    ));
+                    return;
+                };
+                let mut complete = false;
+                for byte in bytes {
+                    line.push(*byte);
+                    if *byte == b'\n' {
+                        complete = true;
+                        break;
+                    }
+                }
+                if complete {
+                    let _ = tx.send(Ok(line));
+                    return;
+                }
+            }
+        });
+        loop {
+            if Self::interrupted() {
+                return Ok(None);
+            }
+            if let Ok(result) = rx.try_recv() {
+                return match result {
+                    Ok(line) => Self::finish_line(line),
+                    Err(message) => Err(CliError::general(message)),
+                };
+            }
+            let mut wake = libc::pollfd {
+                fd: self.wake_read,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if self.wake_read < 0 {
+                wake.fd = -1;
+                wake.events = 0;
+            }
+            let ready = unsafe { libc::poll(&mut wake, 1, 100) };
+            if ready < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                continue;
+            }
+            if ready > 0 && wake.revents & libc::POLLIN != 0 {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// A completed read becomes a line only when no interruption
+    /// was recorded, so Ctrl-C always wins over a line typed at
+    /// the same moment.
+    fn finish_line(line: Vec<u8>) -> CliResult<Option<String>> {
         if Self::interrupted() {
             return Ok(None);
         }
