@@ -35,8 +35,7 @@ use whandlr_policy::{
     sensitivity_of, validate_allowlist, Caller, Decision, Policy, Sensitivity, WriteClass,
 };
 use whandlr_store::{
-    hash_token, AuditEntry, ClaimOutcome, RegisterOutcome, Store, StoreError,
-    UnreadGroup,
+    hash_token, AuditEntry, ClaimOutcome, RegisterOutcome, Store, StoreError, UnreadGroup,
 };
 use whandlr_wa::FakeHandle;
 
