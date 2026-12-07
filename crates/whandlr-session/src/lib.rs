@@ -856,8 +856,7 @@ impl Daemon {
                 Some(true) => {}
                 None => {
                     return Err(SessionError::Store(StoreError::InvalidPath(
-                        "the store could not be read before the required-session check"
-                            .to_owned(),
+                        "the store could not be read before the required-session check".to_owned(),
                     )));
                 }
             }
