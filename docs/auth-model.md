@@ -126,6 +126,9 @@ and the result:
 
 - `owner_bind`: a session's trusted owner was bound at pairing
   completion (target is the masked owner number, result `bound`).
+  The bind and its audit row commit in one transaction, so a
+  failed audit write leaves the owner unbound and the next link
+  retries the bind instead of leaving a bound owner with no row.
 - `owner_change`: a local owner change succeeded (result `done`;
   the success row records the old and the new owner, each masked,
   in `old -> new` form, so the masked transition is recorded in

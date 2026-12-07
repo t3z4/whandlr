@@ -29,7 +29,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use whandlr_core::{Confirmation, Jid, JidKind, OperationId, OwnInfo, SessionId};
 use whandlr_policy::Caller;
-use whandlr_session::{AdapterMode, Daemon, DaemonConfig, PairingMethod};
+use whandlr_session::{AdapterMode, Daemon, DaemonConfig, OfflineOwnerChange, PairingMethod};
 use whandlr_store::{hash_token, AuditEntry, PreviousOwnerRead, Store};
 
 mod menu;
@@ -3029,10 +3029,11 @@ async fn cmd_session_connect(cli: &Cli, rest: &Rest, id: &str) -> CliResult<()> 
 }
 
 /// Change a session's trusted owner principal. Changing the owner
-/// is an L4 class, local-only operation: it runs in an in-process
-/// daemon as `Caller::Local` (the same shape as `whandlr pair`), so
-/// the daemon must be stopped, and the operator confirms by typing
-/// the new number back exactly. No token caller can do this over
+/// is an L4 class, local-only operation: it changes the owner
+/// straight against the local store as `Caller::Local`, without
+/// starting a daemon, and the operator confirms by typing the new
+/// number back exactly. The change takes the daemon lock, so the
+/// daemon must be stopped first. No token caller can do this over
 /// REST or MCP; the daemon gate refuses them.
 async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()> {
     if wizard::wizard_rejects_json(cli.json) {
@@ -3055,31 +3056,39 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
     let line = prompt_line("Type the new owner number to confirm: ")?;
     confirm_owner_set(&data_dir(cli), &sid, &new_owner, &digits, &line)?;
     ensure_owner_set_session_exists(&data_dir(cli), &sid)?;
-    let daemon = Daemon::start(daemon_config(cli, Adapter::Upstream))
-        .await
-        .map_err(|e| {
-            CliError::rejected(format!(
-                "could not start an in-process daemon ({e}). If the main daemon is \
-                 already running it holds the session lock; stop it first, then \
-                 run this command again."
-            ))
-        })?;
-    let result = daemon.set_owner(
-        &Caller::Local,
-        &sid,
-        &new_owner,
-        &Confirmation::InteractiveLocal,
-    );
-    daemon.shutdown().await;
-    result.map_err(|e| CliError::general(format!("changing the trusted owner failed: {e}")))?;
+    set_owner_without_daemon(&data_dir(cli), &sid, &new_owner)?;
     println!("trusted owner for {sid} is now +{digits}");
     Ok(())
+}
+
+/// Change a session's trusted owner straight against the local
+/// store, without starting a daemon. Starting a daemon to change
+/// one session's owner backfilled owners for every stored session
+/// and started every autostart actor first, so a valid-target owner
+/// change permanently bound other sessions' owners as a side
+/// effect. The offline change takes the daemon lock for the whole
+/// change, so a running daemon refuses it with the same outcome
+/// the daemon start refusal produced; a store or audit key failure
+/// is reported the same way, and a failure in the change itself
+/// (a missing session, a bad number, a refused confirmation) keeps
+/// the old `changing the trusted owner failed` wording.
+fn set_owner_without_daemon(dir: &Path, sid: &SessionId, new_owner: &Jid) -> CliResult<()> {
+    let change = OfflineOwnerChange::begin(dir).map_err(|e| {
+        CliError::rejected(format!(
+            "could not start an in-process daemon ({e}). If the main daemon is \
+             already running it holds the session lock; stop it first, then \
+             run this command again."
+        ))
+    })?;
+    change
+        .set_owner(sid, new_owner, &Confirmation::InteractiveLocal)
+        .map_err(|e| CliError::general(format!("changing the trusted owner failed: {e}")))
 }
 
 /// The typed confirmation step of `session owner-set`, split out
 /// of the command so tests can drive it without a terminal. The
 /// typed line must match the new owner number exactly; anything
-/// else cancels the change before any daemon starts. A cancelled
+/// else cancels the change before the store is touched. A cancelled
 /// attempt is an owner change refusal, so it is audited before
 /// the cancellation error returns, like the daemon's own
 /// `owner_change` denials.
@@ -3100,8 +3109,8 @@ fn confirm_owner_set(
 }
 
 /// Write the denial audit row for a cancelled `session owner-set`
-/// attempt. The cancellation happens before an in-process daemon
-/// can start, so the row is written through the local store
+/// attempt. The cancellation happens before the owner change
+/// touches the store, so the row is written through the local store
 /// directly, in the exact shape of the daemon's `audit_deny` rows
 /// for `owner_change`: caller `local`, the session id as the row's
 /// session key (so the per-session audit listing, the only audit
@@ -3162,37 +3171,36 @@ fn audit_owner_set_cancelled(dir: &Path, sid: &SessionId, new_owner: &Jid) {
 }
 
 /// Check that the `session owner-set` target session exists,
-/// before the in-process daemon starts. Starting the daemon is not
-/// side effect free: it backfills owners for every stored session
-/// and starts every autostart actor, so a mistyped session id must
-/// fail here instead of after those writes and connections have
-/// already happened. The failure is worded exactly like the one
-/// the daemon path produced for a missing session, so the
+/// before the owner change touches the store. The change opens the
+/// local store, takes the daemon lock, and loads the audit key, so
+/// a mistyped session id must fail here instead of after those
+/// writes have already happened. The failure is worded exactly like
+/// the one the daemon path produced for a missing session, so the
 /// command's outcome for a bad id does not change.
 ///
 /// The check may only produce that early failure when it can
 /// cleanly decide the session is missing: the daemon lock is
 /// free, the store opens, and the session read succeeds and
 /// finds nothing. In every other uncertain case it defers by
-/// returning `Ok`, so `Daemon::start` reproduces the outcome the
+/// returning `Ok`, so the offline change reproduces the outcome the
 /// command had before this check existed. The lock state is
 /// judged first, before the store is opened, because opening
 /// the store is itself write capable (it can create the
 /// database, set WAL mode, apply schema initialization, and
 /// update file permissions), and on nightly a held lock stopped
 /// the command before any of that happened. A held lock defers,
-/// because daemon start fails on the lock first, so the lock
+/// because the offline change fails on the lock first, so the lock
 /// outcome wins over session not found. An indeterminate lock
 /// (the lock file exists but is a link, has more than one hard
 /// link, is not a regular file, or cannot be opened for a reason
 /// other than absence) defers
-/// too, because the guarded daemon open produces the daemon
-/// start refusal for those shapes (a multiply hard linked lock
+/// too, because the guarded daemon open produces the same lock
+/// refusal for those shapes (a multiply hard linked lock
 /// file included). Only with a free lock does the
 /// check open the store; a store that fails to open (corrupt,
 /// symlinked, or otherwise refused) or a session read that
-/// fails defers there as well, because daemon start reaches the
-/// same store open before any backfill, so deferral
+/// fails defers there as well, because the offline change reaches
+/// the same store open before any owner write, so deferral
 /// reintroduces no side effect.
 fn ensure_owner_set_session_exists(dir: &Path, sid: &SessionId) -> CliResult<()> {
     match daemon_lock_state(dir) {
@@ -3306,6 +3314,18 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 Ok(())
             } else {
                 let store = open_store(cli)?;
+                // An id with no session row is not a session waiting
+                // to be bound: error not-found, the same as offline
+                // `session status` and the online path, instead of
+                // reporting "not bound yet" for a session that was
+                // never registered.
+                if store
+                    .session(&sid)
+                    .map_err(|e| CliError::general(format!("reading session failed: {e}")))?
+                    .is_none()
+                {
+                    return Err(CliError::general(format!("session {sid} not found")));
+                }
                 let owner = store
                     .owner_jid(&sid)
                     .map_err(|e| CliError::general(format!("reading the owner failed: {e}")))?;
@@ -5384,6 +5404,84 @@ mod tests {
         Ok(())
     }
 
+    fn offline_cli(dir: &Path) -> Cli {
+        Cli {
+            json: false,
+            data_dir: Some(dir.to_path_buf()),
+            // A closed loopback port: no daemon answers, so the
+            // session commands take their offline store path.
+            api_url: Some("http://127.0.0.1:9".to_owned()),
+            token: None,
+            command: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn session_owner_offline_errors_for_unregistered_session() -> TestResult {
+        // An id with no session row is not a session waiting to be
+        // bound: offline `session owner` must error not-found, the
+        // same as offline `session status` and the online path,
+        // instead of reporting "not bound yet" with exit 0.
+        let dir = guard_temp_dir("owner-unregistered");
+        let cli = offline_cli(&dir);
+        let rest = Rest::new(&cli).map_err(bx)?;
+        assert!(
+            !rest.health_ok().await,
+            "the test port must stay unreachable so the offline path runs"
+        );
+        let err = match cmd_session(
+            &cli,
+            &rest,
+            &SessionCommand::Owner {
+                id: "ghost".to_owned(),
+            },
+        )
+        .await
+        {
+            Ok(()) => return Err("an unregistered session must not report an owner".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_GENERAL);
+        assert!(
+            err.message.contains("ghost"),
+            "the error must name the session: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("not found"),
+            "the error must say the session was not found: {}",
+            err.message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_owner_offline_reports_unbound_registered_session() -> TestResult {
+        // Control: a registered session with no owner bound yet
+        // still reports "not bound yet" with exit 0.
+        let dir = guard_temp_dir("owner-unbound");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-unbound").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+        }
+        let cli = offline_cli(&dir);
+        let rest = Rest::new(&cli).map_err(bx)?;
+        cmd_session(
+            &cli,
+            &rest,
+            &SessionCommand::Owner {
+                id: "owner-unbound".to_owned(),
+            },
+        )
+        .await
+        .map_err(bx)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[test]
     fn owner_set_missing_session_fails_before_daemon_start_side_effects() -> TestResult {
         // Board defect B13: `session owner-set` used to start the
@@ -5456,6 +5554,104 @@ mod tests {
             store.set_owner(&sid, &owner, None).map_err(bx)?;
         }
         ensure_owner_set_session_exists(&dir, &sid)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_without_daemon_changes_only_the_target_session() -> TestResult {
+        // B35: the command used to start a daemon to change one
+        // session's owner, and daemon start backfilled every stored
+        // session's owner and started every autostart actor first.
+        // The offline change must leave the other session alone.
+        let dir = guard_temp_dir("owner-set-offline-only-target");
+        let db = dir.join("whandlr.db");
+        let alpha = SessionId::new("owner-set-offline-alpha").map_err(bx)?;
+        let other = SessionId::new("owner-set-offline-other").map_err(bx)?;
+        let own_pn = Jid::parse("15550100007@s.whatsapp.net").map_err(bx)?;
+        let own_lid = Jid::parse("27170734866655@lid").map_err(bx)?;
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&alpha, false).map_err(bx)?;
+            store.register_session(&other, true).map_err(bx)?;
+            store
+                .set_session_state(&other, "created", Some(&own_pn))
+                .map_err(bx)?;
+            store
+                .record_lid_pn_pair(&other, &own_lid, &own_pn)
+                .map_err(bx)?;
+        }
+        set_owner_without_daemon(&dir, &alpha, &new_owner)?;
+        let store = Store::open(&db).map_err(bx)?;
+        assert_eq!(
+            store.owner_jid(&alpha).map_err(bx)?,
+            Some(new_owner),
+            "the target session's owner must move"
+        );
+        assert_eq!(
+            store.owner_jid(&other).map_err(bx)?,
+            None,
+            "the other session must keep its unbound owner"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_without_daemon_keeps_the_old_errors() -> TestResult {
+        // A missing target keeps the exact not found failure the
+        // daemon path produced, and a held daemon lock keeps the
+        // exit 4 start refusal, so the operator's remedy is
+        // unchanged. Neither refusal writes anything.
+        let dir = guard_temp_dir("owner-set-offline-errors");
+        let db = dir.join("whandlr.db");
+        let alpha = SessionId::new("owner-set-offline-errors").map_err(bx)?;
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&alpha, false).map_err(bx)?;
+        }
+        let missing = SessionId::new("owner-set-offline-ghost").map_err(bx)?;
+        let err = match set_owner_without_daemon(&dir, &missing, &new_owner) {
+            Ok(()) => return Err("a missing target session must fail".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_GENERAL);
+        assert_eq!(
+            err.message,
+            "changing the trusted owner failed: session not found"
+        );
+        {
+            use fs2::FileExt;
+            let lock_file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(dir.join("daemon.lock"))?;
+            lock_file.try_lock_exclusive()?;
+            let err = match set_owner_without_daemon(&dir, &alpha, &new_owner) {
+                Ok(()) => return Err("a held daemon lock must refuse the change".into()),
+                Err(err) => err,
+            };
+            assert_eq!(err.code, EXIT_REJECTED);
+            assert!(
+                err.message
+                    .starts_with("could not start an in-process daemon (locked: daemon)"),
+                "a held lock must keep the start refusal wording: {}",
+                err.message
+            );
+            lock_file.unlock()?;
+            drop(lock_file);
+        }
+        let store = Store::open(&db).map_err(bx)?;
+        assert_eq!(
+            store.owner_jid(&alpha).map_err(bx)?,
+            None,
+            "the refused change must not move the owner"
+        );
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

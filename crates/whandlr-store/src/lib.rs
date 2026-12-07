@@ -7202,7 +7202,27 @@ impl Store {
         pn: &Jid,
         lid: Option<&Jid>,
     ) -> Result<OwnerBindOutcome, StoreError> {
-        self.bind_owner_inner(session, pn, lid, false)
+        self.bind_owner_inner(session, pn, lid, false, None)
+    }
+
+    /// Bind the trusted owner principal and record the bind in the
+    /// audit log in the same transaction. A fresh bind and its
+    /// `owner_bind` row commit together or not at all: when the
+    /// audit write fails, the bind rolls back, so the owner stays
+    /// unbound and the next link retries instead of leaving a
+    /// bound owner with no audit row. A rebind of an already bound
+    /// owner writes no second row, exactly as `bind_owner`. An
+    /// error from this call always means the bind did not commit:
+    /// the retention prune after the commit is best-effort, so a
+    /// prune failure never reports a committed bind as failed.
+    pub fn bind_owner_audited(
+        &self,
+        session: &SessionId,
+        pn: &Jid,
+        lid: Option<&Jid>,
+        entry: &AuditEntry,
+    ) -> Result<OwnerBindOutcome, StoreError> {
+        self.bind_owner_inner(session, pn, lid, false, Some(entry))
     }
 
     /// Bind the trusted owner principal from stored history, as the
@@ -7221,7 +7241,21 @@ impl Store {
         pn: &Jid,
         lid: Option<&Jid>,
     ) -> Result<OwnerBindOutcome, StoreError> {
-        self.bind_owner_inner(session, pn, lid, true)
+        self.bind_owner_inner(session, pn, lid, true, None)
+    }
+
+    /// The backfill form of `bind_owner_audited`: the backfilled
+    /// bind and its `owner_bind` row commit in the same
+    /// transaction, so a failed audit write rolls the backfill
+    /// back and the next daemon start retries it.
+    pub fn backfill_owner_audited(
+        &self,
+        session: &SessionId,
+        pn: &Jid,
+        lid: Option<&Jid>,
+        entry: &AuditEntry,
+    ) -> Result<OwnerBindOutcome, StoreError> {
+        self.bind_owner_inner(session, pn, lid, true, Some(entry))
     }
 
     fn bind_owner_inner(
@@ -7230,6 +7264,7 @@ impl Store {
         pn: &Jid,
         lid: Option<&Jid>,
         fill_only: bool,
+        audit: Option<&AuditEntry>,
     ) -> Result<OwnerBindOutcome, StoreError> {
         // Only a genuine LID may be recorded as the owner LID. A
         // wrong kind value in the lid slot (a phone number JID, a
@@ -7319,7 +7354,42 @@ impl Store {
             }
             OwnerBindOutcome::NewlyBound
         };
+        // A fresh bind records its audit row in this same
+        // transaction, so the bind and the row commit together: an
+        // audit failure rolls the bind back instead of leaving a
+        // bound owner with no row. An already bound owner writes
+        // no second row.
+        if let (OwnerBindOutcome::NewlyBound, Some(entry)) = (outcome, audit) {
+            tx.execute(
+                "INSERT INTO audit \
+                 (ts_unix, caller, session, action, target, content_hash, decision, result, operation_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    entry.ts_unix,
+                    entry.caller,
+                    entry.session,
+                    entry.action,
+                    entry.target,
+                    entry.content_hash,
+                    entry.decision,
+                    entry.result,
+                    entry.operation_id,
+                ],
+            )?;
+        }
         tx.commit()?;
+        // Retention runs after the commit, but best-effort here,
+        // unlike `append_audit_with_previous_owner`: a prune failure
+        // must not report a committed bind as failed, so an error
+        // from the audited bind always means the bind rolled back.
+        // The prune is re-attempted by the next audit append.
+        if audit.is_some() && outcome == OwnerBindOutcome::NewlyBound {
+            let _ = conn.execute(
+                "DELETE FROM audit WHERE session = ?1 AND id NOT IN \
+                 (SELECT id FROM audit WHERE session = ?1 ORDER BY id DESC LIMIT 10000)",
+                params![session.as_str()],
+            );
+        }
         Ok(outcome)
     }
 
@@ -19185,6 +19255,200 @@ mod tests {
             store.pn_for_lid(&session, &next_lid).unwrap(),
             None,
             "a failed rotation must not persist the new LID pairing"
+        );
+    }
+
+    /// The `owner_bind` audit entry the bind paths record: the
+    /// local principal, the masked owner target, the bind result.
+    fn owner_bind_entry(session: &SessionId, pn: &Jid) -> AuditEntry {
+        AuditEntry {
+            id: 0,
+            ts_unix: 1,
+            caller: "local".to_owned(),
+            session: session.as_str().to_owned(),
+            action: "owner_bind".to_owned(),
+            target: pn.masked(),
+            content_hash: String::new(),
+            decision: "allow".to_owned(),
+            result: "bound".to_owned(),
+            operation_id: None,
+        }
+    }
+
+    /// Install a trigger that aborts every audit insert, so a test
+    /// can fail the audit write of a bind deterministically.
+    fn fail_audit_inserts(store: &Store) {
+        let conn = store.lock();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_audit_insert \
+             BEFORE INSERT ON audit \
+             BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn bind_owner_audited_rolls_back_the_bind_when_the_audit_insert_fails() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let entry = owner_bind_entry(&session, &pn);
+
+        fail_audit_inserts(&store);
+        // The audit insert fails inside the bind transaction, so
+        // the bind must roll back with it: no bound owner, no
+        // pairing, no row. Without one transaction the owner number
+        // stays bound while the row is lost, and a later link sees
+        // AlreadyBound and never restores it.
+        let result = store.bind_owner_audited(&session, &pn, Some(&lid), &entry);
+        assert!(result.is_err(), "the injected failure must surface");
+        assert_eq!(
+            store.owner_jid(&session).unwrap(),
+            None,
+            "a failed bind must not persist the owner number"
+        );
+        assert_eq!(store.owner_lid(&session).unwrap(), None);
+        assert_eq!(
+            store.pn_for_lid(&session, &lid).unwrap(),
+            None,
+            "a failed bind must not persist the LID pairing"
+        );
+        assert!(
+            store.list_audit(Some(&session), 100).unwrap().is_empty(),
+            "a failed bind must leave no audit row"
+        );
+        // Once the audit table accepts rows again the next link
+        // binds and audits: the retry the actor performs on every
+        // link, which the old two-step sequence could never repair.
+        {
+            let conn = store.lock();
+            conn.execute_batch("DROP TRIGGER fail_audit_insert")
+                .unwrap();
+        }
+        let outcome = store
+            .bind_owner_audited(&session, &pn, Some(&lid), &entry)
+            .unwrap();
+        assert_eq!(outcome, OwnerBindOutcome::NewlyBound);
+        let rows = store.list_audit(Some(&session), 100).unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "the retry must write exactly one owner_bind row"
+        );
+        assert_eq!(rows[0].action, "owner_bind");
+        assert_eq!(rows[0].target, pn.masked());
+        assert_eq!(rows[0].caller, "local");
+        assert_eq!(rows[0].decision, "allow");
+        assert_eq!(rows[0].result, "bound");
+        assert_eq!(store.owner_jid(&session).unwrap(), Some(pn));
+    }
+
+    #[test]
+    fn bind_owner_audited_writes_one_audit_row_on_first_bind_only() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let entry = owner_bind_entry(&session, &pn);
+
+        let outcome = store
+            .bind_owner_audited(&session, &pn, Some(&lid), &entry)
+            .unwrap();
+        assert_eq!(outcome, OwnerBindOutcome::NewlyBound);
+        // A rebind of the already bound owner writes no second row.
+        let outcome = store
+            .bind_owner_audited(&session, &pn, Some(&lid), &entry)
+            .unwrap();
+        assert_eq!(outcome, OwnerBindOutcome::AlreadyBound);
+        let rows = store.list_audit(Some(&session), 100).unwrap();
+        assert_eq!(rows.len(), 1, "only the first bind writes an audit row");
+        assert_eq!(rows[0].action, "owner_bind");
+    }
+
+    #[test]
+    fn bind_owner_audited_keeps_the_bind_when_retention_fails() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let entry = owner_bind_entry(&session, &pn);
+
+        {
+            let conn = store.lock();
+            // Seed one row past the retention cap so the prune
+            // after the bind really has a row to delete, and abort
+            // any audit delete.
+            conn.execute(
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 10001) \
+                 INSERT INTO audit (ts_unix, caller, session, action, target, content_hash, decision, result, operation_id) \
+                 SELECT 1, 'local', ?1, 'seed', 'seed', '', 'deny', 'seed', NULL FROM cnt",
+                params![session.as_str()],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_audit_delete \
+                 BEFORE DELETE ON audit \
+                 BEGIN SELECT RAISE(ABORT, 'injected audit delete failure'); END",
+            )
+            .unwrap();
+        }
+        // The prune after the commit fails, but the bind and its
+        // row are durable: only a failed bind may report an error,
+        // so the actor never mistakes a committed bind for a
+        // rolled-back one.
+        let outcome = store
+            .bind_owner_audited(&session, &pn, Some(&lid), &entry)
+            .unwrap();
+        assert_eq!(outcome, OwnerBindOutcome::NewlyBound);
+        assert_eq!(store.owner_jid(&session).unwrap(), Some(pn));
+        assert!(
+            store
+                .list_audit(Some(&session), 100)
+                .unwrap()
+                .iter()
+                .any(|row| row.action == "owner_bind"),
+            "the owner_bind row must survive a retention prune failure"
+        );
+    }
+
+    #[test]
+    fn backfill_owner_audited_rolls_back_when_the_audit_insert_fails() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let entry = owner_bind_entry(&session, &pn);
+
+        fail_audit_inserts(&store);
+        let result = store.backfill_owner_audited(&session, &pn, Some(&lid), &entry);
+        assert!(result.is_err(), "the injected failure must surface");
+        assert_eq!(
+            store.owner_jid(&session).unwrap(),
+            None,
+            "a failed backfill must not persist the owner number"
+        );
+        assert!(
+            store.list_audit(Some(&session), 100).unwrap().is_empty(),
+            "a failed backfill must leave no audit row"
+        );
+        {
+            let conn = store.lock();
+            conn.execute_batch("DROP TRIGGER fail_audit_insert")
+                .unwrap();
+        }
+        let outcome = store
+            .backfill_owner_audited(&session, &pn, Some(&lid), &entry)
+            .unwrap();
+        assert_eq!(outcome, OwnerBindOutcome::NewlyBound);
+        assert_eq!(
+            store.list_audit(Some(&session), 100).unwrap().len(),
+            1,
+            "the retry must write exactly one owner_bind row"
         );
     }
 
