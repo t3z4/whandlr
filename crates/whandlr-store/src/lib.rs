@@ -12932,7 +12932,9 @@ mod tests {
             )
             .unwrap();
         }
-        let err = Store::open(&db).unwrap_err();
+        let err = Store::open(&db)
+            .err()
+            .expect("init must fail when the media_form column is missing");
         assert!(
             err.to_string().contains("media_form"),
             "init must fail on the missing media_form column, got: {err}"
