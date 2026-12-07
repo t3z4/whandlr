@@ -6938,14 +6938,15 @@ mod tests {
                 // Release the reader before reporting: closing
                 // the writer lets its read reach EOF and exit,
                 // and the lock must stay held until the reader
-                // has dropped the handler it owns.
+                // has dropped the handler it owns. The read end
+                // stays open, as on the success path: the
+                // detached helper may still hold it, and closing
+                // it could hand its number to another test's
+                // descriptor while the helper still reads.
                 unsafe {
                     libc::close(write_fd);
                 }
                 let _ = reader.join();
-                unsafe {
-                    libc::close(read_fd);
-                }
                 return Err(
                     "the blocking prompt reader did not return within 5 seconds of SIGINT".into(),
                 );
