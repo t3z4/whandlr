@@ -18958,6 +18958,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn owner_bind_without_an_audit_row_after_a_failed_audit_append() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+
+        // Abort every audit insert, so the append the actor runs
+        // after the bind fails: the crash window B34 names.
+        {
+            let conn = store.lock();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_audit_insert \
+                 BEFORE INSERT ON audit \
+                 BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END",
+            )
+            .unwrap();
+        }
+        // The two-step sequence the actor runs today: the bind
+        // commits first, then the audit append fails.
+        let outcome = store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        assert_eq!(outcome, OwnerBindOutcome::NewlyBound);
+        let entry = AuditEntry {
+            id: 0,
+            ts_unix: 1,
+            caller: "local".to_owned(),
+            session: session.as_str().to_owned(),
+            action: "owner_bind".to_owned(),
+            target: pn.masked(),
+            content_hash: String::new(),
+            decision: "allow".to_owned(),
+            result: "bound".to_owned(),
+            operation_id: None,
+        };
+        assert!(
+            store.append_audit(&entry).is_err(),
+            "the injected failure must surface"
+        );
+        // A bound owner must always have its owner_bind row: a
+        // later link sees AlreadyBound and never restores it.
+        let rows = store.list_audit(Some(&session), 100).unwrap();
+        assert!(
+            rows.iter().any(|row| row.action == "owner_bind"),
+            "a bound owner must have an owner_bind audit row"
+        );
+    }
+
     /// Seed a split history for one pair: an incoming message under
     /// the LID thread and an outgoing one under the PN thread, with
     /// no pairing learned yet, as ingestion stored it before the
