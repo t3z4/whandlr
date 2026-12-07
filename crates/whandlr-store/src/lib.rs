@@ -7324,15 +7324,31 @@ impl Store {
         lid: Option<&Jid>,
     ) -> Result<(), StoreError> {
         // As in `bind_owner`, only a genuine LID may be recorded as
-        // the owner LID; a wrong kind value is treated as no LID,
-        // which clears any stale owner LID instead of persisting a
-        // value that could match as owner.
+        // the owner LID; a wrong kind value is treated as no LID, so
+        // it is never persisted.
         let lid = lid.filter(|lid| lid.kind() == JidKind::Lid);
         let conn = self.lock();
         // Every write of the owner change runs in one transaction:
         // a failure partway must not leave the new owner number
         // persisted next to the previous owner's LID.
         let tx = conn.unchecked_transaction()?;
+        // Read the bound owner inside this transaction, before the
+        // write below replaces it: when the requested owner is the
+        // one already bound, a missing LID means "keep what is
+        // stored", not "clear it". Reading it here keeps a live
+        // bind that rotates the LID between a caller's read and
+        // this write from having the stale value written back.
+        let previous = {
+            let mut stmt =
+                tx.prepare("SELECT value FROM session_meta WHERE session = ?1 AND key = ?2")?;
+            let mut rows = stmt.query_map(params![session.as_str(), "owner_jid"], |row| {
+                row.get::<_, String>(0)
+            })?;
+            match rows.next() {
+                Some(raw) => Some(raw?),
+                None => None,
+            }
+        };
         tx.execute(
             "INSERT INTO session_meta (session, key, value) VALUES (?1, 'owner_jid', ?2) \
              ON CONFLICT (session, key) DO UPDATE SET value = excluded.value",
@@ -7361,10 +7377,17 @@ impl Store {
                 )?;
             }
             None => {
-                tx.execute(
-                    "DELETE FROM session_meta WHERE session = ?1 AND key = 'owner_lid'",
-                    params![session.as_str()],
-                )?;
+                // Only a genuine owner change clears the stored
+                // LID. Re-confirming the bound owner keeps it: with
+                // several historical LIDs no caller can say which
+                // one is current, and the stored one is the live
+                // bind's current one.
+                if previous.as_deref() != Some(pn.as_str()) {
+                    tx.execute(
+                        "DELETE FROM session_meta WHERE session = ?1 AND key = 'owner_lid'",
+                        params![session.as_str()],
+                    )?;
+                }
             }
         }
         tx.commit()?;
