@@ -1787,7 +1787,7 @@ fn daemon_stop_plan(dir: &std::path::Path) -> DaemonStopDecision {
 /// pid is told apart from the daemon itself.
 fn daemon_stop_plan_with(
     dir: &std::path::Path,
-    lock_held: impl Fn(&std::path::Path) -> bool,
+    lock_held: impl for<'a> Fn(&'a std::path::Path) -> bool,
     pid_is_daemon: impl Fn(i32) -> bool,
 ) -> DaemonStopDecision {
     let pid_path = dir.join("daemon.pid");
