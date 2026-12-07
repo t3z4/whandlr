@@ -3133,7 +3133,7 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
             return Err(e);
         }
     };
-    let mut outcome = confirm_owner_set(&data_dir(cli), &sid, &new_owner, &digits, &line);
+    let outcome = confirm_owner_set(&data_dir(cli), &sid, &new_owner, &digits, &line);
     // A Ctrl-C recorded after the prompt's last flag check must
     // cancel the change instead of letting a matching answer
     // proceed: route it to the denial audit before the owner
@@ -3141,7 +3141,7 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
     // wrote its own denial row, so it keeps its outcome and the
     // attempt still writes at most one row.
     #[cfg(unix)]
-    {
+    let outcome = {
         if outcome.is_ok() && OwnerPromptSigintGuard::interrupted() {
             let result = owner_set_interrupted(&data_dir(cli), &sid, &new_owner);
             drop(guard);
@@ -3161,11 +3161,11 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
         // the rejection was created synchronous, so mark it
         // bounded here. The denial row is already written,
         // so no second denial is appended.
-        outcome = match outcome {
+        match outcome {
             Err(err) if OwnerPromptSigintGuard::interrupted() => Err(err.bounded()),
             other => other,
-        };
-    }
+        }
+    };
     outcome?;
     ensure_owner_set_session_exists(&data_dir(cli), &sid)?;
     let daemon = Daemon::start(daemon_config(cli, Adapter::Upstream))
@@ -3917,6 +3917,14 @@ impl OwnerPromptSigintGuard {
     fn read_line_poll(&self, fd: std::os::unix::io::RawFd) -> CliResult<Option<String>> {
         use std::io::ErrorKind;
         let _nonblock = FdNonblockGuard::set(fd);
+        // Whether the terminal needed a blocking read when the
+        // poll started: a mode change to a noncanonical
+        // terminal must give way to the blocking reader, but a
+        // terminal that already needed one at entry (for
+        // example a high-VMIN terminal the poll path was given
+        // directly) keeps its delivery threshold on the poll
+        // path.
+        let blocking_at_entry = terminal_needs_blocking_read(fd);
         let mut line: Vec<u8> = Vec::new();
         // Read in the same 8 KiB chunks as Rust's buffered stdin
         // read: a smaller chunk can strand a completed line on a
@@ -3964,6 +3972,19 @@ impl OwnerPromptSigintGuard {
                 return Err(CliError::general(format!(
                     "waiting for input failed: {err}"
                 )));
+            }
+            // The terminal mode can change while the prompt
+            // waits: if it now needs a blocking read when it
+            // did not at entry, a nonblocking read could
+            // complete a line below the new VMIN threshold
+            // (a lone newline after Ctrl-D digits, for
+            // example), so the poll path must give way to the
+            // blocking reader, carrying any bytes already
+            // read. This is checked after every poll, whether
+            // it reported input or timed out, so a mode change
+            // cannot slip in between readiness and the read.
+            if !blocking_at_entry && terminal_needs_blocking_read(fd) {
+                return self.read_line_blocking(libc::STDIN_FILENO, line);
             }
             if ready > 0 {
                 let [input, wake] = &fds;
