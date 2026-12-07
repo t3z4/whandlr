@@ -6504,7 +6504,7 @@ mod tests {
     }
 
     #[test]
-    fn daemon_stop_plan_removes_a_stale_pid_file_when_the_lock_file_exists_unlocked() -> TestResult {
+    fn daemon_stop_plan_removes_a_stale_pid_file_with_an_unlocked_lock() -> TestResult {
         let dir = guard_temp_dir("stop-stale-unlocked");
         std::fs::write(dir.join("daemon.lock"), b"")?;
         std::fs::write(dir.join("daemon.pid"), "999999")?;
