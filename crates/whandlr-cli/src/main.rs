@@ -3088,7 +3088,14 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
                 }
                 drop(guard);
                 if OwnerPromptSigintGuard::interrupted() {
-                    return owner_set_interrupted(&data_dir(cli), &sid, &new_owner);
+                    // A Ctrl-C recorded while the guard was being
+                    // dropped still reaches the audit, under a
+                    // fresh guard so a further Ctrl-C cannot kill
+                    // the process before the row is written.
+                    let late_guard = OwnerPromptSigintGuard::install();
+                    let result = owner_set_interrupted(&data_dir(cli), &sid, &new_owner);
+                    drop(late_guard);
+                    return result;
                 }
             }
             return Err(e);
@@ -3110,7 +3117,12 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
         }
         drop(guard);
         if outcome.is_ok() && OwnerPromptSigintGuard::interrupted() {
-            return owner_set_interrupted(&data_dir(cli), &sid, &new_owner);
+            // As above: a late signal still reaches the audit,
+            // under a fresh guard.
+            let late_guard = OwnerPromptSigintGuard::install();
+            let result = owner_set_interrupted(&data_dir(cli), &sid, &new_owner);
+            drop(late_guard);
+            return result;
         }
     }
     outcome?;
