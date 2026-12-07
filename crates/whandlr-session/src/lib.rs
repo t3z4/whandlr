@@ -5667,10 +5667,7 @@ mod tests {
             "the writer must die uncommitted"
         );
         let journal_path = db_path.with_extension("db-journal");
-        assert!(
-            journal_path.exists(),
-            "the writer must leave a hot journal"
-        );
+        assert!(journal_path.exists(), "the writer must leave a hot journal");
         let copy_dir = data_dir.join("copy");
         std::fs::create_dir_all(&copy_dir)?;
         let copy_db = copy_dir.join("whandlr.db");
