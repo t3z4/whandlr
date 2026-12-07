@@ -7400,6 +7400,14 @@ mod tests {
         assert!(daemon_locks_pid_flock_ino(locks, 4242, 777));
         assert!(!daemon_locks_pid_flock_ino(locks, 4242, 123));
         assert!(!daemon_locks_pid_flock_ino(locks, 111, 224166356));
+        // A shared flock for the requested pid and inode must not
+        // count either: the negative must come from a FLOCK READ
+        // entry, not only from a POSIX entry for another pid.
+        let read_only = "1: FLOCK ADVISORY READ 4242 103:01:224166356 0 EOF\n";
+        assert!(
+            !daemon_locks_pid_flock_ino(read_only, 4242, 224166356),
+            "a shared flock is not an exclusive holder"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -7416,6 +7424,14 @@ mod tests {
         assert!(
             !daemon_locks_pid_holds_flock(locks, 111),
             "a read lock is not a write lock"
+        );
+        // A shared flock for the requested pid must not count
+        // either: the negative must come from a FLOCK READ entry,
+        // not only from a POSIX entry for another pid.
+        let read_only = "1: FLOCK ADVISORY READ 4242 103:01:224166356 0 EOF\n";
+        assert!(
+            !daemon_locks_pid_holds_flock(read_only, 4242),
+            "a shared flock is not an exclusive holder"
         );
     }
 
@@ -7437,6 +7453,14 @@ mod tests {
         assert!(
             !daemon_locks_hold_pid(locks, 111, 0x103, 0x01, 224166356),
             "a POSIX lock is not a flock holder"
+        );
+        // A shared flock for the requested pid and file must not
+        // count either: the negative must come from a FLOCK READ
+        // entry, not only from a POSIX entry for another pid.
+        let read_only = "1: FLOCK ADVISORY READ 4242 103:01:224166356 0 EOF\n";
+        assert!(
+            !daemon_locks_hold_pid(read_only, 4242, 0x103, 0x01, 224166356),
+            "a shared flock is not an exclusive holder"
         );
     }
 
