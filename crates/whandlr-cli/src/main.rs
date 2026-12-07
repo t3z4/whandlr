@@ -7457,7 +7457,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_owner_reports_the_build_error_when_the_local_session_is_absent() -> TestResult {
+    async fn session_owner_absent_session_reports_the_probe_error() -> TestResult {
         // With an HTTPS API URL and no daemon certificate, an owner
         // lookup for a session the local registry does not hold must
         // report the client build error, not a "not bound yet": the
@@ -7491,7 +7491,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_owner_keeps_the_unbound_result_for_an_existing_session_without_an_owner() -> TestResult {
+    async fn session_owner_existing_unbound_session_keeps_its_result() -> TestResult {
         // The probe error is only for a missing local session: a
         // session the registry holds, without an owner, keeps the
         // unbound result even when the daemon state is unverified.
