@@ -8636,6 +8636,168 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn owner_prompt_read_switches_to_the_blocking_reader_for_a_production_call() -> TestResult {
+        // A production call must switch to the blocking reader
+        // whenever the terminal mode now needs one, even when
+        // the mode was already noncanonical when the poll
+        // reader sampled it: the selector chose the poll path
+        // for a canonical terminal, so a blocking mode at
+        // entry is a change that landed between selection
+        // and the read, and the entry snapshot must not
+        // suppress the fallback. Set VMIN=70/VTIME=20 before
+        // the reader starts, type a short line, and assert
+        // the reader waits for the inter-byte timer (at least
+        // one second) instead of returning the queued bytes
+        // at once through the poll path.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag &= !libc::ICANON;
+        termios.c_cc[libc::VMIN] = 70;
+        termios.c_cc[libc::VTIME] = 20;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        let mut ready = [0 as libc::c_int; 2];
+        assert_eq!(
+            unsafe { libc::pipe(ready.as_mut_ptr()) },
+            0,
+            "creating the readiness pipe failed"
+        );
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "forking the reader failed");
+        if child == 0 {
+            unsafe {
+                libc::setsid();
+                libc::ioctl(slave, libc::TIOCSCTTY, 0);
+                libc::close(ready[0]);
+                libc::close(master);
+                libc::dup2(slave, libc::STDIN_FILENO);
+            }
+            let mut name = [0 as libc::c_char; 1024];
+            if unsafe { libc::ttyname_r(slave, name.as_mut_ptr(), name.len()) } != 0 {
+                unsafe { libc::_exit(6) };
+            }
+            let read_fd = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+            if read_fd < 0 {
+                unsafe { libc::_exit(6) };
+            }
+            let guard = OwnerPromptSigintGuard::install();
+            unsafe {
+                let byte = [1u8];
+                libc::write(ready[1], byte.as_ptr().cast(), 1);
+                libc::close(ready[1]);
+            }
+            let started = std::time::Instant::now();
+            let outcome = guard.read_line(read_fd, true, true);
+            let elapsed = started.elapsed();
+            let code = match outcome {
+                Ok(Some(line)) => {
+                    if line != "yes\n" {
+                        3
+                    } else if elapsed < std::time::Duration::from_secs(1) {
+                        6
+                    } else {
+                        0
+                    }
+                }
+                Ok(None) => 5,
+                Err(_) => 4,
+            };
+            unsafe {
+                libc::_exit(code as libc::c_int);
+            }
+        }
+        unsafe {
+            libc::close(ready[1]);
+        }
+        let mut pollfd = libc::pollfd {
+            fd: ready[0],
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready_poll = unsafe { libc::poll(&mut pollfd, 1, 5000) };
+        let mut byte = [0u8; 1];
+        let read = if ready_poll > 0 && pollfd.revents & libc::POLLIN != 0 {
+            unsafe { libc::read(ready[0], byte.as_mut_ptr().cast(), 1) }
+        } else {
+            unsafe {
+                libc::kill(child, libc::SIGKILL);
+                libc::waitpid(child, std::ptr::null_mut(), 0);
+                libc::close(ready[0]);
+                libc::close(master);
+                libc::close(slave);
+            }
+            return Err("the reader did not signal readiness within 5 seconds".into());
+        };
+        unsafe {
+            libc::close(ready[0]);
+        }
+        assert_eq!(read, 1, "the reader did not signal readiness");
+        let line = b"yes\n";
+        assert_eq!(
+            unsafe { libc::write(master, line.as_ptr().cast(), line.len()) },
+            line.len() as isize,
+            "writing the line to the pty failed"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            let mut status = 0;
+            let waited = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
+            if waited == child {
+                break status;
+            }
+            if waited < 0 || std::time::Instant::now() >= deadline {
+                unsafe {
+                    libc::kill(child, libc::SIGKILL);
+                    libc::waitpid(child, std::ptr::null_mut(), 0);
+                    libc::close(master);
+                    libc::close(slave);
+                }
+                return Err(
+                    "the reader did not return the line within 5 seconds".into(),
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "a production call on a terminal that already needs a blocking read must wait for the inter-byte timer, got exit status {}",
+            libc::WEXITSTATUS(status)
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn open_prompt_input_keeps_a_vmin_zero_terminal_on_the_blocking_read() -> TestResult {
         // A noncanonical terminal with VMIN=0 and VTIME=0
         // returns an empty line immediately when its queue is
