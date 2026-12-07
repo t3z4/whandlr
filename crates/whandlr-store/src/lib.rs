@@ -1256,6 +1256,12 @@ fn merge_lid_thread(
     // the merge base did: an id-less delivery of the
     // discarded body at the stored key is an exact replay of
     // the edit that lost this merge, not a fresh correction.
+    // A losing caption whose own key sits below the surviving
+    // watermark is not recorded at the watermark at all: a
+    // replay of it at its own key is already stale, and
+    // recording it at the watermark would refuse a first
+    // delivery of that caption at the watermark, which the
+    // merge never adjudicated.
     {
         let mut stmt = tx.prepare(
             "SELECT kept.id, dup.body_ts, dup.body, 1, dup.media_json IS NULL \
@@ -1293,6 +1299,7 @@ fn merge_lid_thread(
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
                AND (dup.edit_ts > 0 OR (dup.edited = 1 AND dup.edit_keyed IS NOT 0)) \
                AND dup.edit_ts = kept.edit_ts \
+               AND (dup.body_ts = kept.edit_ts OR dup.body_ts = 0) \
                AND dup.body IS NOT NULL \
                AND dup.body IS NOT kept.body",
         )?;
