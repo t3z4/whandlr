@@ -15470,27 +15470,32 @@ mod tests {
     fn duplicate_recovery_recovers_the_target_when_the_retry_wrote_it_through_the_alias() {
         // CodeRabbit review 6220206349 on PR #55: the literal
         // match shadows the target even when the delivery
-        // itself wrote the target through the alias. The e2 edit
-        // applies first and publishes, so its mark clears; the
-        // m2 edit then carries the same id at a lower key, so
-        // e2 becomes its alias too. A delivery of the e2 edit
-        // addressed at e2 then applies to m2 and marks it,
-        // because its key beats m2's. The retry of that
-        // delivery must recover m2, not the literal row: the
-        // literal row owes nothing, and the delivery earned
-        // m2's announcement itself.
-        let Some((store, session, chat, sender)) = fixtures() else {
+        // itself wrote the target through the alias. The phone
+        // number copy of e2 still reads its plain body when
+        // the e2 delivery applies to m2 through the alias and
+        // marks it, so the literal row does not match yet; a
+        // later merge then copies the lid copy's edited body
+        // onto the phone number row, so the literal row matches
+        // the delivery by the retry. The retry must still
+        // recover m2, not the literal row: the delivery earned
+        // m2's announcement itself, and the literal row's
+        // matching body came from the lid copy, not from it.
+        let Some((store, session, _group, _sender)) = fixtures() else {
             return;
         };
-        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
-        store.upsert_message(&session, &ordinary).unwrap();
-        let second = msg("m2", &chat, &sender, 100, Some("second original"), false);
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let pn_copy = msg("e2", &pn, &pn, 100, Some("plain wording"), false);
+        store.upsert_message(&session, &pn_copy).unwrap();
+        let lid_copy = msg("e2", &lid, &lid, 100, Some("plain wording"), false);
+        store.upsert_message(&session, &lid_copy).unwrap();
+        let second = msg("m2", &pn, &pn, 100, Some("second original"), false);
         store.upsert_message(&session, &second).unwrap();
         assert_eq!(
             store
                 .apply_edit_delivery_snapshot(
                     &session,
-                    &chat,
+                    &lid,
                     &MessageId("e2".to_owned()),
                     "A",
                     None,
@@ -15502,21 +15507,11 @@ mod tests {
                 .0,
             EditOutcome::Applied
         );
-        store
-            .clear_pending_publish(
-                &session,
-                &chat,
-                &MessageId("e2".to_owned()),
-                Some("A"),
-                MessageKind::Text,
-                None,
-            )
-            .unwrap();
         assert_eq!(
             store
                 .apply_edit_delivery_snapshot(
                     &session,
-                    &chat,
+                    &pn,
                     &MessageId("m2".to_owned()),
                     "B",
                     Some(&MessageId("e2".to_owned())),
@@ -15532,7 +15527,7 @@ mod tests {
             store
                 .apply_edit_delivery_snapshot(
                     &session,
-                    &chat,
+                    &pn,
                     &MessageId("e2".to_owned()),
                     "A",
                     None,
@@ -15544,10 +15539,13 @@ mod tests {
                 .0,
             EditOutcome::Applied
         );
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
         let (outcome, snapshot) = store
             .apply_edit_delivery_snapshot(
                 &session,
-                &chat,
+                &pn,
                 &MessageId("e2".to_owned()),
                 "A",
                 None,
