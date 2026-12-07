@@ -7361,8 +7361,8 @@ mod tests {
         };
         let rest = Rest::new(&cli_for("https://127.0.0.1:9741")).map_err(bx)?;
         assert!(
-            matches!(rest.health().await, RestHealth::BuildFailed(_)),
-            "an HTTPS client without a certificate must report a failed build, not a down daemon"
+            matches!(rest.health().await, RestHealth::Unknown(_)),
+            "an HTTPS client without a certificate must report an unknown daemon, not a down one"
         );
         let fake = Arc::new(FakeRest::new(None, "online"));
         let base = spawn_fake_rest(&fake).await?;
@@ -7370,6 +7370,25 @@ mod tests {
         assert!(
             matches!(http.health().await, RestHealth::Up),
             "a fake daemon answering health must report up"
+        );
+        // Only a refused connection means down: a port nothing
+        // listens on reports Down.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        drop(listener);
+        let closed = Rest::new(&cli_for(&format!("http://127.0.0.1:{port}"))).map_err(bx)?;
+        assert!(
+            matches!(closed.health().await, RestHealth::Down),
+            "a refused connection must report a down daemon"
+        );
+        // A TLS handshake that fails against a running plain-HTTP
+        // server leaves the daemon state unknown, not down.
+        let _ = tls::ensure_tls_material(&dir, "127.0.0.1:9741").map_err(bx)?;
+        let https_base = base.replacen("http://", "https://", 1);
+        let tls = Rest::new(&cli_for(&https_base)).map_err(bx)?;
+        assert!(
+            matches!(tls.health().await, RestHealth::Unknown(_)),
+            "a failed TLS handshake against a running server must report an unknown daemon, not a down one"
         );
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
