@@ -1796,10 +1796,13 @@ async fn mcp_session_view_masks_the_changed_owner_for_a_session_token() {
     let session_token = token(&daemon, "session", Some(&session));
     let app = router(Arc::clone(&daemon), enabled_config());
     let (mcp_session, _) = initialize(app.clone(), &session_token, false).await;
-    // The masked owner must actually be present: a bare "full number
-    // absent" check also passes on an error body or when the view
-    // stops emitting owner_jid at all.
-    let masked = next.masked();
+    // The masked owner must actually be present in owner_jid: a bare
+    // "full number absent" check also passes on an error body or when
+    // the view stops emitting owner_jid at all. The expected mask is
+    // a literal, not derived from Jid::masked(): the serializers
+    // under test call that same function, so deriving it here would
+    // let a masking regression pass on both sides.
+    let masked = "+15 *** *** 0009";
     for (tool, args) in [
         ("session_list", json!({})),
         ("session_get_status", json!({ "account_id": ACCOUNT })),
@@ -1820,7 +1823,7 @@ async fn mcp_session_view_masks_the_changed_owner_for_a_session_token() {
         };
         assert_eq!(
             owner_jid.as_ref().and_then(Value::as_str),
-            Some(masked.as_str()),
+            Some(masked),
             "{tool} must carry the masked owner as owner_jid: {body}"
         );
         let text = body.to_string();
