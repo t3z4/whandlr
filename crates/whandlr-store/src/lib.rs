@@ -8160,6 +8160,48 @@ mod tests {
     }
 
     #[test]
+    fn same_canonical_chat_judges_both_sides_under_one_view() {
+        // CodeRabbit review 6218212158 on PR #55: the message
+        // waiter compared two canonical chats with two
+        // separately locked reads, so a pairing learned
+        // between them could make an exact linked id match
+        // look like a mismatch. The comparison must judge both
+        // sides under one view, and an exact match must hold
+        // without consulting the map at all.
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        assert!(
+            store.same_canonical_chat(&session, &lid, &lid),
+            "the same linked id names the same thread"
+        );
+        assert!(
+            !store.same_canonical_chat(&session, &lid, &pn),
+            "an unmapped linked id names a different thread than the phone number"
+        );
+        assert!(
+            store.same_canonical_chat(&session, &pn, &pn),
+            "the same phone number names the same thread"
+        );
+        // Learning the pairing maps the linked id onto the
+        // phone number thread.
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        assert!(
+            store.same_canonical_chat(&session, &lid, &pn),
+            "a mapped linked id names the phone number thread"
+        );
+        let other = Jid::parse("6289999999999@s.whatsapp.net").unwrap();
+        assert!(
+            !store.same_canonical_chat(&session, &lid, &other),
+            "a mapped linked id still differs from another number"
+        );
+    }
+
+    #[test]
     fn merge_diverged_copies_keep_the_winning_copy_media_with_its_body() {
         let Some((store, session, _group, _sender)) = fixtures() else {
             return;
