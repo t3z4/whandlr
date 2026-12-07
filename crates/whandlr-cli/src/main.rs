@@ -5891,24 +5891,47 @@ mod tests {
     /// interrupted by a signal (for example SIGCHLD when the
     /// child stops) is retried, not treated as a failure.
     #[cfg(unix)]
-    fn wait_for_stop(pid: libc::pid_t, sig: libc::c_int, secs: u64) -> bool {
+    /// Whether the reader stopped with the expected signal,
+    /// exited before it could stop, or was still running when
+    /// the wait timed out. An exited reader is already reaped
+    /// by the wait, so its PID must never be signalled (the OS
+    /// may have reused it); only a still-running reader gets
+    /// SIGKILL.
+    enum StopOutcome {
+        Stopped,
+        Reaped,
+        Timeout,
+    }
+
+    fn wait_for_stop(pid: libc::pid_t, sig: libc::c_int, secs: u64) -> StopOutcome {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
         loop {
             let mut status = 0;
             let waited =
                 unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG | libc::WUNTRACED) };
             if waited == pid {
-                return libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == sig;
+                if libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == sig {
+                    return StopOutcome::Stopped;
+                }
+                if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                    return StopOutcome::Reaped;
+                }
+                // Stopped by a different signal: the child is
+                // still owned, so the caller may kill it.
+                return StopOutcome::Timeout;
             }
             if waited < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.raw_os_error() == Some(libc::EINTR) {
                     continue;
                 }
-                return false;
+                if err.raw_os_error() == Some(libc::ECHILD) {
+                    return StopOutcome::Reaped;
+                }
+                return StopOutcome::Timeout;
             }
             if std::time::Instant::now() >= deadline {
-                return false;
+                return StopOutcome::Timeout;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
@@ -8198,6 +8221,141 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn owner_prompt_read_keeps_a_timed_eof_when_the_terminal_mode_changes() -> TestResult {
+        // The terminal mode can change while the prompt waits:
+        // a switch to VMIN=0 with VTIME set makes a blocking
+        // read return zero after the timer, but an idle poll
+        // never attempts that read, so the timed EOF would
+        // never arrive. The poll loop must recheck the mode
+        // on every idle timeout and switch to the cancellable
+        // blocking reader when it now needs one, preserving
+        // the timed EOF. The reader starts canonical (the poll
+        // path), the test reconfigures the terminal to
+        // VMIN=0/VTIME=20 while it waits, and the reader must
+        // return the empty line after the timer elapses.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut ready = [0 as libc::c_int; 2];
+        assert_eq!(
+            unsafe { libc::pipe(ready.as_mut_ptr()) },
+            0,
+            "creating the readiness pipe failed"
+        );
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "forking the reader failed");
+        if child == 0 {
+            unsafe {
+                libc::setsid();
+                libc::ioctl(slave, libc::TIOCSCTTY, 0);
+                libc::close(ready[0]);
+                libc::close(master);
+                libc::dup2(slave, libc::STDIN_FILENO);
+            }
+            let mut name = [0 as libc::c_char; 1024];
+            if unsafe { libc::ttyname_r(slave, name.as_mut_ptr(), name.len()) } != 0 {
+                unsafe { libc::_exit(6) };
+            }
+            let read_fd = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+            if read_fd < 0 {
+                unsafe { libc::_exit(6) };
+            }
+            let guard = OwnerPromptSigintGuard::install();
+            unsafe {
+                let byte = [1u8];
+                libc::write(ready[1], byte.as_ptr().cast(), 1);
+                libc::close(ready[1]);
+            }
+            let outcome = guard.read_line(read_fd, true);
+            let code = match outcome {
+                Ok(Some(line)) => {
+                    if line.is_empty() {
+                        0
+                    } else {
+                        3
+                    }
+                }
+                Ok(None) => 5,
+                Err(_) => 4,
+            };
+            unsafe {
+                libc::_exit(code as libc::c_int);
+            }
+        }
+        unsafe {
+            libc::close(ready[1]);
+        }
+        let mut byte = [0u8; 1];
+        let read = unsafe { libc::read(ready[0], byte.as_mut_ptr().cast(), 1) };
+        unsafe {
+            libc::close(ready[0]);
+        }
+        assert_eq!(read, 1, "the reader did not signal readiness");
+        // Reconfigure the terminal while the reader waits: a
+        // canonical terminal becomes a timed one, so the poll
+        // path must give way to the blocking reader.
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag &= !libc::ICANON;
+        termios.c_cc[libc::VMIN] = 0;
+        termios.c_cc[libc::VTIME] = 20;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_secs(5);
+        let status = loop {
+            let mut status = 0;
+            let waited = unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) };
+            if waited == child {
+                break status;
+            }
+            assert!(
+                waited >= 0 && std::time::Instant::now() < deadline,
+                "the reader did not return a timed EOF within 5 seconds"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "a terminal that becomes timed must return an empty line after its VTIME elapses"
+        );
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(1),
+            "the timed EOF arrived after {:?}, before the VTIME could elapse",
+            started.elapsed()
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn open_prompt_input_keeps_a_vmin_zero_terminal_on_the_blocking_read() -> TestResult {
         // A noncanonical terminal with VMIN=0 and VTIME=0
         // returns an empty line immediately when its queue is
@@ -8542,12 +8700,21 @@ mod tests {
             unsafe {
                 libc::tcsetpgrp(slave, libc::getpgrp());
             }
-            if !wait_for_stop(second, libc::SIGTTIN, 5) {
-                unsafe {
+            match wait_for_stop(second, libc::SIGTTIN, 5) {
+                StopOutcome::Stopped => {}
+                StopOutcome::Reaped => {
+                    // The reader exited before the stop: it is
+                    // already reaped, so its PID must not be
+                    // signalled. Report the unexpected exit.
+                    unsafe {
+                        libc::_exit(1);
+                    }
+                }
+                StopOutcome::Timeout => unsafe {
                     libc::kill(second, libc::SIGKILL);
                     libc::waitpid(second, std::ptr::null_mut(), 0);
                     libc::_exit(1);
-                }
+                },
             }
             // Foreground the reader again and resume it, then
             // cancel it: the blocked read must notice the
@@ -9210,15 +9377,24 @@ mod tests {
             unsafe {
                 libc::tcsetpgrp(slave, libc::getpgrp());
             }
-            if !wait_for_stop(second, libc::SIGTTIN, 5) {
-                // The reader kept polling instead of stopping:
-                // the foreground recheck is missing. Clean up
-                // and fail.
-                unsafe {
+            match wait_for_stop(second, libc::SIGTTIN, 5) {
+                StopOutcome::Stopped => {}
+                StopOutcome::Reaped => {
+                    // The reader exited before the stop: it is
+                    // already reaped, so its PID must not be
+                    // signalled. Report the unexpected exit.
+                    unsafe {
+                        libc::_exit(1);
+                    }
+                }
+                StopOutcome::Timeout => unsafe {
+                    // The reader kept polling instead of
+                    // stopping: the foreground recheck is
+                    // missing. Clean up and fail.
                     libc::kill(second, libc::SIGKILL);
                     libc::waitpid(second, std::ptr::null_mut(), 0);
                     libc::_exit(1);
-                }
+                },
             }
             // Foreground the reader again and resume it: the
             // blocked read restarts, and the typed line must
@@ -9402,6 +9578,50 @@ mod tests {
             libc::close(slave);
             libc::close(read_fd);
             libc::close(write_fd);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_prompt_input_reads_a_pty_master_directly() -> TestResult {
+        // A PTY master stdin must be read directly, never
+        // reopened by path: opening its path allocates a
+        // different master that never sees the typed line.
+        // The master is detected by terminal role (TIOCGPTN),
+        // not by path spelling, so a ptmx node outside the
+        // standard spellings is still caught.
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        assert!(
+            is_pty_master(master),
+            "a pty master must be detected by terminal role"
+        );
+        assert!(
+            !is_pty_master(slave),
+            "a pty slave must not be detected as a master"
+        );
+        let input = open_prompt_input_for(master);
+        assert!(
+            input.file.is_none(),
+            "a pty master stdin must fall back to the inherited descriptor"
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
         }
         Ok(())
     }
