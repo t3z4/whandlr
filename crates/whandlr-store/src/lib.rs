@@ -850,11 +850,14 @@ fn merge_lid_thread(
     // usual rule: only when that copy holds media), or the
     // surviving content would depend on the order the pairings
     // were learned in while claiming the earliest copy's
-    // provenance. The sequence advances for every row this step
-    // adjudicates, whether or not it (re)marks it: an ack bound
-    // to a pre-merge sequence must not clear a mark this merge
-    // may have set, and a row this step touched may carry a
-    // survivor change the ack did not announce.
+    // provenance. The sequence advances only when the step
+    // changes published content, on the same predicate that sets
+    // the mark: a provenance-only adoption leaves an in-flight
+    // ack valid, since the row was already published at that
+    // sequence and the merge created no new obligation. A content
+    // change advances it even when the mark was already set, so
+    // an ack for the superseded content cannot clear the renewed
+    // mark.
     tx.execute(
         "UPDATE messages SET winner_rowid = (\
              SELECT MIN(dup.rowid) FROM messages AS dup \
@@ -937,7 +940,23 @@ fn merge_lid_thread(
                AND dup.edited = 0 \
              ORDER BY dup.rowid ASC LIMIT 1) IS NOT messages.kind) \
              THEN 1 ELSE messages.pending_publish END, \
-             pending_publish_seq = pending_publish_seq + 1 \
+             pending_publish_seq = CASE WHEN (\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.id = messages.id AND dup.body IS messages.body \
+               AND dup.edited = 0 \
+             ORDER BY dup.rowid ASC LIMIT 1) IS NOT NULL AND ((\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.id = messages.id AND dup.body IS messages.body \
+               AND dup.edited = 0 \
+             ORDER BY dup.rowid ASC LIMIT 1) IS NOT messages.media_json OR (\
+             SELECT dup.kind FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.id = messages.id AND dup.body IS messages.body \
+               AND dup.edited = 0 \
+             ORDER BY dup.rowid ASC LIMIT 1) IS NOT messages.kind) \
+             THEN pending_publish_seq + 1 ELSE pending_publish_seq END \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND messages.edited = 2 AND messages.winner_rowid > 0 \
            AND EXISTS (SELECT 1 FROM messages AS dup \
