@@ -3935,7 +3935,11 @@ impl OwnerPromptSigintGuard {
     /// read error, like `prompt_line`. Bytes after the newline in
     /// the same read are dropped: nothing else in this command
     /// reads stdin.
-    fn read_line_poll(&self, fd: std::os::unix::io::RawFd, production: bool) -> CliResult<Option<String>> {
+    fn read_line_poll(
+        &self,
+        fd: std::os::unix::io::RawFd,
+        production: bool,
+    ) -> CliResult<Option<String>> {
         use std::io::ErrorKind;
         let _nonblock = FdNonblockGuard::set(fd);
         // Whether the terminal needed a blocking read when the
@@ -8633,7 +8637,6 @@ mod tests {
         Ok(())
     }
 
-
     #[cfg(unix)]
     #[test]
     fn owner_prompt_read_switches_to_the_blocking_reader_for_a_production_call() -> TestResult {
@@ -8778,9 +8781,7 @@ mod tests {
                     libc::close(master);
                     libc::close(slave);
                 }
-                return Err(
-                    "the reader did not return the line within 5 seconds".into(),
-                );
+                return Err("the reader did not return the line within 5 seconds".into());
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         };
