@@ -16435,6 +16435,544 @@ mod tests {
     }
 
     #[test]
+    fn a_literal_row_written_by_a_distinct_edit_does_not_match_a_same_id_retry() {
+        // CodeRabbit review 6222262676 on PR #55: the literal
+        // match compares only body and key, so a distinct edit
+        // that wrote the same body at the same key makes the
+        // literal row match a same-id delivery that never wrote
+        // it, suppressing a first edit that should apply
+        // through the alias. The row records which delivery
+        // wrote it: a distinct writer proves the retry is a
+        // different delivery.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("B"), false);
+        store.upsert_message(&session, &second).unwrap();
+        // A distinct edit writes A at key 200 on literal e2.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    Some(&MessageId("e3".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // An edit of m2 addressed with e2 as its edit id makes
+        // e2 an alias for m2 and leaves m2 holding B at key 100.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // A first same-id A at key 200 through e2 is a different
+        // delivery from the distinct edit, so it applies to m2.
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let snapshot =
+            snapshot.expect("the first edit through the alias must apply and return its row");
+        assert_eq!(
+            snapshot.id.0, "m2",
+            "the first edit applies to the alias target, it does not duplicate the distinct edit's row"
+        );
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn a_merge_inferred_winner_does_not_match_a_same_id_retry() {
+        // CodeRabbit review 6222262676 on PR #55: a merge can
+        // leave the literal row with a body the merge inferred
+        // from a plain copy, marked edited 2 with no recorded
+        // key, and the literal match then claims a same-id
+        // delivery wrote it, suppressing a first edit that
+        // should apply through the alias. An inferred winner is
+        // weaker than a confirmed edit: no edit accepted it.
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let pn_copy = msg("e2", &pn, &pn, 100, Some("A"), false);
+        store.upsert_message(&session, &pn_copy).unwrap();
+        let lid_copy = msg("e2", &lid, &lid, 100, Some("C"), false);
+        store.upsert_message(&session, &lid_copy).unwrap();
+        let second = msg("m2", &pn, &pn, 100, Some("B"), false);
+        store.upsert_message(&session, &second).unwrap();
+        // Learning the pairing merges the threads: the first
+        // stored copy wins, so the phone number row keeps A as
+        // an inferred winner with no recorded key.
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        // An edit of m2 addressed with e2 as its edit id makes
+        // e2 an alias for m2 and leaves m2 holding B at key 100.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &pn,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // A first same-id A at key 200 through e2 applies to
+        // m2: the inferred winner never accepted an edit.
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &pn,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let snapshot =
+            snapshot.expect("the first edit through the alias must apply and return its row");
+        assert_eq!(
+            snapshot.id.0, "m2",
+            "the first edit applies to the alias target, it does not duplicate the inferred winner"
+        );
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn an_explicit_zero_key_does_not_match_a_later_key_while_key_zero_still_matches() {
+        // CodeRabbit review 6222262676 on PR #55: a literal row
+        // holding an edit at explicit key 0 has body_ts 0, and
+        // the unknown-key fallback reads that as no recorded
+        // key, so a first same-id edit at a later key matches
+        // the literal row and never reaches the alias target.
+        // A recorded key of 0 is a key, not an unknown key: only
+        // a retry at key 0 matches it.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("B"), false);
+        store.upsert_message(&session, &second).unwrap();
+        // Literal e2 holds A from an edit at explicit key 0.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(0),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // An edit of m2 addressed with e2 as its edit id makes
+        // e2 an alias for m2 and leaves m2 holding B at key 100.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // A first same-id A at key 200 through e2 is a newer
+        // edit, not a replay of the key 0 edit, so it applies.
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let snapshot =
+            snapshot.expect("the newer edit through the alias must apply and return its row");
+        assert_eq!(
+            snapshot.id.0, "m2",
+            "the newer edit applies to the alias target, it does not duplicate the key 0 edit"
+        );
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn a_recorded_distinct_edit_id_survives_normalization_against_a_new_target() {
+        // CodeRabbit review 6222262676 on PR #55: the
+        // normalization drops a recorded edit id because it
+        // equals the resolved target, but the id is a distinct
+        // edit recorded against the literal address, and
+        // dropping it lets the retry apply over the target's
+        // newer body instead of stopping as a duplicate. The
+        // two edits live in separate threads, so their aliases
+        // only meet when the merge retains both.
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let pn_plain = msg("e2", &pn, &pn, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &pn_plain).unwrap();
+        let pn_second = msg("m2", &pn, &pn, 100, Some("second original"), false);
+        store.upsert_message(&session, &pn_second).unwrap();
+        // In the phone number thread, a distinct edit m2 writes
+        // A at key 200 on literal e2 and records m2 as its alias.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &pn,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    Some(&MessageId("m2".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // A later edit updates e2 to C at key 300, persist-only
+        // so e2 owes no announcement of its own.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("e2".to_owned()),
+                    "C",
+                    Some(&MessageId("e4".to_owned())),
+                    Some(300_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // In the separate LID thread, an edit of m2 addressed
+        // with e2 as its edit id records e2 as an alias for m2
+        // and leaves m2 holding B at key 100.
+        let lid_second = msg("m2", &lid, &lid, 100, Some("second original"), false);
+        store.upsert_message(&session, &lid_second).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &lid,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // Learning the pairing merges the threads: both aliases
+        // survive, m2 keeps B, and e2 keeps C.
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        // The retry of the m2 edit must stop as a duplicate:
+        // its id is recorded against e2, so it must not apply
+        // over m2's B at key 100.
+        let (outcome, _snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &pn,
+                &MessageId("e2".to_owned()),
+                "A",
+                Some(&MessageId("m2".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m2".to_owned()))
+            .unwrap()
+            .expect("the target must still be stored");
+        assert_eq!(
+            fetched.body.as_deref(),
+            Some("B"),
+            "the retry must not overwrite the target's newer body"
+        );
+    }
+
+    #[test]
+    fn a_text_retry_does_not_collect_a_media_bearing_target_it_never_wrote() {
+        // CodeRabbit review 6222262676 on PR #55: the bypass
+        // lets a text retry claim a target whose media came
+        // from a media-bearing edit at the same key, because a
+        // delivery with no media description matches any stored
+        // media. The wildcard is for a text edit leaving stored
+        // media standing, not for claiming a payload another
+        // delivery wrote with the body: when the target's
+        // payload was written together with its body, the retry
+        // must carry that payload to collect it.
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("B"), false);
+        store.upsert_message(&session, &second).unwrap();
+        // A text A at key 200 on literal e2, still pending.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // An edit of m2 addressed with e2 as its edit id makes
+        // e2 an alias for m2 and leaves m2 holding B at key 100.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // A media-bearing A at key 200 through e2 lands on m2:
+        // the literal row holds no media, so it cannot match.
+        let png = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        };
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // The text retry recovers the literal row that still
+        // holds its text form, not the media-bearing target.
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot =
+            snapshot.expect("the text retry must recover the literal row that still holds it");
+        assert_eq!(
+            snapshot.id.0, "e2",
+            "the recovered snapshot names the literal row, not the media-bearing target"
+        );
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+        assert_eq!(snapshot.media, None);
+        // The matching media retry still recovers the target.
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Image,
+                Some(&png),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the media retry must recover the target it wrote");
+        assert_eq!(snapshot.id.0, "m2");
+        assert_eq!(snapshot.media, Some(png));
+    }
+
+    #[test]
+    fn a_merge_does_not_transfer_a_pending_mark_to_a_survivor_with_different_media() {
+        // CodeRabbit review 6222262676 on PR #55: the mark
+        // transfer compares bodies only, so a pending LID copy
+        // can make a clear survivor eligible for replay even
+        // when the survivor keeps different media or kind and
+        // the unpublished payload was discarded. The mark moves
+        // only when the obligation describes the retained
+        // payload.
+        let Some((store, session, _group, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let pn_copy = msg("m1", &pn, &pn, 100, Some("original wording"), false);
+        store.upsert_message(&session, &pn_copy).unwrap();
+        let lid_copy = msg("m1", &lid, &lid, 100, Some("original wording"), false);
+        store.upsert_message(&session, &lid_copy).unwrap();
+        // The phone number edit is persist-only with media: it
+        // applies but marks nothing.
+        let png = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        };
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m1".to_owned()),
+                    "edited wording",
+                    Some(&MessageId("edit-1".to_owned())),
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The LID edit is snapshot-enabled without media: it
+        // marks its row until the actor publishes it.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &lid,
+                    &MessageId("m1".to_owned()),
+                    "edited wording",
+                    Some(&MessageId("edit-1".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // Learning the pairing merges the threads: the survivor
+        // keeps its own media, and the LID obligation dies with
+        // the discarded text payload.
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must be stored under pn");
+        assert_eq!(fetched.body.as_deref(), Some("edited wording"));
+        assert_eq!(fetched.media, Some(png));
+        // The exact retry of the LID edit finds the survivor
+        // clear: it owes no announcement for a payload it does
+        // not hold.
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "edited wording",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        assert!(
+            snapshot.is_none(),
+            "the survivor must stay clear when its media differs from the pending copy"
+        );
+    }
+
+    #[test]
     fn edit_snapshot_carries_the_canonical_row_id() {
         // CodeRabbit review 6216877804 on PR #55: the
         // acknowledgement must use the row the snapshot came
