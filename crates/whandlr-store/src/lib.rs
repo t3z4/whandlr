@@ -4888,7 +4888,7 @@ impl Store {
             .and_then(|text| serde_json::from_str(text).ok());
         let media_matches = match &media_update {
             Some((kind, media)) => {
-                kind_parse(&stored_kind) == *kind && stored_media.as_ref() == media.as_ref()
+                kind_parse(&stored_kind) == *kind && stored_media.as_ref() == media.as_deref()
             }
             None => true,
         };
@@ -13562,7 +13562,7 @@ mod tests {
         let lid = Jid::parse("27170734866654@lid").unwrap();
         // LID original, then a keyless caption edit to B: the
         // caption is accepted with no key at all.
-        let mut original = msg("m1", &lid, &lid, 100, Some("x"), false);
+        let original = msg("m1", &lid, &lid, 100, Some("x"), false);
         original.kind = MessageKind::Image;
         original.media = Some(media_meta("image/jpeg", 100));
         store.upsert_message(&session, &original).unwrap();
@@ -13618,7 +13618,7 @@ mod tests {
             "the retained caption must stay keyless"
         );
         // PN copy A/GIF at 200, confirmed, wins the merge.
-        let mut pn_original = msg("m1", &pn, &pn, 100, Some("c0"), false);
+        let pn_original = msg("m1", &pn, &pn, 100, Some("c0"), false);
         pn_original.kind = MessageKind::Image;
         pn_original.media = Some(media_meta("image/jpeg", 100));
         store.upsert_message(&session, &pn_original).unwrap();
@@ -13868,7 +13868,7 @@ mod tests {
         };
         let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
         let lid = Jid::parse("27170734866654@lid").unwrap();
-        let mut original = msg("m1", &lid, &lid, 100, Some("x"), false);
+        let original = msg("m1", &lid, &lid, 100, Some("x"), false);
         store.upsert_message(&session, &original).unwrap();
         assert_eq!(
             store
@@ -13900,7 +13900,7 @@ mod tests {
                 .unwrap(),
             EditOutcome::Applied
         );
-        let mut pn_original = msg("m1", &pn, &pn, 100, Some("c0"), false);
+        let pn_original = msg("m1", &pn, &pn, 100, Some("c0"), false);
         store.upsert_message(&session, &pn_original).unwrap();
         assert_eq!(
             store
@@ -13958,7 +13958,7 @@ mod tests {
         };
         let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
         let lid = Jid::parse("27170734866654@lid").unwrap();
-        let mut original = msg("m1", &lid, &lid, 100, Some("x"), false);
+        let original = msg("m1", &lid, &lid, 100, Some("x"), false);
         store.upsert_message(&session, &original).unwrap();
         assert_eq!(
             store
@@ -13988,7 +13988,7 @@ mod tests {
                 .unwrap(),
             "the distinct-ID B at explicit key 0 must land through the fallback"
         );
-        let mut pn_original = msg("m1", &pn, &pn, 100, Some("c0"), false);
+        let pn_original = msg("m1", &pn, &pn, 100, Some("c0"), false);
         store.upsert_message(&session, &pn_original).unwrap();
         assert_eq!(
             store
