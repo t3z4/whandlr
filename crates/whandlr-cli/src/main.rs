@@ -7058,13 +7058,44 @@ mod tests {
         // The guard only records the interruption: the handler does
         // no I/O, and dropping the guard puts the previous handler
         // back, so SIGINT outside the prompt window is untouched.
+        // The prior action is a distinct handler with a non-empty
+        // mask and a non-default flag, so a teardown that always
+        // restored the default disposition would fail this test.
         let _signal_lock = SIGNAL_GUARD_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reset_sigint_to_default();
-        let mut before: libc::sigaction = unsafe { std::mem::zeroed() };
+        // Restore the test process's original action on exit,
+        // even on failure, so no later test inherits the distinct
+        // prior action.
+        let mut original: libc::sigaction = unsafe { std::mem::zeroed() };
         unsafe {
-            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut before);
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut original);
+        }
+        struct RestoreOriginalSigint(libc::sigaction);
+        impl Drop for RestoreOriginalSigint {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::sigaction(libc::SIGINT, &self.0, std::ptr::null_mut());
+                }
+            }
+        }
+        let _restore = RestoreOriginalSigint(original);
+        extern "C" fn prior_sigint_handler(_signal: libc::c_int) {}
+        let mut prior: libc::sigaction = unsafe { std::mem::zeroed() };
+        prior.sa_sigaction = prior_sigint_handler as *const () as libc::sighandler_t;
+        prior.sa_flags = libc::SA_RESTART;
+        unsafe {
+            libc::sigemptyset(&mut prior.sa_mask);
+            assert_eq!(
+                libc::sigaddset(&mut prior.sa_mask, libc::SIGUSR1),
+                0,
+                "adding SIGUSR1 to the prior mask failed"
+            );
+            assert_eq!(
+                libc::sigaction(libc::SIGINT, &prior, std::ptr::null_mut()),
+                0,
+                "installing the prior handler failed"
+            );
         }
         {
             let guard = OwnerPromptSigintGuard::install();
@@ -7086,8 +7117,18 @@ mod tests {
             libc::sigaction(libc::SIGINT, std::ptr::null(), &mut after);
         }
         assert_eq!(
-            before.sa_sigaction, after.sa_sigaction,
+            prior.sa_sigaction, after.sa_sigaction,
             "dropping the guard must restore the previous SIGINT handler"
+        );
+        assert_eq!(
+            unsafe { libc::sigismember(&after.sa_mask, libc::SIGUSR1) },
+            1,
+            "dropping the guard must restore the previous SIGINT mask"
+        );
+        assert_eq!(
+            unsafe { libc::sigismember(&after.sa_mask, libc::SIGUSR2) },
+            0,
+            "dropping the guard must not restore a different SIGINT mask"
         );
         // glibc adds the kernel-supplied SA_RESTORER bit when a
         // handler is installed, so the flags word can differ even
@@ -7097,7 +7138,7 @@ mod tests {
         // the same value on every Linux architecture).
         const SA_RESTORER_BIT: libc::c_int = 0x04000000;
         assert_eq!(
-            before.sa_flags & !SA_RESTORER_BIT,
+            prior.sa_flags & !SA_RESTORER_BIT,
             after.sa_flags & !SA_RESTORER_BIT,
             "dropping the guard must restore the previous SIGINT flags"
         );
@@ -7477,34 +7518,96 @@ mod tests {
             Some(typed.as_str()),
             "a completed line below the VMIN threshold must still be returned"
         );
-        // A second, shorter line exercises the timeout-read
-        // branch itself: six bytes never reach VMIN=70, so no
-        // poll reports them as ready, and only the read attempt
-        // after a poll timeout can return the completed line.
-        // The first result is checked before this line is sent,
-        // so it cannot merge with the first one.
-        let short = "12345\n";
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_read_waits_for_a_line_below_vmin() -> TestResult {
+        // A completed line shorter than VMIN must not be
+        // delivered: the inherited blocking read would still be
+        // waiting for a full threshold, and the prompt must not
+        // approve on bytes it would not yet deliver. Only a line
+        // already partly read may be completed after a poll
+        // timeout.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
         assert_eq!(
-            unsafe { libc::write(master, short.as_ptr().cast(), short.len()) },
-            short.len() as isize,
-            "writing the short line to the pty failed"
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
         );
-        let (short_tx, short_rx) = channel();
-        let short_reader = std::thread::spawn(move || {
-            let guard = OwnerPromptSigintGuard::install();
-            let outcome = guard.read_line(slave, true);
-            let _ = short_tx.send(outcome);
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag &= !libc::ICANON;
+        termios.c_cc[libc::VMIN] = 70;
+        termios.c_cc[libc::VTIME] = 0;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        let typed = "12345\n";
+        assert_eq!(
+            unsafe { libc::write(master, typed.as_ptr().cast(), typed.len()) },
+            typed.len() as isize,
+            "writing the typed line to the pty failed"
+        );
+        use std::sync::mpsc::channel;
+        use std::sync::Arc;
+        // The guard is installed here, in the test thread, and
+        // shared with the reader, so SIGINT is already handled
+        // when the test raises it.
+        let guard = Arc::new(OwnerPromptSigintGuard::install());
+        let guard_in = Arc::clone(&guard);
+        let (outcome_tx, outcome_rx) = channel();
+        let reader = std::thread::spawn(move || {
+            let outcome = guard_in.read_line(slave, true);
+            let _ = outcome_tx.send(outcome);
         });
-        let short_outcome = short_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .map_err(|_| "the prompt read did not return a short line within 5 seconds")?;
-        let _ = short_reader.join();
-        let short_line = short_outcome.map_err(bx)?;
-        assert_eq!(
-            short_line.as_deref(),
-            Some(short),
-            "a completed line shorter than VMIN must still be returned"
+        // The line is below VMIN, so no poll reports it; the
+        // read must still be waiting after several poll
+        // timeouts.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            matches!(
+                outcome_rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ),
+            "a line below VMIN must not be returned yet"
         );
+        // Cancellation still works from the wait.
+        assert_eq!(
+            unsafe { libc::raise(libc::SIGINT) },
+            0,
+            "raising SIGINT failed"
+        );
+        let outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the prompt read did not return after SIGINT within 5 seconds")?;
+        let _ = reader.join();
+        let line = outcome.map_err(bx)?;
+        assert_eq!(line, None, "SIGINT must cancel the waiting read");
         unsafe {
             libc::close(master);
             libc::close(slave);
