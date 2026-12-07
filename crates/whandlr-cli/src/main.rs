@@ -1870,21 +1870,14 @@ enum PidFileRemoval {
 /// held, the record is left in place. Returns what happened, so
 /// the caller can tell a retired record from one that was kept.
 fn remove_pid_file_if_unchanged(dir: &std::path::Path, expected: &str) -> PidFileRemoval {
-    use fs2::FileExt;
     let pid_path = dir.join("daemon.pid");
-    let lock_file = match std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(dir.join("daemon.lock"))
-    {
-        Ok(file) => file,
-        Err(_) => return PidFileRemoval::Replaced,
-    };
-    if lock_file.try_lock_exclusive().is_err() {
+    // The lock is the guarded daemon-lock acquisition, not a plain
+    // open: a lock path replaced by a symlink between the plan's
+    // probe and this cleanup must not lend another file's lock as
+    // authority to retire the record. A refused lock keeps it.
+    let Some(lock_file) = hold_daemon_lock(dir) else {
         return PidFileRemoval::Replaced;
-    }
+    };
     let outcome = match read_file_guarded(&pid_path) {
         Ok(current) if current.trim() == expected.trim() => {
             if std::fs::remove_file(&pid_path).is_ok() {
@@ -1899,7 +1892,7 @@ fn remove_pid_file_if_unchanged(dir: &std::path::Path, expected: &str) -> PidFil
             _ => PidFileRemoval::Replaced,
         },
     };
-    let _ = lock_file.unlock();
+    drop(lock_file);
     outcome
 }
 
@@ -2733,8 +2726,10 @@ fn daemon_pid_identity(_dir: &std::path::Path, _pid: i32) -> DaemonIdentity {
 /// Hold the daemon lock, released when the returned file is
 /// dropped: while it is held no daemon can be starting, so a
 /// decision taken under it cannot be undone by a daemon that
-/// publishes its pid file after the decision. The open is the
-/// same guarded open daemon startup uses: a symlink, a
+/// publishes its pid file after the decision. The pid cleanup
+/// uses the same acquisition, so a lock path replaced by a link
+/// cannot lend another file's lock as authority to retire the
+/// record. The open is the same guarded open daemon startup uses: a symlink, a
 /// non-regular file, or a multiply linked file is not a lock the
 /// owner display may hold, or a symlink to an unlocked file
 /// elsewhere would read as a free daemon and leak the full owner.
