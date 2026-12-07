@@ -2152,9 +2152,11 @@ fn daemon_pid_alive(dir: &std::path::Path) -> bool {
 /// serve invocation: after skipping the global options the CLI
 /// accepts before its subcommand, the next two arguments are
 /// `daemon` and `serve` (or its `start` alias). The menu starts
-/// the daemon with global options first, so fixed positions would
-/// reject a daemon it launched. The option list here must match
-/// the global options on [`Cli`]: `--json` takes no value, while
+/// the daemon with global options first, and the global options
+/// may also sit between `daemon` and `serve`, because clap
+/// accepts them at any level, so both positions are skipped with
+/// the same rules. The option list here must match the global
+/// options on [`Cli`]: `--json` takes no value, while
 /// `--data-dir`, `--api-url`, and `--token` take one, either
 /// separate or as an `=value` form.
 fn daemon_args_are_daemon_serve(args: &[String]) -> bool {
@@ -2164,6 +2166,24 @@ fn daemon_args_are_daemon_serve(args: &[String]) -> bool {
         return false;
     }
     let mut args = args.peekable();
+    skip_global_options(&mut args);
+    if !matches!(args.next().map(String::as_str), Some("daemon")) {
+        return false;
+    }
+    skip_global_options(&mut args);
+    matches!(
+        args.next().map(String::as_str),
+        Some("serve") | Some("start")
+    )
+}
+
+/// Skip the leading global options of [`Cli`] in an argument
+/// list: `--json` takes no value, `--data-dir`, `--api-url`, and
+/// `--token` take one, either separate or as an `=value` form.
+/// Stops at the first argument that is not a global option, or
+/// when the list runs out, including when a value-taking option
+/// has no value after it.
+fn skip_global_options(args: &mut std::iter::Peekable<std::slice::Iter<'_, String>>) {
     loop {
         match args.peek().map(|arg| arg.as_str()) {
             Some("--json") => {
@@ -2172,7 +2192,7 @@ fn daemon_args_are_daemon_serve(args: &[String]) -> bool {
             Some("--data-dir") | Some("--api-url") | Some("--token") => {
                 args.next();
                 if args.next().is_none() {
-                    return false;
+                    return;
                 }
             }
             Some(arg)
@@ -2185,17 +2205,84 @@ fn daemon_args_are_daemon_serve(args: &[String]) -> bool {
             _ => break,
         }
     }
-    matches!(args.next().map(String::as_str), Some("daemon"))
-        && matches!(
-            args.next().map(String::as_str),
-            Some("serve") | Some("start")
+}
+
+/// Parse a KERN_PROCARGS2 buffer into argument strings: a native
+/// endian int argc, then that many NUL terminated strings. The
+/// environment block follows the arguments and is ignored. Pure,
+/// so it is tested on every platform even though only macOS
+/// fills such a buffer.
+fn daemon_parse_procargs2(buffer: &[u8]) -> Option<Vec<String>> {
+    if buffer.len() < 4 {
+        return None;
+    }
+    let argc = i32::from_ne_bytes(buffer[..4].try_into().ok()?);
+    if argc <= 0 {
+        return None;
+    }
+    let mut args = Vec::with_capacity(argc as usize);
+    let mut rest = &buffer[4..];
+    for _ in 0..argc {
+        let end = rest.iter().position(|byte| *byte == 0)?;
+        args.push(String::from_utf8_lossy(&rest[..end]).into_owned());
+        rest = &rest[end + 1..];
+    }
+    Some(args)
+}
+
+/// The command line of `pid` on macOS, from KERN_PROCARGS2 via
+/// sysctl: the only native source that keeps argument boundaries,
+/// which `ps` output cannot, so a data dir with a space in it
+/// still reads as one value. Returns `None` when the process
+/// cannot be read.
+#[cfg(target_os = "macos")]
+fn daemon_cmdline_args_macos(pid: i32) -> Option<Vec<String>> {
+    let mut mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROCARGS2,
+        pid as libc::c_int,
+    ];
+    let mib_len = mib.len() as libc::c_uint;
+    let mut size: libc::size_t = 0;
+    // First call with no buffer learns the size needed.
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib_len,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
         )
+    } != 0
+    {
+        return None;
+    }
+    let mut buffer = vec![0u8; size];
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib_len,
+            buffer.as_mut_ptr().cast::<libc::c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    buffer.truncate(size);
+    daemon_parse_procargs2(&buffer)
 }
 
 /// The command line of `pid`, as argument strings. On Linux it
 /// comes from /proc, where arguments are NUL separated and exact;
-/// elsewhere on Unix it comes from `ps`, which has no procfs to
-/// read. Returns `None` when the process cannot be read.
+/// on macOS it comes from KERN_PROCARGS2, which also keeps
+/// argument boundaries; elsewhere on Unix it comes from `ps`,
+/// which joins arguments with spaces, so a value with a space in
+/// it cannot be recovered there. Returns `None` when the process
+/// cannot be read.
 #[cfg(unix)]
 fn daemon_cmdline_args(pid: i32) -> Option<Vec<String>> {
     #[cfg(target_os = "linux")]
@@ -2209,7 +2296,11 @@ fn daemon_cmdline_args(pid: i32) -> Option<Vec<String>> {
                 .collect(),
         )
     }
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        daemon_cmdline_args_macos(pid)
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     {
         let output = std::process::Command::new("ps")
             .args(["-p", &pid.to_string(), "-o", "args="])
@@ -2276,9 +2367,9 @@ fn daemon_pid_holds_lock(dir: &std::path::Path, pid: i32) -> bool {
 /// proves that, and a stale pid file can name any process the pid
 /// was recycled to, so the stop path only signals a pid that
 /// passes this check. On Unix without /proc the command line
-/// comes from `ps` instead, and the lock holder binding is not
-/// available there, so the check is the command line alone. On
-/// other platforms there is no process to verify, and the stop
+/// comes from KERN_PROCARGS2 on macOS, which keeps argument
+/// boundaries, and from `ps` elsewhere, which does not, so the
+/// check is the command line alone there. On other platforms there is no process to verify, and the stop
 /// command refuses to signal there anyway, so the check passes
 /// the pid through unchanged.
 #[cfg(unix)]
@@ -6427,9 +6518,7 @@ mod tests {
         // A serve-only option between daemon and serve is not a
         // global option, so it does not count as a daemon serve.
         let serve_opt = ["whandlr", "daemon", "--bind", "127.0.0.1:19876", "serve"];
-        assert!(!daemon_args_are_daemon_serve(
-            &serve_opt.map(str::to_owned)
-        ));
+        assert!(!daemon_args_are_daemon_serve(&serve_opt.map(str::to_owned)));
     }
 
     #[cfg(target_os = "linux")]
@@ -6458,6 +6547,43 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn daemon_parse_procargs2_keeps_spaced_arguments_whole() {
+        let args = [
+            "whandlr",
+            "--data-dir",
+            "/tmp/owner data",
+            "daemon",
+            "serve",
+        ];
+        let mut buffer = (args.len() as i32).to_ne_bytes().to_vec();
+        for arg in args {
+            buffer.extend_from_slice(arg.as_bytes());
+            buffer.push(0);
+        }
+        buffer.extend_from_slice(b"HOME=/tmp\0");
+        assert_eq!(
+            daemon_parse_procargs2(&buffer),
+            Some(args.map(str::to_owned).to_vec())
+        );
+        // The parsed form is recognised as a daemon serve, with
+        // the spaced path kept as one option value.
+        assert!(
+            daemon_parse_procargs2(&buffer)
+                .is_some_and(|parsed| daemon_args_are_daemon_serve(&parsed)),
+            "a daemon started in a spaced data dir must still be recognised"
+        );
+    }
+
+    #[test]
+    fn daemon_parse_procargs2_rejects_a_truncated_buffer() {
+        let mut buffer = 3i32.to_ne_bytes().to_vec();
+        buffer.extend_from_slice(b"whandlr\0--data-dir\0");
+        assert!(daemon_parse_procargs2(&buffer).is_none());
+        assert!(daemon_parse_procargs2(&[]).is_none());
+        assert!(daemon_parse_procargs2(&0i32.to_ne_bytes()).is_none());
     }
 
     #[test]
