@@ -29,7 +29,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use whandlr_core::{Confirmation, Jid, JidKind, OperationId, OwnInfo, SessionId};
 use whandlr_policy::Caller;
-use whandlr_session::{AdapterMode, Daemon, DaemonConfig, OfflineOwnerChange, PairingMethod};
+use whandlr_session::{
+    audit_content_hash, AdapterMode, Daemon, DaemonConfig, OfflineOwnerChange, PairingMethod,
+};
 use whandlr_store::{hash_token, AuditEntry, PreviousOwnerRead, Store};
 
 mod menu;
@@ -3028,6 +3030,57 @@ async fn cmd_session_connect(cli: &Cli, rest: &Rest, id: &str) -> CliResult<()> 
     Ok(())
 }
 
+/// The digits of a `session owner-set` phone argument, or the
+/// reason it is not a phone number. A JID in any form is not a
+/// phone number: the digit filter used to turn `27170734866654@lid`
+/// into the digits `27170734866654` and bind them as a phone number
+/// principal, so the `@` suffix (and anything else that is not part
+/// of a written phone number) is refused here, before the
+/// confirmation prompt, instead of being silently stripped. A
+/// leading `+`, spaces, dashes, and parentheses are still accepted,
+/// the same written forms the digit filter accepted before, and the
+/// length rule is unchanged.
+fn owner_set_phone_digits(phone: &str) -> Result<String, CliError> {
+    let trimmed = phone.trim();
+    let rest = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    if !rest
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == ' ' || c == '-' || c == '(' || c == ')')
+    {
+        return Err(CliError::validation(
+            "the trusted owner must be a phone number in international format, \
+             not a JID such as 27170734866654@lid",
+        ));
+    }
+    let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
+    if !(7..=15).contains(&digits.len()) {
+        return Err(CliError::validation(
+            "the trusted owner number must be 7 to 15 digits in international format",
+        ));
+    }
+    Ok(digits)
+}
+
+/// Write the denial audit row for a `session owner-set` attempt
+/// rejected before the confirmation prompt because the phone
+/// argument is not a phone number. A rejected attempt is still a
+/// refused owner change, so it is audited in the same shape as a
+/// cancelled one (B15/B17) when the input names a number that can
+/// be recorded: the digits of a LID, for example, name the number
+/// the input would have bound. When the input names no number at
+/// all there is nothing to record and no row is written, the same
+/// as the existing too-short rejection.
+fn audit_rejected_owner_set_input(dir: &Path, sid: &SessionId, phone: &str) {
+    let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
+    if !(7..=15).contains(&digits.len()) {
+        return;
+    }
+    let Ok(new_owner) = Jid::parse(&format!("{digits}@s.whatsapp.net")) else {
+        return;
+    };
+    audit_owner_set_cancelled(dir, sid, &new_owner);
+}
+
 /// Change a session's trusted owner principal. Changing the owner
 /// is an L4 class, local-only operation: it changes the owner
 /// straight against the local store as `Caller::Local`, without
@@ -3043,12 +3096,13 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
     }
     wizard::ensure_interactive(std::io::stdin().is_terminal()).map_err(CliError::rejected)?;
     let sid = parse_session(id)?;
-    let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
-    if !(7..=15).contains(&digits.len()) {
-        return Err(CliError::validation(
-            "the trusted owner number must be 7 to 15 digits in international format",
-        ));
-    }
+    let digits = match owner_set_phone_digits(phone) {
+        Ok(digits) => digits,
+        Err(err) => {
+            audit_rejected_owner_set_input(&data_dir(cli), &sid, phone);
+            return Err(err);
+        }
+    };
     let new_owner = Jid::parse(&format!("{digits}@s.whatsapp.net"))
         .map_err(|e| CliError::validation(format!("invalid owner number: {e}")))?;
     println!("Session: {sid}");
@@ -3314,6 +3368,18 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 Ok(())
             } else {
                 let store = open_store(cli)?;
+                // An id with no session row is not a session waiting
+                // to be bound: error not-found, the same as offline
+                // `session status` and the online path, instead of
+                // reporting "not bound yet" for a session that was
+                // never registered.
+                if store
+                    .session(&sid)
+                    .map_err(|e| CliError::general(format!("reading session failed: {e}")))?
+                    .is_none()
+                {
+                    return Err(CliError::general(format!("session {sid} not found")));
+                }
                 let owner = store
                     .owner_jid(&sid)
                     .map_err(|e| CliError::general(format!("reading the owner failed: {e}")))?;
@@ -3404,6 +3470,44 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
     }
 }
 
+/// Write the audit row for a token minted by `whandlr token create`.
+/// The mint runs through the local store directly (see cmd_token),
+/// so the row is written here in the exact shape of the daemon's
+/// `create_token` success row: caller `local`, the scope as the
+/// target, decision `allow`, result `done`, the session id as the
+/// row's session key for a session mint and empty for an admin mint,
+/// and the same keyed content hash the daemon computes. Best effort,
+/// like the daemon's own audit writes: a failed write is only
+/// reported and never fails a mint that already succeeded.
+fn audit_token_created(dir: &Path, store: &Store, sid: Option<&SessionId>, scope: &str) {
+    let ts_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    let hash = match audit_content_hash(dir, "token_create") {
+        Ok(hash) => hash,
+        Err(err) => {
+            eprintln!("warning: computing the token mint audit hash failed: {err}");
+            String::new()
+        }
+    };
+    let entry = AuditEntry {
+        id: 0,
+        ts_unix,
+        caller: Caller::Local.label(),
+        session: sid.map(|s| s.as_str().to_owned()).unwrap_or_default(),
+        action: "token_create".to_owned(),
+        target: scope.to_owned(),
+        content_hash: hash,
+        decision: "allow".to_owned(),
+        result: "done".to_owned(),
+        operation_id: None,
+    };
+    if let Err(err) = store.append_audit(&entry) {
+        eprintln!("warning: writing the token mint audit entry failed: {err}");
+    }
+}
+
 fn cmd_token(cli: &Cli, action: &TokenCommand) -> CliResult<()> {
     match action {
         TokenCommand::Create {
@@ -3436,6 +3540,10 @@ fn cmd_token(cli: &Cli, action: &TokenCommand) -> CliResult<()> {
             store
                 .save_token(&hash_token(&raw), &caller, sid.as_ref())
                 .map_err(|e| CliError::general(format!("saving the token failed: {e}")))?;
+            // A successful mint is a credential event: audit it in
+            // the same shape as the daemon's create_token row, so
+            // the CLI mint is covered by the same audit claim.
+            audit_token_created(&data_dir(cli), &store, sid.as_ref(), &caller);
             let saved_to = if *save_cli {
                 Some(write_cli_token_file(&data_dir(cli), &raw)?)
             } else {
@@ -5208,6 +5316,92 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn token_create_audits_the_admin_mint() -> TestResult {
+        // `whandlr token create` mints through the local store, so
+        // the mint must still land a token_create audit row, in the
+        // same shape as the daemon's create_token success row.
+        let dir = guard_temp_dir("token-create-audit-admin");
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: None,
+            token: None,
+            command: None,
+        };
+        cmd_token(
+            &cli,
+            &TokenCommand::Create {
+                scope: TokenScope::Admin,
+                session: None,
+                save_cli: false,
+            },
+        )
+        .map_err(bx)?;
+        let store = Store::open(&dir.join("whandlr.db")).map_err(bx)?;
+        let row = store
+            .list_audit(None, 100)
+            .map_err(bx)?
+            .into_iter()
+            .find(|row| row.action == "token_create")
+            .ok_or("a CLI token mint must write a token_create audit row")?;
+        assert_eq!(row.caller, "local");
+        assert_eq!(row.session, "");
+        assert_eq!(row.target, "admin");
+        assert_eq!(row.decision, "allow");
+        assert_eq!(row.result, "done");
+        assert!(
+            !row.content_hash.is_empty(),
+            "the mint row must carry the keyed content hash, like the daemon's row"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn token_create_audits_the_session_mint() -> TestResult {
+        let dir = guard_temp_dir("token-create-audit-session");
+        let sid = SessionId::new("token-audit").map_err(bx)?;
+        {
+            let store = Store::open(&dir.join("whandlr.db")).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+        }
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: None,
+            token: None,
+            command: None,
+        };
+        cmd_token(
+            &cli,
+            &TokenCommand::Create {
+                scope: TokenScope::Session,
+                session: Some(sid.as_str().to_owned()),
+                save_cli: false,
+            },
+        )
+        .map_err(bx)?;
+        let store = Store::open(&dir.join("whandlr.db")).map_err(bx)?;
+        let row = store
+            .list_audit(Some(&sid), 100)
+            .map_err(bx)?
+            .into_iter()
+            .find(|row| row.action == "token_create")
+            .ok_or("a CLI session token mint must write a token_create audit row")?;
+        assert_eq!(row.caller, "local");
+        assert_eq!(row.session, sid.as_str());
+        assert_eq!(row.target, "session");
+        assert_eq!(row.decision, "allow");
+        assert_eq!(row.result, "done");
+        assert!(
+            !row.content_hash.is_empty(),
+            "the mint row must carry the keyed content hash, like the daemon's row"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn cli_token_file_write_race_with_a_hardlink_swapper_never_touches_the_victim() {
@@ -5386,6 +5580,187 @@ mod tests {
                 .count(),
             1,
             "a confirmed owner change must not add a denial row"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    fn offline_cli(dir: &Path) -> Cli {
+        Cli {
+            json: false,
+            data_dir: Some(dir.to_path_buf()),
+            // A closed loopback port: no daemon answers, so the
+            // session commands take their offline store path.
+            api_url: Some("http://127.0.0.1:9".to_owned()),
+            token: None,
+            command: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn session_owner_offline_errors_for_unregistered_session() -> TestResult {
+        // An id with no session row is not a session waiting to be
+        // bound: offline `session owner` must error not-found, the
+        // same as offline `session status` and the online path,
+        // instead of reporting "not bound yet" with exit 0.
+        let dir = guard_temp_dir("owner-unregistered");
+        let cli = offline_cli(&dir);
+        let rest = Rest::new(&cli).map_err(bx)?;
+        assert!(
+            !rest.health_ok().await,
+            "the test port must stay unreachable so the offline path runs"
+        );
+        let err = match cmd_session(
+            &cli,
+            &rest,
+            &SessionCommand::Owner {
+                id: "ghost".to_owned(),
+            },
+        )
+        .await
+        {
+            Ok(()) => return Err("an unregistered session must not report an owner".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_GENERAL);
+        assert!(
+            err.message.contains("ghost"),
+            "the error must name the session: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("not found"),
+            "the error must say the session was not found: {}",
+            err.message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_owner_offline_reports_unbound_registered_session() -> TestResult {
+        // Control: a registered session with no owner bound yet
+        // still reports "not bound yet" with exit 0.
+        let dir = guard_temp_dir("owner-unbound");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-unbound").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+        }
+        let cli = offline_cli(&dir);
+        let rest = Rest::new(&cli).map_err(bx)?;
+        cmd_session(
+            &cli,
+            &rest,
+            &SessionCommand::Owner {
+                id: "owner-unbound".to_owned(),
+            },
+        )
+        .await
+        .map_err(bx)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_phone_digits_rejects_a_lid_instead_of_binding_its_digits() -> TestResult {
+        // Board defect B37: the digit filter used to turn
+        // `27170734866654@lid` into the digits `27170734866654` and
+        // bind them as a phone number principal. A JID in any form
+        // is not a phone number and must be refused before the
+        // confirmation prompt, as must anything else that is not a
+        // written phone number.
+        for rejected in [
+            "27170734866654@lid",
+            "27170734866654@s.whatsapp.net",
+            "120207012345678901@g.us",
+            "6281234567890:5",
+            "15550100009x",
+            "call me",
+        ] {
+            let err = match owner_set_phone_digits(rejected) {
+                Ok(digits) => {
+                    return Err(
+                        format!("{rejected} must be refused, not bound as +{digits}").into(),
+                    );
+                }
+                Err(err) => err,
+            };
+            assert_eq!(
+                err.code, EXIT_VALIDATION,
+                "{rejected} must fail as a validation error"
+            );
+        }
+        // Controls: the written phone number forms the command
+        // accepted before still pass, with the same digits.
+        assert_eq!(
+            owner_set_phone_digits("15550100009").map_err(bx)?,
+            "15550100009"
+        );
+        assert_eq!(
+            owner_set_phone_digits("+1 555-010-0009").map_err(bx)?,
+            "15550100009"
+        );
+        assert_eq!(
+            owner_set_phone_digits("+62 812 3456 7890").map_err(bx)?,
+            "6281234567890"
+        );
+        assert_eq!(
+            owner_set_phone_digits("(555) 010-0009").map_err(bx)?,
+            "5550100009"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_rejected_lid_input_is_audited_as_a_denial() -> TestResult {
+        // A rejected owner-set attempt is still a refused owner
+        // change, so it is audited in the same shape as a cancelled
+        // attempt (B15/B17) when the input names a number: the
+        // digits of a LID name the number the input would have
+        // bound. An input that names no number has nothing to
+        // record, so it writes no row, the same as the existing
+        // too-short rejection.
+        let dir = guard_temp_dir("owner-set-reject-lid");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-set-reject-lid").map_err(bx)?;
+        let old = Jid::parse("15550100001@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+            store.set_owner(&sid, &old, None).map_err(bx)?;
+        }
+        audit_rejected_owner_set_input(&dir, &sid, "27170734866654@lid");
+        let store = Store::open(&db).map_err(bx)?;
+        let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
+        let row = rows
+            .iter()
+            .find(|row| row.action == "owner_change" && row.decision == "deny")
+            .ok_or("a rejected LID owner-set attempt must write a deny audit row")?;
+        let attempted = Jid::parse("27170734866654@s.whatsapp.net").map_err(bx)?;
+        assert_eq!(row.caller, "local");
+        assert_eq!(row.session, sid.as_str());
+        assert_eq!(
+            row.target,
+            format!("{} -> {}", old.masked(), attempted.masked())
+        );
+        assert!(
+            !row.target.contains("27170734866654"),
+            "the audit target must mask the attempted owner number: {}",
+            row.target
+        );
+        assert_eq!(row.result, "CONFIRMATION_REQUIRED");
+        assert!(row.content_hash.is_empty());
+        audit_rejected_owner_set_input(&dir, &sid, "not a number");
+        let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.action == "owner_change" && row.decision == "deny")
+                .count(),
+            1,
+            "a rejected input with no number must not add a denial row"
         );
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

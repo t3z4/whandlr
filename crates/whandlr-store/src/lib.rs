@@ -7299,8 +7299,19 @@ impl Store {
         pn: &Jid,
     ) -> Result<Option<Jid>, StoreError> {
         let conn = self.lock();
+        let tx = conn.unchecked_transaction()?;
+        Self::lid_for_pn_unambiguous_tx(&tx, session, pn)
+    }
+
+    /// The LID half of `lid_for_pn_unambiguous`, read inside a
+    /// transaction the caller already holds.
+    fn lid_for_pn_unambiguous_tx(
+        tx: &Transaction,
+        session: &SessionId,
+        pn: &Jid,
+    ) -> Result<Option<Jid>, StoreError> {
         let mut stmt =
-            conn.prepare("SELECT DISTINCT lid FROM lid_pn_map WHERE session = ?1 AND pn = ?2")?;
+            tx.prepare("SELECT DISTINCT lid FROM lid_pn_map WHERE session = ?1 AND pn = ?2")?;
         let rows = stmt.query_map(params![session.as_str(), pn.as_str()], |row| {
             row.get::<_, String>(0)
         })?;
@@ -7567,8 +7578,10 @@ impl Store {
     /// Replace the trusted owner principal. This is the write behind
     /// the daemon's local-only L4 owner change gate; the store itself
     /// performs no caller check. A `None` LID clears any recorded
-    /// owner LID, so a stale LID from the previous owner can never be
-    /// mistaken for the new owner's.
+    /// owner LID when `pn` differs from the current owner, so a stale
+    /// LID from the previous owner can never be mistaken for the new
+    /// owner's. When `pn` is already the owner, the recorded LID is
+    /// kept.
     pub fn set_owner(
         &self,
         session: &SessionId,
@@ -7576,15 +7589,77 @@ impl Store {
         lid: Option<&Jid>,
     ) -> Result<(), StoreError> {
         // As in `bind_owner`, only a genuine LID may be recorded as
-        // the owner LID; a wrong kind value is treated as no LID,
-        // which clears any stale owner LID instead of persisting a
-        // value that could match as owner.
+        // the owner LID; a wrong kind value is treated as no LID, so
+        // it is never persisted.
         let lid = lid.filter(|lid| lid.kind() == JidKind::Lid);
-        let conn = self.lock();
+        let mut conn = self.lock();
         // Every write of the owner change runs in one transaction:
         // a failure partway must not leave the new owner number
-        // persisted next to the previous owner's LID.
-        let tx = conn.unchecked_transaction()?;
+        // persisted next to the previous owner's LID. The
+        // transaction is immediate, as in
+        // `append_audit_with_previous_owner`: a deferred
+        // transaction's read snapshot could go stale when another
+        // connection commits first, and the write would then fail
+        // instead of applying the change.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous = Self::owner_jid_in_tx(&tx, session)?;
+        Self::set_owner_in_tx(&tx, session, pn, lid, previous.as_deref())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Change the trusted owner principal, deriving the LID from
+    /// history inside the same transaction that writes the owner.
+    /// Deriving it in a separate call first leaves a window where
+    /// a live bind rotates the LID and the stale derived value is
+    /// then written back over the current one; doing both here,
+    /// under one store lock in one transaction, closes it. The
+    /// derived LID follows the same rules as `set_owner`: an
+    /// unambiguous history adopts its one LID, an ambiguous one
+    /// keeps the stored LID for the bound owner and stores none
+    /// for a different owner.
+    pub fn set_owner_deriving_lid(&self, session: &SessionId, pn: &Jid) -> Result<(), StoreError> {
+        let mut conn = self.lock();
+        // Immediate, as in `set_owner`: the derivation reads and
+        // the owner write must not be separated by another
+        // connection's commit.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let lid = Self::lid_for_pn_unambiguous_tx(&tx, session, pn)?;
+        let lid = lid.filter(|lid| lid.kind() == JidKind::Lid);
+        let previous = Self::owner_jid_in_tx(&tx, session)?;
+        Self::set_owner_in_tx(&tx, session, pn, lid.as_ref(), previous.as_deref())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The owner bound before a change, read inside the caller's
+    /// transaction so the same-owner decision and the write cannot
+    /// be separated by a concurrent bind.
+    fn owner_jid_in_tx(
+        tx: &Transaction,
+        session: &SessionId,
+    ) -> Result<Option<String>, StoreError> {
+        let mut stmt =
+            tx.prepare("SELECT value FROM session_meta WHERE session = ?1 AND key = ?2")?;
+        let mut rows = stmt.query_map(params![session.as_str(), "owner_jid"], |row| {
+            row.get::<_, String>(0)
+        })?;
+        match rows.next() {
+            Some(raw) => Ok(Some(raw?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Write the owner row and apply one LID decision inside the
+    /// caller's transaction. `previous` is the owner bound before
+    /// this write, read in the same transaction.
+    fn set_owner_in_tx(
+        tx: &Transaction,
+        session: &SessionId,
+        pn: &Jid,
+        lid: Option<&Jid>,
+        previous: Option<&str>,
+    ) -> Result<(), StoreError> {
         tx.execute(
             "INSERT INTO session_meta (session, key, value) VALUES (?1, 'owner_jid', ?2) \
              ON CONFLICT (session, key) DO UPDATE SET value = excluded.value",
@@ -7604,7 +7679,7 @@ impl Store {
                     params![session.as_str(), lid.as_str(), pn.as_str()],
                 )?;
                 if inserted > 0 {
-                    merge_lid_thread(&tx, session.as_str(), lid.as_str(), pn.as_str())?;
+                    merge_lid_thread(tx, session.as_str(), lid.as_str(), pn.as_str())?;
                 }
                 tx.execute(
                     "INSERT INTO session_meta (session, key, value) VALUES (?1, 'owner_lid', ?2) \
@@ -7613,13 +7688,19 @@ impl Store {
                 )?;
             }
             None => {
-                tx.execute(
-                    "DELETE FROM session_meta WHERE session = ?1 AND key = 'owner_lid'",
-                    params![session.as_str()],
-                )?;
+                // Only a genuine owner change clears the stored
+                // LID. Re-confirming the bound owner keeps it: with
+                // several historical LIDs no caller can say which
+                // one is current, and the stored one is the live
+                // bind's current one.
+                if previous != Some(pn.as_str()) {
+                    tx.execute(
+                        "DELETE FROM session_meta WHERE session = ?1 AND key = 'owner_lid'",
+                        params![session.as_str()],
+                    )?;
+                }
             }
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -19325,6 +19406,155 @@ mod tests {
             OwnerBindOutcome::AlreadyBound
         );
         assert_eq!(store.owner_jid(&session).unwrap(), Some(next));
+    }
+
+    #[test]
+    fn set_owner_with_the_same_owner_and_no_lid_keeps_the_stored_lid() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let group = Jid::parse("120207012345678901@g.us").unwrap();
+
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        // Re-confirming the bound owner with no usable LID keeps
+        // the stored one: the caller could not say which
+        // historical LID is current, and the stored one is the
+        // live bind's.
+        store.set_owner(&session, &pn, None).unwrap();
+        assert_eq!(store.owner_jid(&session).unwrap(), Some(pn.clone()));
+        assert_eq!(
+            store.owner_lid(&session).unwrap(),
+            Some(lid.clone()),
+            "re-confirming the bound owner must keep its stored lid"
+        );
+        // A wrong kind value in the lid slot is still never
+        // persisted; it counts as no usable LID, so the genuine
+        // one still stands.
+        store.set_owner(&session, &pn, Some(&group)).unwrap();
+        assert_eq!(
+            store.owner_lid(&session).unwrap(),
+            Some(lid),
+            "a wrong kind lid must not clear the genuine owner lid"
+        );
+    }
+
+    #[test]
+    fn set_owner_deriving_lid_adopts_the_single_historical_lid() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+
+        store.record_lid_pn_pair(&session, &lid, &pn).unwrap();
+        store.set_owner_deriving_lid(&session, &pn).unwrap();
+        assert_eq!(store.owner_jid(&session).unwrap(), Some(pn.clone()));
+        assert_eq!(
+            store.owner_lid(&session).unwrap(),
+            Some(lid.clone()),
+            "an unambiguous historical lid is adopted by the deriving owner change"
+        );
+    }
+
+    #[test]
+    fn set_owner_deriving_lid_keeps_the_stored_lid_for_the_same_owner() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let current = Jid::parse("27170734866654@lid").unwrap();
+        let retired = Jid::parse("11112222333344@lid").unwrap();
+
+        store.bind_owner(&session, &pn, Some(&current)).unwrap();
+        store.record_lid_pn_pair(&session, &retired, &pn).unwrap();
+        store.set_owner_deriving_lid(&session, &pn).unwrap();
+        assert_eq!(store.owner_jid(&session).unwrap(), Some(pn.clone()));
+        assert_eq!(
+            store.owner_lid(&session).unwrap(),
+            Some(current),
+            "an ambiguous history must not clear the bound owner's stored lid"
+        );
+    }
+
+    #[test]
+    fn set_owner_deriving_lid_clears_the_stored_lid_for_a_different_owner() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let next = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        // Two LIDs that map only to the new owner: one LID maps to
+        // exactly one PN, so the bound owner's LID cannot stand in
+        // for the new owner's history.
+        let other_a = Jid::parse("19998887776655@lid").unwrap();
+        let other_b = Jid::parse("12223334445566@lid").unwrap();
+
+        store.bind_owner(&session, &pn, Some(&lid)).unwrap();
+        store.record_lid_pn_pair(&session, &other_a, &next).unwrap();
+        store.record_lid_pn_pair(&session, &other_b, &next).unwrap();
+        store.set_owner_deriving_lid(&session, &next).unwrap();
+        assert_eq!(store.owner_jid(&session).unwrap(), Some(next));
+        assert_eq!(
+            store.owner_lid(&session).unwrap(),
+            None,
+            "an ambiguous history must not carry the previous owner's lid to a new owner"
+        );
+    }
+
+    #[test]
+    fn set_owner_deriving_lid_keeps_the_rotated_lid_when_a_bind_races_it() {
+        use std::sync::{Arc, Barrier};
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid_old = Jid::parse("27170734866654@lid").unwrap();
+        let lid_new = Jid::parse("19998887776655@lid").unwrap();
+        // Each round races one deriving re-confirmation against one
+        // one-way rotation on a fresh session, so the history holds
+        // a single LID when the race starts and the rotated LID is
+        // the only correct outcome. Both threads start from a
+        // barrier; after both finish, the owner LID must be the
+        // rotated one: if the change ran first it adopted the old
+        // LID and the rotation then overwrote it, and if the
+        // rotation ran first the change preserved it. A change
+        // that derived first and wrote after the rotation would
+        // restore the retired LID instead.
+        for _ in 0..50 {
+            let Some((store, session, _chat, _sender)) = fixtures() else {
+                return;
+            };
+            let store = Arc::new(store);
+            store.bind_owner(&session, &pn, Some(&lid_old)).unwrap();
+            let barrier = Arc::new(Barrier::new(2));
+            let binder = {
+                let store = Arc::clone(&store);
+                let session = session.clone();
+                let pn = pn.clone();
+                let lid_new = lid_new.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let _ = store.bind_owner(&session, &pn, Some(&lid_new));
+                })
+            };
+            // Let the binder reach the barrier first, so this thread
+            // is the last arriver and the change starts before the
+            // rotation lands: the disputed ordering is
+            // derive-then-rotate. Without this the binder is usually
+            // last to arrive and rotates before the change even
+            // starts, which would hide the stale write this test
+            // guards against.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            barrier.wait();
+            store.set_owner_deriving_lid(&session, &pn).unwrap();
+            let _ = binder.join();
+            assert_eq!(
+                store.owner_lid(&session).unwrap(),
+                Some(lid_new.clone()),
+                "a re-confirmation racing a rotation must keep the rotated lid"
+            );
+        }
     }
 
     #[test]

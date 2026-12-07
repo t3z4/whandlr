@@ -141,8 +141,9 @@ and the result:
   owner, each masked, in `old -> new` form, or just the attempted
   owner masked when no owner was bound, the attempted owner
   equals the bound owner, or the bound owner could not be read).
-- `token_create`: a token mint succeeded on the daemon path. The
-  raw token and its hash never enter the log.
+- `token_create`: a token mint succeeded on the daemon path or from
+  the local CLI (`whandlr token create`). The raw token and its hash
+  never enter the log.
 - `set_allowlist` and `set_writes_enabled`: a successful change to
   either policy switch (result `done`).
 
