@@ -2869,7 +2869,10 @@ impl Store {
     /// regular file), so the caller falls back to a full open.
     /// Callers must not treat `None` as absent: a WAL database
     /// whose shared memory is unavailable fails a read-only
-    /// open, and its rows may still be there.
+    /// open, and its rows may still be there. The probe creates
+    /// no WAL sidecars: without WAL content it reads the main
+    /// file immutably, and only when a WAL file holds content
+    /// does it open read-only in the usual way.
     pub fn session_exists_read_only(path: &std::path::Path, id: &SessionId) -> Option<bool> {
         // A symlink is not a missing database: a dangling link
         // reports a path error, not an absent session. Only a
@@ -2900,8 +2903,38 @@ impl Store {
                 return None;
             }
         }
-        let conn =
-            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+        // A journal file means the main file may hold uncommitted
+        // pages: no read of it is authoritative, and a read-only
+        // open would fail anyway, so stay undecided without opening.
+        if path.with_extension("db-journal").exists() {
+            return None;
+        }
+        // Without WAL content the main file holds every committed
+        // row, so an immutable open reads it without creating the
+        // -wal and -shm sidecars a read-only open would leave
+        // behind in a writable data directory. With WAL content
+        // the rows live in the WAL too, so only a normal read-only
+        // open sees them; a WAL-blind read must never stand in
+        // for it.
+        let wal_has_content = std::fs::metadata(path.with_extension("db-wal"))
+            .map(|meta| meta.len() > 0)
+            .unwrap_or(false);
+        let conn = if wal_has_content {
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?
+        } else {
+            match path_as_immutable_uri(path) {
+                Some(uri) => Connection::open_with_flags(
+                    &uri,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+                )
+                .ok()?,
+                None => Connection::open_with_flags(
+                    path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .ok()?,
+            }
+        };
         // A valid database with no sessions table cannot hold a
         // session: say absent, not unjudgeable, or the caller
         // would initialize the store before refusing a target
@@ -2925,6 +2958,26 @@ impl Store {
             )
             .ok()?;
         Some(count > 0)
+    }
+
+    /// The path as a SQLite URI filename with `immutable=1`, so a
+    /// probe reads the main file without creating WAL sidecars.
+    /// Only the characters that would end the filename (`?`, `#`)
+    /// or start an escape (`%`) are percent-encoded; other
+    /// characters, including spaces, pass through unchanged.
+    /// Returns `None` when the path is not valid UTF-8, so the
+    /// caller falls back to a plain read-only open.
+    fn path_as_immutable_uri(path: &std::path::Path) -> Option<String> {
+        let raw = path.to_str()?;
+        let mut uri = String::from("file:");
+        for ch in raw.chars() {
+            match ch {
+                '%' | '?' | '#' => uri.push_str(&format!("%{:02X}", ch as u32)),
+                _ => uri.push(ch),
+            }
+        }
+        uri.push_str("?immutable=1");
+        Some(uri)
     }
 
     pub fn register_session(
