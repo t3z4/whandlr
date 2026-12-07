@@ -3306,6 +3306,18 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 Ok(())
             } else {
                 let store = open_store(cli)?;
+                // An id with no session row is not a session waiting
+                // to be bound: error not-found, the same as offline
+                // `session status` and the online path, instead of
+                // reporting "not bound yet" for a session that was
+                // never registered.
+                if store
+                    .session(&sid)
+                    .map_err(|e| CliError::general(format!("reading session failed: {e}")))?
+                    .is_none()
+                {
+                    return Err(CliError::general(format!("session {sid} not found")));
+                }
                 let owner = store
                     .owner_jid(&sid)
                     .map_err(|e| CliError::general(format!("reading the owner failed: {e}")))?;
