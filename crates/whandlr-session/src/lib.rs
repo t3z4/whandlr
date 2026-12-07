@@ -764,9 +764,23 @@ impl Daemon {
             use std::os::unix::fs::PermissionsExt;
             let _ = lock_file.set_permissions(std::fs::Permissions::from_mode(0o600));
         }
-        lock_file
-            .try_lock_exclusive()
-            .map_err(|_| SessionError::Locked("daemon".to_owned()))?;
+        // Display probes such as `session owner` briefly take this
+        // lock to tell a running daemon from a stopped one, so one
+        // attempt can fail on transient contention even though no
+        // daemon owns the directory. Retry briefly: a genuinely
+        // running daemon still holds the lock when the attempts run
+        // out, and the start is refused as before.
+        let mut acquired = false;
+        for _ in 0..20 {
+            if lock_file.try_lock_exclusive().is_ok() {
+                acquired = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        if !acquired {
+            return Err(SessionError::Locked("daemon".to_owned()));
+        }
         let store = Arc::new(Store::open(&cfg.data_dir.join("whandlr.db"))?);
         let audit_key = load_or_create_audit_key(&cfg.data_dir)?;
         // No actor can be running yet at daemon start: the daemon
