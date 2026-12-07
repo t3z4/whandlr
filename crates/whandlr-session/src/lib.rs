@@ -5542,6 +5542,29 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn daemon_start_with_a_missing_required_session_creates_no_store() -> TestResult {
+        // A rejected owner-set must not reach the store at all:
+        // refusing a target that was never stored must leave no
+        // database behind, not even a freshly migrated one.
+        let mut cfg = test_cfg("require-missing-no-store");
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let data_dir = cfg.data_dir.clone();
+        cfg.require_session = Some(SessionId::new("require-missing-typo")?);
+        let outcome = start_daemon_bounded(cfg);
+        assert!(
+            matches!(outcome, Some(Err(SessionError::NotFound))),
+            "a missing required session must fail the start"
+        );
+        assert!(
+            !data_dir.join("whandlr.db").exists(),
+            "the refused start must not create the store"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn daemon_start_with_a_missing_required_session_fails_before_side_effects() -> TestResult {
         // The owner-set pre-check runs before the daemon lock is
         // held, so it defers when a display probe holds the lock.
