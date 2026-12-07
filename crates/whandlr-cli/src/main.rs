@@ -7592,6 +7592,67 @@ mod tests {
         Ok(())
     }
 
+    /// A spawned prompt reader and the pty pair feeding it,
+    /// cleaned up on drop: closing the master unblocks a reader
+    /// still waiting for input (its read fails), and the reader
+    /// is joined, so a test that returns early (a timeout, or
+    /// an assertion before the join) cannot leave a reader
+    /// owning the process-wide SIGINT guard after the test
+    /// mutex unlocks. A later test would then install its guard
+    /// and have the first reader restore a different
+    /// disposition during that test.
+    struct ReaderFixture {
+        reader: Option<std::thread::JoinHandle<()>>,
+        master: libc::c_int,
+        slave: libc::c_int,
+    }
+
+    impl ReaderFixture {
+        fn new(
+            reader: std::thread::JoinHandle<()>,
+            master: libc::c_int,
+            slave: libc::c_int,
+        ) -> Self {
+            Self {
+                reader: Some(reader),
+                master,
+                slave,
+            }
+        }
+
+        fn master(&self) -> libc::c_int {
+            self.master
+        }
+
+        fn slave(&self) -> libc::c_int {
+            self.slave
+        }
+
+        fn join(&mut self) {
+            if let Some(reader) = self.reader.take() {
+                let _ = reader.join();
+            }
+        }
+    }
+
+    impl Drop for ReaderFixture {
+        fn drop(&mut self) {
+            if self.master >= 0 {
+                unsafe {
+                    libc::close(self.master);
+                }
+                self.master = -1;
+            }
+            self.join();
+            if self.slave >= 0 {
+                unsafe {
+                    libc::close(self.slave);
+                }
+                self.slave = -1;
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn owner_prompt_read_returns_a_long_line_on_a_high_vmin_terminal() -> TestResult {
@@ -7646,23 +7707,20 @@ mod tests {
             let outcome = guard.read_line(slave, true);
             let _ = outcome_tx.send(outcome);
         });
+        let mut fixture = ReaderFixture::new(reader, master, slave);
         // Bound the wait instead of joining outright: if the
         // read strands the line below the VMIN threshold, the
         // test must fail instead of hanging the suite.
         let outcome = outcome_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .map_err(|_| "the prompt read did not return a long line within 5 seconds")?;
-        let _ = reader.join();
+        fixture.join();
         let line = outcome.map_err(bx)?;
         assert_eq!(
             line.as_deref(),
             Some(typed.as_str()),
             "a completed line below the VMIN threshold must still be returned"
         );
-        unsafe {
-            libc::close(master);
-            libc::close(slave);
-        }
         Ok(())
     }
 
@@ -7726,6 +7784,7 @@ mod tests {
             let outcome = guard_in.read_line(slave, true);
             let _ = outcome_tx.send(outcome);
         });
+        let mut fixture = ReaderFixture::new(reader, master, slave);
         // The line is below VMIN, so no poll reports it; the
         // read must still be waiting after several poll
         // timeouts.
@@ -7746,13 +7805,9 @@ mod tests {
         let outcome = outcome_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .map_err(|_| "the prompt read did not return after SIGINT within 5 seconds")?;
-        let _ = reader.join();
+        fixture.join();
         let line = outcome.map_err(bx)?;
         assert_eq!(line, None, "SIGINT must cancel the waiting read");
-        unsafe {
-            libc::close(master);
-            libc::close(slave);
-        }
         Ok(())
     }
 
@@ -7819,10 +7874,11 @@ mod tests {
             let outcome = guard.read_line(slave, false);
             let _ = outcome_tx.send(outcome);
         });
+        let mut fixture = ReaderFixture::new(reader, master, slave);
         let outcome = outcome_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .map_err(|_| "the blocking read did not return a timed EOF within 5 seconds")?;
-        let _ = reader.join();
+        fixture.join();
         let line = outcome.map_err(bx)?;
         assert_eq!(
             line.as_deref(),
@@ -7838,10 +7894,6 @@ mod tests {
             "the timed EOF arrived after {:?}, before the VTIME could elapse",
             started.elapsed()
         );
-        unsafe {
-            libc::close(master);
-            libc::close(slave);
-        }
         Ok(())
     }
 
@@ -7905,10 +7957,11 @@ mod tests {
             let outcome = guard.read_line(slave, false);
             let _ = outcome_tx.send(outcome);
         });
+        let mut fixture = ReaderFixture::new(reader, master, slave);
         let outcome = outcome_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .map_err(|_| "the blocking read did not return an immediate EOF within 5 seconds")?;
-        let _ = reader.join();
+        fixture.join();
         let line = outcome.map_err(bx)?;
         assert_eq!(
             line.as_deref(),
@@ -7920,10 +7973,6 @@ mod tests {
             "the immediate EOF took {:?}, longer than an empty-queue read",
             started.elapsed()
         );
-        unsafe {
-            libc::close(master);
-            libc::close(slave);
-        }
         Ok(())
     }
 
@@ -7971,6 +8020,7 @@ mod tests {
             let outcome = guard_in.read_line(slave, false);
             let _ = outcome_tx.send(outcome);
         });
+        let mut fixture = ReaderFixture::new(reader, master, slave);
         let blocked_since = std::time::Instant::now();
         while !guard.reader_is_blocked() {
             assert!(
@@ -7987,7 +8037,7 @@ mod tests {
         let outcome = outcome_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .map_err(|_| "the prompt read did not return after SIGINT within 5 seconds")?;
-        let _ = reader.join();
+        fixture.join();
         let line = outcome.map_err(bx)?;
         assert_eq!(line, None, "SIGINT must cancel the blocking read");
         // A line typed after the cancellation must still be
@@ -7997,13 +8047,13 @@ mod tests {
         // the check is not a race with the test's own read.
         let typed = "12345\n";
         assert_eq!(
-            unsafe { libc::write(master, typed.as_ptr().cast(), typed.len()) },
+            unsafe { libc::write(fixture.master(), typed.as_ptr().cast(), typed.len()) },
             typed.len() as isize,
             "writing the typed line to the pty failed"
         );
         std::thread::sleep(std::time::Duration::from_millis(200));
         let mut pfd = libc::pollfd {
-            fd: slave,
+            fd: fixture.slave(),
             events: libc::POLLIN,
             revents: 0,
         };
@@ -8013,17 +8063,13 @@ mod tests {
             "a line typed after cancellation must still be queued for the shell"
         );
         let mut buf = [0u8; 16];
-        let read = unsafe { libc::read(slave, buf.as_mut_ptr().cast(), buf.len()) };
+        let read = unsafe { libc::read(fixture.slave(), buf.as_mut_ptr().cast(), buf.len()) };
         assert_eq!(
             read as usize,
             typed.len(),
             "the queued line must be complete"
         );
         assert_eq!(buf.get(..typed.len()), Some(typed.as_bytes()));
-        unsafe {
-            libc::close(master);
-            libc::close(slave);
-        }
         Ok(())
     }
 
@@ -8140,6 +8186,7 @@ mod tests {
             let outcome = guard_in.read_line(slave, false);
             let _ = outcome_tx.send(outcome);
         });
+        let mut fixture = ReaderFixture::new(reader, master, slave);
         let blocked_since = std::time::Instant::now();
         while !guard.reader_is_blocked() {
             assert!(
@@ -8150,7 +8197,7 @@ mod tests {
         }
         let digits = "1555010";
         assert_eq!(
-            unsafe { libc::write(master, digits.as_ptr().cast(), digits.len()) },
+            unsafe { libc::write(fixture.master(), digits.as_ptr().cast(), digits.len()) },
             digits.len() as isize,
             "writing the digits to the pty failed"
         );
@@ -8171,7 +8218,7 @@ mod tests {
         }
         let newline = "\n";
         assert_eq!(
-            unsafe { libc::write(master, newline.as_ptr().cast(), newline.len()) },
+            unsafe { libc::write(fixture.master(), newline.as_ptr().cast(), newline.len()) },
             newline.len() as isize,
             "writing the newline to the pty failed"
         );
@@ -8193,13 +8240,9 @@ mod tests {
         let outcome = outcome_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .map_err(|_| "the prompt read did not return after SIGINT within 5 seconds")?;
-        let _ = reader.join();
+        fixture.join();
         let line = outcome.map_err(bx)?;
         assert_eq!(line, None, "SIGINT must cancel the blocking read");
-        unsafe {
-            libc::close(master);
-            libc::close(slave);
-        }
         Ok(())
     }
 
@@ -8269,10 +8312,11 @@ mod tests {
             let outcome = guard.read_line(slave, false);
             let _ = outcome_tx.send(outcome);
         });
+        let mut fixture = ReaderFixture::new(reader, master, slave);
         let outcome = outcome_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .map_err(|_| "the blocking read did not return the line within 5 seconds")?;
-        let _ = reader.join();
+        fixture.join();
         let line = outcome.map_err(bx)?;
         assert_eq!(
             line.as_deref(),
@@ -8288,10 +8332,6 @@ mod tests {
             "the line arrived after {:?}, before the inter-byte timer could elapse",
             started.elapsed()
         );
-        unsafe {
-            libc::close(master);
-            libc::close(slave);
-        }
         Ok(())
     }
 
