@@ -748,6 +748,14 @@ fn merge_lid_thread(
     // an in-flight ack of its own, and a mark renewed from
     // sequence 0 would land on exactly that sequence, letting
     // the copy's ack clear the new mark.
+    // The advance goes past every copy's sequence as well, not
+    // only the adopted one: a copy whose pairing is still
+    // unknown is no candidate here, yet it can carry an
+    // in-flight ack at the new mark's sequence, and the pairing
+    // learn after this merge redirects that ack onto this row.
+    // The maximum therefore covers all copies of the id, in
+    // any thread, so no copy's in-flight ack can land on the
+    // new mark.
     tx.execute(
         "UPDATE messages SET body = (\
              SELECT dup.body FROM messages AS dup \
@@ -867,7 +875,9 @@ fn merge_lid_thread(
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT messages.media_json OR messages.pending_publish_seq = 0) \
              THEN MAX(pending_publish_seq, (\
              SELECT dup.pending_publish_seq FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id)) + 1 ELSE pending_publish_seq END \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id, (\
+             SELECT MAX(allc.pending_publish_seq) FROM messages AS allc \
+             WHERE allc.session = ?1 AND allc.id = messages.id)) + 1 ELSE pending_publish_seq END \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND EXISTS (SELECT 1 FROM messages AS dup \
                        WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
@@ -922,6 +932,14 @@ fn merge_lid_thread(
     // the copy can carry an in-flight ack of its own, and a
     // mark renewed from sequence 0 would land on exactly that
     // sequence, letting the copy's ack clear the new mark.
+    // The advance goes past every copy's sequence as well, not
+    // only the adopted one: a copy whose pairing is still
+    // unknown is no candidate here, yet it can carry an
+    // in-flight ack at the new mark's sequence, and the pairing
+    // learn after this merge redirects that ack onto this row.
+    // The maximum therefore covers all copies of the id, in
+    // any thread, so no copy's in-flight ack can land on the
+    // new mark.
     tx.execute(
         "UPDATE messages SET winner_rowid = (\
              SELECT MIN(dup.rowid) FROM messages AS dup \
@@ -1025,7 +1043,9 @@ fn merge_lid_thread(
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
                AND dup.id = messages.id AND dup.body IS messages.body \
                AND dup.edited = 0 \
-             ORDER BY dup.rowid ASC LIMIT 1)) + 1 ELSE pending_publish_seq END \
+             ORDER BY dup.rowid ASC LIMIT 1, (\
+             SELECT MAX(allc.pending_publish_seq) FROM messages AS allc \
+             WHERE allc.session = ?1 AND allc.id = messages.id)) + 1 ELSE pending_publish_seq END \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND messages.edited = 2 AND messages.winner_rowid > 0 \
            AND EXISTS (SELECT 1 FROM messages AS dup \
@@ -1091,6 +1111,14 @@ fn merge_lid_thread(
     // its own, so a mark renewed from sequence 0 would land on
     // exactly that sequence, letting the copy's ack clear the
     // new mark.
+    // The advance goes past every copy's sequence as well, not
+    // only the winner's and the merging copy's: a copy whose
+    // pairing is still unknown is no candidate here, yet it can
+    // carry an in-flight ack at the new mark's sequence, and
+    // the pairing learn after this merge redirects that ack
+    // onto this row. The maximum therefore covers all copies of
+    // the id, in any thread, so no copy's in-flight ack can
+    // land on the new mark.
     tx.execute(
         "UPDATE messages SET body = (\
              SELECT cand.body FROM messages AS cand \
@@ -1509,7 +1537,9 @@ fn merge_lid_thread(
              LIMIT 1), (\
              SELECT dup.pending_publish_seq FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
-               AND dup.id = messages.id)) + 1 ELSE pending_publish_seq END \
+               AND dup.id = messages.id, (\
+             SELECT MAX(allc.pending_publish_seq) FROM messages AS allc \
+             WHERE allc.session = ?1 AND allc.id = messages.id)) + 1 ELSE pending_publish_seq END \
          WHERE session = ?1 AND chat_jid = ?3 \
            AND messages.edited IN (0, 2) \
            AND EXISTS (SELECT 1 FROM messages AS dup \
@@ -16858,6 +16888,216 @@ mod tests {
         assert_eq!(
             seq_after_ack, 3,
             "the mark must advance past every merged copy's sequence, including the losing merging copy's 2"
+        );
+        // A refused replay of the losing caption must still
+        // surface the merged survivor while the mark stands.
+        let losing = msg("m1", &pn, &pn, 300, Some("caption y"), false);
+        let (stored, snapshot, _) = store.upsert_message_snapshot(&session, &losing).unwrap();
+        assert!(!stored, "control: the losing caption stores nothing new");
+        assert!(
+            snapshot.is_some(),
+            "the redelivery must surface the merged survivor while the mark stands"
+        );
+    }
+
+    // A copy whose pairing is learned only after an earlier
+    // merge set the mark can still carry an in-flight ack at
+    // exactly the mark's sequence: the earlier merge could not
+    // see the copy (its pairing was unknown, so it was no
+    // candidate), a later delivery raises the copy to the
+    // mark's sequence, and the pairing learn in the persist to
+    // canonical window redirects that delivery's ack onto the
+    // phone number row. The mark therefore advances past every
+    // copy's sequence for the id, including this one, so the
+    // ack cannot land on the new mark and the merged survivor
+    // is still published.
+    #[test]
+    fn stale_late_paired_copy_ack_must_not_clear_an_earlier_merge_mark() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid1 = Jid::parse("11111111111111@lid").unwrap();
+        let lid2 = Jid::parse("22222222222222@lid").unwrap();
+        let lid3 = Jid::parse("33333333333333@lid").unwrap();
+        // Lid2 holds the earlier copy of caption x with the
+        // final media, at sequence 1.
+        let mut copy2 = msg("m1", &lid2, &lid2, 100, Some("caption x"), false);
+        copy2.kind = MessageKind::Image;
+        copy2.media = Some(media_meta("image/jpeg", 200));
+        let (stored2, _, seq_lid2) = store.upsert_message_snapshot(&session, &copy2).unwrap();
+        assert!(stored2, "control: the lid2 copy stores");
+        assert_eq!(
+            seq_lid2, 1,
+            "control: the lid2 copy carries a mark at sequence 1"
+        );
+        // Lid1 holds an identical copy, marked twice: its row
+        // carries an in-flight mark at sequence 2. The second
+        // cycle is set directly, as the pin tests set row state:
+        // a snapshot mark, an ack, and a second snapshot mark.
+        let mut copy1 = msg("m1", &lid1, &lid1, 100, Some("caption x"), false);
+        copy1.kind = MessageKind::Image;
+        copy1.media = Some(media_meta("image/jpeg", 200));
+        let (stored1, _, seq_lid1) = store.upsert_message_snapshot(&session, &copy1).unwrap();
+        assert!(stored1, "control: the lid1 copy stores");
+        assert_eq!(
+            seq_lid1, 1,
+            "control: the lid1 copy carries its first mark at sequence 1"
+        );
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET pending_publish_seq = 2 \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![lid1.as_str()],
+            )
+            .unwrap();
+        }
+        // The phone number copy holds a different caption, at
+        // sequence 0.
+        let pn_copy = msg("m1", &pn, &pn, 100, Some("caption y"), false);
+        store.upsert_message(&session, &pn_copy).unwrap();
+        // Lid3 holds an identical copy, marked three times by
+        // real snapshot cycles that change only the media, so
+        // the body never changes and no edit marker blocks the
+        // next cycle: plain text, acked; the first media, acked;
+        // the final media, in flight at sequence 3. Its pairing
+        // is still unknown, so no merge has seen it.
+        let copy3a = msg("m1", &lid3, &lid3, 100, Some("caption x"), false);
+        let (stored3a, _, seq3a) = store.upsert_message_snapshot(&session, &copy3a).unwrap();
+        assert!(stored3a, "control: the lid3 copy stores");
+        assert_eq!(
+            seq3a, 1,
+            "control: the lid3 copy carries its first mark at sequence 1"
+        );
+        store
+            .clear_pending_publish(
+                &session,
+                &lid3,
+                &MessageId("m1".to_owned()),
+                Some("caption x"),
+                MessageKind::Text,
+                None,
+                seq3a,
+            )
+            .unwrap();
+        let mut copy3b = msg("m1", &lid3, &lid3, 200, Some("caption x"), false);
+        copy3b.kind = MessageKind::Image;
+        copy3b.media = Some(media_meta("image/jpeg", 100));
+        let (stored3b, _, seq3b) = store.upsert_message_snapshot(&session, &copy3b).unwrap();
+        assert!(stored3b, "control: the lid3 media change stores");
+        assert_eq!(
+            seq3b, 2,
+            "control: the lid3 media change carries its second mark at sequence 2"
+        );
+        store
+            .clear_pending_publish(
+                &session,
+                &lid3,
+                &MessageId("m1".to_owned()),
+                Some("caption x"),
+                MessageKind::Image,
+                Some(&media_meta("image/jpeg", 100)),
+                seq3b,
+            )
+            .unwrap();
+        let mut copy3c = msg("m1", &lid3, &lid3, 300, Some("caption x"), false);
+        copy3c.kind = MessageKind::Image;
+        copy3c.media = Some(media_meta("image/jpeg", 200));
+        let (stored3c, _, seq3c) = store.upsert_message_snapshot(&session, &copy3c).unwrap();
+        assert!(stored3c, "control: the lid3 final media stores");
+        assert_eq!(
+            seq3c, 3,
+            "control: the lid3 copy carries an in-flight mark at sequence 3"
+        );
+        // One delivery teaches both pairings: sent by lid2 in
+        // the lid1 chat, with the phone number as the sender
+        // alternate. The lid1 merge runs first and the divergent
+        // rule selects the earlier lid2 copy; the lid2 merge
+        // then leaves the row unchanged. The lid3 copy is no
+        // candidate here: its pairing is still unknown.
+        let mut trigger = msg("in1", &lid2, &lid1, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let merged = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged message must still be stored under pn");
+        assert_eq!(
+            merged.body.as_deref(),
+            Some("caption x"),
+            "control: the merge takes the earlier copy's caption"
+        );
+        let (pending2, seq2): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(pending2, 1, "control: the divergent merge marks the row");
+        assert_eq!(
+            seq2, 4,
+            "control: the mark advances past every copy's sequence, including the late-paired copy's"
+        );
+        // The lid3 pairing is learned now, in the window
+        // between the lid3 delivery's persist and the actor's
+        // canonical lookup: the lid3 merge runs, adopts nothing
+        // new (the phone number row already holds caption x
+        // with the final media), and leaves the mark standing.
+        let mut pair3 = msg("in3", &lid3, &lid3, 300, Some("trigger body"), false);
+        pair3.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &pair3).unwrap();
+        let (pending3, seq3): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            (pending3, seq3),
+            (1, 4),
+            "control: the late pairing learn leaves the earlier merge's mark standing"
+        );
+        // The stale ack for the lid3 copy's own mark arrives
+        // after the merges: the pairing learn redirected it
+        // onto the phone number row, and it names the mark's
+        // sequence and content exactly.
+        store
+            .clear_pending_publish(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                Some("caption x"),
+                MessageKind::Image,
+                Some(&media_meta("image/jpeg", 200)),
+                seq3c,
+            )
+            .unwrap();
+        let (pending_after_ack, seq_after_ack): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm1'",
+                rusqlite::params![pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            pending_after_ack, 1,
+            "a stale lid3 ack must not clear the earlier merge's mark: the ack belongs to a late-paired copy's mark, not the merge's"
+        );
+        assert_eq!(
+            seq_after_ack, 4,
+            "the mark keeps its sequence when the stale ack cannot clear it"
         );
         // A refused replay of the losing caption must still
         // surface the merged survivor while the mark stands.
