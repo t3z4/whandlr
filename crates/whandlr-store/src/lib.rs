@@ -119,7 +119,11 @@ pub enum EditOutcome {
     Stale,
     /// The edit id is already recorded as an alias: this delivery
     /// is a redelivery of an edit that already landed, and
-    /// nothing changed.
+    /// nothing changed. The snapshot entry point still returns
+    /// the stored row with it when the row owes an announcement
+    /// (a merge marked it pending, or the delivery route's own
+    /// apply marked it and the publish never reached the hub),
+    /// so the redelivery can publish the survivor.
     Duplicate,
     /// The target is not stored.
     Missing,
@@ -208,6 +212,46 @@ fn edit_snapshot_opt(
             },
         )
         .optional()?)
+}
+
+/// The snapshot a duplicate edit delivery recovers, when the stored
+/// row still owes an announcement, else `None`: a duplicate changes
+/// nothing in the store, but the row it names may carry a
+/// `pending_publish` mark (a merge set it, or the delivery route's
+/// own apply set it and the publish never reached the hub), and the
+/// redelivery is the live chance to surface the stored content. The
+/// mark is not cleared here: the snapshot is only a promise to
+/// publish, and the publisher clears it with `clear_pending_publish`
+/// after the hub send. Non-snapshot callers discard the return, so
+/// no read runs for them.
+fn duplicate_recovery(
+    tx: &rusqlite::Connection,
+    session: &SessionId,
+    chat: &Jid,
+    target: &MessageId,
+    want_snapshot: bool,
+) -> Result<Option<EditSnapshot>, StoreError> {
+    use rusqlite::OptionalExtension;
+    if !want_snapshot {
+        return Ok(None);
+    }
+    let pending: Option<i64> = tx
+        .query_row(
+            "SELECT pending_publish FROM messages \
+             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+            params![session.as_str(), chat.as_str(), target.0],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if pending.unwrap_or(0) == 0 {
+        return Ok(None);
+    }
+    Ok(Some(edit_snapshot(
+        tx,
+        session.as_str(),
+        chat.as_str(),
+        &target.0,
+    )?))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -4696,6 +4740,19 @@ impl Store {
                 )?;
             }
         }
+        // A delivery-route edit owes its announcement until the
+        // actor publishes it, exactly as on the normal edit path:
+        // mark the row, so an interruption between this commit and
+        // the hub send leaves the mark for a later redelivery to
+        // recover through the Duplicate path. A stale refusal
+        // stores nothing new, so it marks nothing.
+        if !stale_edit {
+            tx.execute(
+                "UPDATE messages SET pending_publish = 1 \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                params![session.as_str(), chat_jid.as_str(), target_id],
+            )?;
+        }
         // The stored row's announced fields, read inside the
         // same transaction when this edit is the one stored, for
         // the snapshot variant. The publication mark is not
@@ -4871,7 +4928,10 @@ impl Store {
                             None => false,
                         };
                     if !unproven {
-                        return Ok((EditOutcome::Duplicate, None));
+                        return Ok((
+                            EditOutcome::Duplicate,
+                            duplicate_recovery(&tx, session, chat, target, want_snapshot)?,
+                        ));
                     }
                     carried_alias = true;
                 }
@@ -4986,8 +5046,10 @@ impl Store {
                     params![session.as_str(), chat.as_str(), edit_id.0],
                 )?;
             }
+            let recovery =
+                duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
             tx.commit()?;
-            return Ok((EditOutcome::Duplicate, None));
+            return Ok((EditOutcome::Duplicate, recovery));
         }
         // The payload identity of the delivery that produced the
         // stored state, and the key that delivery was accepted
@@ -5147,8 +5209,15 @@ impl Store {
                                 &addressed.0,
                             )?;
                         }
+                        let recovery = duplicate_recovery(
+                            &tx,
+                            session,
+                            chat,
+                            target,
+                            want_snapshot,
+                        )?;
                         tx.commit()?;
-                        return Ok((EditOutcome::Duplicate, None));
+                        return Ok((EditOutcome::Duplicate, recovery));
                     }
                 }
             }
@@ -5184,8 +5253,15 @@ impl Store {
                         |row| row.get::<_, i64>(0),
                     )? != 0;
                     if superseded {
+                        let recovery = duplicate_recovery(
+                            &tx,
+                            session,
+                            chat,
+                            target,
+                            want_snapshot,
+                        )?;
                         tx.commit()?;
-                        return Ok((EditOutcome::Duplicate, None));
+                        return Ok((EditOutcome::Duplicate, recovery));
                     }
                 }
             }
@@ -5219,8 +5295,15 @@ impl Store {
                         None => false,
                     };
                     if carried_payload_discarded {
+                        let recovery = duplicate_recovery(
+                            &tx,
+                            session,
+                            chat,
+                            target,
+                            want_snapshot,
+                        )?;
                         tx.commit()?;
-                        return Ok((EditOutcome::Duplicate, None));
+                        return Ok((EditOutcome::Duplicate, recovery));
                     }
                 }
             }
@@ -5285,8 +5368,15 @@ impl Store {
                                 &addressed.0,
                             )?;
                         }
+                        let recovery = duplicate_recovery(
+                            &tx,
+                            session,
+                            chat,
+                            target,
+                            want_snapshot,
+                        )?;
                         tx.commit()?;
-                        return Ok((EditOutcome::Duplicate, None));
+                        return Ok((EditOutcome::Duplicate, recovery));
                     }
                 }
             }
@@ -5331,8 +5421,15 @@ impl Store {
                                 &addressed.0,
                             )?;
                         }
+                        let recovery = duplicate_recovery(
+                            &tx,
+                            session,
+                            chat,
+                            target,
+                            want_snapshot,
+                        )?;
                         tx.commit()?;
-                        return Ok((EditOutcome::Duplicate, None));
+                        return Ok((EditOutcome::Duplicate, recovery));
                     }
                 }
             }
@@ -5415,8 +5512,15 @@ impl Store {
                             &addressed.0,
                         )?;
                     }
+                    let recovery = duplicate_recovery(
+                        &tx,
+                        session,
+                        chat,
+                        target,
+                        want_snapshot,
+                    )?;
                     tx.commit()?;
-                    return Ok((EditOutcome::Duplicate, None));
+                    return Ok((EditOutcome::Duplicate, recovery));
                 }
             }
         }
@@ -5589,6 +5693,20 @@ impl Store {
         };
         if changed == 0 {
             return Ok((EditOutcome::Missing, None));
+        }
+        // A delivery-route edit owes its announcement until the
+        // actor publishes it: mark the row, so an interruption
+        // between this commit and the hub send leaves the mark
+        // for a later redelivery to recover through the Duplicate
+        // path above. Body only callers (the daemon's own edit
+        // receipt) announce nothing through this path, so they
+        // mark nothing.
+        if delivery_aware {
+            tx.execute(
+                "UPDATE messages SET pending_publish = 1 \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                params![session.as_str(), chat.as_str(), target.0],
+            )?;
         }
         // An edit that lands at the stored key displaces the
         // delivery that produced the stored state, whether it
@@ -5896,7 +6014,10 @@ impl Store {
     /// edit's own transaction left it, so a caller announcing
     /// the edit publishes that snapshot rather than reading the
     /// row back after the commit, where a later writer's edit
-    /// could already have replaced it.
+    /// could already have replaced it. A duplicate return
+    /// carries the stored row too when the row still owes an
+    /// announcement, so the redelivery can publish the survivor
+    /// instead of staying silent.
     #[allow(clippy::too_many_arguments)]
     pub fn apply_edit_delivery_snapshot(
         &self,
