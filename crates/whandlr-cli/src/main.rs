@@ -3111,10 +3111,7 @@ fn prompt_owner_confirmation(prompt: &str) -> CliResult<Option<String>> {
     std::io::stdout()
         .flush()
         .map_err(|e| CliError::general(format!("writing the prompt failed: {e}")))?;
-    read_owner_confirmation_line(
-        std::os::unix::io::STDIN_FILENO,
-        &OWNER_PROMPT_INTERRUPTED,
-    )
+    read_owner_confirmation_line(libc::STDIN_FILENO, &OWNER_PROMPT_INTERRUPTED)
 }
 
 #[cfg(not(unix))]
@@ -6152,7 +6149,7 @@ mod tests {
         let store = Store::open(&db).map_err(bx)?;
         assert_eq!(
             store.owner_jid(&sid).map_err(bx)?,
-            Some(old),
+            Some(old.clone()),
             "an interrupted owner change must not move the owner"
         );
         let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
