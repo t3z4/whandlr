@@ -6875,6 +6875,26 @@ mod tests {
     }
 
     #[test]
+    fn owner_set_precheck_refuses_a_missing_session_without_opening_the_store() -> TestResult {
+        // A mistyped session on a fresh data directory must fail
+        // before the store opens: the pre-check refusing the target
+        // must not leave a new database with schema behind.
+        let dir = guard_temp_dir("owner-set-precheck-missing");
+        let sid = SessionId::new("no-such-session")?;
+        let err = ensure_owner_set_session_exists(&dir, &sid).unwrap_err();
+        assert!(
+            err.to_string().contains("session not found"),
+            "the failure must say the session was not found: {err}"
+        );
+        assert!(
+            !dir.join("whandlr.db").exists(),
+            "refusing a missing session must not create the store"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn daemon_stop_absent_error_refuses_a_replaced_record() {
         let replaced = daemon_stop_absent_error(4242, PidFileRemoval::Replaced);
         assert_eq!(
@@ -7005,10 +7025,13 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        let Some(status) = status else {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("the child did not exit after SIGTERM");
+        let status = match status {
+            Some(status) => status,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("the child did not exit after SIGTERM".into());
+            }
         };
         assert_eq!(
             status.signal(),
