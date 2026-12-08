@@ -8170,6 +8170,153 @@ mod tests {
     }
 
     #[test]
+    fn owner_set_without_daemon_missing_target_writes_nothing() -> TestResult {
+        // The offline change used to open the writable store and
+        // create audit.key before the target session was confirmed
+        // under the daemon lock, so a mistyped id that reached the
+        // change (the existence pre-check deferred, or the session
+        // went away after it) still left filesystem side effects
+        // behind a command that failed. A missing target must now
+        // fail with the exact old error and write nothing: no
+        // audit.key, no new directory entries, and the store file
+        // byte for byte unchanged. The daemon lock file is created
+        // up front, as a data directory that has run a daemon
+        // already has one, so the entry list can be compared
+        // exactly. A valid target afterwards still changes the
+        // owner and creates the audit key.
+        let dir = guard_temp_dir("owner-set-offline-missing-writes");
+        let db = dir.join("whandlr.db");
+        let alpha = SessionId::new("owner-set-offline-missing-alpha").map_err(bx)?;
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&alpha, false).map_err(bx)?;
+        }
+        std::fs::write(dir.join("daemon.lock"), b"")?;
+        let entries_before = {
+            let mut names: Vec<String> = std::fs::read_dir(&dir)?
+                .map(|entry| entry.map(|e| e.file_name().to_string_lossy().into_owned()))
+                .collect::<Result<_, _>>()?;
+            names.sort();
+            names
+        };
+        let db_before = std::fs::read(&db)?;
+        assert!(
+            !dir.join("audit.key").exists(),
+            "the fixture must start without an audit key"
+        );
+        let missing = SessionId::new("owner-set-offline-missing-ghost").map_err(bx)?;
+        let err = match set_owner_without_daemon(&dir, &missing, &new_owner) {
+            Ok(()) => return Err("a missing target session must fail".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_GENERAL);
+        assert_eq!(
+            err.message,
+            "changing the trusted owner failed: session not found"
+        );
+        assert!(
+            !dir.join("audit.key").exists(),
+            "a missing target must not create the audit key"
+        );
+        let entries_after = {
+            let mut names: Vec<String> = std::fs::read_dir(&dir)?
+                .map(|entry| entry.map(|e| e.file_name().to_string_lossy().into_owned()))
+                .collect::<Result<_, _>>()?;
+            names.sort();
+            names
+        };
+        assert_eq!(
+            entries_after, entries_before,
+            "a missing target must leave no new files behind"
+        );
+        assert_eq!(
+            std::fs::read(&db)?,
+            db_before,
+            "a missing target must not rewrite the store file"
+        );
+        set_owner_without_daemon(&dir, &alpha, &new_owner)?;
+        assert!(
+            dir.join("audit.key").exists(),
+            "a valid target still creates the audit key"
+        );
+        let store = Store::open(&db).map_err(bx)?;
+        assert_eq!(
+            store.owner_jid(&alpha).map_err(bx)?,
+            Some(new_owner),
+            "a valid target still moves the owner"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_without_daemon_unjudgeable_store_missing_target_creates_no_audit_key(
+    ) -> TestResult {
+        // When the read-only existence check cannot judge the
+        // store (WAL content with no shared memory index), the
+        // offline change has to open the store to decide, but the
+        // audit key must still wait until the target is confirmed
+        // in that opened store. The fixture copies the database
+        // and its WAL while the writer is still open, so the copy
+        // keeps un-checkpointed content without an index, the same
+        // shape the store probe tests use.
+        let src = guard_temp_dir("owner-set-offline-wal-src");
+        let dir = guard_temp_dir("owner-set-offline-wal-copy");
+        let alpha = SessionId::new("owner-set-offline-wal-alpha").map_err(bx)?;
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&src.join("whandlr.db")).map_err(bx)?;
+            store.register_session(&alpha, false).map_err(bx)?;
+            std::fs::copy(src.join("whandlr.db"), dir.join("whandlr.db"))?;
+            std::fs::copy(src.join("whandlr.db-wal"), dir.join("whandlr.db-wal"))?;
+        }
+        assert!(
+            dir.join("whandlr.db-wal").metadata()?.len() > 0,
+            "the fixture must leave WAL content behind"
+        );
+        assert!(
+            !dir.join("whandlr.db-shm").exists(),
+            "the fixture must leave no index behind"
+        );
+        assert_eq!(
+            Store::session_exists_read_only(
+                &dir.join("whandlr.db"),
+                &SessionId::new("owner-set-offline-wal-ghost").map_err(bx)?
+            ),
+            None,
+            "the fixture store must be unjudgeable read-only"
+        );
+        let missing = SessionId::new("owner-set-offline-wal-ghost").map_err(bx)?;
+        let err = match set_owner_without_daemon(&dir, &missing, &new_owner) {
+            Ok(()) => return Err("a missing target session must fail".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_GENERAL);
+        assert_eq!(
+            err.message,
+            "changing the trusted owner failed: session not found"
+        );
+        assert!(
+            !dir.join("audit.key").exists(),
+            "a missing target must not create the audit key even when \
+             the store had to be opened to decide"
+        );
+        set_owner_without_daemon(&dir, &alpha, &new_owner)?;
+        let store = Store::open(&dir.join("whandlr.db")).map_err(bx)?;
+        assert_eq!(
+            store.owner_jid(&alpha).map_err(bx)?,
+            Some(new_owner),
+            "a valid target in the recovered store still moves the owner"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn owner_set_pre_check_defers_on_a_corrupt_store() -> TestResult {
         // A corrupt store is not the missing session case: on
         // nightly the typed confirmation never touched the store,
