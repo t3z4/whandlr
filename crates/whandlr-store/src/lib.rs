@@ -15698,6 +15698,100 @@ mod tests {
     }
 
     #[test]
+    fn discarded_caption_claim_does_not_replace_confirmed_caption() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut confirmed = msg("m1", &chat, &sender, 200, Some("caption b"), false);
+        confirmed.edit_timestamp_ms = Some(200_000);
+        store.upsert_edited_message_snapshot(&session, &confirmed, None).unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO superseded_edits (session, chat_jid, msg_id, edit_ts, body_hash, media_form) \
+                 VALUES (?1, ?2, 'm1', 200000, ?3, 1)",
+                params![session.as_str(), chat.as_str(), hash_token("caption a")],
+            )
+            .unwrap();
+        }
+        let mut claim = msg("m1", &chat, &lid, 200, Some("caption a"), false);
+        claim.edit_timestamp_ms = Some(200_000);
+        store.upsert_edited_message_snapshot(&session, &claim, None).unwrap();
+        let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+    }
+
+    #[test]
+    fn retained_caption_and_media_select_independently() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg("m1", &chat, &sender, 100, Some("fallback"), false);
+        fallback.edit_timestamp_ms = Some(100_000);
+        store.upsert_edited_message_snapshot(&session, &fallback, None).unwrap();
+        let mut caption = msg("m1", &chat, &sender, 300, Some("retained caption"), false);
+        caption.edit_timestamp_ms = Some(300_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &caption,
+                Some(&MessageId("edit-caption".to_owned())),
+            )
+            .unwrap();
+        let mut media = msg("m1", &chat, &lid, 400, None, false);
+        media.kind = MessageKind::Image;
+        media.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        media.edit_timestamp_ms = Some(400_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &media,
+                Some(&MessageId("edit-media".to_owned())),
+            )
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("retained caption"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/png")
+        );
+    }
+
+    #[test]
+    fn provisional_insert_keeps_confirmed_chat_activity() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        store
+            .upsert_message(&session, &msg("m0", &chat, &sender, 100, Some("confirmed"), false))
+            .unwrap();
+        let attacker = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        let mut forged = msg("m1", &chat, &attacker, 300, Some("forged"), false);
+        forged.edit_timestamp_ms = Some(300_000);
+        store.upsert_edited_message_snapshot(&session, &forged, None).unwrap();
+        let chats = store.list_chats(&session, 10, false, None).unwrap();
+        assert_eq!(chats[0].last_preview.as_deref(), Some("confirmed"));
+        store
+            .upsert_message(&session, &msg("m2", &chat, &sender, 200, Some("newer"), false))
+            .unwrap();
+        let chats = store.list_chats(&session, 10, false, None).unwrap();
+        assert_eq!(chats[0].last_preview.as_deref(), Some("newer"));
+    }
+
+    #[test]
     fn merge_confirmation_restores_a_captionless_fallback_caption() {
         let (store, session, _group, _sender) = fixtures().expect("fixtures");
         let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
