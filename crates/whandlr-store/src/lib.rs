@@ -7458,9 +7458,9 @@ impl Store {
                         author,
                         edit_id.map(|id| id.0.as_str()),
                         new_body,
-                        media_update.as_ref().and_then(|(kind, media)| {
-                            media.as_ref().map(|_| kind_str(*kind))
-                        }),
+                        media_update
+                            .as_ref()
+                            .and_then(|(kind, media)| media.as_ref().map(|_| kind_str(*kind))),
                         media_json.as_ref().and_then(|json| json.as_deref()),
                         edit_ts.unwrap_or(0),
                     )?;
