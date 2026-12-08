@@ -13732,26 +13732,84 @@ mod tests {
         );
     }
 
-
     #[test]
     fn replayed_media_claim_does_not_restore_older_media() {
         let (store, session, chat, sender) = fixtures().expect("fixtures");
         let lid = Jid::parse("27170734866654@lid").unwrap();
-        let png = MediaMeta { kind: MessageKind::Image, mime: Some("image/png".to_owned()), size_bytes: Some(1), file_name: None };
-        let gif = MediaMeta { kind: MessageKind::Image, mime: Some("image/gif".to_owned()), size_bytes: Some(2), file_name: None };
+        let png = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(1),
+            file_name: None,
+        };
+        let gif = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/gif".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        };
         let mut fallback = msg("m1", &chat, &sender, 200, Some("caption a"), false);
-        fallback.kind = MessageKind::Image; fallback.media = Some(png.clone()); fallback.edit_timestamp_ms = Some(200_000);
-        store.upsert_edited_message_snapshot(&session, &fallback, Some(&MessageId("edit-1".to_owned()))).unwrap();
-        let author = EditAuthor { sender_jid: sender.clone(), sender_alt: None, is_from_me: false };
-        store.apply_edit_delivery_from(&session, &chat, &MessageId("m1".to_owned()), "caption b", Some(&MessageId("edit-2".to_owned())), Some(200_000), MessageKind::Image, Some(&gif), &author).unwrap();
-        let lid_author = EditAuthor { sender_jid: lid.clone(), sender_alt: None, is_from_me: false };
-        assert_eq!(store.apply_edit_delivery_from(&session, &chat, &MessageId("m1".to_owned()), "caption a", Some(&MessageId("edit-1".to_owned())), Some(200_000), MessageKind::Image, Some(&png), &lid_author).unwrap(), EditOutcome::Deferred);
+        fallback.kind = MessageKind::Image;
+        fallback.media = Some(png.clone());
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "caption b",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(200_000),
+                MessageKind::Image,
+                Some(&gif),
+                &author,
+            )
+            .unwrap();
+        let lid_author = EditAuthor {
+            sender_jid: lid.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        assert_eq!(
+            store
+                .apply_edit_delivery_from(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    Some(&MessageId("edit-1".to_owned())),
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                    &lid_author
+                )
+                .unwrap(),
+            EditOutcome::Deferred
+        );
         let mut original = msg("m1", &chat, &sender, 100, Some("original"), false);
         original.sender_alt = Some(lid);
         store.upsert_message(&session, &original).unwrap();
-        let fetched = store.get_message(&session, &chat, &MessageId("m1".to_owned())).unwrap().expect("stored");
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
         assert_eq!(fetched.body.as_deref(), Some("caption b"));
-        assert_eq!(fetched.media.as_ref().and_then(|m| m.mime.as_deref()), Some("image/gif"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/gif")
+        );
     }
 
     #[test]
@@ -13760,22 +13818,62 @@ mod tests {
         let lid = Jid::parse("27170734866654@lid").unwrap();
         let mut fallback = msg("m1", &chat, &sender, 100, Some("caption a"), false);
         fallback.kind = MessageKind::Image;
-        fallback.media = Some(MediaMeta { kind: MessageKind::Image, mime: Some("image/jpeg".to_owned()), size_bytes: Some(1), file_name: None });
+        fallback.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(1),
+            file_name: None,
+        });
         fallback.edit_timestamp_ms = Some(100_000);
-        store.upsert_edited_message_snapshot(&session, &fallback, Some(&MessageId("edit-1".to_owned()))).unwrap();
-        let author = EditAuthor { sender_jid: sender.clone(), sender_alt: None, is_from_me: false };
-        store.apply_edit_delivery_from(&session, &chat, &MessageId("m1".to_owned()), "caption at 300", Some(&MessageId("edit-2".to_owned())), Some(300_000), MessageKind::Text, None, &author).unwrap();
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "caption at 300",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
         let mut claim = msg("m1", &chat, &lid, 200, None, false);
         claim.kind = MessageKind::Image;
-        claim.media = Some(MediaMeta { kind: MessageKind::Image, mime: Some("image/png".to_owned()), size_bytes: Some(2), file_name: None });
+        claim.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
         claim.edit_timestamp_ms = Some(200_000);
-        store.upsert_edited_message_snapshot(&session, &claim, Some(&MessageId("edit-3".to_owned()))).unwrap();
+        store
+            .upsert_edited_message_snapshot(&session, &claim, Some(&MessageId("edit-3".to_owned())))
+            .unwrap();
         let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
         original.sender_alt = Some(lid);
         store.upsert_message(&session, &original).unwrap();
-        let fetched = store.get_message(&session, &chat, &MessageId("m1".to_owned())).unwrap().expect("stored");
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
         assert_eq!(fetched.body.as_deref(), Some("caption at 300"));
-        assert_eq!(fetched.media.as_ref().and_then(|m| m.mime.as_deref()), Some("image/png"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/png")
+        );
     }
 
     #[test]
@@ -13784,17 +13882,72 @@ mod tests {
         let lid = Jid::parse("27170734866654@lid").unwrap();
         let mut forged = msg("m1", &chat, &sender, 200, Some("forged"), true);
         forged.edit_timestamp_ms = Some(200_000);
-        store.upsert_edited_message_snapshot(&session, &forged, Some(&MessageId("edit-1".to_owned()))).unwrap();
-        let lid_author = EditAuthor { sender_jid: lid.clone(), sender_alt: None, is_from_me: false };
-        let png = MediaMeta { kind: MessageKind::Image, mime: Some("image/png".to_owned()), size_bytes: Some(2), file_name: None };
-        assert_eq!(store.apply_edit_delivery_from(&session, &chat, &MessageId("m1".to_owned()), "media caption", Some(&MessageId("edit-2".to_owned())), Some(200_000), MessageKind::Image, Some(&png), &lid_author).unwrap(), EditOutcome::Deferred);
-        assert_eq!(store.apply_edit_delivery_from(&session, &chat, &MessageId("m1".to_owned()), "later caption", Some(&MessageId("edit-3".to_owned())), Some(300_000), MessageKind::Text, None, &lid_author).unwrap(), EditOutcome::Deferred);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &forged,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let lid_author = EditAuthor {
+            sender_jid: lid.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let png = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        };
+        assert_eq!(
+            store
+                .apply_edit_delivery_from(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "media caption",
+                    Some(&MessageId("edit-2".to_owned())),
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                    &lid_author
+                )
+                .unwrap(),
+            EditOutcome::Deferred
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery_from(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "later caption",
+                    Some(&MessageId("edit-3".to_owned())),
+                    Some(300_000),
+                    MessageKind::Text,
+                    None,
+                    &lid_author
+                )
+                .unwrap(),
+            EditOutcome::Deferred
+        );
         let mut original = msg("m1", &chat, &sender, 100, Some("original"), false);
         original.sender_alt = Some(lid);
         store.upsert_message(&session, &original).unwrap();
-        let hash: Option<String> = { let conn = store.lock(); conn.query_row("SELECT edit_payload_hash FROM messages WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'", params![session.as_str(), chat.as_str()], |row| row.get(0)).unwrap() };
+        let hash: Option<String> = {
+            let conn = store.lock();
+            conn.query_row("SELECT edit_payload_hash FROM messages WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'", params![session.as_str(), chat.as_str()], |row| row.get(0)).unwrap()
+        };
         let media_json = serde_json::to_string(&png).unwrap();
-        assert_eq!(hash, Some(edit_payload_hash(Some("media caption"), "image", Some(&media_json))));
+        assert_eq!(
+            hash,
+            Some(edit_payload_hash(
+                Some("media caption"),
+                "image",
+                Some(&media_json)
+            ))
+        );
     }
 
     #[test]
@@ -13804,27 +13957,77 @@ mod tests {
         let lid = Jid::parse("27170734866654@lid").unwrap();
         let mut forged = msg("m1", &pn, &pn, 300, Some("forged"), true);
         forged.edit_timestamp_ms = Some(300_000);
-        store.upsert_edited_message_snapshot(&session, &forged, Some(&MessageId("edit-0".to_owned()))).unwrap();
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &forged,
+                Some(&MessageId("edit-0".to_owned())),
+            )
+            .unwrap();
         let mut genuine = msg("m1", &lid, &lid, 100, Some("media caption"), false);
         genuine.kind = MessageKind::Image;
-        genuine.media = Some(MediaMeta { kind: MessageKind::Image, mime: Some("image/png".to_owned()), size_bytes: Some(2), file_name: None });
+        genuine.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
         genuine.edit_timestamp_ms = Some(100_000);
-        store.upsert_edited_message_snapshot(&session, &genuine, Some(&MessageId("edit-1".to_owned()))).unwrap();
-        let lid_author = EditAuthor { sender_jid: lid.clone(), sender_alt: None, is_from_me: false };
-        store.apply_edit_delivery_from(&session, &lid, &MessageId("m1".to_owned()), "later caption", Some(&MessageId("edit-2".to_owned())), Some(300_000), MessageKind::Text, None, &lid_author).unwrap();
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &genuine,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let lid_author = EditAuthor {
+            sender_jid: lid.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        store
+            .apply_edit_delivery_from(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "later caption",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+                &lid_author,
+            )
+            .unwrap();
         let mut trigger = msg("in2", &lid, &lid, 400, Some("trigger"), false);
         trigger.sender_alt = Some(pn.clone());
         store.upsert_message(&session, &trigger).unwrap();
         let mut original = msg("m1", &pn, &pn, 50, Some("original"), false);
         original.kind = MessageKind::Image;
-        original.media = Some(MediaMeta { kind: MessageKind::Image, mime: Some("image/jpeg".to_owned()), size_bytes: Some(1), file_name: None });
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(1),
+            file_name: None,
+        });
         store.upsert_message(&session, &original).unwrap();
-        let fetched = store.get_message(&session, &pn, &MessageId("m1".to_owned())).unwrap().expect("stored");
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
         assert_eq!(fetched.body.as_deref(), Some("later caption"));
-        assert_eq!(fetched.media.as_ref().and_then(|m| m.mime.as_deref()), Some("image/png"));
-        let payload_ts: Option<i64> = { let conn = store.lock(); conn.query_row("SELECT edit_payload_ts FROM messages WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'", params![session.as_str(), pn.as_str()], |row| row.get(0)).unwrap() };
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/png")
+        );
+        let payload_ts: Option<i64> = {
+            let conn = store.lock();
+            conn.query_row("SELECT edit_payload_ts FROM messages WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'", params![session.as_str(), pn.as_str()], |row| row.get(0)).unwrap()
+        };
         assert_eq!(payload_ts, Some(100_000));
-        let via_alias = store.get_message(&session, &pn, &MessageId("edit-1".to_owned())).unwrap().expect("media edit alias resolves");
+        let via_alias = store
+            .get_message(&session, &pn, &MessageId("edit-1".to_owned()))
+            .unwrap()
+            .expect("media edit alias resolves");
         assert_eq!(via_alias.id.0, "m1");
     }
 
@@ -13835,16 +14038,38 @@ mod tests {
         let lid = Jid::parse("27170734866654@lid").unwrap();
         let mut fallback = msg("m1", &pn, &pn, 200, None, false);
         fallback.kind = MessageKind::Image;
-        fallback.media = Some(MediaMeta { kind: MessageKind::Image, mime: Some("image/png".to_owned()), size_bytes: Some(2), file_name: None });
+        fallback.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
         fallback.edit_timestamp_ms = Some(200_000);
-        store.upsert_edited_message_snapshot(&session, &fallback, Some(&MessageId("edit-1".to_owned()))).unwrap();
-        store.upsert_message(&session, &msg("m1", &lid, &lid, 100, Some("original caption"), false)).unwrap();
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &lid, &lid, 100, Some("original caption"), false),
+            )
+            .unwrap();
         let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger"), false);
         trigger.sender_alt = Some(pn.clone());
         store.upsert_message(&session, &trigger).unwrap();
-        let fetched = store.get_message(&session, &pn, &MessageId("m1".to_owned())).unwrap().expect("stored");
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
         assert_eq!(fetched.body.as_deref(), Some("original caption"));
-        assert_eq!(fetched.media.as_ref().and_then(|m| m.mime.as_deref()), Some("image/png"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/png")
+        );
     }
 
     #[test]
@@ -13853,32 +14078,85 @@ mod tests {
         let lid = Jid::parse("27170734866654@lid").unwrap();
         let mut fallback = msg("m1", &chat, &sender, 300, Some("caption at 300"), false);
         fallback.edit_timestamp_ms = Some(300_000);
-        store.upsert_edited_message_snapshot(&session, &fallback, Some(&MessageId("edit-1".to_owned()))).unwrap();
-        let lid_author = EditAuthor { sender_jid: lid.clone(), sender_alt: None, is_from_me: false };
-        let png = MediaMeta { kind: MessageKind::Image, mime: Some("image/png".to_owned()), size_bytes: Some(2), file_name: None };
-        assert_eq!(store.apply_edit_delivery_from(&session, &chat, &MessageId("m1".to_owned()), "media caption", Some(&MessageId("edit-2".to_owned())), Some(200_000), MessageKind::Image, Some(&png), &lid_author).unwrap(), EditOutcome::Deferred);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let lid_author = EditAuthor {
+            sender_jid: lid.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let png = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        };
+        assert_eq!(
+            store
+                .apply_edit_delivery_from(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "media caption",
+                    Some(&MessageId("edit-2".to_owned())),
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                    &lid_author
+                )
+                .unwrap(),
+            EditOutcome::Deferred
+        );
         let mut original = msg("m1", &chat, &sender, 100, Some("original"), false);
         original.sender_alt = Some(lid);
         store.upsert_message(&session, &original).unwrap();
-        let fetched = store.get_message(&session, &chat, &MessageId("m1".to_owned())).unwrap().expect("stored");
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
         assert_eq!(fetched.body.as_deref(), Some("caption at 300"));
-        assert_eq!(fetched.media.as_ref().and_then(|m| m.mime.as_deref()), Some("image/png"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/png")
+        );
     }
 
     #[test]
     fn unread_paths_exclude_provisional_rows() {
         let (store, session, chat, sender) = fixtures().expect("fixtures");
-        store.upsert_message(&session, &msg("m0", &chat, &sender, 100, Some("confirmed"), false)).unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m0", &chat, &sender, 100, Some("confirmed"), false),
+            )
+            .unwrap();
         store.mark_read(&session, &chat, &[]).unwrap();
         let mut fallback = msg("m1", &chat, &sender, 200, Some("provisional"), false);
         fallback.edit_timestamp_ms = Some(200_000);
-        store.upsert_edited_message_snapshot(&session, &fallback, Some(&MessageId("edit-1".to_owned()))).unwrap();
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
         assert_eq!(store.unread_count(&session).unwrap(), 0);
         assert!(store.unread(&session, 10, 10).unwrap().is_empty());
-        assert!(store.list_chats(&session, 10, true, None).unwrap().is_empty());
+        assert!(store
+            .list_chats(&session, 10, true, None)
+            .unwrap()
+            .is_empty());
         store.mark_chat_unread(&session, &chat).unwrap();
         assert_eq!(store.unread_count(&session).unwrap(), 1);
-        assert_eq!(store.mark_read_preview(&session, &chat).unwrap(), vec![MessageId("m0".to_owned())]);
+        assert_eq!(
+            store.mark_read_preview(&session, &chat).unwrap(),
+            vec![MessageId("m0".to_owned())]
+        );
     }
 
     #[test]
