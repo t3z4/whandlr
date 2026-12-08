@@ -1122,7 +1122,20 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
     {
         std::fs::File::open(path)?.sync_all()?;
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_BACKUP_SEMANTICS lets the open return a
+        // directory handle, and sync_all flushes it, so the
+        // purge durability ordering holds on Windows too.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?
+            .sync_all()?;
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
     }
@@ -2445,7 +2458,11 @@ impl Daemon {
                 // The purge never started: release a record this
                 // attempt created, keep a pre-existing one.
                 if purge_record_created {
-                    let _ = clear_retained_purge_record(&purge_record);
+                    if let Err(clear_err) = clear_retained_purge_record(&purge_record) {
+                        return Err(SessionError::Validation(format!(
+                            "{err}; releasing its purge record also failed ({clear_err})"
+                        )));
+                    }
                 }
                 return Err(err);
             }
