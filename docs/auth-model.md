@@ -167,7 +167,9 @@ and the result:
   failed audit write leaves the directory in place instead of
   deleting retained credentials with no record, and a removal
   that then fails can leave the row behind while the directory
-  still holds credentials.
+  still holds credentials. The row is daemon level, with the
+  removed id as its target, so a successor session reusing the
+  id cannot purge the record when it is removed.
 - `set_allowlist` and `set_writes_enabled`: a successful change to
   either policy switch (result `done`). The change and its audit
   row commit in one transaction, so a failed audit write rolls

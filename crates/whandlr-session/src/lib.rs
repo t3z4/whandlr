@@ -1967,7 +1967,13 @@ impl Daemon {
                 dir.display()
             )));
         }
-        let entry = Self::allow_audit_entry(
+        // The row is daemon level (empty session, the removed id
+        // as target): a successor session reusing the id purges
+        // every audit row keyed to it on removal, and that must
+        // not erase the predecessor's cleanup record. Per-session
+        // audit listings include daemon-level rows, so the record
+        // stays visible.
+        let mut entry = Self::allow_audit_entry(
             caller,
             id,
             "session_remove_retained_dir",
@@ -1976,6 +1982,7 @@ impl Daemon {
             "retained_dir_delete",
             None,
         );
+        entry.session = String::new();
         self.store.append_audit(&entry)?;
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => {}
@@ -11651,9 +11658,28 @@ mod tests {
             rows.iter().any(|row| {
                 row.action == "session_remove_retained_dir"
                     && row.decision == "allow"
-                    && row.session == id.as_str()
+                    && row.session.is_empty()
+                    && row.target == id.as_str()
             }),
-            "the retained directory deletion must leave an audit row: {rows:?}"
+            "the retained directory deletion must leave a daemon-level audit row: {rows:?}"
+        );
+        // A successor session reusing the id purges audit rows
+        // keyed to the id when it is removed; the daemon-level
+        // cleanup record must survive that.
+        daemon.create_session(&Caller::Local, id.clone(), false)?;
+        daemon
+            .remove_session(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        let rows = daemon.store().list_audit(Some(&id), 100)?;
+        assert!(
+            rows.iter().any(|row| {
+                row.action == "session_remove_retained_dir" && row.target == id.as_str()
+            }),
+            "the cleanup record must survive a successor removal: {rows:?}"
         );
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
