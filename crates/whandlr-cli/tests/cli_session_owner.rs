@@ -48,11 +48,18 @@ fn bind_owner(dir: &Path) {
 }
 
 fn run(dir: &Path, json: bool, args: &[&str]) -> Output {
+    // Bind an ephemeral port, then drop the listener so nothing
+    // answers there: the health check fails and the command takes
+    // its offline branch. A hard-coded port could have a real
+    // service behind it on some hosts.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().expect("listener addr").port();
+    drop(listener);
     let mut command = Command::new(env!("CARGO_BIN_EXE_whandlr"));
     command.arg("--data-dir").arg(dir);
-    // Port 9 answers nothing, so the health check fails and the
-    // command takes its offline branch.
-    command.arg("--api-url").arg("http://127.0.0.1:9");
+    command
+        .arg("--api-url")
+        .arg(format!("http://127.0.0.1:{port}"));
     if json {
         command.arg("--json");
     }

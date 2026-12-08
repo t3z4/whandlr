@@ -7739,16 +7739,21 @@ mod tests {
         Ok(())
     }
 
-    fn offline_cli(dir: &Path) -> Cli {
-        Cli {
+    fn offline_cli(dir: &Path) -> Result<Cli, Box<dyn std::error::Error>> {
+        // Bind an ephemeral port, then drop the listener so no
+        // daemon answers there and the session commands take their
+        // offline store path. A hard-coded port could have a real
+        // service behind it on some hosts.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        drop(listener);
+        Ok(Cli {
             json: false,
             data_dir: Some(dir.to_path_buf()),
-            // A closed loopback port: no daemon answers, so the
-            // session commands take their offline store path.
-            api_url: Some("http://127.0.0.1:9".to_owned()),
+            api_url: Some(format!("http://127.0.0.1:{port}")),
             token: None,
             command: None,
-        }
+        })
     }
 
     #[tokio::test]
@@ -7758,7 +7763,7 @@ mod tests {
         // same as offline `session status` and the online path,
         // instead of reporting "not bound yet" with exit 0.
         let dir = guard_temp_dir("owner-unregistered");
-        let cli = offline_cli(&dir);
+        let cli = offline_cli(&dir)?;
         let rest = Rest::new(&cli).map_err(bx)?;
         assert!(
             !rest.health_ok().await,
@@ -7802,7 +7807,7 @@ mod tests {
             let store = Store::open(&db).map_err(bx)?;
             store.register_session(&sid, false).map_err(bx)?;
         }
-        let cli = offline_cli(&dir);
+        let cli = offline_cli(&dir)?;
         let rest = Rest::new(&cli).map_err(bx)?;
         cmd_session(
             &cli,
