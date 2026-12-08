@@ -2846,7 +2846,6 @@ impl Store {
         // later write.
         let _ = conn.prepare("SELECT edited, body_ts FROM messages LIMIT 0")?;
         let _ = conn.prepare("SELECT keyed FROM superseded_edits LIMIT 0")?;
-        let _ = conn.prepare("SELECT applied FROM message_aliases LIMIT 0")?;
         // Mark the aliases a merge may have carried: an alias in
         // a chat that is the phone number side of a recorded
         // pairing is the only shape whose provenance is in
@@ -2941,6 +2940,12 @@ impl Store {
             )?;
         }
         alias_migration.commit()?;
+        // The landed record is load bearing for alias
+        // recovery, so probe it like the columns above: a
+        // migration that failed for a reason other than the
+        // column already existing must fail this open instead
+        // of every later alias write.
+        let _ = conn.prepare("SELECT applied FROM message_aliases LIMIT 0")?;
         // Recover the ordering key of a pre-upgrade edit from its
         // saved send receipt, when a receipt matches the edit's
         // alias unambiguously (same edit id, same chat): the
