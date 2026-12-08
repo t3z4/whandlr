@@ -1923,7 +1923,10 @@ impl Daemon {
         }
         let sessions_dir = self.cfg.data_dir.join("sessions");
         let dir = sessions_dir.join(id.as_str());
-        for (path, what) in [(&sessions_dir, "sessions directory"), (&dir, "session directory")] {
+        for (path, what) in [
+            (&sessions_dir, "sessions directory"),
+            (&dir, "session directory"),
+        ] {
             match std::fs::symlink_metadata(path) {
                 Ok(meta) if meta.is_dir() => {}
                 Ok(_) => {
@@ -1949,10 +1952,15 @@ impl Daemon {
         // directory path itself is resolved.
         let canonical = |path: &Path| {
             std::fs::canonicalize(path).map_err(|err| {
-                SessionError::Validation(format!("retained session directory {}: {err}", path.display()))
+                SessionError::Validation(format!(
+                    "retained session directory {}: {err}",
+                    path.display()
+                ))
             })
         };
-        let expected = canonical(&self.cfg.data_dir)?.join("sessions").join(id.as_str());
+        let expected = canonical(&self.cfg.data_dir)?
+            .join("sessions")
+            .join(id.as_str());
         if canonical(&dir)? != expected {
             return Err(SessionError::Validation(format!(
                 "retained session directory {} does not resolve inside the daemon data directory; refusing to delete it",
