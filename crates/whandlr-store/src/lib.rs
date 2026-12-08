@@ -1340,9 +1340,11 @@ fn retain_unproven_claim_full(
               THEN excluded.sender_jid ELSE unproven_edit_claims.sender_jid END, \
           sender_alt = CASE WHEN excluded.order_key >= unproven_edit_claims.order_key \
               THEN excluded.sender_alt ELSE unproven_edit_claims.sender_alt END, \
-          edit_id = CASE WHEN excluded.order_key >= unproven_edit_claims.order_key \
+          edit_id = CASE WHEN excluded.body IS NOT NULL \
+              AND excluded.order_key >= unproven_edit_claims.order_key \
               THEN excluded.edit_id ELSE unproven_edit_claims.edit_id END, \
-          body = CASE WHEN excluded.order_key >= unproven_edit_claims.order_key \
+          body = CASE WHEN excluded.body IS NOT NULL \
+              AND excluded.order_key >= unproven_edit_claims.order_key \
               THEN excluded.body ELSE unproven_edit_claims.body END, \
           order_key = MAX(excluded.order_key, unproven_edit_claims.order_key), \
           kind = CASE WHEN excluded.media_json IS NOT NULL \
@@ -1437,6 +1439,31 @@ fn claim_matches_author(
         is_from_me: claim.is_from_me,
     };
     edit_author_matches(conn, session, stored_sender, stored_from_me, &author)
+}
+
+/// Whether the claim's caption edit already landed on its
+/// target before arbitration, recorded by its applied alias:
+/// a retry of that edit retained under another identity form
+/// must not restore its caption over a later edit at the
+/// same key.
+fn claim_caption_already_applied(
+    conn: &Connection,
+    session: &str,
+    chat: &str,
+    claim: &UnprovenEditClaim,
+) -> bool {
+    let Some(edit_id) = claim.edit_id.as_deref() else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message_aliases \
+         WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3 \
+           AND canonical_id = ?4 AND applied = 1)",
+        params![session, chat, edit_id, claim.target_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|found| found != 0)
+    .unwrap_or(false)
 }
 
 /// Whether a retained claim may apply over a standing row at
@@ -1673,22 +1700,34 @@ fn apply_deferred_claim(
             text_address,
         ],
     )?;
-    for edit_id in [claim.edit_id.as_deref(), claim.media_edit_id.as_deref()]
+    let mut alias_marks: Vec<(&str, bool)> = Vec::new();
+    if let Some(edit_id) = claim.edit_id.as_deref() {
+        alias_marks.push((edit_id, body_supplied || media_eligible));
+    }
+    if let Some(media_edit_id) = claim.media_edit_id.as_deref() {
+        if let Some(mark) = alias_marks.iter_mut().find(|(id, _)| *id == media_edit_id) {
+            mark.1 = mark.1 || media_eligible;
+        } else {
+            alias_marks.push((media_edit_id, media_eligible));
+        }
+    }
+    for (edit_id, applied) in alias_marks
         .into_iter()
-        .flatten()
-        .filter(|edit_id| *edit_id != claim.target_id.as_str())
+        .filter(|(edit_id, _)| *edit_id != claim.target_id.as_str())
     {
-        tx.execute(
-            "UPDATE message_aliases SET applied = 1 \
-             WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3 \
-               AND canonical_id = ?4",
-            params![session, chat, edit_id, claim.target_id],
-        )?;
+        if applied {
+            tx.execute(
+                "UPDATE message_aliases SET applied = 1 \
+                 WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3 \
+                   AND canonical_id = ?4",
+                params![session, chat, edit_id, claim.target_id],
+            )?;
+        }
         tx.execute(
             "INSERT OR IGNORE INTO message_aliases \
              (session, chat_jid, alias_id, canonical_id, applied) \
-             VALUES (?1, ?2, ?3, ?4, 1)",
-            params![session, chat, edit_id, claim.target_id],
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![session, chat, edit_id, claim.target_id, i64::from(applied)],
         )?;
     }
     tx.execute(
@@ -2010,6 +2049,7 @@ fn merge_lid_thread(
         params![session, lid, pn],
     )?;
     for table in [
+        "messages_fts",
         "message_aliases",
         "superseded_edits",
         "superseded_edit_payloads",
@@ -3698,7 +3738,10 @@ fn merge_lid_thread(
             }
             let matching: Vec<UnprovenEditClaim> = group
                 .into_iter()
-                .filter(|claim| claim_matches_author(tx, session, &sender, from_me != 0, claim))
+                .filter(|claim| {
+                    claim_matches_author(tx, session, &sender, from_me != 0, claim)
+                        && !claim_caption_already_applied(tx, session, pn, claim)
+                })
                 .collect();
             let chosen = select_claim(
                 matching,
@@ -4353,6 +4396,20 @@ impl Store {
             [],
         );
         conn.prepare("SELECT media_order_key, media_edit_id FROM unproven_edit_claims LIMIT 0")?;
+        // Claims stored before the media identity columns
+        // existed carry the default zero key and no media edit
+        // id, which does not prove the media was accepted at
+        // key zero: the old format could fold earlier media
+        // into a later caption claim. Mark that provenance
+        // unknown with a negative key: it may replace the
+        // original media, never media an accepted edit
+        // supplied.
+        conn.execute(
+            "UPDATE unproven_edit_claims SET media_order_key = -1 \
+             WHERE media_json IS NOT NULL AND media_order_key = 0 \
+               AND media_edit_id IS NULL AND order_key > 0",
+            [],
+        )?;
         // A captionless media claim stores no body, distinct
         // from an explicit empty caption, so the claim body
         // column is nullable. Claim tables created by the
@@ -4399,7 +4456,7 @@ impl Store {
                      media_order_key, media_edit_id)\
                  SELECT session, chat_jid, target_id, author_key, sender_jid, sender_alt,\
                         is_from_me, edit_id, body, kind, media_json, order_key,\
-                        media_order_key, media_edit_id\
+                        media_order_key, media_edit_id \
                  FROM unproven_edit_claims;\
                  DROP TABLE unproven_edit_claims;\
                  ALTER TABLE unproven_edit_claims_new RENAME TO unproven_edit_claims;",
@@ -5698,6 +5755,11 @@ impl Store {
                             msg.sender_jid.as_str(),
                             msg.is_from_me,
                             claim,
+                        ) && !claim_caption_already_applied(
+                            &tx,
+                            session.as_str(),
+                            chat_jid.as_str(),
+                            claim,
                         )
                     })
                     .collect::<Vec<_>>()
@@ -5745,12 +5807,27 @@ impl Store {
                 ) {
                     tx.execute(
                         "UPDATE messages SET edit_author_unproven = 0, \
+                         body = COALESCE(body, ?4), \
                          pending_publish = 1, \
                          pending_publish_seq = pending_publish_seq \
                              + CASE WHEN pending_publish = 0 THEN 1 ELSE 0 END \
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
-                        params![session.as_str(), chat_jid.as_str(), msg.id.0],
+                        params![session.as_str(), chat_jid.as_str(), msg.id.0, msg.body],
                     )?;
+                    if fallback_body.is_none() {
+                        if let Some(body) = msg.body.as_deref().filter(|body| !body.is_empty()) {
+                            tx.execute(
+                                "DELETE FROM messages_fts \
+                                 WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
+                                params![session.as_str(), chat_jid.as_str(), msg.id.0],
+                            )?;
+                            tx.execute(
+                                "INSERT INTO messages_fts (session, chat_jid, msg_id, body) \
+                                 VALUES (?1, ?2, ?3, ?4)",
+                                params![session.as_str(), chat_jid.as_str(), msg.id.0, body],
+                            )?;
+                        }
+                    }
                     // A newer genuine claim retained against the
                     // fallback (the same author under an identity
                     // form the store did not know yet) applies
@@ -10084,7 +10161,8 @@ impl Store {
         let marked: Vec<MessageId> = if ids.is_empty() {
             let mut stmt = conn.prepare(
                 "SELECT id FROM messages WHERE session = ?1 AND chat_jid = ?2 \
-                 AND read_flag = 0 AND is_from_me = 0 ORDER BY ts ASC, id ASC",
+                 AND read_flag = 0 AND is_from_me = 0 AND edit_author_unproven = 0 \
+                 ORDER BY ts ASC, id ASC",
             )?;
             let rows = stmt.query_map(params![session.as_str(), chat.as_str()], |row| {
                 let raw: String = row.get(0)?;
@@ -10099,7 +10177,8 @@ impl Store {
             let placeholders: Vec<&str> = ids.iter().map(|_| "?").collect();
             let sql = format!(
                 "SELECT id FROM messages WHERE session = ? AND chat_jid = ? \
-                 AND read_flag = 0 AND is_from_me = 0 AND id IN ({}) \
+                 AND read_flag = 0 AND is_from_me = 0 AND edit_author_unproven = 0 \
+                 AND id IN ({}) \
                  ORDER BY ts ASC, id ASC",
                 placeholders.join(", ")
             );
@@ -10144,7 +10223,8 @@ impl Store {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT id FROM messages WHERE session = ?1 AND chat_jid = ?2 \
-             AND read_flag = 0 AND is_from_me = 0 ORDER BY ts ASC, id ASC",
+             AND read_flag = 0 AND is_from_me = 0 AND edit_author_unproven = 0 \
+             ORDER BY ts ASC, id ASC",
         )?;
         let rows = stmt.query_map(params![session.as_str(), chat.as_str()], |row| {
             let raw: String = row.get(0)?;
