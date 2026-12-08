@@ -9860,9 +9860,8 @@ mod tests {
         // of the LID edit returned Duplicate with no snapshot.
         // The merge must transfer the pending obligation to
         // the surviving row before deleting the duplicate.
-        let Some((store, session, _group, _sender)) = fixtures() else {
-            return;
-        };
+        let (store, session, _group, _sender) =
+            fixtures().expect("edit recovery fixtures");
         let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
         let lid = Jid::parse("27170734866654@lid").unwrap();
         let pn_copy = msg("m1", &pn, &pn, 100, Some("original wording"), false);
@@ -9974,9 +9973,8 @@ mod tests {
         // persist-only route, neither mark is set, so the
         // survivor stays clear and an exact retry stays a
         // silent duplicate.
-        let Some((store, session, _group, _sender)) = fixtures() else {
-            return;
-        };
+        let (store, session, _group, _sender) =
+            fixtures().expect("edit recovery fixtures");
         let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
         let lid = Jid::parse("27170734866654@lid").unwrap();
         let pn_copy = msg("m1", &pn, &pn, 100, Some("original wording"), false);
@@ -10031,9 +10029,8 @@ mod tests {
         // look like a mismatch. The comparison must judge both
         // sides under one view, and an exact match must hold
         // without consulting the map at all.
-        let Some((store, session, _group, _sender)) = fixtures() else {
-            return;
-        };
+        let (store, session, _group, _sender) =
+            fixtures().expect("edit recovery fixtures");
         let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
         let lid = Jid::parse("27170734866654@lid").unwrap();
         assert!(
@@ -20105,9 +20102,7 @@ mod tests {
         // under the shared id therefore clears nothing: the
         // literal row does not hold that content, and the
         // canonical row's mark stands for its own ack.
-        let Some((store, session, chat, sender)) = fixtures() else {
-            return;
-        };
+        let (store, session, chat, sender) = fixtures().expect("edit recovery fixtures");
         let ordinary = msg(
             "edit-1",
             &chat,
@@ -23899,6 +23894,212 @@ mod tests {
             )
             .unwrap();
         assert_eq!(outcome, EditOutcome::Duplicate);
+    }
+
+    #[test]
+    fn a_text_landing_through_another_address_does_not_match_a_first_text_edit() {
+        // CodeRabbit review 6236811955 on PR #55: a same-id
+        // text edit A at key 200000 arrives through alias x
+        // and lands on e2, then a media edit A/PNG at the same
+        // key through e2 keeps the caption and the text
+        // landing while recording e2 as the latest writer.
+        // After e2 becomes an alias for m2 holding B, a first
+        // text edit A addressed to e2 matched the landing on
+        // body, key, and latest-writer address and was dropped
+        // as a duplicate, never updating m2. The landing's own
+        // address is the evidence: a landing through x does
+        // not prove a delivery addressed to e2 already landed.
+        let (store, session, chat, sender) = fixtures().expect("edit recovery fixtures");
+        let png = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        };
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("B"), false);
+        store.upsert_message(&session, &second).unwrap();
+        // An edit of e2 with x as its edit id makes x an alias
+        // for e2.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "ordinary wording",
+                    Some(&MessageId("x".to_owned())),
+                    Some(150_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // The same-id text edit A arrives through alias x and
+        // lands on e2.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("x".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // The media edit A/PNG at the same key through e2
+        // keeps the caption and the text landing.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // An edit of m2 addressed with e2 as its edit id makes
+        // e2 an alias for m2 and leaves m2 holding B.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // A first text edit A addressed to e2 is not the
+        // landing through x: it applies to m2.
+        let (outcome, _snapshot, _seq) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Applied,
+            "a landing through another address must not drop a first text edit as a duplicate"
+        );
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m2".to_owned()))
+            .unwrap()
+            .expect("m2 must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn a_negative_keyed_text_landing_survives_a_normal_route_media_edit() {
+        // CodeRabbit review 6236811955 on PR #55, the negative
+        // mirror of the stanza-keyed landing above: a fallback
+        // insert at timestamp -1 records body key -1 with the
+        // keyed flag clear, and a normal media edit at the
+        // explicit key -1 keeping the caption cleared the
+        // text landing because the flags differ and the key
+        // is not positive. A recorded nonzero key is a key on
+        // either route, so the landing stands and the text
+        // retry stops at the literal row.
+        let (store, session, chat, sender) = fixtures().expect("edit recovery fixtures");
+        let png = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        };
+        let ordinary = msg("e2", &chat, &sender, -10, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let second = msg("m2", &chat, &sender, -10, Some("B"), false);
+        store.upsert_message(&session, &second).unwrap();
+        // The fallback stores the text edit A at the stanza
+        // key -1 with no edit timestamp.
+        let edit = msg("e2", &chat, &sender, -1, Some("A"), false);
+        assert!(store.upsert_edited_message(&session, &edit, None).unwrap());
+        // The normal route media edit keeps caption A at the
+        // explicit key -1, recording it as keyed.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(-1),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // An edit of m2 addressed with e2 as its edit id makes
+        // e2 an alias for m2 and leaves m2 holding B at a
+        // lower key.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(-2_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // The text retry stops at literal e2; m2 keeps B.
+        let (outcome, _snapshot, _seq) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(-1),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m2".to_owned()))
+            .unwrap()
+            .expect("m2 must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("B"));
     }
 
     #[test]
