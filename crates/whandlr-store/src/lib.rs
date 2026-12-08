@@ -20803,7 +20803,9 @@ mod tests {
             .unwrap();
         assert!(stored, "the fallback edit is stored");
         assert!(
-            snapshot.expect("a stored fallback edit returns its row").author_unproven,
+            snapshot
+                .expect("a stored fallback edit returns its row")
+                .author_unproven,
             "the fallback row carries unproven authorship"
         );
         assert_eq!(seq, 0, "an unproven row issues no publish mark");
