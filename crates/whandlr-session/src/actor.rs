@@ -1563,6 +1563,21 @@ impl SessionActor {
         if lock_file.try_lock_exclusive().is_err() {
             return;
         }
+        // The locked file must still be the one linked at
+        // session.lock: a retained purge can have deleted the
+        // directory under a stalled actor, and locking the
+        // unlinked inode must not restart it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let linked = std::fs::symlink_metadata(&lock_path);
+            let held = lock_file.metadata();
+            match (linked, held) {
+                (Ok(linked), Ok(held))
+                    if linked.dev() == held.dev() && linked.ino() == held.ino() => {}
+                _ => return,
+            }
+        }
         loop {
             let backoff_dur = match self.state {
                 SessionState::Backoff { attempt, .. } => {

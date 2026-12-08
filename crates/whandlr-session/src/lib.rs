@@ -1260,7 +1260,12 @@ fn write_retained_purge_record(
                 // Release durably, like a finished purge: an
                 // unlink lost to power loss would resurrect the
                 // record over an untouched directory.
-                let _ = clear_retained_purge_record(&record);
+                if let Err(clear_err) = clear_retained_purge_record(&record) {
+                    return Err(SessionError::Validation(format!(
+                        "retained purge record {}: {err}; releasing it also failed ({clear_err})",
+                        record.display()
+                    )));
+                }
                 return Err(SessionError::Validation(format!(
                     "retained purge record {}: {err}",
                     record.display()
@@ -2386,14 +2391,23 @@ impl Daemon {
             // still take the exclusive lock. A missing lock
             // keeps the create path above.
             let file = match open_lock_file_guarded(&lock_path) {
-                Ok(file) => file,
+                Ok(file) => Some(file),
                 Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                    open_lock_file_readonly_guarded(&lock_path).map_err(|err| {
-                        SessionError::Validation(format!(
-                            "retained session directory lock {}: {err}",
-                            lock_path.display()
-                        ))
-                    })?
+                    match open_lock_file_readonly_guarded(&lock_path) {
+                        Ok(file) => Some(file),
+                        // No lock file and the directory denies
+                        // creating one: a stalled actor cannot
+                        // create it either, and the directory is
+                        // still removable through its parent, so
+                        // the purge proceeds without the lock.
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(err) => {
+                            return Err(SessionError::Validation(format!(
+                                "retained session directory lock {}: {err}",
+                                lock_path.display()
+                            )))
+                        }
+                    }
                 }
                 Err(err) => {
                     return Err(SessionError::Validation(format!(
@@ -2402,12 +2416,14 @@ impl Daemon {
                     )))
                 }
             };
-            file.try_lock_exclusive().map_err(|_| {
-                SessionError::Validation(format!(
-                    "retained session directory {} is still locked by its previous actor; retry once it has stopped",
-                    dir.display()
-                ))
-            })?;
+            if let Some(file) = &file {
+                file.try_lock_exclusive().map_err(|_| {
+                    SessionError::Validation(format!(
+                        "retained session directory {} is still locked by its previous actor; retry once it has stopped",
+                        dir.display()
+                    ))
+                })?;
+            }
             file
         };
         // Record the purge outside the directory before deletion
