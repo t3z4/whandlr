@@ -15880,7 +15880,9 @@ mod tests {
         let lid = Jid::parse("27170734866654@lid").unwrap();
         let mut confirmed = msg("m1", &chat, &sender, 200, Some("caption b"), false);
         confirmed.edit_timestamp_ms = Some(200_000);
-        store.upsert_edited_message_snapshot(&session, &confirmed, None).unwrap();
+        store
+            .upsert_edited_message_snapshot(&session, &confirmed, None)
+            .unwrap();
         {
             let conn = store.lock();
             conn.execute(
@@ -15908,7 +15910,9 @@ mod tests {
             .unwrap();
         let mut claim = msg("m1", &chat, &lid, 200, Some("caption a"), false);
         claim.edit_timestamp_ms = Some(200_000);
-        store.upsert_edited_message_snapshot(&session, &claim, None).unwrap();
+        store
+            .upsert_edited_message_snapshot(&session, &claim, None)
+            .unwrap();
         let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
         original.sender_alt = Some(lid);
         store.upsert_message(&session, &original).unwrap();
@@ -15936,7 +15940,9 @@ mod tests {
             file_name: None,
         });
         confirmed.edit_timestamp_ms = Some(200_000);
-        store.upsert_edited_message_snapshot(&session, &confirmed, None).unwrap();
+        store
+            .upsert_edited_message_snapshot(&session, &confirmed, None)
+            .unwrap();
         {
             let conn = store.lock();
             conn.execute(
@@ -15955,7 +15961,9 @@ mod tests {
             file_name: None,
         });
         claim.edit_timestamp_ms = Some(200_000);
-        store.upsert_edited_message_snapshot(&session, &claim, None).unwrap();
+        store
+            .upsert_edited_message_snapshot(&session, &claim, None)
+            .unwrap();
         let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
         original.sender_alt = Some(lid);
         store.upsert_message(&session, &original).unwrap();
