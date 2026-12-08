@@ -526,6 +526,12 @@ pub fn merge_seq(persisted: u64, memory: u64) -> u64 {
     persisted.max(memory)
 }
 
+/// What the persist step hands the publisher: the message to
+/// publish, the stored row it came from when known, that row's
+/// publication-mark sequence, and the chat the row is filed
+/// under, as `persist_incoming_message` documents.
+type PersistedMessage = (NormalizedMessage, Option<MessageId>, i64, Jid);
+
 /// Persist one incoming message with the edit routing applied:
 /// a delivery carrying an edit signal is an edit of a stored
 /// message, not a new message, so it is routed to `apply_edit` so
@@ -549,7 +555,11 @@ pub fn merge_seq(persisted: u64, memory: u64) -> u64 {
 /// the ordering key, so an edit that was made earlier cannot
 /// overwrite a later edit whichever path persists it first.
 /// Returns the message to publish, or `None` when nothing may be
-/// published (a bodyless edit, or a delivery the store refused).
+/// published (a bodyless edit, a delivery the store refused, or a
+/// duplicate whose row owes no announcement). A duplicate whose
+/// row still owes one publishes the stored row, so a redelivery
+/// surfaces an edit whose first publish never reached the hub,
+/// or a survivor a merge marked pending.
 /// For an applied edit the message to publish is the delivery
 /// with its body, kind, and media taken from the stored row, so
 /// subscribers receive the message as the store holds it: a text
@@ -557,12 +567,19 @@ pub fn merge_seq(persisted: u64, memory: u64) -> u64 {
 /// image, and the event must announce that image, not the text
 /// form as received. Shared by the actor's event route and the
 /// adapter channel overflow fallback, so both paths persist
-/// edits the same way. The second element is the row's
+/// edits the same way. The second element is the stored row
+/// the message came from, when present, resolved inside the
+/// transaction that wrote or read it: the publisher
+/// acknowledges exactly that row, and never resolves the edit
+/// target again after persistence, where another writer could
+/// have inserted an alias that redirects the acknowledgement
+/// to another row. It is absent only on the persist only route,
+/// which publishes nothing. The third element is the row's
 /// publication-mark sequence as the persist's own transaction
 /// left it: the caller binds its clear to it, so a merge that
 /// (re)marks the row after the persist cannot have its mark
 /// cleared by this event's ack. It is 0 on the persist only
-/// route, which publishes nothing and clears nothing. The third
+/// route, which publishes nothing and clears nothing. The fourth
 /// element is the chat the row is filed under as the persist's
 /// own transaction left it, for a plain delivery: the caller
 /// binds its clear to it instead of looking the canonical chat
@@ -571,13 +588,13 @@ pub fn merge_seq(persisted: u64, memory: u64) -> u64 {
 /// never saw. An edit delivery still reports the canonical chat
 /// looked up after its persist returns, as before: the edit
 /// entry points do not return it, so the same window stays open
-/// for edits until they do. On the persist only route the third
+/// for edits until they do. On the persist only route the fourth
 /// element is the delivery chat, which no caller uses.
 fn persist_incoming_message(
     store: &Store,
     session: &SessionId,
     message: &NormalizedMessage,
-) -> Result<Option<(NormalizedMessage, i64, Jid)>, whandlr_store::StoreError> {
+) -> Result<Option<PersistedMessage>, whandlr_store::StoreError> {
     persist_incoming_message_impl(store, session, message, true)
 }
 
@@ -600,7 +617,7 @@ fn persist_incoming_message_impl(
     session: &SessionId,
     message: &NormalizedMessage,
     want_snapshot: bool,
-) -> Result<Option<(NormalizedMessage, i64, Jid)>, whandlr_store::StoreError> {
+) -> Result<Option<PersistedMessage>, whandlr_store::StoreError> {
     if let Some(edit_of) = &message.edit_of {
         let body = match message.body.as_deref() {
             Some(body) => body,
@@ -661,23 +678,46 @@ fn persist_incoming_message_impl(
             whandlr_store::EditOutcome::Applied => {
                 // Without a snapshot (the persist only route)
                 // the delivery itself stands in; that route
-                // publishes nothing, so the value is discarded.
-                // The chat is looked up after the edit's persist
+                // publishes nothing, so the value is discarded,
+                // and no row id is known to return with it. The
+                // chat is looked up after the edit's persist
                 // returns, as before: the edit entry points do
                 // not return the chat the persist saw, so the
                 // same window stays open for edits until they do.
                 let chat = store.canonical_chat(session, &message.chat_jid);
                 return Ok(match snapshot {
-                    Some(stored) => Some((event_message(message, &stored), seq, chat)),
-                    None => Some((message.clone(), seq, chat)),
+                    Some(stored) => Some((
+                        event_message(message, &stored),
+                        Some(stored.id.clone()),
+                        seq,
+                        chat,
+                    )),
+                    None => Some((message.clone(), None, seq, chat)),
                 });
             }
-            // A stale or duplicate edit changed nothing in the
-            // store, so the delivery is not published either:
-            // subscribers must not see a body the store refused
-            // or already had.
+            // A stale edit changed nothing in the store, so the
+            // delivery is not published: subscribers must not see
+            // a body the store refused. A duplicate changed
+            // nothing either, but its row may still owe an
+            // announcement (a merge marked it, or the edit's own
+            // publish never reached the hub): the store returns
+            // the stored row with the outcome when that is so,
+            // and the redelivery publishes exactly that stored
+            // content, never the redelivered body.
             whandlr_store::EditOutcome::Stale => return Ok(None),
-            whandlr_store::EditOutcome::Duplicate => return Ok(None),
+            whandlr_store::EditOutcome::Duplicate => {
+                // The chat is looked up after the edit's persist
+                // returns, as on the applied path above.
+                let chat = store.canonical_chat(session, &message.chat_jid);
+                return Ok(snapshot.map(|stored| {
+                    (
+                        event_message(message, &stored),
+                        Some(stored.id.clone()),
+                        seq,
+                        chat,
+                    )
+                }));
+            }
             whandlr_store::EditOutcome::Missing => {}
         }
         let mut fallback = message.clone();
@@ -706,8 +746,13 @@ fn persist_incoming_message_impl(
             // window stays open for edits until they do.
             let chat = store.canonical_chat(session, &message.chat_jid);
             return Ok(match snapshot {
-                Some(row) => Some((event_message(message, &row), seq, chat)),
-                None => Some((message.clone(), seq, chat)),
+                Some(row) => Some((
+                    event_message(message, &row),
+                    Some(row.id.clone()),
+                    seq,
+                    chat,
+                )),
+                None => Some((message.clone(), None, seq, chat)),
             });
         }
         return Ok(None);
@@ -738,10 +783,15 @@ fn persist_incoming_message_impl(
         )
     };
     if stored {
-        return Ok(Some((message.clone(), seq, chat)));
+        return Ok(Some((message.clone(), Some(message.id.clone()), seq, chat)));
     }
     if let Some(snapshot) = enriched {
-        return Ok(Some((event_message(message, &snapshot), seq, chat)));
+        return Ok(Some((
+            event_message(message, &snapshot),
+            Some(snapshot.id.clone()),
+            seq,
+            chat,
+        )));
     }
     Ok(None)
 }
@@ -995,15 +1045,18 @@ impl SessionActor {
                 let mut event = event;
                 // The stored row the published event describes,
                 // captured while the delivery is in scope: the
-                // edit's target when the delivery is an edit, and
-                // the delivery itself otherwise. The chat comes
-                // back with the persist call, bound to the
-                // persist's own transaction: it is the form the
-                // store filed the row under, so a pairing learned
-                // by another delivery after the persist cannot
-                // redirect the clear that follows the send onto
-                // a row the persist never saw. A plain delivery
-                // that teaches a pairing itself still reports the
+                // row id the persist step returns with the
+                // message, resolved inside the transaction that
+                // wrote or read the row, so the acknowledgement
+                // names exactly the row the event announced. The
+                // chat comes back with the persist call, bound to
+                // the persist's own transaction for a plain
+                // delivery: it is the form the store filed the
+                // row under, so a pairing learned by another
+                // delivery after the persist cannot redirect the
+                // clear that follows the send onto a row the
+                // persist never saw. A plain delivery that
+                // teaches a pairing itself still reports the
                 // phone number thread, since the persist resolved
                 // it after inserting the pairing; only a pairing
                 // learned after the persist leaves the delivery
@@ -1011,7 +1064,16 @@ impl SessionActor {
                 // matches no row, which is the point: the merged
                 // row keeps its mark. An edit delivery still
                 // reports the chat looked up after its persist
-                // returns, as before.
+                // returns, as before. The row id is never
+                // resolved again after persistence: another
+                // writer could insert an alias between the two
+                // store calls and redirect the acknowledgement
+                // to another row. When the persist step returns
+                // no row id (only the persist only route does),
+                // the literal target stands in; the publishing
+                // route always returns one. The sequence binds
+                // the clear to the mark instance the persist
+                // observed.
                 let mut published_row: Option<(Jid, MessageId, i64)> = None;
                 if let Some(message) = event.message.clone() {
                     // Store first: an event whose message cannot
@@ -1024,35 +1086,54 @@ impl SessionActor {
                     // What is published is the message as the
                     // store holds it, which the persist step
                     // returns.
-                    match persist_incoming_message(&self.store, &self.id, &message) {
-                        Ok(Some((stored, seq, chat))) => {
-                            event.message = Some(stored);
-                            published_row = Some((
-                                chat,
-                                message
-                                    .edit_of
-                                    .clone()
-                                    .unwrap_or_else(|| message.id.clone()),
-                                seq,
-                            ));
-                        }
-                        Ok(None) => return,
-                        Err(err) => {
-                            let kind = match &err {
-                                whandlr_store::StoreError::Sqlite(_) => "sqlite",
-                                whandlr_store::StoreError::Json(_) => "json",
-                                whandlr_store::StoreError::NotFound(_) => "not_found",
-                                whandlr_store::StoreError::TooBroad(_) => "too_broad",
-                                whandlr_store::StoreError::InvalidPath(_) => "invalid_path",
-                            };
-                            tracing::error!(
-                                session = %self.id,
-                                error_kind = kind,
-                                "failed to persist incoming message; event not published"
-                            );
-                            return;
-                        }
+                    let (published_row_id, seq, chat_jid) =
+                        match persist_incoming_message(&self.store, &self.id, &message) {
+                            Ok(Some((stored, row_id, seq, chat))) => {
+                                event.message = Some(stored);
+                                (row_id, seq, chat)
+                            }
+                            Ok(None) => return,
+                            Err(err) => {
+                                let kind = match &err {
+                                    whandlr_store::StoreError::Sqlite(_) => "sqlite",
+                                    whandlr_store::StoreError::Json(_) => "json",
+                                    whandlr_store::StoreError::NotFound(_) => "not_found",
+                                    whandlr_store::StoreError::TooBroad(_) => "too_broad",
+                                    whandlr_store::StoreError::InvalidPath(_) => "invalid_path",
+                                };
+                                tracing::error!(
+                                    session = %self.id,
+                                    error_kind = kind,
+                                    "failed to persist incoming message; event not published"
+                                );
+                                return;
+                            }
+                        };
+                    let row_id = published_row_id.unwrap_or_else(|| {
+                        message
+                            .edit_of
+                            .clone()
+                            .unwrap_or_else(|| message.id.clone())
+                    });
+                    // The published event names the same thread as
+                    // the acknowledgement below: the chat the
+                    // persist reported, the thread the row lives
+                    // in. A delivery can arrive under the
+                    // pre-merge form of the chat while the row
+                    // already sits under the canonical form, and
+                    // the event keeps the delivery's chat unless
+                    // it is rewritten here. A subscriber waiting
+                    // on the canonical thread would then never
+                    // match the event, and the mark still clears
+                    // under the canonical chat after the send, so
+                    // the update would stay invisible until the
+                    // history was reloaded. The pre-merge thread
+                    // no longer exists once the threads merge, so
+                    // no subscriber waits on it.
+                    if let Some(stored) = event.message.as_mut() {
+                        stored.chat_jid = chat_jid.clone();
                     }
+                    published_row = Some((chat_jid, row_id, seq));
                 }
                 // The published content, captured before the send
                 // consumes the event: the event message carries
@@ -3498,6 +3579,531 @@ mod tests {
         assert!(
             rx.try_recv().is_err(),
             "a duplicate edit delivery must not be published again"
+        );
+    }
+
+    #[test]
+    fn b42_edit_redelivery_publishes_a_merge_marked_survivor() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let mut rx = actor.hub.subscribe();
+        // The original and its readable edit land under the LID
+        // thread and both publish.
+        actor.handle_event(message_event_ts(
+            &id,
+            &lid,
+            "m1",
+            Some("original wording"),
+            None,
+            100,
+        ));
+        actor.handle_event(message_event_ts(
+            &id,
+            &lid,
+            "edit-1",
+            Some("edited wording"),
+            Some("m1"),
+            200,
+        ));
+        assert!(rx.try_recv().is_ok(), "the original must publish");
+        assert!(rx.try_recv().is_ok(), "the applied edit must publish");
+        // A bodyless edit teaches the pairing: the merge moves the
+        // row and its alias to the phone number thread and marks
+        // the survivor pending. It publishes nothing itself.
+        actor.handle_event(r4_event_with_alt(
+            &id,
+            &lid,
+            Some(pn.clone()),
+            "edit-2",
+            None,
+            Some("m1"),
+        ));
+        assert!(rx.try_recv().is_err(), "the bodyless edit must not publish");
+        let held = store
+            .get_message(&id, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the merged row must sit under the phone number thread");
+        assert_eq!(held.body.as_deref(), Some("edited wording"));
+        // The readable edit redelivers: it is a Duplicate, but the
+        // survivor still owes its announcement, so it must publish
+        // with the stored body.
+        actor.handle_event(message_event_ts(
+            &id,
+            &lid,
+            "edit-1",
+            Some("edited wording"),
+            Some("m1"),
+            200,
+        ));
+        let published = rx
+            .try_recv()
+            .expect("the merge-marked survivor must publish on the edit redelivery");
+        assert_eq!(
+            published
+                .message
+                .as_ref()
+                .and_then(|message| message.body.as_deref()),
+            Some("edited wording"),
+            "the redelivery must announce the stored body"
+        );
+        // The publish cleared the mark: a further redelivery is a
+        // silent duplicate, not a republication.
+        actor.handle_event(message_event_ts(
+            &id,
+            &lid,
+            "edit-1",
+            Some("edited wording"),
+            Some("m1"),
+            200,
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "a cleared mark must not publish the survivor again"
+        );
+    }
+
+    #[test]
+    fn b46_edit_redelivery_publishes_after_an_interrupted_publish() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        // No hub subscriber yet: the actor's publishes fail, so the
+        // applied edit's announcement never reaches the hub and its
+        // mark stays set, exactly as an interruption between the
+        // store commit and the hub send leaves it.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "m1",
+            Some("original wording"),
+            None,
+            100,
+        ));
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-1",
+            Some("edited wording"),
+            Some("m1"),
+            200,
+        ));
+        let fetched = store
+            .get_message(&id, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("edited wording"));
+        // A subscriber arrives; the redelivery is the only live
+        // chance to surface the edit.
+        let mut rx = actor.hub.subscribe();
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-1",
+            Some("edited wording"),
+            Some("m1"),
+            200,
+        ));
+        let published = rx
+            .try_recv()
+            .expect("the interrupted edit must surface on redelivery");
+        assert_eq!(
+            published
+                .message
+                .as_ref()
+                .and_then(|message| message.body.as_deref()),
+            Some("edited wording"),
+            "the redelivery must announce the stored body"
+        );
+        // The publish cleared the mark: a further redelivery is a
+        // silent duplicate, not a republication.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-1",
+            Some("edited wording"),
+            Some("m1"),
+            200,
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "a cleared mark must not publish the edit again"
+        );
+    }
+
+    #[test]
+    fn chained_edit_redelivery_stays_silent_after_its_publish() {
+        // CodeRabbit review 6216017011 on PR #55: the actor
+        // acknowledged a recovered announcement by the incoming
+        // edit target, but the store files the survivor under
+        // its canonical id. A chained edit (edit-2 targets the
+        // alias edit-1) published once, then its redelivery
+        // published again on every repeat, because the clear
+        // matched no row and the mark stayed set.
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let mut rx = actor.hub.subscribe();
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "m1",
+            Some("original wording"),
+            None,
+            100,
+        ));
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-1",
+            Some("edited wording"),
+            Some("m1"),
+            200,
+        ));
+        // The chained edit targets the alias edit-1 and applies
+        // to the same row.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-2",
+            Some("twice edited"),
+            Some("edit-1"),
+            300,
+        ));
+        assert!(rx.try_recv().is_ok(), "the original must publish");
+        assert!(rx.try_recv().is_ok(), "the first edit must publish");
+        let published = rx.try_recv().expect("the chained edit must publish");
+        assert_eq!(
+            published
+                .message
+                .as_ref()
+                .and_then(|message| message.body.as_deref()),
+            Some("twice edited"),
+            "the chained edit must announce the stored body"
+        );
+        // The publish acknowledged the canonical row: the
+        // redelivery is a silent duplicate, not a republication.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-2",
+            Some("twice edited"),
+            Some("edit-1"),
+            300,
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "a redelivery of a published chained edit must stay silent"
+        );
+    }
+
+    #[test]
+    fn chained_edit_redelivery_recovers_a_pending_row() {
+        // CodeRabbit review 6217503213 on PR #55: the test
+        // above subscribes before the chained edit lands, so it
+        // would pass even if the store suppressed every chained
+        // duplicate, because the first delivery publishes and
+        // the retry only has to stay silent. This case commits
+        // the chained edit with no hub receiver, so its row
+        // keeps the mark; the retry must then publish it once,
+        // and the next retry stays silent.
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "m1",
+            Some("original wording"),
+            None,
+            100,
+        ));
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-1",
+            Some("edited wording"),
+            Some("m1"),
+            200,
+        ));
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-2",
+            Some("twice edited"),
+            Some("edit-1"),
+            300,
+        ));
+        let mut rx = actor.hub.subscribe();
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-2",
+            Some("twice edited"),
+            Some("edit-1"),
+            300,
+        ));
+        let published = rx
+            .try_recv()
+            .expect("the retry of a pending chained edit must publish it");
+        assert_eq!(
+            published
+                .message
+                .as_ref()
+                .and_then(|message| message.body.as_deref()),
+            Some("twice edited"),
+            "the recovered chained edit must announce the stored body"
+        );
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-2",
+            Some("twice edited"),
+            Some("edit-1"),
+            300,
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "a further redelivery of the recovered chained edit must stay silent"
+        );
+    }
+
+    #[test]
+    fn recovered_edit_after_a_merge_publishes_under_the_canonical_chat() {
+        // CodeRabbit review 6217503213 on PR #55: after a
+        // LID to phone number merge the stored row belongs to
+        // the phone number thread, but the recovered event
+        // kept the delivered LID chat while the acknowledgement
+        // already used the canonical phone number chat. A
+        // subscriber waiting on the phone number thread never
+        // matched the event, and the mark cleared on the send,
+        // so the update stayed invisible until the history was
+        // reloaded. The recovered event must name the thread
+        // the row lives in.
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let pn = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        actor.handle_event(message_event_ts(
+            &id,
+            &lid,
+            "m1",
+            Some("original wording"),
+            None,
+            100,
+        ));
+        // A bodyless edit under the LID thread carrying the
+        // phone number form as sender_alt teaches the pairing
+        // and merges the threads; the row moves to the phone
+        // number thread.
+        let bodyless = NormalizedMessage {
+            id: MessageId("edit-9".to_owned()),
+            chat_jid: lid.clone(),
+            sender_jid: lid.clone(),
+            timestamp_unix: 200,
+            kind: MessageKind::Text,
+            body: None,
+            media: None,
+            is_from_me: false,
+            quoted_id: None,
+            sender_alt: Some(pn.clone()),
+            recipient_alt: None,
+            edit_of: Some(MessageId("m1".to_owned())),
+            edit_timestamp_ms: None,
+        };
+        let mut event = NormalizedEvent::new(id.clone(), EventKind::MessageNew, 200);
+        event.message = Some(bodyless);
+        actor.handle_event(event);
+        let chats = store.list_chats(&id, 10, false, None).unwrap();
+        assert_eq!(
+            chats.len(),
+            1,
+            "the pairing must merge the threads before the edit lands"
+        );
+        assert_eq!(chats[0].jid, pn);
+        // The readable edit lands under the LID address with no
+        // hub receiver, so its row keeps the mark.
+        actor.handle_event(message_event_ts(
+            &id,
+            &lid,
+            "edit-1",
+            Some("edited wording"),
+            Some("m1"),
+            300,
+        ));
+        let mut rx = actor.hub.subscribe();
+        actor.handle_event(message_event_ts(
+            &id,
+            &lid,
+            "edit-1",
+            Some("edited wording"),
+            Some("m1"),
+            300,
+        ));
+        let published = rx
+            .try_recv()
+            .expect("the retry of a pending merged edit must publish it");
+        assert_eq!(
+            published.message.as_ref().map(|message| &message.chat_jid),
+            Some(&pn),
+            "the recovered event must name the thread the row lives in"
+        );
+        assert_eq!(
+            published
+                .message
+                .as_ref()
+                .and_then(|message| message.body.as_deref()),
+            Some("edited wording"),
+            "the recovered edit must announce the stored body"
+        );
+        actor.handle_event(message_event_ts(
+            &id,
+            &lid,
+            "edit-1",
+            Some("edited wording"),
+            Some("m1"),
+            300,
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "a further redelivery of the recovered merged edit must stay silent"
+        );
+    }
+
+    #[test]
+    fn ordinary_row_acknowledgement_is_not_redirected_through_an_edit_alias() {
+        // CodeRabbit review 6216124266 on PR #55: an ordinary
+        // row can share its id with an edit alias, so an
+        // ordinary acknowledgement must name its own row, not
+        // resolve through the alias table. The ordinary row e2
+        // and the edit alias e2 (for the edit of m2) share the
+        // id; acknowledging the plain redelivery of e2 must
+        // clear e2's mark and leave m2's mark for the edit
+        // redelivery to recover.
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        // No hub subscriber yet: both edits fail to publish, so
+        // both rows keep their marks.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "e2",
+            Some("shared wording"),
+            None,
+            100,
+        ));
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "m2",
+            Some("second original"),
+            None,
+            100,
+        ));
+        // The edit of e2 itself lands first, while e2 names no
+        // alias yet, and marks the ordinary row.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "edit-e2",
+            Some("shared wording"),
+            Some("e2"),
+            300,
+        ));
+        // The edit of m2 carries the same id as the ordinary
+        // row, so e2 becomes an alias for m2 as well.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "e2",
+            Some("shared wording"),
+            Some("m2"),
+            200,
+        ));
+        let mut rx = actor.hub.subscribe();
+        // The plain redelivery of the ordinary row publishes it
+        // and must clear only its own mark.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "e2",
+            Some("shared wording"),
+            None,
+            100,
+        ));
+        let published = rx.try_recv().expect("the ordinary row must publish");
+        assert_eq!(
+            published
+                .message
+                .as_ref()
+                .and_then(|message| message.body.as_deref()),
+            Some("shared wording"),
+            "the plain redelivery must announce the ordinary row"
+        );
+        // The edit of m2 still owes its announcement: its
+        // redelivery must publish it, not stay silent on a mark
+        // the ordinary acknowledgement stole.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "e2",
+            Some("shared wording"),
+            Some("m2"),
+            200,
+        ));
+        let recovered = rx
+            .try_recv()
+            .expect("the edit of m2 must still publish on redelivery");
+        assert_eq!(
+            recovered
+                .message
+                .as_ref()
+                .and_then(|message| message.body.as_deref()),
+            Some("shared wording"),
+            "the recovered edit must announce the stored body"
+        );
+        // Both marks are cleared now: a further redelivery of
+        // the recovered edit stays silent, and a plain delivery
+        // carrying a different body for the edited ordinary row
+        // is refused and publishes nothing while its mark is
+        // cleared.
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "e2",
+            Some("shared wording"),
+            Some("m2"),
+            200,
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "a further redelivery of the recovered edit must stay silent"
+        );
+        actor.handle_event(message_event_ts(
+            &id,
+            &chat,
+            "e2",
+            Some("other wording"),
+            None,
+            100,
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "the cleared ordinary row must not publish a refused body"
         );
     }
 

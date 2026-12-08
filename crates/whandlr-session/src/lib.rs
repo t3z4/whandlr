@@ -5711,7 +5711,26 @@ impl Daemon {
                         }
                         if let Some(message) = event.message {
                             let matches = match chat {
-                                Some(want) => &message.chat_jid == want,
+                                Some(want) => {
+                                    // The published event names the
+                                    // canonical chat, so a filter
+                                    // given in the pre-merge form
+                                    // must be compared by canonical
+                                    // identity, not literally: a
+                                    // waiter on the linked id would
+                                    // otherwise time out on a
+                                    // delivery that matched before
+                                    // the pairing was learned. The
+                                    // comparison judges both sides
+                                    // under one store view, so a
+                                    // pairing learned mid-compare
+                                    // cannot split an exact match,
+                                    // and a wait that started before
+                                    // the pairing was learned
+                                    // matches once the pairing
+                                    // exists.
+                                    self.store.same_canonical_chat(id, want, &message.chat_jid)
+                                }
                                 None => true,
                             };
                             if matches {
@@ -10397,6 +10416,73 @@ mod tests {
                 assert_eq!(message.chat_jid, dm);
             }
             None => unreachable!("wait_new_message timed out"),
+        }
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_exp_wait_new_matches_a_canonicalized_event_with_a_lid_filter() -> TestResult {
+        // CodeRabbit review 6217891885 on PR #55: the actor
+        // publishes events under the canonical chat, so a
+        // delivery that teaches a pairing now publishes under
+        // the phone number chat. A waiter filtering on the
+        // linked id must still match it: the waiter compares
+        // canonical chat identities on each arrival, which also
+        // covers a wait that started before the pairing was
+        // learned.
+        let (daemon, cfg, id) = daemon_with_session("exp-wait-lid").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let pn = jid(DM_JID)?;
+        let lid = jid("27170734866654@lid")?;
+        let handle = match daemon.fake_handle(&id) {
+            Some(handle) => handle,
+            None => {
+                daemon.shutdown().await;
+                unreachable!("fake handle missing");
+            }
+        };
+        // The wait starts before the pairing is learned.
+        let waiter = {
+            let daemon_clone = Arc::clone(&daemon);
+            let id_clone = id.clone();
+            let lid_clone = lid.clone();
+            tokio::spawn(async move {
+                daemon_clone
+                    .wait_new_message(&Caller::Local, &id_clone, Some(&lid_clone), 10)
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // Teaching the pairing through the store merges the
+        // threads: the linked id now names the phone number
+        // thread.
+        let trigger = NormalizedMessage {
+            id: MessageId("FAKE-TRIGGER-1".to_owned()),
+            chat_jid: lid.clone(),
+            sender_jid: lid.clone(),
+            timestamp_unix: 1_700_000_000,
+            kind: MessageKind::Text,
+            body: Some("trigger body".to_owned()),
+            media: None,
+            is_from_me: false,
+            quoted_id: None,
+            sender_alt: Some(pn.clone()),
+            recipient_alt: None,
+            edit_of: None,
+            edit_timestamp_ms: None,
+        };
+        daemon.store().upsert_message(&id, &trigger)?;
+        handle.inject_incoming(&pn, &pn, "hello pn");
+        let found = waiter.await??;
+        match found {
+            Some(message) => {
+                assert_eq!(message.body.as_deref(), Some("hello pn"));
+                assert_eq!(message.chat_jid, pn);
+            }
+            None => unreachable!("a lid filtered wait must match the canonicalized event"),
         }
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
