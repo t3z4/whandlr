@@ -7510,7 +7510,10 @@ mod tests {
         let token_rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM tokens", [], |row| row.get(0))
             .map_err(bx)?;
-        assert_eq!(token_rows, 0, "a failed audit write must leave no token row");
+        assert_eq!(
+            token_rows, 0,
+            "a failed audit write must leave no token row"
+        );
         conn.execute_batch("DROP TRIGGER fail_audit_insert")
             .map_err(bx)?;
         drop(conn);
