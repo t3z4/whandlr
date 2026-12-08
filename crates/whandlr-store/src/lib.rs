@@ -1482,22 +1482,22 @@ fn load_unproven_claims(
                 .take(if target.is_some() { 3 } else { 2 }),
         ),
         |row| {
-        Ok(UnprovenEditClaim {
-            target_id: row.get(0)?,
-            sender_jid: row.get(1)?,
-            sender_alt: row.get(2)?,
-            is_from_me: row.get::<_, i64>(3)? != 0,
-            edit_id: row.get(4)?,
-            body: row.get(5)?,
-            kind: row.get(6)?,
-            media_json: row.get(7)?,
-            order_key: row.get(8)?,
-            media_order_key: row.get(9)?,
-            media_edit_id: row.get(10)?,
-            caption_order_key: row.get(11)?,
-            media_body: row.get(12)?,
-            media_payload_hash: row.get(13)?,
-        })
+            Ok(UnprovenEditClaim {
+                target_id: row.get(0)?,
+                sender_jid: row.get(1)?,
+                sender_alt: row.get(2)?,
+                is_from_me: row.get::<_, i64>(3)? != 0,
+                edit_id: row.get(4)?,
+                body: row.get(5)?,
+                kind: row.get(6)?,
+                media_json: row.get(7)?,
+                order_key: row.get(8)?,
+                media_order_key: row.get(9)?,
+                media_edit_id: row.get(10)?,
+                caption_order_key: row.get(11)?,
+                media_body: row.get(12)?,
+                media_payload_hash: row.get(13)?,
+            })
         },
     )?;
     let mut claims = Vec::new();
@@ -6226,8 +6226,15 @@ impl Store {
                     );
                     delete_claims(&tx)?;
                 } else {
-                    deferred_claim =
-                        select_claim(matching_claims(claims), i64::MIN, None, None, None, None, None);
+                    deferred_claim = select_claim(
+                        matching_claims(claims),
+                        i64::MIN,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
                     delete_claims(&tx)?;
                     tx.execute(
                         "DELETE FROM message_aliases \
@@ -14568,7 +14575,11 @@ mod tests {
         let mut replay = msg("m1", &chat, &lid, 200, Some("first"), false);
         replay.edit_timestamp_ms = Some(200_000);
         store
-            .upsert_edited_message_snapshot(&session, &replay, Some(&MessageId("edit-1".to_owned())))
+            .upsert_edited_message_snapshot(
+                &session,
+                &replay,
+                Some(&MessageId("edit-1".to_owned())),
+            )
             .unwrap();
         let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
         original.sender_alt = Some(lid);
@@ -14593,7 +14604,9 @@ mod tests {
             file_name: None,
         });
         fallback.edit_timestamp_ms = Some(200_000);
-        store.upsert_edited_message_snapshot(&session, &fallback, None).unwrap();
+        store
+            .upsert_edited_message_snapshot(&session, &fallback, None)
+            .unwrap();
         let mut claim = msg("m1", &chat, &lid, 200, Some("caption"), false);
         claim.kind = MessageKind::Image;
         claim.media = Some(MediaMeta {
@@ -14603,7 +14616,9 @@ mod tests {
             file_name: None,
         });
         claim.edit_timestamp_ms = Some(200_000);
-        store.upsert_edited_message_snapshot(&session, &claim, None).unwrap();
+        store
+            .upsert_edited_message_snapshot(&session, &claim, None)
+            .unwrap();
         let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
         original.sender_alt = Some(lid);
         store.upsert_message(&session, &original).unwrap();
