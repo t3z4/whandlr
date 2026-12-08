@@ -4,7 +4,7 @@
 // a failure is a reproduced break.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use whandlr_core::{Jid, MediaMeta, MessageId, MessageKind, NormalizedMessage, SessionId};
-use whandlr_store::{EditOutcome, Store};
+use whandlr_store::{EditAuthor, EditOutcome, Store};
 
 fn msg(
     id: &str,
@@ -28,6 +28,14 @@ fn msg(
         recipient_alt: None,
         edit_of: None,
         edit_timestamp_ms: None,
+    }
+}
+
+fn author(sender: &Jid) -> EditAuthor {
+    EditAuthor {
+        sender_jid: sender.clone(),
+        sender_alt: None,
+        is_from_me: false,
     }
 }
 
@@ -63,7 +71,7 @@ fn critic_a4_overflow_merge_result_is_never_published_by_a_later_redelivery() {
     store.upsert_message(&session, &original).unwrap();
     assert_eq!(
         store
-            .apply_edit_delivery(
+            .apply_edit_delivery_from(
                 &session,
                 &lid,
                 &MessageId("m1".to_owned()),
@@ -72,6 +80,7 @@ fn critic_a4_overflow_merge_result_is_never_published_by_a_later_redelivery() {
                 Some(200_000),
                 MessageKind::Image,
                 Some(&media_meta("image/gif", 300)),
+                &author(&lid),
             )
             .unwrap(),
         EditOutcome::Applied
@@ -121,7 +130,7 @@ fn critic_a1_metadata_fill_must_not_cross_outer_kinds() {
     // Caption-only edit: the media stays inherited (media_from_edit 0).
     assert_eq!(
         store
-            .apply_edit_delivery(
+            .apply_edit_delivery_from(
                 &session,
                 &chat,
                 &MessageId("m1".to_owned()),
@@ -130,6 +139,7 @@ fn critic_a1_metadata_fill_must_not_cross_outer_kinds() {
                 Some(200_000),
                 MessageKind::Image,
                 None,
+                &author(&sender),
             )
             .unwrap(),
         EditOutcome::Applied
@@ -175,12 +185,13 @@ fn critic_a3_fallback_caption_discarded_by_merge_must_not_replay_over_winner() {
     // Keyless caption edit: B, no key, leaves edit_keyed = 0.
     assert_eq!(
         store
-            .apply_edit_delivery(
+            .apply_edit_delivery_from(
                 &session,
                 &lid,
                 &MessageId("m1".to_owned()),
                 "caption b",
                 None,
+                &author(&lid),
                 None,
                 MessageKind::Image,
                 None,
@@ -211,7 +222,7 @@ fn critic_a3_fallback_caption_discarded_by_merge_must_not_replay_over_winner() {
     store.upsert_message(&session, &pn_original).unwrap();
     assert_eq!(
         store
-            .apply_edit_delivery(
+            .apply_edit_delivery_from(
                 &session,
                 &pn,
                 &MessageId("m1".to_owned()),
@@ -220,6 +231,7 @@ fn critic_a3_fallback_caption_discarded_by_merge_must_not_replay_over_winner() {
                 Some(0),
                 MessageKind::Image,
                 None,
+                &author(&pn),
             )
             .unwrap(),
         EditOutcome::Applied
@@ -305,12 +317,13 @@ fn critic_b3_superseded_legacy_photo_replay_must_not_replace_newer_edit() {
     }
     let store = Store::open(&db).unwrap();
     let outcome = store
-        .apply_edit_delivery(
+        .apply_edit_delivery_from(
             &session,
             &pn,
             &MessageId("m1".to_owned()),
             "caption a",
             None,
+            &author(&pn),
             Some(200_000),
             MessageKind::Image,
             Some(&media_meta("image/png", 200)),
@@ -354,7 +367,7 @@ fn b42_edit_redelivery_publishes_a_merge_marked_survivor() {
         .unwrap();
     assert_eq!(
         store
-            .apply_edit_delivery(
+            .apply_edit_delivery_from(
                 &session,
                 &lid,
                 &MessageId("m1".to_owned()),
@@ -363,6 +376,7 @@ fn b42_edit_redelivery_publishes_a_merge_marked_survivor() {
                 Some(200_000),
                 MessageKind::Text,
                 None,
+                &author(&lid),
             )
             .unwrap(),
         EditOutcome::Applied
@@ -382,7 +396,7 @@ fn b42_edit_redelivery_publishes_a_merge_marked_survivor() {
     // moved with the merge, so it is a Duplicate. The marked
     // survivor must publish with it, not stay silent.
     let (outcome, snapshot, seq) = store
-        .apply_edit_delivery_snapshot(
+        .apply_edit_delivery_snapshot_from(
             &session,
             &lid,
             &MessageId("m1".to_owned()),
@@ -391,6 +405,7 @@ fn b42_edit_redelivery_publishes_a_merge_marked_survivor() {
             Some(200_000),
             MessageKind::Text,
             None,
+            &author(&lid),
         )
         .unwrap();
     assert_eq!(outcome, EditOutcome::Duplicate);
@@ -413,7 +428,7 @@ fn b42_edit_redelivery_publishes_a_merge_marked_survivor() {
         )
         .unwrap();
     let (outcome, snapshot, _seq) = store
-        .apply_edit_delivery_snapshot(
+        .apply_edit_delivery_snapshot_from(
             &session,
             &lid,
             &MessageId("m1".to_owned()),
@@ -422,6 +437,7 @@ fn b42_edit_redelivery_publishes_a_merge_marked_survivor() {
             Some(200_000),
             MessageKind::Text,
             None,
+            &author(&lid),
         )
         .unwrap();
     assert_eq!(outcome, EditOutcome::Duplicate);
@@ -449,7 +465,7 @@ fn b46_edit_redelivery_publishes_after_an_interrupted_publish() {
         )
         .unwrap();
     let (outcome, snapshot, _seq) = store
-        .apply_edit_delivery_snapshot(
+        .apply_edit_delivery_snapshot_from(
             &session,
             &chat,
             &MessageId("m1".to_owned()),
@@ -458,6 +474,7 @@ fn b46_edit_redelivery_publishes_after_an_interrupted_publish() {
             Some(200_000),
             MessageKind::Text,
             None,
+            &author(&chat),
         )
         .unwrap();
     assert_eq!(outcome, EditOutcome::Applied);
@@ -469,7 +486,7 @@ fn b46_edit_redelivery_publishes_after_an_interrupted_publish() {
     // hub, exactly as an interruption between the commit and the
     // send leaves it.
     let (outcome, snapshot, seq) = store
-        .apply_edit_delivery_snapshot(
+        .apply_edit_delivery_snapshot_from(
             &session,
             &chat,
             &MessageId("m1".to_owned()),
@@ -478,6 +495,7 @@ fn b46_edit_redelivery_publishes_after_an_interrupted_publish() {
             Some(200_000),
             MessageKind::Text,
             None,
+            &author(&chat),
         )
         .unwrap();
     assert_eq!(outcome, EditOutcome::Duplicate);
@@ -498,7 +516,7 @@ fn b46_edit_redelivery_publishes_after_an_interrupted_publish() {
         )
         .unwrap();
     let (outcome, snapshot, _seq) = store
-        .apply_edit_delivery_snapshot(
+        .apply_edit_delivery_snapshot_from(
             &session,
             &chat,
             &MessageId("m1".to_owned()),
@@ -507,6 +525,7 @@ fn b46_edit_redelivery_publishes_after_an_interrupted_publish() {
             Some(200_000),
             MessageKind::Text,
             None,
+            &author(&chat),
         )
         .unwrap();
     assert_eq!(outcome, EditOutcome::Duplicate);
@@ -538,7 +557,7 @@ fn b46_fallback_edit_redelivery_publishes_after_an_interrupted_publish() {
     );
     // No clear_pending_publish call: the publish never reached the hub.
     let (outcome, snapshot, seq) = store
-        .apply_edit_delivery_snapshot(
+        .apply_edit_delivery_snapshot_from(
             &session,
             &chat,
             &MessageId("m1".to_owned()),
@@ -547,6 +566,7 @@ fn b46_fallback_edit_redelivery_publishes_after_an_interrupted_publish() {
             Some(200_000),
             MessageKind::Text,
             None,
+            &author(&chat),
         )
         .unwrap();
     assert_eq!(outcome, EditOutcome::Duplicate);
@@ -567,7 +587,7 @@ fn b46_fallback_edit_redelivery_publishes_after_an_interrupted_publish() {
         )
         .unwrap();
     let (outcome, snapshot, _seq) = store
-        .apply_edit_delivery_snapshot(
+        .apply_edit_delivery_snapshot_from(
             &session,
             &chat,
             &MessageId("m1".to_owned()),
@@ -576,6 +596,7 @@ fn b46_fallback_edit_redelivery_publishes_after_an_interrupted_publish() {
             Some(200_000),
             MessageKind::Text,
             None,
+            &author(&chat),
         )
         .unwrap();
     assert_eq!(outcome, EditOutcome::Duplicate);

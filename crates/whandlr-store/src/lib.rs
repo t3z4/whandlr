@@ -127,6 +127,34 @@ pub enum EditOutcome {
     Duplicate,
     /// The target is not stored.
     Missing,
+    /// The edit sender is not the stored message's author: the
+    /// edit is refused, nothing changed, and no edit alias was
+    /// recorded for it. Only the author bound entry points
+    /// return this; the trusted local entry points never do.
+    Refused,
+}
+
+/// The sender of one inbound edit delivery, as the protocol
+/// reported it: the sender JID, its alternate LID or phone
+/// number form when the delivery carries one, and whether the
+/// account itself sent the edit. An inbound edit may only
+/// modify a stored message whose author is this sender, in
+/// either identity form the store knows for them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditAuthor {
+    pub sender_jid: Jid,
+    pub sender_alt: Option<Jid>,
+    pub is_from_me: bool,
+}
+
+impl EditAuthor {
+    pub fn from_message(message: &NormalizedMessage) -> Self {
+        Self {
+            sender_jid: message.sender_jid.clone(),
+            sender_alt: message.sender_alt.clone(),
+            is_from_me: message.is_from_me,
+        }
+    }
 }
 
 /// The content fields of the stored row as one edit's own
@@ -863,6 +891,115 @@ fn canonical_chat_conn(conn: &Connection, session: &str, chat: &Jid) -> Jid {
         Some(pn) => pn,
         None => chat.clone(),
     }
+}
+
+/// Every identity form the store knows for one JID: the JID
+/// itself, plus the phone number form when it is a LID with a
+/// recorded pairing, or every recorded LID form when it is a
+/// phone number. This is the same pairing knowledge the thread
+/// merge uses, so an author known under both forms matches in
+/// either, and a form with no recorded pairing matches only
+/// itself.
+fn identity_forms(conn: &Connection, session: &str, jid: &Jid) -> Vec<String> {
+    let mut forms = vec![jid.as_str().to_owned()];
+    match jid.kind() {
+        JidKind::Lid => {
+            if let Ok(pn) = conn.query_row(
+                "SELECT pn FROM lid_pn_map WHERE session = ?1 AND lid = ?2",
+                params![session, jid.as_str()],
+                |row| row.get::<_, String>(0),
+            ) {
+                forms.push(pn);
+            }
+        }
+        JidKind::User => {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT lid FROM lid_pn_map WHERE session = ?1 AND pn = ?2",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![session, jid.as_str()], |row| {
+                    row.get::<_, String>(0)
+                }) {
+                    for lid in rows.flatten() {
+                        forms.push(lid);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    forms
+}
+
+/// Whether an inbound edit's sender is the author of one stored
+/// row. Direction must agree first: an edit the account sent
+/// can only modify a message the account sent, and an incoming
+/// edit can never modify one. Two account sent forms always
+/// match, whatever identity form each arrived under. Otherwise
+/// the sender forms (the sender JID and its alternate, each
+/// expanded through the recorded pairings) must share a form
+/// with the stored sender's expanded forms.
+fn edit_author_matches(
+    conn: &Connection,
+    session: &str,
+    stored_sender: &str,
+    stored_from_me: bool,
+    author: &EditAuthor,
+) -> bool {
+    if author.is_from_me != stored_from_me {
+        return false;
+    }
+    if author.is_from_me {
+        return true;
+    }
+    let mut author_forms = identity_forms(conn, session, &author.sender_jid);
+    if let Some(alt) = &author.sender_alt {
+        author_forms.extend(identity_forms(conn, session, alt));
+    }
+    let stored_forms = match Jid::parse(stored_sender) {
+        Ok(stored) => identity_forms(conn, session, &stored),
+        Err(_) => vec![stored_sender.to_owned()],
+    };
+    author_forms.iter().any(|form| stored_forms.contains(form))
+}
+
+/// Whether any of the candidate rows an edit could modify or
+/// recover belongs to a different author than the edit sender.
+/// The candidates are every row the edit names: the address it
+/// arrived under, the row that address resolves to, and the
+/// row its edit id alias already names. A candidate that is
+/// not stored proves nothing and is skipped, so an edit that
+/// precedes its original still reaches the fallback, which
+/// stores it under the edit sender's own name. The caller runs
+/// this inside the transaction that would apply the edit,
+/// before any write, so a refusal changes nothing.
+fn edit_refused_for_author(
+    conn: &Connection,
+    session: &str,
+    chat: &str,
+    candidate_ids: &[&str],
+    author: &EditAuthor,
+) -> Result<bool, StoreError> {
+    let mut seen: Vec<&str> = Vec::new();
+    for id in candidate_ids {
+        if seen.contains(id) {
+            continue;
+        }
+        seen.push(id);
+        let stored: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT sender_jid, is_from_me FROM messages \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                params![session, chat, id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok();
+        if let Some((sender, from_me)) = stored {
+            if !edit_author_matches(conn, session, &sender, from_me != 0, author) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Move every stored row of a LID thread into its phone number
@@ -4940,6 +5077,46 @@ impl Store {
         let stored_edit_id: Option<&str> = edit_id
             .filter(|id| id.0.as_str() != msg.id.0.as_str() && id.0.as_str() != target_id)
             .map(|id| id.0.as_str());
+        // Author binding, the same rule the delivery entry
+        // points enforce: the fallback message is the edit
+        // delivery itself, so its sender is the edit author,
+        // and a target row that appeared since the caller's
+        // miss (or an alias row its edit id already names) may
+        // only be modified by that author. The pairings staged
+        // above are already visible, so a sender known under
+        // both identity forms matches in either. A refusal
+        // returns before any write and drops the transaction,
+        // so the staged pairings roll back with it, exactly as
+        // the other refusals in this function behave. A target
+        // that is still not stored refuses nothing: the edit
+        // is stored under the sender's own name below.
+        {
+            let author = EditAuthor::from_message(msg);
+            let alias_target: Option<String> = match edit_id {
+                Some(id) if id.0 != msg.id.0 => tx
+                    .query_row(
+                        "SELECT canonical_id FROM message_aliases \
+                         WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+                        params![session.as_str(), chat_jid.as_str(), id.0],
+                        |row| row.get(0),
+                    )
+                    .ok(),
+                _ => None,
+            };
+            let mut candidates: Vec<&str> = vec![target_id, msg.id.0.as_str()];
+            if let Some(alias_target) = alias_target.as_deref() {
+                candidates.push(alias_target);
+            }
+            if edit_refused_for_author(
+                &tx,
+                session.as_str(),
+                chat_jid.as_str(),
+                &candidates,
+                &author,
+            )? {
+                return Ok((false, None, 0));
+            }
+        }
         // Recheck the edit ordering guard inside this transaction:
         // the caller's target miss and this write are separate
         // store operations, so another writer may have landed this
@@ -6111,6 +6288,7 @@ impl Store {
         media_update: Option<(MessageKind, Option<&MediaMeta>)>,
         delivery_aware: bool,
         want_snapshot: bool,
+        author: Option<&EditAuthor>,
     ) -> Result<(EditOutcome, Option<EditSnapshot>, i64), StoreError> {
         // The media an applied edit carries, serialized before the
         // transaction opens: an edit delivery that describes the
@@ -6205,6 +6383,44 @@ impl Store {
         } else {
             edit_id
         };
+        // Author binding for inbound deliveries: the edit may
+        // only modify or recover a row its sender authored. The
+        // check runs here, inside the applying transaction and
+        // before every write below (the literal recovery, the
+        // alias recording, the duplicate recovery, and the
+        // apply itself), against every row this edit names: the
+        // address it arrived under, the row that address
+        // resolves to, and the row its edit id alias already
+        // names, so a non-author delivery cannot replace
+        // another member's body, kind, or media, cannot record
+        // its edit id as an alias of their message, and cannot
+        // collect their pending announcement. A target that is
+        // not stored refuses nothing here; the caller fallback
+        // stores such an edit under the sender's own name and
+        // rechecks there. The trusted local entry points pass
+        // no author and skip this, exactly as they skip the
+        // delivery form normalization above.
+        if let Some(author) = author {
+            let alias_target: Option<String> = match edit_id {
+                Some(id) => tx
+                    .query_row(
+                        "SELECT canonical_id FROM message_aliases \
+                         WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+                        params![session.as_str(), chat.as_str(), id.0],
+                        |row| row.get(0),
+                    )
+                    .ok(),
+                None => None,
+            };
+            let mut candidates: Vec<&str> = vec![original_id.0.as_str(), target.0.as_str()];
+            if let Some(alias_target) = alias_target.as_deref() {
+                candidates.push(alias_target);
+            }
+            if edit_refused_for_author(&tx, session.as_str(), chat.as_str(), &candidates, author)?
+            {
+                return Ok((EditOutcome::Refused, None, 0));
+            }
+        }
         // A keyed same-id retry whose address has since become
         // an alias for another row is recognised here, before
         // the ordering guard below can refuse it as stale
@@ -7571,6 +7787,7 @@ impl Store {
                 None,
                 false,
                 false,
+                None,
             )?
             .0
             != EditOutcome::Missing)
@@ -7599,6 +7816,7 @@ impl Store {
                 None,
                 false,
                 false,
+                None,
             )?
             .0)
     }
@@ -7610,12 +7828,13 @@ impl Store {
     /// so the stored message is the message the delivery
     /// announced. A delivery with no media description leaves the
     /// stored kind and media untouched. A refused edit (stale or
-    /// duplicate) changes nothing, media included. The session
-    /// layer routes every readable inbound edit through here,
-    /// because its deliveries carry the edited message's media
-    /// description for media messages.
+    /// duplicate) changes nothing, media included. This entry
+    /// point carries no edit sender and performs no author
+    /// check, so it is crate internal mechanics only: inbound
+    /// deliveries go through `apply_edit_delivery_from`, which
+    /// binds the edit to its sender.
     #[allow(clippy::too_many_arguments)]
-    pub fn apply_edit_delivery(
+    pub(crate) fn apply_edit_delivery(
         &self,
         session: &SessionId,
         chat: &Jid,
@@ -7637,6 +7856,7 @@ impl Store {
                 Some((kind, media)),
                 true,
                 false,
+                None,
             )?
             .0)
     }
@@ -7656,7 +7876,7 @@ impl Store {
     /// sequence on a duplicate recovery, and 0 when no row was
     /// applied and nothing was recovered.
     #[allow(clippy::too_many_arguments)]
-    pub fn apply_edit_delivery_snapshot(
+    pub(crate) fn apply_edit_delivery_snapshot(
         &self,
         session: &SessionId,
         chat: &Jid,
@@ -7677,6 +7897,76 @@ impl Store {
             Some((kind, media)),
             true,
             true,
+            None,
+        )
+    }
+
+    /// `apply_edit_delivery` bound to the edit's sender: the
+    /// session layer routes every readable inbound edit through
+    /// here (or its snapshot form), because its deliveries
+    /// carry the edited message's media description for media
+    /// messages and the sender the protocol reported. The edit
+    /// applies only when that sender authored the stored
+    /// target, in either identity form the store knows for
+    /// them; a non-author edit returns `EditOutcome::Refused`
+    /// and changes nothing, alias included.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_edit_delivery_from(
+        &self,
+        session: &SessionId,
+        chat: &Jid,
+        original_id: &MessageId,
+        new_body: &str,
+        edit_id: Option<&MessageId>,
+        edit_ts: Option<i64>,
+        kind: MessageKind,
+        media: Option<&MediaMeta>,
+        author: &EditAuthor,
+    ) -> Result<EditOutcome, StoreError> {
+        Ok(self
+            .apply_edit_inner(
+                session,
+                chat,
+                original_id,
+                new_body,
+                edit_id,
+                edit_ts,
+                Some((kind, media)),
+                true,
+                false,
+                Some(author),
+            )?
+            .0)
+    }
+
+    /// `apply_edit_delivery_from` with the applied row, under
+    /// the same contract as `apply_edit_delivery_snapshot`: a
+    /// refused non-author edit carries no snapshot and a zero
+    /// sequence, so nothing about it can be announced.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_edit_delivery_snapshot_from(
+        &self,
+        session: &SessionId,
+        chat: &Jid,
+        original_id: &MessageId,
+        new_body: &str,
+        edit_id: Option<&MessageId>,
+        edit_ts: Option<i64>,
+        kind: MessageKind,
+        media: Option<&MediaMeta>,
+        author: &EditAuthor,
+    ) -> Result<(EditOutcome, Option<EditSnapshot>, i64), StoreError> {
+        self.apply_edit_inner(
+            session,
+            chat,
+            original_id,
+            new_body,
+            edit_id,
+            edit_ts,
+            Some((kind, media)),
+            true,
+            true,
+            Some(author),
         )
     }
 
@@ -9718,6 +10008,223 @@ mod tests {
             "an unregistered session is absent in the read-only check"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_edit_delivery_from_refuses_a_non_author_edit() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        let mut original = msg("m1", &chat, &sender, 100, Some("old caption"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(100),
+            file_name: None,
+        });
+        store.upsert_message(&session, &original).unwrap();
+        let forged_media = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        };
+        let non_author = EditAuthor {
+            sender_jid: other.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let (outcome, snapshot, seq) = store
+            .apply_edit_delivery_snapshot_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "forged caption",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(200_000),
+                MessageKind::Image,
+                Some(&forged_media),
+                &non_author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Refused);
+        assert!(snapshot.is_none(), "a refused edit carries no snapshot");
+        assert_eq!(seq, 0);
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("old caption"));
+        assert_eq!(fetched.media, original.media);
+        assert!(
+            store
+                .get_message(&session, &chat, &MessageId("edit-1".to_owned()))
+                .unwrap()
+                .is_none(),
+            "a refused edit id must not resolve as an alias"
+        );
+        // The same edit from the author applies.
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "author caption",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(200_000),
+                MessageKind::Image,
+                Some(&forged_media),
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("author caption"));
+    }
+
+    #[test]
+    fn apply_edit_delivery_from_binds_own_messages_to_the_account() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        // A message the account sent in the group.
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &chat, &sender, 100, Some("own wording"), true),
+            )
+            .unwrap();
+        // Another member's edit of it is refused even when the
+        // sender form matches the stored sender: direction
+        // disagrees.
+        let member = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "forged wording",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &member,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Refused);
+        // The account's own edit from another device applies,
+        // whatever identity form it arrives under.
+        let own_lid = Jid::parse("27170734866654@lid").unwrap();
+        let own = EditAuthor {
+            sender_jid: own_lid,
+            sender_alt: None,
+            is_from_me: true,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "own edited wording",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &own,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        // And the account cannot edit a member's message either.
+        store
+            .upsert_message(
+                &session,
+                &msg("m2", &chat, &sender, 100, Some("member wording"), false),
+            )
+            .unwrap();
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m2".to_owned()),
+                "account forged wording",
+                Some(&MessageId("edit-3".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &own,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Refused);
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m2".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("member wording"));
+    }
+
+    #[test]
+    fn upsert_edited_message_refuses_a_non_author_fallback() {
+        let Some((store, session, chat, sender)) = fixtures() else {
+            return;
+        };
+        let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &chat, &sender, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        // The fallback shape: the edited body under the target
+        // id, sent by another member. The row already exists,
+        // so the fallback must refuse instead of applying over
+        // the author's message.
+        let mut fallback = msg("m1", &chat, &other, 200, Some("forged wording"), false);
+        fallback.edit_timestamp_ms = Some(200_000);
+        let (stored, snapshot, seq) = store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        assert!(!stored, "a non-author fallback must not store");
+        assert!(snapshot.is_none());
+        assert_eq!(seq, 0);
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("original wording"));
+        // The author's fallback over the same row still applies.
+        let mut fallback = msg("m1", &chat, &sender, 200, Some("author wording"), false);
+        fallback.edit_timestamp_ms = Some(200_000);
+        let (stored, _snapshot, _seq) = store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-2".to_owned())),
+            )
+            .unwrap();
+        assert!(stored, "the author fallback must store");
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("author wording"));
     }
 
     #[test]

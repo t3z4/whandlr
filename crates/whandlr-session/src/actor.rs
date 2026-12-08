@@ -553,7 +553,11 @@ type PersistedMessage = (NormalizedMessage, Option<MessageId>, i64, Jid);
 /// bodyless edit can be the delivery that merges the threads.
 /// Edits are applied with the delivery's own stanza timestamp as
 /// the ordering key, so an edit that was made earlier cannot
-/// overwrite a later edit whichever path persists it first.
+/// overwrite a later edit whichever path persists it first. An
+/// edit applies only when its sender authored the stored
+/// target: a non-author edit delivery is refused whole, with
+/// nothing stored and nothing published, whichever legacy form
+/// (protocol envelope or stanza attribute) it arrived in.
 /// Returns the message to publish, or `None` when nothing may be
 /// published (a bodyless edit, a delivery the store refused, or a
 /// duplicate whose row owes no announcement). A duplicate whose
@@ -646,9 +650,14 @@ fn persist_incoming_message_impl(
         // leaves the stored kind and media standing, and the
         // event announces those, not the form the delivery
         // arrived in, and never a later edit's content picked up
-        // by a separate read.
+        // by a separate read. The delivery sender rides along
+        // as the edit author: the store applies the edit only
+        // when that sender authored the stored target, so a
+        // non-author edit delivery cannot replace another
+        // member's body.
+        let author = whandlr_store::EditAuthor::from_message(message);
         let (outcome, snapshot, seq) = if want_snapshot {
-            store.apply_edit_delivery_snapshot(
+            store.apply_edit_delivery_snapshot_from(
                 session,
                 &message.chat_jid,
                 edit_of,
@@ -657,10 +666,11 @@ fn persist_incoming_message_impl(
                 Some(message.edit_order_key()),
                 message.kind,
                 message.media.as_ref(),
+                &author,
             )?
         } else {
             (
-                store.apply_edit_delivery(
+                store.apply_edit_delivery_from(
                     session,
                     &message.chat_jid,
                     edit_of,
@@ -669,6 +679,7 @@ fn persist_incoming_message_impl(
                     Some(message.edit_order_key()),
                     message.kind,
                     message.media.as_ref(),
+                    &author,
                 )?,
                 None,
                 0,
@@ -705,6 +716,19 @@ fn persist_incoming_message_impl(
             // and the redelivery publishes exactly that stored
             // content, never the redelivered body.
             whandlr_store::EditOutcome::Stale => return Ok(None),
+            // A non-author edit is refused whole: nothing was
+            // stored, nothing is published, and the fallback
+            // below must not store the forged body under the
+            // target id either.
+            whandlr_store::EditOutcome::Refused => {
+                tracing::warn!(
+                    session = %session,
+                    target = %edit_of.0,
+                    sender = %message.sender_jid,
+                    "incoming edit sender is not the stored message author; edit refused"
+                );
+                return Ok(None);
+            }
             whandlr_store::EditOutcome::Duplicate => {
                 // The chat is looked up after the edit's persist
                 // returns, as on the applied path above.
