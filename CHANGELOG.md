@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ fix a daemon token mint committing before its audit row, so a failed audit write returned a usable credential with no row: the token and its `token_create` row now commit in one transaction, and a failed audit write rolls the mint back, reports an error, and returns no raw token
 + fix a local owner change committing before its audit row, so a failed audit write left the owner changed with no row and a retry could not reconstruct the previous owner: the change and its `owner_change` row now commit in one transaction on both the daemon and offline paths, and a failed audit write rolls the change back and reports an error
 + fix a text retry overwriting the alias target when the same-key media write that kept its text landing carried a distinct edit id: the literal match now applies the latest-writer id and address checks only when the retained landing does not identify the retry
 + fix a text retry overwriting the alias target or recovering the literal row instead of its pending target when a media write at the same caption and key through another address recorded itself as the latest writer while keeping the text landing: a retained landing now identifies the retry by its own address and edit id in both the literal match and the target check, while media retries keep the latest-writer checks
