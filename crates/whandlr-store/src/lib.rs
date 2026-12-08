@@ -1403,7 +1403,8 @@ fn retain_unproven_claim_full(
         )
         .map(|found| found != 0)
         .unwrap_or(false)
-    }) && (media_edit_id.is_none() || alias_exists(conn, session, chat, media_edit_id, target));
+    }) && (media_edit_id.is_none()
+        || alias_exists(conn, session, chat, media_edit_id, target));
     let (edit_id, body, caption_order_key) = if superseded
         && body.is_some()
         && body == media_body
@@ -15447,7 +15448,9 @@ mod tests {
                 file_name: None,
             });
             edit.edit_timestamp_ms = Some(200_000);
-            store.upsert_edited_message_snapshot(&session, &edit, None).unwrap();
+            store
+                .upsert_edited_message_snapshot(&session, &edit, None)
+                .unwrap();
         }
         {
             let conn = store.lock();
