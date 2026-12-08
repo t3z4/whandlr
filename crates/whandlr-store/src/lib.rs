@@ -299,6 +299,7 @@ type LiteralRow = (
     Option<String>,
     Option<i64>,
     Option<String>,
+    i64,
 );
 
 /// Whether the literal row a no-id delivery addresses still holds
@@ -360,7 +361,7 @@ fn literal_row_matches_delivery(
     use rusqlite::OptionalExtension;
     let literal: Option<LiteralRow> = tx
         .query_row(
-            "SELECT body, kind, media_json, body_ts, edited, body_edit_id, edit_keyed, body_address, edit_payload_hash, edit_payload_ts, body_payload_hash FROM messages \
+            "SELECT body, kind, media_json, body_ts, edited, body_edit_id, edit_keyed, body_address, edit_payload_hash, edit_payload_ts, body_payload_hash, body_text_landed FROM messages \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
             params![session.as_str(), chat.as_str(), original_id.0],
             |row| {
@@ -376,6 +377,7 @@ fn literal_row_matches_delivery(
                     row.get(8)?,
                     row.get(9)?,
                     row.get(10)?,
+                    row.get(11)?,
                 ))
             },
         )
@@ -392,6 +394,7 @@ fn literal_row_matches_delivery(
         literal_payload_hash,
         literal_payload_ts,
         literal_body_payload_hash,
+        literal_text_landed,
     )) = literal
     else {
         return Ok(false);
@@ -419,8 +422,15 @@ fn literal_row_matches_delivery(
     // different delivery, so matching it would drop a first
     // text edit through the alias as a replay. A NULL writer
     // payload is a text-form write or a legacy row whose
-    // writer was never recorded, and still matches.
-    if !matches!(media_update, Some((_, Some(_)))) && literal_body_payload_hash.is_some() {
+    // writer was never recorded, and still matches. So does
+    // a recorded text landing at this body and key: a media
+    // write at the same caption and key replaced the writer
+    // form, but the text delivery landed too, and its retry
+    // stops here instead of rewriting the alias target.
+    if !matches!(media_update, Some((_, Some(_))))
+        && literal_body_payload_hash.is_some()
+        && literal_text_landed == 0
+    {
         return Ok(false);
     }
     // A media-bearing delivery must prove the literal row
@@ -544,6 +554,7 @@ CREATE TABLE IF NOT EXISTS messages (
     body_address TEXT,
     body_edit_id TEXT,
     body_payload_hash TEXT,
+    body_text_landed INTEGER NOT NULL DEFAULT 0,
     edit_payload_hash TEXT,
     edit_payload_ts INTEGER,
     edit_keyed INTEGER,
@@ -976,6 +987,9 @@ fn merge_lid_thread(
              body_payload_hash = (\
              SELECT dup.body_payload_hash FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
+             body_text_landed = (\
+             SELECT dup.body_text_landed FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
              kind = CASE WHEN (\
              SELECT dup.media_from_edit FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 THEN (\
@@ -1280,6 +1294,21 @@ fn merge_lid_thread(
              LIMIT 1), \
              body_payload_hash = (\
              SELECT cand.body_payload_hash FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1), \
+             body_text_landed = (\
+             SELECT cand.body_text_landed FROM messages AS cand \
              WHERE cand.session = ?1 AND cand.id = messages.id \
                AND (cand.edited = 0 \
                     OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
@@ -1950,10 +1979,10 @@ fn merge_lid_thread(
         "INSERT OR IGNORE INTO messages \
          (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
           is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid, body_ts, \
-          edit_payload_hash, edit_payload_ts, media_from_edit, pending_publish, body_address, body_edit_id, body_payload_hash) \
+          edit_payload_hash, edit_payload_ts, media_from_edit, pending_publish, body_address, body_edit_id, body_payload_hash, body_text_landed) \
          SELECT session, ?3, id, sender_jid, ts, kind, body, media_json, \
           is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid, body_ts, \
-          edit_payload_hash, edit_payload_ts, media_from_edit, 1, body_address, body_edit_id, body_payload_hash \
+          edit_payload_hash, edit_payload_ts, media_from_edit, 1, body_address, body_edit_id, body_payload_hash, body_text_landed \
          FROM messages WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid, pn],
     )?;
@@ -2554,6 +2583,17 @@ impl Store {
         // it while leaving the body key and writer intact, so
         // the body write's own form is recorded beside it.
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN body_payload_hash TEXT", []);
+        // Whether a text-form delivery also wrote the current
+        // body at its current key: a media write at the same
+        // caption and key replaces the recorded writer form,
+        // but the text delivery still landed, and its retry
+        // must stop at this row instead of following an alias
+        // to another row and rewriting it. Rows from before
+        // this column keep the unproven reading.
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN body_text_landed INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         // The keyed flag on superseded_edits, which databases
         // created before it existed do not have yet: records
         // written before the flag existed carry only the
@@ -2835,7 +2875,7 @@ impl Store {
         // here instead of leaving a store whose edit writes all
         // fail: preparing a select of the columns errors when
         // any of them is missing.
-        conn.prepare("SELECT edit_payload_hash, edit_payload_ts, edit_keyed, media_from_edit, media_legacy, legacy_key, pending_publish, body_address, body_edit_id, body_payload_hash FROM messages")?;
+        conn.prepare("SELECT edit_payload_hash, edit_payload_ts, edit_keyed, media_from_edit, media_legacy, legacy_key, pending_publish, body_address, body_edit_id, body_payload_hash, body_text_landed FROM messages")?;
         // The ALTERs above ignore their results (a failure
         // usually means the column is already present), but an
         // open must not succeed with a column the rest of the
@@ -4836,7 +4876,8 @@ impl Store {
                          media_from_edit = 1, media_legacy = 0, \
                          body_address = CASE WHEN ?10 = 1 THEN body_address ELSE ?11 END, \
                          body_edit_id = CASE WHEN ?10 = 1 THEN body_edit_id ELSE ?12 END, \
-                         body_payload_hash = CASE WHEN ?10 = 1 THEN body_payload_hash ELSE ?13 END \
+                         body_payload_hash = CASE WHEN ?10 = 1 THEN body_payload_hash ELSE ?13 END, \
+                         body_text_landed = CASE WHEN ?10 = 1 THEN body_text_landed WHEN body = ?4 AND body_ts = ?5 THEN body_text_landed ELSE 0 END \
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                         params![
                             session.as_str(),
@@ -4953,7 +4994,8 @@ impl Store {
                             "UPDATE messages SET body = ?4, edited = 1, \
                              edit_ts = MAX(edit_ts, ?5), body_ts = ?5, \
                              edit_keyed = CASE WHEN ?6 = 1 THEN 1 ELSE edit_keyed END, \
-                             body_address = ?7, body_edit_id = ?8, body_payload_hash = ?9 \
+                             body_address = ?7, body_edit_id = ?8, \
+                             body_payload_hash = CASE WHEN body = ?4 AND body_ts = ?5 THEN body_payload_hash ELSE ?9 END, body_text_landed = 1 \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                             params![
                                 session.as_str(),
@@ -4972,7 +5014,8 @@ impl Store {
                             "UPDATE messages SET body = ?4, edited = 1, \
                              edit_ts = MAX(edit_ts, ?5), body_ts = ?5, edit_keyed = ?6, \
                              edit_payload_hash = NULL, edit_payload_ts = NULL, media_legacy = 0, \
-                             body_address = ?7, body_edit_id = ?8, body_payload_hash = ?9 \
+                             body_address = ?7, body_edit_id = ?8, \
+                             body_payload_hash = CASE WHEN body = ?4 AND body_ts = ?5 THEN body_payload_hash ELSE ?9 END, body_text_landed = 1 \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                             params![
                                 session.as_str(),
@@ -5001,8 +5044,8 @@ impl Store {
                 "INSERT INTO messages \
                  (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
                   is_from_me, quoted_id, read_flag, edited, edit_ts, body_ts, \
-                  edit_payload_hash, edit_payload_ts, media_from_edit, edit_keyed, body_address, body_edit_id, body_payload_hash) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12, ?13, ?12, ?14, ?15, ?16, ?17, ?18)",
+                  edit_payload_hash, edit_payload_ts, media_from_edit, edit_keyed, body_address, body_edit_id, body_payload_hash, body_text_landed) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12, ?13, ?12, ?14, ?15, ?16, ?17, ?18, ?19)",
                 params![
                     session.as_str(),
                     chat_jid.as_str(),
@@ -5022,6 +5065,7 @@ impl Store {
                     msg.id.0.as_str(),
                     stored_edit_id,
                     delivery_payload_hash,
+                    i64::from(msg.media.is_none()),
                 ],
             )?;
         }
@@ -5399,7 +5443,7 @@ impl Store {
                     // still feeds.
                     let target_written_by_this_delivery: bool = tx
                         .query_row(
-                            "SELECT body_address, body_ts, body_edit_id, body, kind, media_json, edit_keyed, body_payload_hash FROM messages \
+                            "SELECT body_address, body_ts, body_edit_id, body, kind, media_json, edit_keyed, body_payload_hash, body_text_landed FROM messages \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                             params![session.as_str(), chat.as_str(), target.0],
                             |row| {
@@ -5412,6 +5456,7 @@ impl Store {
                                     row.get::<_, Option<String>>(5)?,
                                     row.get::<_, Option<i64>>(6)?,
                                     row.get::<_, Option<String>>(7)?,
+                                    row.get::<_, i64>(8)?,
                                 ))
                             },
                         )
@@ -5426,6 +5471,7 @@ impl Store {
                                 written_media,
                                 written_keyed,
                                 written_body_payload_hash,
+                                written_text_landed,
                             )| {
                                 address.as_deref() == Some(original_id.0.as_str())
                                     && written_key == key
@@ -5451,6 +5497,7 @@ impl Store {
                                                 == delivery_payload_hash.as_deref()
                                         } else {
                                             written_body_payload_hash.is_none()
+                                                || written_text_landed != 0
                                         }
                                     }
                             },
@@ -6319,7 +6366,8 @@ impl Store {
                 "UPDATE messages SET body = ?4, edited = 1, edit_ts = ?5, body_ts = ?6, \
                  kind = ?7, media_json = ?8, edit_payload_hash = ?9, \
                  edit_payload_ts = ?10, edit_keyed = ?11, media_from_edit = 1, media_legacy = 0, \
-                 body_address = ?12, body_edit_id = ?13, body_payload_hash = ?14 \
+                 body_address = ?12, body_edit_id = ?13, body_payload_hash = ?14, \
+                 body_text_landed = CASE WHEN body = ?4 AND body_ts = ?6 THEN body_text_landed ELSE 0 END \
                  WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                 params![
                     session.as_str(),
@@ -6357,7 +6405,8 @@ impl Store {
                         "UPDATE messages SET body = ?4, edited = 1, edit_ts = ?5, body_ts = CASE WHEN ?7 = 1 THEN ?6 ELSE body_ts END, \
                          edit_keyed = CASE WHEN ?7 = 1 THEN 1 ELSE edit_keyed END, \
                          body_address = CASE WHEN ?7 = 1 THEN ?8 ELSE body_address END, body_edit_id = CASE WHEN ?7 = 1 THEN ?9 ELSE body_edit_id END, \
-                         body_payload_hash = CASE WHEN ?7 = 1 THEN NULL ELSE body_payload_hash END \
+                         body_payload_hash = CASE WHEN ?7 = 1 AND body_ts != ?6 THEN NULL ELSE body_payload_hash END, \
+                         body_text_landed = CASE WHEN ?7 = 1 THEN 1 ELSE body_text_landed END \
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                         params![
                             session.as_str(),
@@ -6375,7 +6424,7 @@ impl Store {
                     tx.execute(
                         "UPDATE messages SET body = ?4, edited = 1, edit_ts = ?5, body_ts = ?6, \
                          edit_keyed = ?7, edit_payload_hash = NULL, edit_payload_ts = NULL, \
-                         media_legacy = 0, body_address = ?8, body_edit_id = ?9, body_payload_hash = NULL \
+                         media_legacy = 0, body_address = ?8, body_edit_id = ?9, body_payload_hash = NULL, body_text_landed = 1 \
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                         params![
                             session.as_str(),
@@ -18744,7 +18793,9 @@ mod tests {
                 .0,
             EditOutcome::Applied
         );
-        // The text edit writes A at the same key on e2.
+        // The text edit at the same key is already a duplicate
+        // of the accepted delivery, so it writes nothing and
+        // the media form evidence stands.
         assert_eq!(
             store
                 .apply_edit_delivery_snapshot(
@@ -18759,7 +18810,7 @@ mod tests {
                 )
                 .unwrap()
                 .0,
-            EditOutcome::Applied
+            EditOutcome::Duplicate
         );
         // An edit of m2 addressed with e2 as its edit id makes
         // e2 an alias for m2 and leaves m2 holding B.
