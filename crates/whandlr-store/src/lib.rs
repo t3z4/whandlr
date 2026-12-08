@@ -1713,6 +1713,7 @@ fn apply_deferred_claim(
             0,
             None,
             None,
+            None,
         )
     });
     let media_eligible = claim.media_json.is_some()
