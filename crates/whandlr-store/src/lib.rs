@@ -127,6 +127,43 @@ pub enum EditOutcome {
     Duplicate,
     /// The target is not stored.
     Missing,
+    /// The edit sender is not the stored message's author: the
+    /// edit is refused, nothing changed, and no edit alias was
+    /// recorded for it. Only the author bound entry points
+    /// return this; the trusted local entry points never do.
+    Refused,
+    /// The edit conflicts with a fallback row whose authorship
+    /// the original has not arbitrated yet, so neither claimant
+    /// is proven: the edit is retained as a claim for the
+    /// arbitration instead of being refused, and nothing is
+    /// published. The original's arrival applies the claim when
+    /// its sender authored the original and discards it
+    /// otherwise. Only the author bound entry points return
+    /// this.
+    Deferred,
+}
+
+/// The sender of one inbound edit delivery, as the protocol
+/// reported it: the sender JID, its alternate LID or phone
+/// number form when the delivery carries one, and whether the
+/// account itself sent the edit. An inbound edit may only
+/// modify a stored message whose author is this sender, in
+/// either identity form the store knows for them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditAuthor {
+    pub sender_jid: Jid,
+    pub sender_alt: Option<Jid>,
+    pub is_from_me: bool,
+}
+
+impl EditAuthor {
+    pub fn from_message(message: &NormalizedMessage) -> Self {
+        Self {
+            sender_jid: message.sender_jid.clone(),
+            sender_alt: message.sender_alt.clone(),
+            is_from_me: message.is_from_me,
+        }
+    }
 }
 
 /// The content fields of the stored row as one edit's own
@@ -146,6 +183,12 @@ pub struct EditSnapshot {
     pub body: Option<String>,
     pub kind: MessageKind,
     pub media: Option<MediaMeta>,
+    /// The row was inserted by an edit that arrived before its
+    /// original, so the edit sender's authorship is unproven
+    /// until the original arbitrates: the caller must not
+    /// publish the row while this stands, because the edit may
+    /// be a non-author forgery claiming the target id.
+    pub author_unproven: bool,
 }
 
 /// One row of the merge's legacy discard scan: the losing
@@ -201,7 +244,7 @@ fn edit_snapshot(
     target: &str,
 ) -> Result<EditSnapshot, StoreError> {
     Ok(tx.query_row(
-        "SELECT body, kind, media_json FROM messages \
+        "SELECT body, kind, media_json, edit_author_unproven FROM messages \
          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
         params![session, chat_jid, target],
         |row| {
@@ -212,6 +255,7 @@ fn edit_snapshot(
                 body: row.get(0)?,
                 kind: kind_parse(&kind_raw),
                 media: media_raw.and_then(|text| serde_json::from_str::<MediaMeta>(&text).ok()),
+                author_unproven: row.get::<_, i64>(3)? != 0,
             })
         },
     )?)
@@ -228,7 +272,7 @@ fn edit_snapshot_opt(
     use rusqlite::OptionalExtension;
     Ok(conn
         .query_row(
-            "SELECT body, kind, media_json FROM messages \
+            "SELECT body, kind, media_json, edit_author_unproven FROM messages \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
             params![session, chat_jid, target],
             |row| {
@@ -239,6 +283,7 @@ fn edit_snapshot_opt(
                     body: row.get(0)?,
                     kind: kind_parse(&kind_raw),
                     media: media_raw.and_then(|text| serde_json::from_str::<MediaMeta>(&text).ok()),
+                    author_unproven: row.get::<_, i64>(3)? != 0,
                 })
             },
         )
@@ -545,6 +590,105 @@ pub enum StoreError {
     InvalidPath(String),
 }
 
+/// Whether a same-id delivery itself wrote the alias target
+/// row through the literal address: the address, the body's
+/// key, the delivery's identity, the content, and the payload
+/// all agree. Shared by the literal recovery below and its
+/// author check, so both judge the recovery row the same way.
+#[allow(clippy::too_many_arguments)]
+fn same_id_target_written_by_delivery(
+    tx: &Connection,
+    session: &SessionId,
+    chat: &Jid,
+    original_id: &MessageId,
+    target: &MessageId,
+    new_body: &str,
+    key: i64,
+    media_update: &Option<(MessageKind, Option<&MediaMeta>)>,
+    delivery_payload_hash: &Option<String>,
+) -> bool {
+    let written: bool = tx
+        .query_row(
+            "SELECT body_address, body_ts, body_edit_id, body, kind, media_json, edit_keyed, body_payload_hash, body_text_landed, body_text_edit_id, body_text_address FROM messages \
+             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+            params![session.as_str(), chat.as_str(), target.0],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                ))
+            },
+        )
+        .ok()
+        .is_some_and(
+            |(
+                address,
+                written_key,
+                written_edit_id,
+                written_body,
+                written_kind,
+                written_media,
+                written_keyed,
+                written_body_payload_hash,
+                written_text_landed,
+                written_text_edit_id,
+                written_text_address,
+            )| {
+                // The body write must match the retry delivery form:
+                // a text retry collects only a body a text delivery
+                // wrote, a media retry only a body a media delivery
+                // wrote. The latest media record cannot prove this:
+                // a captionless write can replace it while leaving the
+                // body key and writer intact. A retained text
+                // landing identifies the target by its own
+                // address and edit id: a media write at the
+                // same caption and key through another address
+                // records itself as the latest writer while
+                // keeping the landing, so the latest-writer
+                // address cannot be required of a text retry
+                // the landing names. Media retries keep the
+                // latest-writer checks.
+                let retry_has_media =
+                    matches!(&media_update, Some((_, Some(_))));
+                let landing_identifies = !retry_has_media
+                    && written_text_landed != 0
+                    && written_text_edit_id.is_none()
+                    && written_text_address.as_deref().is_none_or(|address| {
+                        address == original_id.0.as_str()
+                    });
+                let writer_identifies =
+                    address.as_deref() == Some(original_id.0.as_str())
+                        && written_edit_id.is_none()
+                        && if retry_has_media {
+                            written_body_payload_hash.as_deref()
+                                == delivery_payload_hash.as_deref()
+                        } else {
+                            written_body_payload_hash.is_none()
+                                || landing_identifies
+                        };
+                written_key == key
+                    && (written_keyed.unwrap_or(0) != 0 || written_key != 0)
+                    && written_body.as_deref() == Some(new_body)
+                    && delivery_media_matches(
+                        &written_kind,
+                        written_media.as_deref(),
+                        media_update,
+                    )
+                    && (writer_identifies || landing_identifies)
+            },
+        );
+    written
+}
+
 pub fn hash_token(raw: &str) -> String {
     let digest = Sha256::digest(raw.as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
@@ -627,6 +771,7 @@ CREATE TABLE IF NOT EXISTS messages (
     pending_publish INTEGER NOT NULL DEFAULT 0,
     pending_publish_seq INTEGER NOT NULL DEFAULT 0,
     pending_publish_repair INTEGER NOT NULL DEFAULT 0,
+    edit_author_unproven INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session, chat_jid, id)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_chat_ts
@@ -647,6 +792,26 @@ CREATE TABLE IF NOT EXISTS message_aliases (
     alias_id TEXT NOT NULL,
     canonical_id TEXT NOT NULL,
     PRIMARY KEY (session, chat_jid, alias_id)
+);
+CREATE TABLE IF NOT EXISTS unproven_edit_claims (
+    session TEXT NOT NULL,
+    chat_jid TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    author_key TEXT NOT NULL,
+    sender_jid TEXT NOT NULL,
+    sender_alt TEXT,
+    is_from_me INTEGER NOT NULL DEFAULT 0,
+    edit_id TEXT,
+    body TEXT,
+    kind TEXT,
+    media_json TEXT,
+    order_key INTEGER NOT NULL DEFAULT 0,
+    media_order_key INTEGER NOT NULL DEFAULT 0,
+    media_edit_id TEXT,
+    caption_order_key INTEGER NOT NULL DEFAULT 0,
+    media_body TEXT,
+    media_payload_hash TEXT,
+    PRIMARY KEY (session, chat_jid, target_id, author_key)
 );
 CREATE TABLE IF NOT EXISTS superseded_edits (
     session TEXT NOT NULL,
@@ -865,6 +1030,1132 @@ fn canonical_chat_conn(conn: &Connection, session: &str, chat: &Jid) -> Jid {
     }
 }
 
+/// The account level form of one JID: a phone number or LID
+/// sender can arrive qualified with a linked device component
+/// (`user:device@domain`), and the device is not part of the
+/// author identity, so it is stripped before any comparison
+/// or pairing lookup, exactly as the owner check strips it.
+/// Other JID kinds carry no device component and stand as
+/// they are.
+fn account_form(jid: &Jid) -> String {
+    match jid.kind() {
+        JidKind::User | JidKind::Lid => {
+            let account = jid.user_part().split(':').next().unwrap_or("");
+            let domain = jid.as_str().split('@').nth(1).unwrap_or("");
+            format!("{account}@{domain}")
+        }
+        _ => jid.as_str().to_owned(),
+    }
+}
+
+/// Every identity form the store knows for one JID: its
+/// account level form, plus the phone number form when it is
+/// a LID with a recorded pairing, or every recorded LID form
+/// when it is a phone number. This is the same pairing
+/// knowledge the thread merge uses, so an author known under
+/// both forms matches in either, and a form with no recorded
+/// pairing matches only itself.
+fn identity_forms(conn: &Connection, session: &str, jid: &Jid) -> Vec<String> {
+    let account = account_form(jid);
+    let mut forms = vec![account.clone()];
+    match jid.kind() {
+        JidKind::Lid => {
+            if let Ok(pn) = conn.query_row(
+                "SELECT pn FROM lid_pn_map WHERE session = ?1 AND lid = ?2",
+                params![session, account],
+                |row| row.get::<_, String>(0),
+            ) {
+                forms.push(match Jid::parse(&pn) {
+                    Ok(parsed) => account_form(&parsed),
+                    Err(_) => pn,
+                });
+            }
+        }
+        JidKind::User => {
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT lid FROM lid_pn_map WHERE session = ?1 AND pn = ?2")
+            {
+                if let Ok(rows) =
+                    stmt.query_map(params![session, account], |row| row.get::<_, String>(0))
+                {
+                    for lid in rows.flatten() {
+                        forms.push(match Jid::parse(&lid) {
+                            Ok(parsed) => account_form(&parsed),
+                            Err(_) => lid,
+                        });
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    forms
+}
+
+/// Whether an inbound edit's sender is the author of one stored
+/// row. Direction must agree first: an edit the account sent
+/// can only modify a message the account sent, and an incoming
+/// edit can never modify one. Two account sent forms always
+/// match, whatever identity form each arrived under. Otherwise
+/// the sender forms (the sender JID and its alternate, each
+/// expanded through the recorded pairings) must share a form
+/// with the stored sender's expanded forms.
+fn edit_author_matches(
+    conn: &Connection,
+    session: &str,
+    stored_sender: &str,
+    stored_from_me: bool,
+    author: &EditAuthor,
+) -> bool {
+    if author.is_from_me != stored_from_me {
+        return false;
+    }
+    if author.is_from_me {
+        return true;
+    }
+    let mut author_forms = identity_forms(conn, session, &author.sender_jid);
+    if let Some(alt) = &author.sender_alt {
+        author_forms.extend(identity_forms(conn, session, alt));
+    }
+    let stored_forms = match Jid::parse(stored_sender) {
+        Ok(stored) => identity_forms(conn, session, &stored),
+        Err(_) => vec![stored_sender.to_owned()],
+    };
+    author_forms.iter().any(|form| stored_forms.contains(form))
+}
+
+/// Whether any of the candidate rows an edit could modify or
+/// recover belongs to a different author than the edit sender.
+/// The candidates are every row the edit names: the address it
+/// arrived under, the row that address resolves to, and the
+/// row its edit id alias already names. A candidate that is
+/// not stored proves nothing and is skipped, so an edit that
+/// precedes its original still reaches the fallback, which
+/// stores it under the edit sender's own name. The caller runs
+/// this inside the transaction that would apply the edit,
+/// before any write, so a refusal changes nothing.
+fn edit_refused_for_author(
+    conn: &Connection,
+    session: &str,
+    chat: &str,
+    candidate_ids: &[&str],
+    author: &EditAuthor,
+) -> Result<bool, StoreError> {
+    use rusqlite::OptionalExtension;
+    let mut seen: Vec<&str> = Vec::new();
+    for id in candidate_ids {
+        if seen.contains(id) {
+            continue;
+        }
+        seen.push(id);
+        // Only a genuinely absent row skips the check: a row
+        // whose author metadata cannot decode propagates the
+        // error, so no caller writes or publishes an edit it
+        // could not authorize.
+        let stored: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT sender_jid, is_from_me FROM messages \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                params![session, chat, id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((sender, from_me)) = stored {
+            if !edit_author_matches(conn, session, &sender, from_me != 0, author) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether an author refusal is owed only to fallback rows
+/// whose authorship is still unproven: every candidate row the
+/// author does not match carries the unproven mark, and at
+/// least one such row exists. Neither claimant is proven then,
+/// so the edit is retained as a claim for the original's
+/// arbitration instead of being refused outright; a refusal
+/// owed to any proven row stands as a refusal.
+fn refusal_is_unproven_only(
+    conn: &Connection,
+    session: &str,
+    chat: &str,
+    candidate_ids: &[&str],
+    author: &EditAuthor,
+) -> Result<bool, StoreError> {
+    use rusqlite::OptionalExtension;
+    let mut seen: Vec<&str> = Vec::new();
+    let mut unproven_conflict = false;
+    for id in candidate_ids {
+        if seen.contains(id) {
+            continue;
+        }
+        seen.push(id);
+        let stored: Option<(String, i64, i64)> = conn
+            .query_row(
+                "SELECT sender_jid, is_from_me, edit_author_unproven FROM messages \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                params![session, chat, id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((sender, from_me, unproven)) = stored {
+            if !edit_author_matches(conn, session, &sender, from_me != 0, author) {
+                if unproven == 0 {
+                    return Ok(false);
+                }
+                unproven_conflict = true;
+            }
+        }
+    }
+    Ok(unproven_conflict)
+}
+
+/// One edit retained against an unproven fallback row, waiting
+/// for the original to arbitrate between the claimants.
+/// A losing provisional merge copy read for claim retention:
+/// id, sender, direction, body, kind, media, media provenance,
+/// edit key, and body edit id.
+type LosingProvisionalCopy = (
+    String,
+    String,
+    i64,
+    Option<String>,
+    String,
+    Option<String>,
+    i64,
+    i64,
+    Option<String>,
+    i64,
+    Option<i64>,
+    Option<String>,
+);
+
+type StandingClaimRow = (
+    Option<String>,
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    i64,
+    i64,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+);
+
+type ClaimTargetRow = (
+    String,
+    i64,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+);
+
+type MergeClaimRow = (
+    String,
+    i64,
+    i64,
+    String,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+);
+
+#[derive(Clone)]
+struct UnprovenEditClaim {
+    target_id: String,
+    sender_jid: String,
+    sender_alt: Option<String>,
+    is_from_me: bool,
+    edit_id: Option<String>,
+    body: Option<String>,
+    kind: Option<String>,
+    media_json: Option<String>,
+    order_key: i64,
+    media_order_key: i64,
+    media_edit_id: Option<String>,
+    caption_order_key: i64,
+    media_body: Option<String>,
+    media_payload_hash: Option<String>,
+}
+
+/// Retain an edit that conflicts only with unproven fallback
+/// rows as a claim on its target, keyed by the claimant's
+/// account form and direction: a newer claim from the same
+/// claimant replaces the older one, an older claim never
+/// displaces a newer one. The claim publishes nothing; the
+/// original's arrival applies it when its sender authored the
+/// original and discards it otherwise.
+#[allow(clippy::too_many_arguments)]
+fn retain_unproven_claim(
+    conn: &Connection,
+    session: &str,
+    chat: &str,
+    target: &str,
+    author: &EditAuthor,
+    edit_id: Option<&str>,
+    body: Option<&str>,
+    kind: Option<&str>,
+    media_json: Option<&str>,
+    order_key: i64,
+) -> Result<(), StoreError> {
+    retain_unproven_claim_full(
+        conn,
+        session,
+        chat,
+        target,
+        author,
+        edit_id,
+        body,
+        kind,
+        media_json,
+        order_key,
+        if media_json.is_some() { order_key } else { 0 },
+        if media_json.is_some() { edit_id } else { None },
+        if body.is_some() { order_key } else { 0 },
+        if media_json.is_some() { body } else { None },
+        None,
+    )
+}
+
+/// `retain_unproven_claim` with the retained media's own order
+/// key and edit identity kept apart from the caption's: a
+/// newer caption claim must not lend its key to older media,
+/// and an older caption claim carrying newer media must not
+/// lose that media to a newer caption already retained. The
+/// caption fields follow the newest claim; the media fields
+/// follow the newest media-bearing claim.
+#[allow(clippy::too_many_arguments)]
+fn retain_unproven_claim_full(
+    conn: &Connection,
+    session: &str,
+    chat: &str,
+    target: &str,
+    author: &EditAuthor,
+    edit_id: Option<&str>,
+    body: Option<&str>,
+    kind: Option<&str>,
+    media_json: Option<&str>,
+    order_key: i64,
+    media_order_key: i64,
+    media_edit_id: Option<&str>,
+    caption_order_key: i64,
+    media_body: Option<&str>,
+    media_payload_hash: Option<&str>,
+) -> Result<(), StoreError> {
+    let author_key = format!(
+        "{}:{}",
+        i64::from(author.is_from_me),
+        account_form(&author.sender_jid)
+    );
+    // A fallback edit id naming the target itself is no edit
+    // identity, matching the direct replay path.
+    let edit_id = edit_id.filter(|id| *id != target);
+    let media_edit_id = media_edit_id.filter(|id| *id != target);
+    // A replay of an edit already applied to the target must
+    // not overwrite a retained distinct component at an equal
+    // key: suppress each applied component before the upsert,
+    // keeping any fresh component the delivery carries.
+    let caption_applied = alias_already_applied(conn, session, chat, edit_id, target);
+    let media_applied = alias_already_applied(conn, session, chat, media_edit_id, target);
+    let (edit_id, body, caption_order_key) = if caption_applied {
+        (media_edit_id, None, 0)
+    } else {
+        (edit_id, body, caption_order_key)
+    };
+    let (kind, media_json, media_order_key, media_edit_id, media_body, media_payload_hash) =
+        if media_applied {
+            (None, None, 0, None, None, None)
+        } else {
+            (
+                kind,
+                media_json,
+                media_order_key,
+                media_edit_id,
+                media_body,
+                media_payload_hash,
+            )
+        };
+    if body.is_none() && media_json.is_none() {
+        return Ok(());
+    }
+    let media_payload_hash = match (media_payload_hash, kind, media_json) {
+        (Some(hash), _, _) => Some(hash.to_owned()),
+        (None, Some(kind), Some(media)) => Some(edit_payload_hash(media_body, kind, Some(media))),
+        _ => None,
+    };
+    // A payload already recorded superseded at its acceptance
+    // key must not return through a deferred claim: the author
+    // gate can defer a retry before the ledger check the
+    // direct path runs.
+    let superseded = media_payload_hash.as_deref().is_some_and(|hash| {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM superseded_edit_payloads \
+             WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+               AND edit_ts = ?4 AND payload_hash = ?5)",
+            params![session, chat, target, media_order_key, hash],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|found| found != 0)
+        .unwrap_or(false)
+    }) && (media_edit_id.is_none()
+        || alias_exists(conn, session, chat, media_edit_id, target));
+    let (edit_id, body, caption_order_key) = if superseded
+        && body.is_some()
+        && body == media_body
+        && caption_order_key == media_order_key
+        && edit_id == media_edit_id
+    {
+        (None, None, 0)
+    } else {
+        (edit_id, body, caption_order_key)
+    };
+    let (kind, media_json, media_order_key, media_edit_id, media_body, media_payload_hash) =
+        if superseded {
+            (None, None, 0, None, None, None)
+        } else {
+            (
+                kind,
+                media_json,
+                media_order_key,
+                media_edit_id,
+                media_body,
+                media_payload_hash,
+            )
+        };
+    if body.is_none() && media_json.is_none() {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO unproven_edit_claims \
+         (session, chat_jid, target_id, author_key, sender_jid, sender_alt, \
+          is_from_me, edit_id, body, kind, media_json, order_key, \
+          media_order_key, media_edit_id, caption_order_key, media_body, media_payload_hash) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) \
+         ON CONFLICT (session, chat_jid, target_id, author_key) DO UPDATE SET \
+          sender_jid = CASE WHEN excluded.order_key >= unproven_edit_claims.order_key \
+              THEN excluded.sender_jid ELSE unproven_edit_claims.sender_jid END, \
+          sender_alt = CASE WHEN excluded.order_key >= unproven_edit_claims.order_key \
+              THEN excluded.sender_alt ELSE unproven_edit_claims.sender_alt END, \
+          edit_id = CASE WHEN excluded.body IS NOT NULL \
+              AND excluded.caption_order_key >= unproven_edit_claims.caption_order_key \
+              THEN excluded.edit_id ELSE unproven_edit_claims.edit_id END, \
+          body = CASE WHEN excluded.body IS NOT NULL \
+              AND excluded.caption_order_key >= unproven_edit_claims.caption_order_key \
+              THEN excluded.body ELSE unproven_edit_claims.body END, \
+          caption_order_key = CASE WHEN excluded.body IS NOT NULL \
+              AND excluded.caption_order_key >= unproven_edit_claims.caption_order_key \
+              THEN excluded.caption_order_key ELSE unproven_edit_claims.caption_order_key END, \
+          order_key = MAX(excluded.order_key, unproven_edit_claims.order_key), \
+          kind = CASE WHEN excluded.media_json IS NOT NULL \
+              AND (unproven_edit_claims.media_json IS NULL \
+                   OR excluded.media_order_key >= unproven_edit_claims.media_order_key) \
+              THEN excluded.kind ELSE unproven_edit_claims.kind END, \
+          media_json = CASE WHEN excluded.media_json IS NOT NULL \
+              AND (unproven_edit_claims.media_json IS NULL \
+                   OR excluded.media_order_key >= unproven_edit_claims.media_order_key) \
+              THEN excluded.media_json ELSE unproven_edit_claims.media_json END, \
+          media_order_key = CASE WHEN excluded.media_json IS NOT NULL \
+              AND (unproven_edit_claims.media_json IS NULL \
+                   OR excluded.media_order_key >= unproven_edit_claims.media_order_key) \
+              THEN excluded.media_order_key ELSE unproven_edit_claims.media_order_key END, \
+          media_edit_id = CASE WHEN excluded.media_json IS NOT NULL \
+              AND (unproven_edit_claims.media_json IS NULL \
+                   OR excluded.media_order_key >= unproven_edit_claims.media_order_key) \
+              THEN excluded.media_edit_id ELSE unproven_edit_claims.media_edit_id END, \
+          media_body = CASE WHEN excluded.media_json IS NOT NULL \
+              AND (unproven_edit_claims.media_json IS NULL \
+                   OR excluded.media_order_key >= unproven_edit_claims.media_order_key) \
+              THEN excluded.media_body ELSE unproven_edit_claims.media_body END, \
+          media_payload_hash = CASE WHEN excluded.media_json IS NOT NULL \
+              AND (unproven_edit_claims.media_json IS NULL \
+                   OR excluded.media_order_key >= unproven_edit_claims.media_order_key) \
+              THEN excluded.media_payload_hash ELSE unproven_edit_claims.media_payload_hash END",
+        params![
+            session,
+            chat,
+            target,
+            author_key,
+            author.sender_jid.as_str(),
+            author.sender_alt.as_ref().map(|alt| alt.as_str()),
+            i64::from(author.is_from_me),
+            edit_id,
+            body,
+            kind,
+            media_json,
+            order_key,
+            media_order_key,
+            media_edit_id,
+            caption_order_key,
+            media_body,
+            media_payload_hash,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Load retained claims in one chat, optionally for one target.
+fn load_unproven_claims(
+    conn: &Connection,
+    session: &str,
+    chat: &str,
+    target: Option<&str>,
+) -> Result<Vec<UnprovenEditClaim>, StoreError> {
+    let mut stmt = conn.prepare(if target.is_some() {
+        "SELECT target_id, sender_jid, sender_alt, is_from_me, edit_id, body, \
+                kind, media_json, order_key, media_order_key, media_edit_id, \
+                caption_order_key, media_body, media_payload_hash \
+         FROM unproven_edit_claims \
+         WHERE session = ?1 AND chat_jid = ?2 AND target_id = ?3"
+    } else {
+        "SELECT target_id, sender_jid, sender_alt, is_from_me, edit_id, body, \
+                kind, media_json, order_key, media_order_key, media_edit_id, \
+                caption_order_key, media_body, media_payload_hash \
+         FROM unproven_edit_claims \
+         WHERE session = ?1 AND chat_jid = ?2"
+    })?;
+    let rows = stmt.query_map(
+        rusqlite::params_from_iter(
+            [Some(session), Some(chat), target]
+                .into_iter()
+                .take(if target.is_some() { 3 } else { 2 }),
+        ),
+        |row| {
+            Ok(UnprovenEditClaim {
+                target_id: row.get(0)?,
+                sender_jid: row.get(1)?,
+                sender_alt: row.get(2)?,
+                is_from_me: row.get::<_, i64>(3)? != 0,
+                edit_id: row.get(4)?,
+                body: row.get(5)?,
+                kind: row.get(6)?,
+                media_json: row.get(7)?,
+                order_key: row.get(8)?,
+                media_order_key: row.get(9)?,
+                media_edit_id: row.get(10)?,
+                caption_order_key: row.get(11)?,
+                media_body: row.get(12)?,
+                media_payload_hash: row.get(13)?,
+            })
+        },
+    )?;
+    let mut claims = Vec::new();
+    for claim in rows {
+        claims.push(claim?);
+    }
+    Ok(claims)
+}
+
+/// Whether a retained claim's sender authored a stored row.
+fn claim_matches_author(
+    conn: &Connection,
+    session: &str,
+    stored_sender: &str,
+    stored_from_me: bool,
+    claim: &UnprovenEditClaim,
+) -> bool {
+    let Ok(sender_jid) = Jid::parse(&claim.sender_jid) else {
+        return false;
+    };
+    let author = EditAuthor {
+        sender_jid,
+        sender_alt: claim
+            .sender_alt
+            .as_deref()
+            .and_then(|alt| Jid::parse(alt).ok()),
+        is_from_me: claim.is_from_me,
+    };
+    edit_author_matches(conn, session, stored_sender, stored_from_me, &author)
+}
+
+/// Whether the claim's caption edit already landed on its
+/// target before arbitration, recorded by its applied alias:
+/// a retry of that edit retained under another identity form
+/// must not restore its caption over a later edit at the
+/// same key.
+fn alias_already_applied(
+    conn: &Connection,
+    session: &str,
+    chat: &str,
+    edit_id: Option<&str>,
+    target_id: &str,
+) -> bool {
+    let Some(edit_id) = edit_id else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message_aliases \
+         WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3 \
+           AND canonical_id = ?4 AND applied = 1)",
+        params![session, chat, edit_id, target_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|found| found != 0)
+    .unwrap_or(false)
+}
+
+fn alias_exists(
+    conn: &Connection,
+    session: &str,
+    chat: &str,
+    edit_id: Option<&str>,
+    target_id: &str,
+) -> bool {
+    let Some(edit_id) = edit_id else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message_aliases \
+         WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3 \
+           AND canonical_id = ?4)",
+        params![session, chat, edit_id, target_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|found| found != 0)
+    .unwrap_or(false)
+}
+
+/// Suppress claim components that already landed while
+/// keeping fresh retained caption or media for arbitration.
+fn suppress_applied_caption(
+    conn: &Connection,
+    session: &str,
+    chat: &str,
+    mut claim: UnprovenEditClaim,
+) -> Option<UnprovenEditClaim> {
+    if alias_already_applied(
+        conn,
+        session,
+        chat,
+        claim.edit_id.as_deref(),
+        &claim.target_id,
+    ) {
+        claim.body = None;
+        claim.caption_order_key = 0;
+        claim.edit_id = claim.media_edit_id.clone();
+    }
+    if alias_already_applied(
+        conn,
+        session,
+        chat,
+        claim.media_edit_id.as_deref(),
+        &claim.target_id,
+    ) {
+        claim.kind = None;
+        claim.media_json = None;
+        claim.media_order_key = 0;
+        claim.media_edit_id = None;
+        claim.media_body = None;
+        claim.media_payload_hash = None;
+        if claim.body.is_none() {
+            claim.edit_id = None;
+        }
+    }
+    let caption_discarded = claim.body.as_deref().is_some_and(|body| {
+        (claim.edit_id.is_none()
+            || claim.edit_id.as_deref() == Some(claim.target_id.as_str())
+            || alias_exists(
+                conn,
+                session,
+                chat,
+                claim.edit_id.as_deref(),
+                &claim.target_id,
+            ))
+            && conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM superseded_edits \
+                     WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                       AND edit_ts = ?4 AND body_hash = ?5 \
+                       AND (?6 = 0 OR media_form = 1))",
+                    params![
+                        session,
+                        chat,
+                        claim.target_id,
+                        claim.caption_order_key,
+                        hash_token(body),
+                        i64::from(
+                            claim.media_json.is_some()
+                                && claim.edit_id == claim.media_edit_id
+                                && claim.caption_order_key == claim.media_order_key
+                                && claim.body == claim.media_body,
+                        )
+                    ],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(|found| found != 0)
+                .unwrap_or(false)
+    });
+    if caption_discarded {
+        let same_delivery = claim.media_json.is_some()
+            && claim.edit_id == claim.media_edit_id
+            && claim.caption_order_key == claim.media_order_key
+            && claim.body == claim.media_body;
+        claim.body = None;
+        claim.caption_order_key = 0;
+        if claim.edit_id != claim.media_edit_id {
+            claim.edit_id = claim.media_edit_id.clone();
+        }
+        if same_delivery {
+            claim.kind = None;
+            claim.media_json = None;
+            claim.media_order_key = 0;
+            claim.media_body = None;
+            claim.media_payload_hash = None;
+        }
+    }
+    let media_superseded = (claim.media_edit_id.is_none()
+        || claim.media_edit_id.as_deref() == Some(claim.target_id.as_str())
+        || alias_exists(
+            conn,
+            session,
+            chat,
+            claim.media_edit_id.as_deref(),
+            &claim.target_id,
+        ))
+        && claim.media_payload_hash.as_deref().is_some_and(|hash| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM superseded_edit_payloads \
+                 WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                   AND edit_ts = ?4 AND payload_hash = ?5)",
+                params![session, chat, claim.target_id, claim.media_order_key, hash],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|found| found != 0)
+            .unwrap_or(false)
+        });
+    if media_superseded {
+        if claim.body.is_some()
+            && claim.body == claim.media_body
+            && claim.caption_order_key == claim.media_order_key
+            && claim.edit_id == claim.media_edit_id
+        {
+            claim.body = None;
+            claim.caption_order_key = 0;
+            claim.edit_id = None;
+        }
+        claim.kind = None;
+        claim.media_json = None;
+        claim.media_order_key = 0;
+        claim.media_edit_id = None;
+        claim.media_body = None;
+        claim.media_payload_hash = None;
+    }
+    if claim.body.is_none() && claim.media_json.is_none() {
+        return None;
+    }
+    Some(claim)
+}
+
+/// Whether a retained claim may apply over a standing row at
+/// its edit watermark: a newer key always may; an equal key
+/// may when the claim is a distinct edit from the one that
+/// wrote the standing body, matching the normal edit path,
+/// while an exact retry of the standing edit stays a no-op.
+fn claim_eligible(
+    claim: &UnprovenEditClaim,
+    watermark: i64,
+    standing_body: Option<&str>,
+    standing_edit_id: Option<&str>,
+) -> bool {
+    if claim.body.is_none() {
+        return false;
+    }
+    if claim.caption_order_key > watermark {
+        return true;
+    }
+    if claim.caption_order_key < watermark {
+        return false;
+    }
+    match claim.edit_id.as_deref() {
+        Some(edit_id) => Some(edit_id) != standing_edit_id,
+        None => claim.body.as_deref() != standing_body,
+    }
+}
+
+/// Select the claim arbitration applies from the author's
+/// matching claims: the newest eligible caption claim, with
+/// the newest retained media folded in when the caption claim
+/// carries none or older media, so identity forms of one
+/// author splitting caption and media across claims still
+/// combine into the author's latest edit.
+fn select_claim(
+    candidates: Vec<UnprovenEditClaim>,
+    watermark: i64,
+    standing_body: Option<&str>,
+    standing_edit_id: Option<&str>,
+    standing_media_key: Option<i64>,
+    standing_media_edit_id: Option<&str>,
+    standing_payload_hash: Option<&str>,
+) -> Option<UnprovenEditClaim> {
+    let media_eligible = |claim: &UnprovenEditClaim| {
+        claim.media_json.is_some()
+            && match standing_media_key {
+                None => true,
+                Some(key) => {
+                    claim.media_order_key > key
+                        || (claim.media_order_key == key
+                            && (claim.media_edit_id.as_deref() != standing_media_edit_id
+                                || (claim.media_edit_id.is_none()
+                                    && standing_media_edit_id.is_none()
+                                    && claim.media_payload_hash.as_deref()
+                                        != standing_payload_hash)))
+                }
+            }
+    };
+    let caption_winner = candidates
+        .iter()
+        .filter(|claim| claim_eligible(claim, watermark, standing_body, standing_edit_id))
+        .max_by_key(|claim| claim.caption_order_key);
+    let media_winner = candidates
+        .iter()
+        .filter(|claim| media_eligible(claim))
+        .max_by_key(|claim| claim.media_order_key);
+    let mut chosen = match (caption_winner, media_winner) {
+        (Some(caption), _) => caption.clone(),
+        (None, Some(media)) => media.clone(),
+        (None, None) => return None,
+    };
+    if caption_winner.is_none() {
+        chosen.body = None;
+        chosen.caption_order_key = 0;
+        chosen.edit_id = chosen.media_edit_id.clone();
+    }
+    match media_winner {
+        Some(donor) => {
+            chosen.kind = donor.kind.clone();
+            chosen.media_json = donor.media_json.clone();
+            chosen.media_order_key = donor.media_order_key;
+            chosen.media_edit_id = donor.media_edit_id.clone();
+            chosen.media_body = donor.media_body.clone();
+            chosen.media_payload_hash = donor.media_payload_hash.clone();
+        }
+        None => {
+            chosen.kind = None;
+            chosen.media_json = None;
+            chosen.media_order_key = 0;
+            chosen.media_edit_id = candidates
+                .iter()
+                .filter(|claim| claim.media_json.is_some())
+                .max_by_key(|claim| claim.media_order_key)
+                .and_then(|claim| claim.media_edit_id.clone());
+            chosen.media_body = None;
+            chosen.media_payload_hash = None;
+        }
+    }
+    Some(chosen)
+}
+
+/// Apply a retained claim arbitration decided for, over its
+/// proven original row, in the caller's transaction: body,
+/// kind and media, writer identity, publication mark, search
+/// row, and the edit id alias when that id is not already
+/// bound to another message. An existing binding to a
+/// different message is never rebound.
+fn apply_deferred_claim(
+    tx: &Transaction,
+    session: &str,
+    chat: &str,
+    claim: &UnprovenEditClaim,
+    fallback_kind: &str,
+) -> Result<(), StoreError> {
+    use rusqlite::OptionalExtension;
+    // The standing row decides what the claim may replace: a
+    // captionless claim keeps the standing caption, and
+    // retained media replaces the standing media only when
+    // its own order key beats the key that supplied that
+    // media, so a newer caption claim cannot lend its key to
+    // older media folded in from an earlier claim.
+    let standing: Option<StandingClaimRow> = tx
+        .query_row(
+            "SELECT body, kind, media_json, edit_payload_ts, body_edit_id, \
+                    body_payload_hash, body_ts, media_from_edit, media_legacy, \
+                    body_text_edit_id, body_text_address, edit_payload_hash, \
+                    body_address, body_text_landed \
+             FROM messages WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+            params![session, chat, claim.target_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
+                    row.get(12)?,
+                    row.get(13)?,
+                ))
+            },
+        )
+        .optional()?;
+    let (
+        standing_body,
+        standing_kind,
+        standing_media,
+        standing_payload_ts,
+        standing_edit_id,
+        standing_body_hash,
+        standing_body_ts,
+        standing_media_from_edit,
+        standing_media_legacy,
+        standing_text_edit_id,
+        standing_text_address,
+        standing_payload_hash,
+        standing_body_address,
+        standing_text_landed,
+    ) = standing.unwrap_or_else(|| {
+        (
+            None,
+            fallback_kind.to_owned(),
+            None,
+            None,
+            None,
+            None,
+            0,
+            0,
+            0,
+            None,
+            None,
+            None,
+            None,
+            0,
+        )
+    });
+    let media_eligible = claim.media_json.is_some()
+        && (standing_media.is_none()
+            || standing_media_from_edit != 1
+            || match standing_payload_ts {
+                None => true,
+                Some(payload_ts) => {
+                    claim.media_order_key > payload_ts
+                        || (claim.media_order_key == payload_ts
+                            && (claim.media_edit_id.as_deref() != standing_edit_id.as_deref()
+                                || (claim.media_edit_id.is_none()
+                                    && standing_edit_id.is_none()
+                                    && claim.media_payload_hash.as_deref()
+                                        != standing_payload_hash.as_deref())))
+                }
+            });
+    let media_superseded = (claim.media_edit_id.is_none()
+        || claim.media_edit_id.as_deref() == Some(claim.target_id.as_str())
+        || alias_exists(
+            tx,
+            session,
+            chat,
+            claim.media_edit_id.as_deref(),
+            &claim.target_id,
+        ))
+        && claim.media_payload_hash.as_deref().is_some_and(|hash| {
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM superseded_edit_payloads \
+             WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+               AND edit_ts = ?4 AND payload_hash = ?5)",
+                params![session, chat, claim.target_id, claim.media_order_key, hash],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|found| found != 0)
+            .unwrap_or(false)
+        });
+    let media_eligible = media_eligible && !media_superseded;
+    let caption_superseded = media_superseded
+        && claim.body.is_some()
+        && claim.body == claim.media_body
+        && claim.caption_order_key == claim.media_order_key
+        && claim.edit_id == claim.media_edit_id;
+    let effective_body = if caption_superseded {
+        standing_body.clone()
+    } else {
+        claim.body.clone().or_else(|| standing_body.clone())
+    };
+    let (effective_kind, effective_media) = if media_eligible {
+        (
+            claim.kind.clone().unwrap_or_else(|| standing_kind.clone()),
+            claim.media_json.clone(),
+        )
+    } else {
+        (standing_kind.clone(), standing_media.clone())
+    };
+    let claim_payload_hash = if media_eligible {
+        effective_media.as_ref().map(|media| {
+            claim.media_payload_hash.clone().unwrap_or_else(|| {
+                edit_payload_hash(
+                    claim.media_body.as_deref(),
+                    &effective_kind,
+                    Some(media.as_str()),
+                )
+            })
+        })
+    } else {
+        standing_payload_hash.clone()
+    };
+    if media_eligible {
+        if let (Some(previous), Some(previous_ts)) =
+            (standing_payload_hash.as_deref(), standing_payload_ts)
+        {
+            if Some(previous) != claim_payload_hash.as_deref() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO superseded_edit_payloads \
+                     (session, chat_jid, msg_id, edit_ts, payload_hash) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![session, chat, claim.target_id, previous_ts, previous],
+                )?;
+            }
+        }
+    }
+    let body_supplied = claim.body.is_some() && !caption_superseded;
+    let body_ts = if body_supplied {
+        claim.caption_order_key
+    } else {
+        standing_body_ts
+    };
+    let body_edit_id = if body_supplied {
+        claim.edit_id.clone()
+    } else {
+        standing_edit_id.clone()
+    };
+    // The caption writer is the media delivery only when that
+    // delivery supplied the caption itself: same key, same
+    // edit identity, and its own caption matches. Media folded
+    // in from an earlier edit keeps its hash in the media slot
+    // and does not become the caption writer.
+    let media_wrote_caption = body_supplied
+        && media_eligible
+        && claim.caption_order_key == claim.media_order_key
+        && claim.edit_id == claim.media_edit_id
+        && claim.media_body == claim.body;
+    let body_payload_hash = if !body_supplied {
+        standing_body_hash.clone()
+    } else if media_wrote_caption {
+        claim_payload_hash.clone()
+    } else {
+        None
+    };
+    let (text_landed, text_edit_id, text_address) = if !body_supplied {
+        (
+            standing_text_landed,
+            standing_text_edit_id.clone(),
+            standing_text_address.clone(),
+        )
+    } else if media_wrote_caption {
+        (0, None, None)
+    } else {
+        (1, claim.edit_id.clone(), Some(claim.target_id.clone()))
+    };
+    tx.execute(
+        "UPDATE messages SET body = ?4, edited = 1, \
+         edit_ts = MAX(edit_ts, ?5), body_ts = ?6, \
+         kind = ?7, media_json = ?8, \
+         media_from_edit = ?9, media_legacy = ?10, \
+         edit_payload_hash = ?11, edit_payload_ts = ?12, \
+         body_address = ?18, body_edit_id = ?13, \
+         body_payload_hash = ?14, \
+         body_text_landed = ?15, body_text_edit_id = ?16, \
+         body_text_address = ?17, \
+         pending_publish = 1, \
+         pending_publish_seq = pending_publish_seq \
+             + CASE WHEN pending_publish = 0 THEN 1 ELSE 0 END \
+         WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+        params![
+            session,
+            chat,
+            claim.target_id,
+            effective_body,
+            claim.order_key.max(claim.media_order_key),
+            body_ts,
+            effective_kind,
+            effective_media,
+            if media_eligible {
+                1
+            } else {
+                standing_media_from_edit
+            },
+            if media_eligible {
+                0
+            } else {
+                standing_media_legacy
+            },
+            claim_payload_hash,
+            // A caption change keeps the standing media
+            // payload identity and its acceptance key above:
+            // erasing either would lose the media delivery
+            // provenance or let older retained media replace
+            // newer standing media.
+            if media_eligible {
+                Some(claim.media_order_key)
+            } else {
+                standing_payload_ts
+            },
+            body_edit_id,
+            body_payload_hash,
+            text_landed,
+            text_edit_id,
+            text_address,
+            if body_supplied {
+                Some(claim.target_id.as_str())
+            } else {
+                standing_body_address.as_deref()
+            },
+        ],
+    )?;
+    let mut alias_marks: Vec<(&str, bool)> = Vec::new();
+    if let Some(edit_id) = claim.edit_id.as_deref() {
+        alias_marks.push((edit_id, body_supplied || media_eligible));
+    }
+    if let Some(media_edit_id) = claim.media_edit_id.as_deref() {
+        if let Some(mark) = alias_marks.iter_mut().find(|(id, _)| *id == media_edit_id) {
+            mark.1 = mark.1 || media_eligible;
+        } else {
+            alias_marks.push((media_edit_id, media_eligible));
+        }
+    }
+    for (edit_id, applied) in alias_marks
+        .into_iter()
+        .filter(|(edit_id, _)| *edit_id != claim.target_id.as_str())
+    {
+        if applied {
+            tx.execute(
+                "UPDATE message_aliases SET applied = 1 \
+                 WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3 \
+                   AND canonical_id = ?4",
+                params![session, chat, edit_id, claim.target_id],
+            )?;
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO message_aliases \
+             (session, chat_jid, alias_id, canonical_id, applied) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![session, chat, edit_id, claim.target_id, i64::from(applied)],
+        )?;
+    }
+    tx.execute(
+        "DELETE FROM messages_fts \
+         WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
+        params![session, chat, claim.target_id],
+    )?;
+    if let Some(body) = effective_body.as_deref().filter(|body| !body.is_empty()) {
+        tx.execute(
+            "INSERT INTO messages_fts (session, chat_jid, msg_id, body) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![session, chat, claim.target_id, body],
+        )?;
+    }
+    Ok(())
+}
+
 /// Move every stored row of a LID thread into its phone number
 /// thread: messages (rewriting the sender of direct messages the
 /// contact sent under the LID), full text rows, edit id aliases,
@@ -922,7 +2213,30 @@ fn delete_confirmed_envelope_row(
     session: &str,
     chat: &str,
     edit_id: &str,
+    author: Option<&EditAuthor>,
 ) -> Result<(), StoreError> {
+    // An author bound delivery may only remove an envelope
+    // row its own author stored: target only recovery
+    // authorizes the alias target, not whatever legacy row
+    // another member left at the literal address. Trusted
+    // local entry points pass no author and keep the cleanup.
+    if let Some(author) = author {
+        use rusqlite::OptionalExtension;
+        let envelope: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT sender_jid, is_from_me FROM messages \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
+                   AND body IS NULL AND media_json IS NULL AND edited = -1",
+                params![session, chat, edit_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match envelope {
+            Some((sender, from_me))
+                if edit_author_matches(tx, session, &sender, from_me != 0, author) => {}
+            _ => return Ok(()),
+        }
+    }
     let removed = tx.execute(
         "DELETE FROM messages \
          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
@@ -959,6 +2273,172 @@ fn merge_lid_thread(
     lid: &str,
     pn: &str,
 ) -> Result<(), StoreError> {
+    // An unproven LID fallback copy with an opposite-direction
+    // phone number copy cannot stand beside it. When the phone
+    // number copy is proven, the LID copy is a non-author
+    // forgery the proven original arbitrates against. When
+    // both copies are provisional, neither arbitrates the
+    // other, so the losing LID copy is first preserved as a
+    // retained claim in the phone number thread: if the
+    // original later confirms its author, arbitration applies
+    // it instead of losing the genuine edit with the deleted
+    // copy. Either way the LID copy is rejected whole before
+    // any merge step combines state for the shared id, so its
+    // edit watermark, read state, aliases, ordering records,
+    // and search row cannot leak onto the survivor. Retained
+    // claims against it stay: they move below and are
+    // arbitrated against the proven original.
+    {
+        let losing: Vec<LosingProvisionalCopy> = {
+            let mut stmt = tx.prepare(
+                "SELECT m.id, m.sender_jid, m.is_from_me, m.body, m.kind, \
+                        m.media_json, m.media_from_edit, m.edit_ts, m.body_edit_id, \
+                        m.body_ts, m.edit_payload_ts, m.edit_payload_hash \
+                 FROM messages AS m \
+                 JOIN messages AS dup \
+                   ON dup.session = m.session AND dup.chat_jid = ?3 \
+                  AND dup.id = m.id \
+                 WHERE m.session = ?1 AND m.chat_jid = ?2 \
+                   AND m.edit_author_unproven = 1 \
+                   AND dup.edit_author_unproven = 1 \
+                   AND dup.is_from_me != m.is_from_me \
+                   AND (m.body IS NOT NULL OR m.media_from_edit = 1)",
+            )?;
+            let rows = stmt.query_map(params![session, lid, pn], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                    row.get(11)?,
+                ))
+            })?;
+            let mut losing = Vec::new();
+            for row in rows {
+                losing.push(row?);
+            }
+            losing
+        };
+        for (
+            id,
+            sender,
+            from_me,
+            body,
+            kind,
+            media_json,
+            media_from_edit,
+            edit_ts,
+            edit_id,
+            body_ts,
+            payload_ts,
+            payload_hash,
+        ) in losing
+        {
+            let Ok(sender_jid) = Jid::parse(&sender) else {
+                continue;
+            };
+            let author = EditAuthor {
+                sender_jid,
+                sender_alt: None,
+                is_from_me: from_me != 0,
+            };
+            let (kind, media_json) = if media_from_edit == 1 {
+                (Some(kind.as_str()), media_json.as_deref())
+            } else {
+                (None, None)
+            };
+            let media_order_key = payload_ts.unwrap_or(edit_ts);
+            let media_edit_id = if media_json.is_none() {
+                None
+            } else if payload_ts == Some(body_ts) {
+                edit_id.clone()
+            } else {
+                let applied: Vec<String> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT alias_id FROM message_aliases \
+                         WHERE session = ?1 AND chat_jid = ?2 \
+                           AND canonical_id = ?3 AND applied = 1",
+                    )?;
+                    let rows =
+                        stmt.query_map(params![session, lid, id], |row| row.get::<_, String>(0))?;
+                    let mut applied = Vec::new();
+                    for row in rows {
+                        applied.push(row?);
+                    }
+                    applied
+                };
+                let others: Vec<&String> = applied
+                    .iter()
+                    .filter(|alias| Some(alias.as_str()) != edit_id.as_deref())
+                    .collect();
+                if others.len() == 1 {
+                    others.first().map(|alias| (*alias).clone())
+                } else {
+                    None
+                }
+            };
+            let media_body = if media_json.is_some() && payload_ts == Some(body_ts) {
+                body.as_deref()
+            } else {
+                None
+            };
+            retain_unproven_claim_full(
+                tx,
+                session,
+                pn,
+                &id,
+                &author,
+                edit_id.as_deref(),
+                body.as_deref(),
+                kind,
+                media_json,
+                edit_ts.max(body_ts).max(media_order_key),
+                media_order_key,
+                media_edit_id.as_deref(),
+                body_ts,
+                media_body,
+                payload_hash.as_deref(),
+            )?;
+        }
+    }
+    for (table, id_column) in [
+        ("messages_fts", "msg_id"),
+        ("message_aliases", "canonical_id"),
+        ("superseded_edits", "msg_id"),
+        ("superseded_edit_payloads", "msg_id"),
+    ] {
+        tx.execute(
+            &format!(
+                "DELETE FROM {table} \
+                 WHERE session = ?1 AND chat_jid = ?2 \
+                   AND EXISTS (SELECT 1 FROM messages AS m \
+                               JOIN messages AS dup \
+                                 ON dup.session = m.session AND dup.chat_jid = ?3 \
+                                AND dup.id = m.id \
+                               WHERE m.session = ?1 AND m.chat_jid = ?2 \
+                                 AND m.id = {table}.{id_column} \
+                                 AND m.edit_author_unproven = 1 \
+                                 AND dup.is_from_me != m.is_from_me)"
+            ),
+            params![session, lid, pn],
+        )?;
+    }
+    tx.execute(
+        "DELETE FROM messages \
+         WHERE session = ?1 AND chat_jid = ?2 AND edit_author_unproven = 1 \
+           AND EXISTS (SELECT 1 FROM messages AS dup \
+                       WHERE dup.session = ?1 AND dup.chat_jid = ?3 \
+                         AND dup.id = messages.id \
+                         AND dup.is_from_me != messages.is_from_me)",
+        params![session, lid, pn],
+    )?;
     // An alias whose edit genuinely landed on the LID copy is
     // proven for that message: the LID row the migration (or a
     // direct edit) marked edited (1) is the record that its
@@ -1000,6 +2480,91 @@ fn merge_lid_thread(
            AND EXISTS (SELECT 1 FROM messages AS dup \
                        WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
                          AND dup.id = messages.id)",
+        params![session, lid, pn],
+    )?;
+
+    // Authorship arbitration across the merge: a phone number
+    // copy an edit fallback inserted before its original carries
+    // unproven authorship, and the LID copy of the same id is
+    // the original arbitrating it when that copy is proven (a
+    // plain original, or an edit the original already confirmed).
+    // In a direct message the sender is the peer or the account,
+    // so direction decides authorship here. A proven copy in the
+    // same direction confirms the fallback row and marks it for
+    // the announcement it was held from. A proven copy in the
+    // opposite direction proves the fallback edit was a
+    // non-author forgery: the forged row, its aliases, and its
+    // ordering records are removed so the proven copy moves in
+    // below as the message. Two unproven copies arbitrate
+    // nothing and keep the usual phone number precedence. The
+    // mirror case is the adoption below: an unproven LID copy
+    // adopted onto a phone number original in the same
+    // direction is confirmed by that original, and an unproven
+    // copy in the opposite direction is never adopted over it.
+    tx.execute(
+        "UPDATE messages SET body = COALESCE(body, (\
+             SELECT dup.body FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id)), \
+         kind = CASE WHEN media_json IS NULL THEN COALESCE((\
+             SELECT dup.kind FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), kind) \
+             ELSE kind END, \
+         media_from_edit = CASE WHEN media_json IS NULL AND EXISTS (\
+             SELECT 1 FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id \
+               AND dup.media_json IS NOT NULL) THEN -1 ELSE media_from_edit END, \
+         media_json = COALESCE(media_json, (\
+             SELECT dup.media_json FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id)), \
+         edit_author_unproven = 0, pending_publish = 1, \
+         pending_publish_seq = CASE WHEN pending_publish = 0 THEN MAX(pending_publish_seq, (\
+             SELECT dup.pending_publish_seq FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id)) + 1 \
+             ELSE pending_publish_seq END \
+         WHERE session = ?1 AND chat_jid = ?3 AND edit_author_unproven = 1 \
+           AND EXISTS (SELECT 1 FROM messages AS dup \
+                       WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+                         AND dup.id = messages.id \
+                         AND dup.edit_author_unproven = 0 \
+                         AND dup.is_from_me = messages.is_from_me)",
+        params![session, lid, pn],
+    )?;
+    for table in [
+        "messages_fts",
+        "message_aliases",
+        "superseded_edits",
+        "superseded_edit_payloads",
+    ] {
+        let id_column = if table == "message_aliases" {
+            "canonical_id"
+        } else {
+            "msg_id"
+        };
+        tx.execute(
+            &format!(
+                "DELETE FROM {table} \
+                 WHERE session = ?1 AND chat_jid = ?3 \
+                   AND EXISTS (SELECT 1 FROM messages AS m \
+                               JOIN messages AS dup \
+                                 ON dup.session = m.session AND dup.chat_jid = ?2 \
+                                AND dup.id = m.id \
+                               WHERE m.session = ?1 AND m.chat_jid = ?3 \
+                                 AND m.id = {table}.{id_column} \
+                                 AND m.edit_author_unproven = 1 \
+                                 AND dup.edit_author_unproven = 0 \
+                                 AND dup.is_from_me != m.is_from_me)"
+            ),
+            params![session, lid, pn],
+        )?;
+    }
+    tx.execute(
+        "DELETE FROM messages \
+         WHERE session = ?1 AND chat_jid = ?3 AND edit_author_unproven = 1 \
+           AND EXISTS (SELECT 1 FROM messages AS dup \
+                       WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+                         AND dup.id = messages.id \
+                         AND dup.edit_author_unproven = 0 \
+                         AND dup.is_from_me != messages.is_from_me)",
         params![session, lid, pn],
     )?;
 
@@ -1063,30 +2628,70 @@ fn merge_lid_thread(
     // any thread, so no copy's in-flight ack can land on the
     // new mark.
     tx.execute(
-        "UPDATE messages SET body = (\
+        "UPDATE messages SET body = CASE WHEN (\
              SELECT dup.body FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
-             body_ts = (\
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             AND (SELECT dup.edit_author_unproven FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 \
+             THEN messages.body ELSE (\
+             SELECT dup.body FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
+             body_ts = CASE WHEN (\
+             SELECT dup.body FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             AND (SELECT dup.edit_author_unproven FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 \
+             THEN messages.body_ts ELSE (\
              SELECT dup.body_ts FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
-             body_address = (\
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
+             body_address = CASE WHEN (\
+             SELECT dup.body FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             AND (SELECT dup.edit_author_unproven FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 \
+             THEN messages.body_address ELSE (\
              SELECT dup.body_address FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
-             body_edit_id = (\
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
+             body_edit_id = CASE WHEN (\
+             SELECT dup.body FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             AND (SELECT dup.edit_author_unproven FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 \
+             THEN messages.body_edit_id ELSE (\
              SELECT dup.body_edit_id FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
-             body_payload_hash = (\
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
+             body_payload_hash = CASE WHEN (\
+             SELECT dup.body FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             AND (SELECT dup.edit_author_unproven FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 \
+             THEN messages.body_payload_hash ELSE (\
              SELECT dup.body_payload_hash FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
-             body_text_landed = (\
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
+             body_text_landed = CASE WHEN (\
+             SELECT dup.body FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             AND (SELECT dup.edit_author_unproven FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 \
+             THEN messages.body_text_landed ELSE (\
              SELECT dup.body_text_landed FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
-             body_text_edit_id = (\
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
+             body_text_edit_id = CASE WHEN (\
+             SELECT dup.body FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             AND (SELECT dup.edit_author_unproven FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 \
+             THEN messages.body_text_edit_id ELSE (\
              SELECT dup.body_text_edit_id FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
-             body_text_address = (\
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
+             body_text_address = CASE WHEN (\
+             SELECT dup.body FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             AND (SELECT dup.edit_author_unproven FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 \
+             THEN messages.body_text_address ELSE (\
              SELECT dup.body_text_address FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
              kind = CASE WHEN (\
              SELECT dup.media_from_edit FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 THEN (\
@@ -1166,9 +2771,8 @@ fn merge_lid_thread(
              edit_ts = MAX(edit_ts, (\
              SELECT dup.edit_ts FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id)), \
-             edited = 1, winner_rowid = 0, pending_publish = CASE WHEN (\
-             SELECT dup.body FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT messages.body OR (((\
+             edited = 1, winner_rowid = 0, edit_author_unproven = 0, \
+             pending_publish = CASE WHEN CASE WHEN (SELECT dup.edit_author_unproven FROM messages AS dup WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 THEN COALESCE((SELECT dup.body FROM messages AS dup WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), messages.body) ELSE (SELECT dup.body FROM messages AS dup WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END IS NOT messages.body OR (((\
              SELECT dup.media_from_edit FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 OR (\
              messages.media_json IS NULL AND (\
@@ -1182,9 +2786,7 @@ fn merge_lid_thread(
              SELECT dup.media_json FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT messages.media_json OR messages.pending_publish_seq = 0 OR (messages.pending_publish_repair = 1 AND messages.pending_publish = 0)) \
              THEN 1 ELSE messages.pending_publish END, \
-             pending_publish_seq = CASE WHEN (\
-             SELECT dup.body FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT messages.body OR (((\
+             pending_publish_seq = CASE WHEN CASE WHEN (SELECT dup.edit_author_unproven FROM messages AS dup WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 THEN COALESCE((SELECT dup.body FROM messages AS dup WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), messages.body) ELSE (SELECT dup.body FROM messages AS dup WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END IS NOT messages.body OR (((\
              SELECT dup.media_from_edit FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 OR (\
              messages.media_json IS NULL AND (\
@@ -1206,6 +2808,8 @@ fn merge_lid_thread(
            AND EXISTS (SELECT 1 FROM messages AS dup \
                        WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
                          AND dup.id = messages.id \
+                         AND (dup.edit_author_unproven = 0 \
+                              OR dup.is_from_me = messages.is_from_me) \
                          AND (dup.edited = 1 OR EXISTS (\
                               SELECT 1 FROM message_aliases AS a \
                               WHERE a.session = ?1 AND a.chat_jid = ?2 \
@@ -2430,8 +4034,10 @@ fn merge_lid_thread(
     // order the divergence rule above compares, so a later merge
     // could take a later stored copy over the first stored one.
     tx.execute(
-        "UPDATE messages SET chat_jid = ?3, pending_publish = 1, \
-         pending_publish_seq = pending_publish_seq + 1 \
+        "UPDATE messages SET chat_jid = ?3, \
+         pending_publish = CASE WHEN edit_author_unproven = 1 THEN pending_publish ELSE 1 END, \
+         pending_publish_seq = CASE WHEN edit_author_unproven = 1 \
+             THEN pending_publish_seq ELSE pending_publish_seq + 1 END \
          WHERE session = ?1 AND chat_jid = ?2 \
            AND id NOT IN (SELECT id FROM messages \
                           WHERE session = ?1 AND chat_jid = ?3)",
@@ -2441,10 +4047,12 @@ fn merge_lid_thread(
         "INSERT OR IGNORE INTO messages \
          (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
           is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid, body_ts, \
-          edit_payload_hash, edit_payload_ts, media_from_edit, pending_publish, pending_publish_seq, body_address, body_edit_id, body_payload_hash, body_text_landed, body_text_edit_id, body_text_address) \
+          edit_payload_hash, edit_payload_ts, media_from_edit, pending_publish, pending_publish_seq, body_address, body_edit_id, body_payload_hash, body_text_landed, body_text_edit_id, body_text_address, edit_author_unproven) \
          SELECT session, ?3, id, sender_jid, ts, kind, body, media_json, \
           is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid, body_ts, \
-          edit_payload_hash, edit_payload_ts, media_from_edit, 1, pending_publish_seq + 1, body_address, body_edit_id, body_payload_hash, body_text_landed, body_text_edit_id, body_text_address \
+          edit_payload_hash, edit_payload_ts, media_from_edit, \
+          CASE WHEN edit_author_unproven = 1 THEN pending_publish ELSE 1 END, \
+          CASE WHEN edit_author_unproven = 1 THEN pending_publish_seq ELSE pending_publish_seq + 1 END, body_address, body_edit_id, body_payload_hash, body_text_landed, body_text_edit_id, body_text_address, edit_author_unproven \
          FROM messages WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid, pn],
     )?;
@@ -2478,6 +4086,7 @@ fn merge_lid_thread(
                AND dup.kind IS messages.kind \
                AND dup.media_json IS messages.media_json), 0)) + 1 \
          WHERE session = ?1 AND chat_jid = ?3 AND pending_publish = 0 \
+           AND edit_author_unproven = 0 \
            AND EXISTS (SELECT 1 FROM messages AS dup \
                        WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
                          AND dup.id = messages.id \
@@ -2550,6 +4159,158 @@ fn merge_lid_thread(
         "DELETE FROM message_aliases WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid],
     )?;
+    // Discarded payload records are keyed by chat too, and the
+    // edit checks look them up under the canonical chat only, so
+    // they follow the thread the same way: a record left under
+    // the lid would stop refusing a discarded edit whose message
+    // moved, and canonical chat deletion would never reach it.
+    // The union lands before the watermark pruning at the end of
+    // this merge, so moved records are pruned by the same rule
+    // as records the merge itself created.
+    tx.execute(
+        "INSERT OR IGNORE INTO superseded_edit_payloads \
+         (session, chat_jid, msg_id, edit_ts, payload_hash) \
+         SELECT session, ?3, msg_id, edit_ts, payload_hash \
+         FROM superseded_edit_payloads WHERE session = ?1 AND chat_jid = ?2",
+        params![session, lid, pn],
+    )?;
+    tx.execute(
+        "DELETE FROM superseded_edit_payloads WHERE session = ?1 AND chat_jid = ?2",
+        params![session, lid],
+    )?;
+    // Retained claims against unproven rows are keyed by chat
+    // too, and arbitration looks them up under the canonical
+    // chat only, so they follow the thread the same way. Each
+    // claim is retained through the same merge rule a fresh
+    // claim uses, so a newer caption on either side cannot
+    // erase retained media from the other side, and the
+    // media keeps its own order key and edit identity.
+    for claim in load_unproven_claims(tx, session, lid, None)? {
+        let Ok(sender_jid) = Jid::parse(&claim.sender_jid) else {
+            continue;
+        };
+        let author = EditAuthor {
+            sender_jid,
+            sender_alt: claim
+                .sender_alt
+                .as_deref()
+                .and_then(|alt| Jid::parse(alt).ok()),
+            is_from_me: claim.is_from_me,
+        };
+        retain_unproven_claim_full(
+            tx,
+            session,
+            pn,
+            &claim.target_id,
+            &author,
+            claim.edit_id.as_deref(),
+            claim.body.as_deref(),
+            claim.kind.as_deref(),
+            claim.media_json.as_deref(),
+            claim.order_key,
+            claim.media_order_key,
+            claim.media_edit_id.as_deref(),
+            claim.caption_order_key,
+            claim.media_body.as_deref(),
+            claim.media_payload_hash.as_deref(),
+        )?;
+    }
+    tx.execute(
+        "DELETE FROM unproven_edit_claims WHERE session = ?1 AND chat_jid = ?2",
+        params![session, lid],
+    )?;
+    // A merge can be the moment a retained claim's original
+    // becomes proven in the phone number thread, for a target
+    // no plain delivery in this transaction names. Arbitrate
+    // every claim now sitting here whose target row is proven:
+    // the newest claim from the row's author past its edit
+    // watermark applies, every other claim for that target is
+    // discarded, and claims whose row is still unproven or
+    // absent stay pending for the original.
+    {
+        use rusqlite::OptionalExtension;
+        let claims = load_unproven_claims(tx, session, pn, None)?;
+        let mut groups: Vec<(String, Vec<UnprovenEditClaim>)> = Vec::new();
+        let mut group_index: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        for claim in &claims {
+            match group_index.get(claim.target_id.as_str()) {
+                Some(&index) => {
+                    if let Some(group) = groups.get_mut(index) {
+                        group.1.push(claim.clone());
+                    }
+                }
+                None => {
+                    group_index.insert(claim.target_id.as_str(), groups.len());
+                    groups.push((claim.target_id.clone(), vec![claim.clone()]));
+                }
+            }
+        }
+        for (target, group) in groups {
+            let row: Option<MergeClaimRow> = tx
+                .query_row(
+                    "SELECT sender_jid, is_from_me, edit_ts, kind, edit_author_unproven, \
+                            body, body_edit_id, \
+                            CASE WHEN media_json IS NULL OR media_from_edit != 1 THEN NULL ELSE edit_payload_ts END, edit_payload_hash \
+                     FROM messages \
+                     WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                    params![session, pn, target],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                            row.get(7)?,
+                            row.get(8)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((
+                sender,
+                from_me,
+                edit_ts,
+                kind,
+                unproven,
+                standing_body,
+                standing_edit_id,
+                standing_media_key,
+                standing_payload_hash,
+            )) = row
+            else {
+                continue;
+            };
+            if unproven != 0 {
+                continue;
+            }
+            let matching: Vec<UnprovenEditClaim> = group
+                .into_iter()
+                .filter(|claim| claim_matches_author(tx, session, &sender, from_me != 0, claim))
+                .filter_map(|claim| suppress_applied_caption(tx, session, pn, claim))
+                .collect();
+            let chosen = select_claim(
+                matching,
+                edit_ts,
+                standing_body.as_deref(),
+                standing_edit_id.as_deref(),
+                standing_media_key,
+                standing_edit_id.as_deref(),
+                standing_payload_hash.as_deref(),
+            );
+            tx.execute(
+                "DELETE FROM unproven_edit_claims \
+                 WHERE session = ?1 AND chat_jid = ?2 AND target_id = ?3",
+                params![session, pn, target],
+            )?;
+            if let Some(claim) = chosen {
+                apply_deferred_claim(tx, session, pn, &claim, &kind)?;
+            }
+        }
+    }
     // Apply the reopen marking rule at merge commit as well:
     // every unconfirmed alias now sitting in the phone number
     // chat whose row is still unknown (-1) is a possibly carried
@@ -2569,25 +4330,6 @@ fn merge_lid_thread(
                          AND msg.id = message_aliases.canonical_id \
                          AND msg.edited = -1)",
         params![session, lid, pn],
-    )?;
-    // Discarded payload records are keyed by chat too, and the
-    // edit checks look them up under the canonical chat only, so
-    // they follow the thread the same way: a record left under
-    // the lid would stop refusing a discarded edit whose message
-    // moved, and canonical chat deletion would never reach it.
-    // The union lands before the watermark pruning at the end of
-    // this merge, so moved records are pruned by the same rule
-    // as records the merge itself created.
-    tx.execute(
-        "INSERT OR IGNORE INTO superseded_edit_payloads \
-         (session, chat_jid, msg_id, edit_ts, payload_hash) \
-         SELECT session, ?3, msg_id, edit_ts, payload_hash \
-         FROM superseded_edit_payloads WHERE session = ?1 AND chat_jid = ?2",
-        params![session, lid, pn],
-    )?;
-    tx.execute(
-        "DELETE FROM superseded_edit_payloads WHERE session = ?1 AND chat_jid = ?2",
-        params![session, lid],
     )?;
     tx.execute(
         "INSERT INTO chats (session, jid, kind, name, last_ts, last_preview) \
@@ -2618,10 +4360,12 @@ fn merge_lid_thread(
         "UPDATE chats SET last_ts = (\
              SELECT ts FROM messages \
              WHERE session = ?1 AND chat_jid = ?3 \
+               AND edit_author_unproven = 0 \
              ORDER BY ts DESC, rowid DESC LIMIT 1), \
              last_preview = (\
              SELECT SUBSTR(body, 1, 120) FROM messages \
              WHERE session = ?1 AND chat_jid = ?3 \
+               AND edit_author_unproven = 0 \
              ORDER BY ts DESC, rowid DESC LIMIT 1) \
          WHERE session = ?1 AND jid = ?3 \
            AND EXISTS (SELECT 1 FROM messages \
@@ -2734,7 +4478,7 @@ const MESSAGE_COLUMNS_PREFIXED: &str = "m.chat_jid, m.sender_jid, m.id, m.kind, 
 
 const CHAT_COLUMNS: &str = "c.jid, c.kind, c.name, c.last_ts, c.last_preview, \
     (SELECT COUNT(*) FROM messages m WHERE m.session = c.session \
-     AND m.chat_jid = c.jid AND m.read_flag = 0 AND m.is_from_me = 0)";
+     AND m.chat_jid = c.jid AND m.read_flag = 0 AND m.is_from_me = 0 AND m.edit_author_unproven = 0)";
 
 /// Retention cap for the operations table, mirroring the audit log:
 /// only the newest rows per session are kept.
@@ -3163,6 +4907,145 @@ impl Store {
             "ALTER TABLE messages ADD COLUMN pending_publish_repair INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        // Same for the unproven authorship flag: a row the edit
+        // fallback inserted before its original was seen carries
+        // it until the original arbitrates, so a non-author edit
+        // that arrived first yields to the author's original
+        // instead of claiming the id. Rows stored before the
+        // flag existed keep the default: their provenance cannot
+        // be told apart from a confirmed edit after the fact.
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN edit_author_unproven INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        conn.prepare("SELECT edit_author_unproven FROM messages LIMIT 0")?;
+        // Same for the retained claim media identity: media
+        // folded into a claim keeps its own order key and edit
+        // id, apart from the caption claim that carries it.
+        // Each column addition and its backfill commit
+        // together: a stop between them would leave the column
+        // present with default values and the backfill would
+        // never run on reopen.
+        let claim_migration = conn.unchecked_transaction()?;
+        let media_key_added = claim_migration
+            .execute(
+                "ALTER TABLE unproven_edit_claims ADD COLUMN media_order_key INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .is_ok();
+        let _ = claim_migration.execute(
+            "ALTER TABLE unproven_edit_claims ADD COLUMN media_edit_id TEXT",
+            [],
+        );
+        let caption_key_added = claim_migration
+            .execute(
+                "ALTER TABLE unproven_edit_claims ADD COLUMN caption_order_key INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .is_ok();
+        if caption_key_added {
+            claim_migration.execute(
+                "UPDATE unproven_edit_claims SET caption_order_key = order_key \
+                 WHERE body IS NOT NULL",
+                [],
+            )?;
+        }
+        let media_body_added = claim_migration
+            .execute(
+                "ALTER TABLE unproven_edit_claims ADD COLUMN media_body TEXT",
+                [],
+            )
+            .is_ok();
+        if media_body_added {
+            claim_migration.execute(
+                "UPDATE unproven_edit_claims SET media_body = body \
+                 WHERE media_json IS NOT NULL \
+                   AND media_order_key = caption_order_key",
+                [],
+            )?;
+        }
+        let _ = claim_migration.execute(
+            "ALTER TABLE unproven_edit_claims ADD COLUMN media_payload_hash TEXT",
+            [],
+        );
+        claim_migration.commit()?;
+        conn.prepare("SELECT media_order_key, media_edit_id FROM unproven_edit_claims LIMIT 0")?;
+        conn.prepare("SELECT caption_order_key FROM unproven_edit_claims LIMIT 0")?;
+        conn.prepare("SELECT media_body FROM unproven_edit_claims LIMIT 0")?;
+        conn.prepare("SELECT media_payload_hash FROM unproven_edit_claims LIMIT 0")?;
+        // A captionless media claim stores no body, distinct
+        // from an explicit empty caption, so the claim body
+        // column is nullable. Claim tables created by the
+        // earlier shape of this change declared it NOT NULL;
+        // SQLite cannot drop that constraint in place, so the
+        // table is rebuilt once, preserving every claim.
+        let claim_body_not_null = {
+            let mut stmt = conn.prepare("PRAGMA table_info(unproven_edit_claims)")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(1)?, row.get::<_, i64>(3)?))
+            })?;
+            let mut not_null = false;
+            for row in rows {
+                let (name, flag) = row?;
+                if name == "body" {
+                    not_null = flag != 0;
+                }
+            }
+            not_null
+        };
+        if media_key_added || claim_body_not_null {
+            // Claims stored before the media identity columns
+            // existed carry the default zero key and no media
+            // edit id, which does not prove the media was
+            // accepted at key zero: the old format could fold
+            // earlier media into a later caption claim. Mark
+            // that provenance unknown with a negative key: it
+            // may replace the original media, never media an
+            // accepted edit supplied. Current-format zero-key
+            // claims are left unchanged.
+            conn.execute(
+                "UPDATE unproven_edit_claims SET media_order_key = -1 \
+                 WHERE media_json IS NOT NULL AND media_order_key = 0 \
+                   AND media_edit_id IS NULL AND order_key > 0",
+                [],
+            )?;
+        }
+        if claim_body_not_null {
+            let migration = conn.unchecked_transaction()?;
+            migration.execute_batch(
+                "CREATE TABLE unproven_edit_claims_new (\
+                    session TEXT NOT NULL,\
+                    chat_jid TEXT NOT NULL,\
+                    target_id TEXT NOT NULL,\
+                    author_key TEXT NOT NULL,\
+                    sender_jid TEXT NOT NULL,\
+                    sender_alt TEXT,\
+                    is_from_me INTEGER NOT NULL DEFAULT 0,\
+                    edit_id TEXT,\
+                    body TEXT,\
+                    kind TEXT,\
+                    media_json TEXT,\
+                    order_key INTEGER NOT NULL DEFAULT 0,\
+                    media_order_key INTEGER NOT NULL DEFAULT 0,\
+                    media_edit_id TEXT,\
+                    caption_order_key INTEGER NOT NULL DEFAULT 0,\
+                    media_body TEXT,\
+                    media_payload_hash TEXT,\
+                    PRIMARY KEY (session, chat_jid, target_id, author_key)\
+                 );\
+                 INSERT INTO unproven_edit_claims_new \
+                    (session, chat_jid, target_id, author_key, sender_jid, sender_alt,\
+                     is_from_me, edit_id, body, kind, media_json, order_key,\
+                     media_order_key, media_edit_id, caption_order_key, media_body, media_payload_hash)\
+                 SELECT session, chat_jid, target_id, author_key, sender_jid, sender_alt,\
+                        is_from_me, edit_id, body, kind, media_json, order_key,\
+                        media_order_key, media_edit_id, caption_order_key, media_body, media_payload_hash \
+                 FROM unproven_edit_claims;\
+                 DROP TABLE unproven_edit_claims;\
+                 ALTER TABLE unproven_edit_claims_new RENAME TO unproven_edit_claims;",
+            )?;
+            migration.commit()?;
+        }
         // Same for the media form flag on the discarded body
         // ledger: records that already exist were all written
         // before the payload ledger existed, so every one of
@@ -4217,6 +6100,10 @@ impl Store {
             params![id.as_str()],
         )?;
         tx.execute(
+            "DELETE FROM unproven_edit_claims WHERE session = ?1",
+            params![id.as_str()],
+        )?;
+        tx.execute(
             "DELETE FROM lid_pn_map WHERE session = ?1",
             params![id.as_str()],
         )?;
@@ -4458,6 +6345,248 @@ impl Store {
         for (lid, pn) in &pending_merges {
             merge_lid_thread(&tx, session.as_str(), lid, pn)?;
         }
+        // Authorship arbitration for a fallback row: an edit
+        // that arrived before its original was stored under the
+        // edit sender with authorship unproven, because no
+        // stored author existed to bind it against. This plain
+        // delivery is the original arbitrating it. An original
+        // from the same author confirms the row: the edited
+        // body stands under the protection below, and the row
+        // is marked for the announcement it was held from. An
+        // original from a different author proves the edit was
+        // a non-author forgery claiming the id: the forged row
+        // is displaced whole, its edit aliases and ordering
+        // records removed and its edit state and read state
+        // reset, so the upsert below stores the original as
+        // the message and the author's later edit is not
+        // locked out by the forged watermark. The mark
+        // sequence is kept and advanced past any ack the forged
+        // row issued, so a stale ack cannot clear the
+        // correction's mark. A row whose authorship is already
+        // proven is untouched: only an unproven fallback row
+        // yields. Edits retained as claims against the
+        // unproven row are decided here too: a claim whose
+        // sender authored this original applies over it below,
+        // so a provisional claimant cannot veto a genuine edit
+        // that arrived before the original; every other claim
+        // is discarded. Claims left against a row a merge
+        // already arbitrated are decided the same way when
+        // this delivery's author matches the proven row.
+        let mut deferred_claim: Option<UnprovenEditClaim> = None;
+        {
+            use rusqlite::OptionalExtension;
+            let claims = load_unproven_claims(
+                &tx,
+                session.as_str(),
+                chat_jid.as_str(),
+                Some(msg.id.0.as_str()),
+            )?;
+            let matching_claims = |claims: Vec<UnprovenEditClaim>| {
+                claims
+                    .into_iter()
+                    .filter(|claim| {
+                        claim_matches_author(
+                            &tx,
+                            session.as_str(),
+                            msg.sender_jid.as_str(),
+                            msg.is_from_me,
+                            claim,
+                        )
+                    })
+                    .filter_map(|claim| {
+                        suppress_applied_caption(&tx, session.as_str(), chat_jid.as_str(), claim)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let delete_claims = |tx: &rusqlite::Transaction| -> Result<(), StoreError> {
+                tx.execute(
+                    "DELETE FROM unproven_edit_claims \
+                     WHERE session = ?1 AND chat_jid = ?2 AND target_id = ?3",
+                    params![session.as_str(), chat_jid.as_str(), msg.id.0],
+                )?;
+                Ok(())
+            };
+            let unproven_row: Option<ClaimTargetRow> = tx
+                .query_row(
+                    "SELECT sender_jid, is_from_me, edit_ts, body, body_edit_id, \
+                         CASE WHEN media_json IS NULL OR media_from_edit != 1 THEN NULL ELSE edit_payload_ts END, edit_payload_hash FROM messages \
+                     WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
+                       AND edit_author_unproven = 1",
+                    params![session.as_str(), chat_jid.as_str(), msg.id.0],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((
+                stored_sender,
+                stored_from_me,
+                fallback_edit_ts,
+                fallback_body,
+                fallback_edit_id,
+                fallback_media_key,
+                fallback_payload_hash,
+            )) = unproven_row
+            {
+                let author = EditAuthor::from_message(msg);
+                if edit_author_matches(
+                    &tx,
+                    session.as_str(),
+                    &stored_sender,
+                    stored_from_me != 0,
+                    &author,
+                ) {
+                    tx.execute(
+                        "UPDATE messages SET edit_author_unproven = 0, \
+                         body = COALESCE(body, ?4), \
+                         pending_publish = 1, \
+                         pending_publish_seq = pending_publish_seq \
+                             + CASE WHEN pending_publish = 0 THEN 1 ELSE 0 END \
+                         WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                        params![session.as_str(), chat_jid.as_str(), msg.id.0, msg.body],
+                    )?;
+                    if fallback_body.is_none() {
+                        if let Some(body) = msg.body.as_deref().filter(|body| !body.is_empty()) {
+                            tx.execute(
+                                "DELETE FROM messages_fts \
+                                 WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
+                                params![session.as_str(), chat_jid.as_str(), msg.id.0],
+                            )?;
+                            tx.execute(
+                                "INSERT INTO messages_fts (session, chat_jid, msg_id, body) \
+                                 VALUES (?1, ?2, ?3, ?4)",
+                                params![session.as_str(), chat_jid.as_str(), msg.id.0, body],
+                            )?;
+                        }
+                    }
+                    // A newer genuine claim retained against the
+                    // fallback (the same author under an identity
+                    // form the store did not know yet) applies
+                    // over the confirmed body below instead of
+                    // being discarded with the other claims.
+                    deferred_claim = select_claim(
+                        matching_claims(claims),
+                        fallback_edit_ts,
+                        fallback_body.as_deref(),
+                        fallback_edit_id.as_deref(),
+                        fallback_media_key,
+                        fallback_edit_id.as_deref(),
+                        fallback_payload_hash.as_deref(),
+                    );
+                    delete_claims(&tx)?;
+                } else {
+                    deferred_claim = select_claim(
+                        matching_claims(claims),
+                        i64::MIN,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                    delete_claims(&tx)?;
+                    tx.execute(
+                        "DELETE FROM message_aliases \
+                         WHERE session = ?1 AND chat_jid = ?2 AND canonical_id = ?3",
+                        params![session.as_str(), chat_jid.as_str(), msg.id.0],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM superseded_edits \
+                         WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
+                        params![session.as_str(), chat_jid.as_str(), msg.id.0],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM superseded_edit_payloads \
+                         WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
+                        params![session.as_str(), chat_jid.as_str(), msg.id.0],
+                    )?;
+                    tx.execute(
+                        "UPDATE messages SET body = NULL, media_json = NULL, \
+                         edited = 0, edit_ts = 0, body_ts = 0, winner_rowid = 0, \
+                         body_address = NULL, body_edit_id = NULL, \
+                         body_payload_hash = NULL, body_text_landed = 0, \
+                         body_text_edit_id = NULL, body_text_address = NULL, \
+                         edit_payload_hash = NULL, edit_payload_ts = NULL, \
+                         edit_keyed = NULL, media_from_edit = 0, media_legacy = 0, \
+                         legacy_key = NULL, edit_author_unproven = 0, \
+                         read_flag = ?4, \
+                         pending_publish = 1, pending_publish_repair = 0, \
+                         pending_publish_seq = pending_publish_seq \
+                             + CASE WHEN pending_publish = 0 THEN 1 ELSE 0 END \
+                         WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                        params![
+                            session.as_str(),
+                            chat_jid.as_str(),
+                            msg.id.0,
+                            i64::from(msg.is_from_me)
+                        ],
+                    )?;
+                }
+            } else if !claims.is_empty() {
+                let proven_row: Option<ClaimTargetRow> = tx
+                    .query_row(
+                        "SELECT sender_jid, is_from_me, edit_ts, body, body_edit_id, \
+                         CASE WHEN media_json IS NULL OR media_from_edit != 1 THEN NULL ELSE edit_payload_ts END, edit_payload_hash FROM messages \
+                         WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                        params![session.as_str(), chat_jid.as_str(), msg.id.0],
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                                row.get(5)?,
+                                row.get(6)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                let author = EditAuthor::from_message(msg);
+                let arbitrates = match &proven_row {
+                    Some((stored_sender, stored_from_me, _, _, _, _, _)) => edit_author_matches(
+                        &tx,
+                        session.as_str(),
+                        stored_sender,
+                        *stored_from_me != 0,
+                        &author,
+                    ),
+                    None => true,
+                };
+                if arbitrates {
+                    let (
+                        watermark,
+                        standing_body,
+                        standing_edit_id,
+                        standing_media_key,
+                        standing_payload_hash,
+                    ) = match proven_row {
+                        Some((_, _, edit_ts, body, edit_id, media_key, payload_hash)) => {
+                            (edit_ts, body, edit_id, media_key, payload_hash)
+                        }
+                        None => (0, None, None, None, None),
+                    };
+                    deferred_claim = select_claim(
+                        matching_claims(claims),
+                        watermark,
+                        standing_body.as_deref(),
+                        standing_edit_id.as_deref(),
+                        standing_media_key,
+                        standing_edit_id.as_deref(),
+                        standing_payload_hash.as_deref(),
+                    );
+                    delete_claims(&tx)?;
+                }
+            }
+        }
         // The stored timestamp of an existing row, read before
         // the upsert rewrites it: a delivery that corrects the
         // timestamp (the original of a message first stored by an
@@ -4694,6 +6823,20 @@ impl Store {
                 read_flag,
             ],
         )?;
+        // A retained claim the arbitration decided for applies
+        // over the original the upsert just stored, in this
+        // transaction, before the surviving read below: the
+        // preview, search row, and announcement all carry the
+        // genuine edited body, and the row is marked for it.
+        if let Some(claim) = &deferred_claim {
+            apply_deferred_claim(
+                &tx,
+                session.as_str(),
+                chat_jid.as_str(),
+                claim,
+                kind_str(msg.kind),
+            )?;
+        }
         // The stored body is the surviving one: it differs from the
         // delivered body exactly when the rule above protected a
         // marked edit, and the chat preview and the search row must
@@ -4772,6 +6915,7 @@ impl Store {
                     .query_row(
                         "SELECT body, ts FROM messages \
                          WHERE session = ?1 AND chat_jid = ?2 \
+                           AND edit_author_unproven = 0 \
                          ORDER BY ts DESC, rowid DESC LIMIT 1",
                         params![session.as_str(), chat_jid.as_str()],
                         |row| Ok((row.get(0)?, row.get(1)?)),
@@ -4796,6 +6940,10 @@ impl Store {
             body: surviving_body,
             kind: kind_parse(&surviving_kind),
             media: surviving_media,
+            // A plain delivery is the original arbitrating any
+            // unproven fallback row it names, so the row it
+            // leaves never carries unproven authorship.
+            author_unproven: false,
         };
         // A merge can commit a survivor change while no live
         // subscriber is told about it: the delivery that taught
@@ -4993,6 +7141,80 @@ impl Store {
         let stored_edit_id: Option<&str> = edit_id
             .filter(|id| id.0.as_str() != msg.id.0.as_str() && id.0.as_str() != target_id)
             .map(|id| id.0.as_str());
+        // Author binding, the same rule the delivery entry
+        // points enforce: the fallback message is the edit
+        // delivery itself, so its sender is the edit author,
+        // and a target row that appeared since the caller's
+        // miss (or an alias row its edit id already names) may
+        // only be modified by that author. The pairings staged
+        // above are already visible, so a sender known under
+        // both identity forms matches in either. A refusal
+        // returns before any write and drops the transaction,
+        // so the staged pairings roll back with it, exactly as
+        // the other refusals in this function behave. A target
+        // that is still not stored refuses nothing: the edit
+        // is stored under the sender's own name below, marked
+        // with unproven authorship, because no stored author
+        // exists to bind it against yet. The mark holds the
+        // row unpublished and lets the later original arbitrate:
+        // an original from the same author confirms it, an
+        // original from a different author displaces it whole,
+        // so ordering a forged edit before the original cannot
+        // claim the target id or lock the author out.
+        {
+            let author = EditAuthor::from_message(msg);
+            let alias_target: Option<String> = match edit_id {
+                Some(id) if id.0 != msg.id.0 => tx
+                    .query_row(
+                        "SELECT canonical_id FROM message_aliases \
+                         WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+                        params![session.as_str(), chat_jid.as_str(), id.0],
+                        |row| row.get(0),
+                    )
+                    .ok(),
+                _ => None,
+            };
+            let mut candidates: Vec<&str> = vec![target_id, msg.id.0.as_str()];
+            if let Some(alias_target) = alias_target.as_deref() {
+                candidates.push(alias_target);
+            }
+            if edit_refused_for_author(
+                &tx,
+                session.as_str(),
+                chat_jid.as_str(),
+                &candidates,
+                &author,
+            )? {
+                // As on the apply path: a conflict owed only to
+                // unproven fallback rows retains the edit as a
+                // claim for the original's arbitration. The
+                // staged pairings commit with the claim; they
+                // are server stamped identity information.
+                if refusal_is_unproven_only(
+                    &tx,
+                    session.as_str(),
+                    chat_jid.as_str(),
+                    &candidates,
+                    &author,
+                )? && (msg.body.is_some() || media_json.is_some())
+                {
+                    retain_unproven_claim(
+                        &tx,
+                        session.as_str(),
+                        chat_jid.as_str(),
+                        target_id,
+                        &author,
+                        edit_id.map(|id| id.0.as_str()),
+                        msg.body.as_deref(),
+                        msg.media.as_ref().map(|_| kind_str(msg.kind)),
+                        media_json.as_deref(),
+                        msg.edit_order_key(),
+                    )?;
+                    tx.commit()?;
+                }
+                return Ok((false, None, 0));
+            }
+        }
         // Recheck the edit ordering guard inside this transaction:
         // the caller's target miss and this write are separate
         // store operations, so another writer may have landed this
@@ -5854,7 +8076,7 @@ impl Store {
                         tx.execute(
                             "UPDATE messages SET body = ?4, edited = 1, \
                              edit_ts = MAX(edit_ts, ?5), body_ts = ?5, edit_keyed = ?6, \
-                             edit_payload_hash = NULL, edit_payload_ts = NULL, media_legacy = 0, \
+                             media_legacy = 0, \
                              body_address = ?7, body_edit_id = ?8, \
                              body_payload_hash = CASE WHEN body = ?4 AND body_ts = ?5 THEN body_payload_hash ELSE ?9 END, body_text_landed = 1, body_text_edit_id = ?8, body_text_address = ?7 \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
@@ -5885,8 +8107,8 @@ impl Store {
                 "INSERT INTO messages \
                  (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
                   is_from_me, quoted_id, read_flag, edited, edit_ts, body_ts, \
-                  edit_payload_hash, edit_payload_ts, media_from_edit, edit_keyed, body_address, body_edit_id, body_payload_hash, body_text_landed, body_text_edit_id, body_text_address) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12, ?13, ?12, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                  edit_payload_hash, edit_payload_ts, media_from_edit, edit_keyed, body_address, body_edit_id, body_payload_hash, body_text_landed, body_text_edit_id, body_text_address, edit_author_unproven) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12, ?13, ?12, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 1)",
                 params![
                     session.as_str(),
                     chat_jid.as_str(),
@@ -5961,6 +8183,7 @@ impl Store {
                     session.as_str(),
                     chat_jid.as_str(),
                     &edit_id.0,
+                    Some(&EditAuthor::from_message(msg)),
                 )?;
             }
         }
@@ -5981,15 +8204,19 @@ impl Store {
                 params![session.as_str(), chat_jid.as_str(), edit_id.0],
             )?;
         }
-        let surviving_body: Option<String> = tx.query_row(
-            "SELECT body FROM messages \
+        let (surviving_body, surviving_unproven): (Option<String>, i64) = tx.query_row(
+            "SELECT body, edit_author_unproven FROM messages \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
             params![session.as_str(), chat_jid.as_str(), target_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let preview: Option<String> = surviving_body
-            .as_ref()
-            .map(|body| body.chars().take(120).collect());
+        let preview: Option<String> = if surviving_unproven != 0 {
+            None
+        } else {
+            surviving_body
+                .as_ref()
+                .map(|body| body.chars().take(120).collect())
+        };
         if target_exists {
             // The row kept its original timestamp, so refresh the
             // chat row from the newest stored message, the same
@@ -6000,6 +8227,7 @@ impl Store {
                 .query_row(
                     "SELECT body, ts FROM messages \
                      WHERE session = ?1 AND chat_jid = ?2 \
+                       AND edit_author_unproven = 0 \
                      ORDER BY ts DESC, rowid DESC LIMIT 1",
                     params![session.as_str(), chat_jid.as_str()],
                     |row| Ok((row.get(0)?, row.get(1)?)),
@@ -6014,6 +8242,17 @@ impl Store {
                     params![session.as_str(), chat_jid.as_str(), ts, newest_preview],
                 )?;
             }
+        } else if surviving_unproven != 0 {
+            tx.execute(
+                "INSERT INTO chats (session, jid, kind, name, last_ts, last_preview) \
+                 VALUES (?1, ?2, ?3, NULL, NULL, NULL) \
+                 ON CONFLICT (session, jid) DO UPDATE SET kind = excluded.kind",
+                params![
+                    session.as_str(),
+                    chat_jid.as_str(),
+                    chat_kind_str(chat_kind_of(&chat_jid)),
+                ],
+            )?;
         } else {
             tx.execute(
                 "INSERT INTO chats (session, jid, kind, name, last_ts, last_preview) \
@@ -6058,7 +8297,16 @@ impl Store {
         // snapshot issue below applies, so the ack this
         // snapshot carries names the mark instance it created
         // and a stale ack for an earlier mark cannot clear it.
-        if !stale_edit && want_snapshot {
+        // A row whose authorship is still unproven marks
+        // nothing: it must not publish until the original
+        // arbitrates, and the arbitration marks it then.
+        let author_unproven: bool = tx.query_row(
+            "SELECT edit_author_unproven FROM messages \
+             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+            params![session.as_str(), chat_jid.as_str(), target_id],
+            |row| row.get::<_, i64>(0),
+        )? != 0;
+        if !stale_edit && want_snapshot && !author_unproven {
             tx.execute(
                 "UPDATE messages SET pending_publish = 1, \
                  pending_publish_seq = pending_publish_seq \
@@ -6091,7 +8339,10 @@ impl Store {
         // published row apart from one the overflow fallback
         // only persisted.
         let seq = pending_publish_seq(&tx, session.as_str(), chat_jid.as_str(), target_id)?;
-        let seq = if snapshot.is_some() {
+        let seq = if snapshot
+            .as_ref()
+            .is_some_and(|snapshot| !snapshot.author_unproven)
+        {
             let marked = tx.execute(
                 "UPDATE messages SET pending_publish = 1, pending_publish_seq = pending_publish_seq + 1 \
                  WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 AND pending_publish = 0",
@@ -6164,6 +8415,7 @@ impl Store {
         media_update: Option<(MessageKind, Option<&MediaMeta>)>,
         delivery_aware: bool,
         want_snapshot: bool,
+        author: Option<&EditAuthor>,
     ) -> Result<(EditOutcome, Option<EditSnapshot>, i64), StoreError> {
         // The media an applied edit carries, serialized before the
         // transaction opens: an edit delivery that describes the
@@ -6258,6 +8510,158 @@ impl Store {
         } else {
             edit_id
         };
+        // Author binding for inbound deliveries: the edit may
+        // only modify or recover a row its sender authored. The
+        // check runs here, inside the applying transaction and
+        // before every write below (the literal recovery, the
+        // alias recording, the duplicate recovery, and the
+        // apply itself), against every row this edit names: the
+        // address it arrived under, the row that address
+        // resolves to, and the row its edit id alias already
+        // names, so a non-author delivery cannot replace
+        // another member's body, kind, or media, cannot record
+        // its edit id as an alias of their message, and cannot
+        // collect their pending announcement. A target that is
+        // not stored refuses nothing here; the caller fallback
+        // stores such an edit under the sender's own name and
+        // rechecks there. The trusted local entry points pass
+        // no author and skip this, exactly as they skip the
+        // delivery form normalization above.
+        if let Some(author) = author {
+            let alias_target: Option<String> = match edit_id {
+                Some(id) => tx
+                    .query_row(
+                        "SELECT canonical_id FROM message_aliases \
+                         WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
+                        params![session.as_str(), chat.as_str(), id.0],
+                        |row| row.get(0),
+                    )
+                    .ok(),
+                None => None,
+            };
+            // One shape is authorized against the literal row
+            // alone: an exact retry whose recorded edit alias
+            // names the literal address, even though that
+            // address has since become an alias for another
+            // row. The duplicate branch below short-circuits
+            // such a retry to recovering the literal row only
+            // and writes nothing, so refusing it for the alias
+            // target's author would strand its pending
+            // announcement without protecting any write. Every
+            // other shape is checked against every row it
+            // names, as above.
+            let literal_retry = edit_id.is_some_and(|id| id != original_id)
+                && target != original_id
+                && alias_target.as_deref() == Some(original_id.0.as_str());
+            // The same-id form of the same shape: a keyed
+            // no-id retry whose literal row still holds the
+            // delivery, and which did not itself write the
+            // alias target, short-circuits below to recovering
+            // the literal row only. Authorize it against that
+            // row alone; a delivery that wrote the target, or
+            // does not match the literal row, keeps the full
+            // check because it can fall through to a write.
+            let same_id_literal_recovery = edit_id.is_none()
+                && target != original_id
+                && match edit_ts {
+                    Some(key) => {
+                        literal_row_matches_delivery(
+                            &tx,
+                            session,
+                            chat,
+                            original_id,
+                            new_body,
+                            key,
+                            &media_update,
+                        )? && !same_id_target_written_by_delivery(
+                            &tx,
+                            session,
+                            chat,
+                            original_id,
+                            target,
+                            new_body,
+                            key,
+                            &media_update,
+                            &delivery_payload_hash,
+                        )
+                    }
+                    None => false,
+                };
+            // The mirror shape: the same-id delivery itself
+            // wrote the alias target through this address, so
+            // its retry only collects the target's pending
+            // announcement. An unrelated row that later
+            // occupied the literal address cannot refuse it;
+            // authorize against the target alone. A delivery
+            // that did not write the target keeps the full
+            // check, since it can still write either row.
+            let same_id_target_recovery = edit_id.is_none()
+                && target != original_id
+                && match edit_ts {
+                    Some(key) => same_id_target_written_by_delivery(
+                        &tx,
+                        session,
+                        chat,
+                        original_id,
+                        target,
+                        new_body,
+                        key,
+                        &media_update,
+                        &delivery_payload_hash,
+                    ),
+                    None => false,
+                };
+            let literal_only = literal_retry || same_id_literal_recovery;
+            let mut candidates: Vec<&str> = if literal_only {
+                vec![original_id.0.as_str()]
+            } else if same_id_target_recovery {
+                vec![target.0.as_str()]
+            } else {
+                vec![original_id.0.as_str(), target.0.as_str()]
+            };
+            if !literal_only && !same_id_target_recovery {
+                if let Some(alias_target) = alias_target.as_deref() {
+                    candidates.push(alias_target);
+                }
+            }
+            if edit_refused_for_author(&tx, session.as_str(), chat.as_str(), &candidates, author)? {
+                // A conflict owed only to unproven fallback rows
+                // proves neither claimant: retain the edit as a
+                // claim for the original's arbitration instead
+                // of dropping a possibly genuine edit on a
+                // provisional sender's veto.
+                if refusal_is_unproven_only(
+                    &tx,
+                    session.as_str(),
+                    chat.as_str(),
+                    &candidates,
+                    author,
+                )? {
+                    let claim_target = if literal_only {
+                        original_id.0.as_str()
+                    } else {
+                        target.0.as_str()
+                    };
+                    retain_unproven_claim(
+                        &tx,
+                        session.as_str(),
+                        chat.as_str(),
+                        claim_target,
+                        author,
+                        edit_id.map(|id| id.0.as_str()),
+                        Some(new_body),
+                        media_update
+                            .as_ref()
+                            .and_then(|(kind, media)| media.as_ref().map(|_| kind_str(*kind))),
+                        media_json.as_ref().and_then(|json| json.as_deref()),
+                        edit_ts.unwrap_or(0),
+                    )?;
+                    tx.commit()?;
+                    return Ok((EditOutcome::Deferred, None, 0));
+                }
+                return Ok((EditOutcome::Refused, None, 0));
+            }
+        }
         // A keyed same-id retry whose address has since become
         // an alias for another row is recognised here, before
         // the ordering guard below can refuse it as stale
@@ -6320,91 +8724,24 @@ impl Store {
                     // body key and writer intact, so the current
                     // media match above is the only check it
                     // still feeds.
-                    let target_written_by_this_delivery: bool = tx
-                        .query_row(
-                            "SELECT body_address, body_ts, body_edit_id, body, kind, media_json, edit_keyed, body_payload_hash, body_text_landed, body_text_edit_id, body_text_address FROM messages \
-                             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
-                            params![session.as_str(), chat.as_str(), target.0],
-                            |row| {
-                                Ok((
-                                    row.get::<_, Option<String>>(0)?,
-                                    row.get::<_, i64>(1)?,
-                                    row.get::<_, Option<String>>(2)?,
-                                    row.get::<_, Option<String>>(3)?,
-                                    row.get::<_, String>(4)?,
-                                    row.get::<_, Option<String>>(5)?,
-                                    row.get::<_, Option<i64>>(6)?,
-                                    row.get::<_, Option<String>>(7)?,
-                                    row.get::<_, i64>(8)?,
-                                    row.get::<_, Option<String>>(9)?,
-                                    row.get::<_, Option<String>>(10)?,
-                                ))
-                            },
-                        )
-                        .ok()
-                        .is_some_and(
-                            |(
-                                address,
-                                written_key,
-                                written_edit_id,
-                                written_body,
-                                written_kind,
-                                written_media,
-                                written_keyed,
-                                written_body_payload_hash,
-                                written_text_landed,
-                                written_text_edit_id,
-                                written_text_address,
-                            )| {
-                                // The body write must match the retry delivery form:
-                                // a text retry collects only a body a text delivery
-                                // wrote, a media retry only a body a media delivery
-                                // wrote. The latest media record cannot prove this:
-                                // a captionless write can replace it while leaving the
-                                // body key and writer intact. A retained text
-                                // landing identifies the target by its own
-                                // address and edit id: a media write at the
-                                // same caption and key through another address
-                                // records itself as the latest writer while
-                                // keeping the landing, so the latest-writer
-                                // address cannot be required of a text retry
-                                // the landing names. Media retries keep the
-                                // latest-writer checks.
-                                let retry_has_media =
-                                    matches!(&media_update, Some((_, Some(_))));
-                                let landing_identifies = !retry_has_media
-                                    && written_text_landed != 0
-                                    && written_text_edit_id.is_none()
-                                    && written_text_address.as_deref().is_none_or(|address| {
-                                        address == original_id.0.as_str()
-                                    });
-                                let writer_identifies =
-                                    address.as_deref() == Some(original_id.0.as_str())
-                                        && written_edit_id.is_none()
-                                        && if retry_has_media {
-                                            written_body_payload_hash.as_deref()
-                                                == delivery_payload_hash.as_deref()
-                                        } else {
-                                            written_body_payload_hash.is_none()
-                                                || landing_identifies
-                                        };
-                                written_key == key
-                                    && (written_keyed.unwrap_or(0) != 0 || written_key != 0)
-                                    && written_body.as_deref() == Some(new_body)
-                                    && delivery_media_matches(
-                                        &written_kind,
-                                        written_media.as_deref(),
-                                        &media_update,
-                                    )
-                                    && (writer_identifies || landing_identifies)
-                            },
-                        );
+                    let target_written_by_this_delivery = same_id_target_written_by_delivery(
+                        &tx,
+                        session,
+                        chat,
+                        original_id,
+                        target,
+                        new_body,
+                        key,
+                        &media_update,
+                        &delivery_payload_hash,
+                    );
                     if !target_written_by_this_delivery {
                         delete_confirmed_envelope_row(
                             &tx,
                             session.as_str(),
                             chat.as_str(),
                             &original_id.0,
+                            author,
                         )?;
                         let (recovery, seq) =
                             duplicate_recovery(&tx, session, chat, original_id, want_snapshot)?;
@@ -6781,6 +9118,7 @@ impl Store {
                                 session.as_str(),
                                 chat.as_str(),
                                 &addressed.0,
+                                author,
                             )?;
                         }
                         let (recovery, seq) =
@@ -6925,6 +9263,7 @@ impl Store {
                                 session.as_str(),
                                 chat.as_str(),
                                 &addressed.0,
+                                author,
                             )?;
                         }
                         let (recovery, seq) =
@@ -6973,6 +9312,7 @@ impl Store {
                                 session.as_str(),
                                 chat.as_str(),
                                 &addressed.0,
+                                author,
                             )?;
                         }
                         let (recovery, seq) =
@@ -7059,6 +9399,7 @@ impl Store {
                             session.as_str(),
                             chat.as_str(),
                             &addressed.0,
+                            author,
                         )?;
                     }
                     let (recovery, seq) =
@@ -7145,6 +9486,7 @@ impl Store {
                                     session.as_str(),
                                     chat.as_str(),
                                     &addressed.0,
+                                    author,
                                 )?;
                             }
                             let (recovery, seq) =
@@ -7198,6 +9540,7 @@ impl Store {
                             session.as_str(),
                             chat.as_str(),
                             &edit_id.0,
+                            author,
                         )?;
                     }
                 }
@@ -7210,6 +9553,7 @@ impl Store {
                         session.as_str(),
                         chat.as_str(),
                         &addressed.0,
+                        author,
                     )?;
                 }
                 tx.commit()?;
@@ -7325,7 +9669,7 @@ impl Store {
                 } else {
                     tx.execute(
                         "UPDATE messages SET body = ?4, edited = 1, edit_ts = ?5, body_ts = ?6, \
-                         edit_keyed = ?7, edit_payload_hash = NULL, edit_payload_ts = NULL, \
+                         edit_keyed = ?7, \
                          media_legacy = 0, body_address = ?8, body_edit_id = ?9, body_payload_hash = NULL, body_text_landed = 1, body_text_edit_id = ?9, body_text_address = ?8 \
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                         params![
@@ -7367,7 +9711,8 @@ impl Store {
                 "UPDATE messages SET pending_publish = 1, \
                  pending_publish_seq = pending_publish_seq \
                      + CASE WHEN pending_publish = 0 THEN 1 ELSE 0 END \
-                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
+                   AND edit_author_unproven = 0",
                 params![session.as_str(), chat.as_str(), target.0],
             )?;
         }
@@ -7520,14 +9865,26 @@ impl Store {
                 // delete_confirmed_envelope_row). The cleanup
                 // is not part of the adjudication above, so it
                 // also runs for an address-only edit id.
-                delete_confirmed_envelope_row(&tx, session.as_str(), chat.as_str(), &edit_id.0)?;
+                delete_confirmed_envelope_row(
+                    &tx,
+                    session.as_str(),
+                    chat.as_str(),
+                    &edit_id.0,
+                    author,
+                )?;
             }
         }
         // An address-only edit records no alias, but the
         // address it came through can still shadow one:
         // reconcile that envelope too.
         if let Some(addressed) = addressed_id {
-            delete_confirmed_envelope_row(&tx, session.as_str(), chat.as_str(), &addressed.0)?;
+            delete_confirmed_envelope_row(
+                &tx,
+                session.as_str(),
+                chat.as_str(),
+                &addressed.0,
+                author,
+            )?;
         }
         // Refresh the chat row from the newest stored message, the
         // same source upsert_message maintains, so a preview that
@@ -7540,6 +9897,7 @@ impl Store {
             .query_row(
                 "SELECT body, ts FROM messages \
                  WHERE session = ?1 AND chat_jid = ?2 \
+                   AND edit_author_unproven = 0 \
                  ORDER BY ts DESC, rowid DESC LIMIT 1",
                 params![session.as_str(), chat.as_str()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
@@ -7580,9 +9938,15 @@ impl Store {
         // row that carries no mark yet, on the same rule as the
         // plain delivery path: the sequence is what tells a
         // published row apart from one the overflow fallback
-        // only persisted.
+        // only persisted. A row whose authorship is still
+        // unproven marks nothing: an edit over a fallback row
+        // the original has not arbitrated yet must not publish,
+        // and the arbitration marks it then.
         let seq = pending_publish_seq(&tx, session.as_str(), chat.as_str(), &target.0)?;
-        let seq = if snapshot.is_some() {
+        let seq = if snapshot
+            .as_ref()
+            .is_some_and(|snapshot| !snapshot.author_unproven)
+        {
             let marked = tx.execute(
                 "UPDATE messages SET pending_publish = 1, pending_publish_seq = pending_publish_seq + 1 \
                  WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 AND pending_publish = 0",
@@ -7624,6 +9988,7 @@ impl Store {
                 None,
                 false,
                 false,
+                None,
             )?
             .0
             != EditOutcome::Missing)
@@ -7652,6 +10017,7 @@ impl Store {
                 None,
                 false,
                 false,
+                None,
             )?
             .0)
     }
@@ -7663,12 +10029,14 @@ impl Store {
     /// so the stored message is the message the delivery
     /// announced. A delivery with no media description leaves the
     /// stored kind and media untouched. A refused edit (stale or
-    /// duplicate) changes nothing, media included. The session
-    /// layer routes every readable inbound edit through here,
-    /// because its deliveries carry the edited message's media
-    /// description for media messages.
+    /// duplicate) changes nothing, media included. This entry
+    /// point carries no edit sender and performs no author
+    /// check, so it is crate internal mechanics only: inbound
+    /// deliveries go through `apply_edit_delivery_from`, which
+    /// binds the edit to its sender.
     #[allow(clippy::too_many_arguments)]
-    pub fn apply_edit_delivery(
+    #[cfg(test)]
+    pub(crate) fn apply_edit_delivery(
         &self,
         session: &SessionId,
         chat: &Jid,
@@ -7690,6 +10058,7 @@ impl Store {
                 Some((kind, media)),
                 true,
                 false,
+                None,
             )?
             .0)
     }
@@ -7709,7 +10078,8 @@ impl Store {
     /// sequence on a duplicate recovery, and 0 when no row was
     /// applied and nothing was recovered.
     #[allow(clippy::too_many_arguments)]
-    pub fn apply_edit_delivery_snapshot(
+    #[cfg(test)]
+    pub(crate) fn apply_edit_delivery_snapshot(
         &self,
         session: &SessionId,
         chat: &Jid,
@@ -7730,6 +10100,76 @@ impl Store {
             Some((kind, media)),
             true,
             true,
+            None,
+        )
+    }
+
+    /// `apply_edit_delivery` bound to the edit's sender: the
+    /// session layer routes every readable inbound edit through
+    /// here (or its snapshot form), because its deliveries
+    /// carry the edited message's media description for media
+    /// messages and the sender the protocol reported. The edit
+    /// applies only when that sender authored the stored
+    /// target, in either identity form the store knows for
+    /// them; a non-author edit returns `EditOutcome::Refused`
+    /// and changes nothing, alias included.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_edit_delivery_from(
+        &self,
+        session: &SessionId,
+        chat: &Jid,
+        original_id: &MessageId,
+        new_body: &str,
+        edit_id: Option<&MessageId>,
+        edit_ts: Option<i64>,
+        kind: MessageKind,
+        media: Option<&MediaMeta>,
+        author: &EditAuthor,
+    ) -> Result<EditOutcome, StoreError> {
+        Ok(self
+            .apply_edit_inner(
+                session,
+                chat,
+                original_id,
+                new_body,
+                edit_id,
+                edit_ts,
+                Some((kind, media)),
+                true,
+                false,
+                Some(author),
+            )?
+            .0)
+    }
+
+    /// `apply_edit_delivery_from` with the applied row, under
+    /// the same contract as `apply_edit_delivery_snapshot`: a
+    /// refused non-author edit carries no snapshot and a zero
+    /// sequence, so nothing about it can be announced.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_edit_delivery_snapshot_from(
+        &self,
+        session: &SessionId,
+        chat: &Jid,
+        original_id: &MessageId,
+        new_body: &str,
+        edit_id: Option<&MessageId>,
+        edit_ts: Option<i64>,
+        kind: MessageKind,
+        media: Option<&MediaMeta>,
+        author: &EditAuthor,
+    ) -> Result<(EditOutcome, Option<EditSnapshot>, i64), StoreError> {
+        self.apply_edit_inner(
+            session,
+            chat,
+            original_id,
+            new_body,
+            edit_id,
+            edit_ts,
+            Some((kind, media)),
+            true,
+            true,
+            Some(author),
         )
     }
 
@@ -7886,7 +10326,7 @@ impl Store {
                 "SELECT c.jid FROM chats c WHERE c.session = ?1 \
                  AND (?2 = 0 OR (SELECT COUNT(*) FROM messages m \
                       WHERE m.session = c.session AND m.chat_jid = c.jid \
-                      AND m.read_flag = 0 AND m.is_from_me = 0) > 0) \
+                      AND m.read_flag = 0 AND m.is_from_me = 0 AND m.edit_author_unproven = 0) > 0) \
                  AND (?3 IS NULL OR c.name LIKE ?3 ESCAPE '\\' \
                       OR c.jid LIKE ?3 ESCAPE '\\') \
                  ORDER BY COALESCE(c.last_ts, -1) DESC, c.jid ASC",
@@ -8120,6 +10560,7 @@ impl Store {
             let mut stmt = conn.prepare(&format!(
                 "SELECT {MESSAGE_COLUMNS} FROM messages \
                  WHERE session = ?1 AND chat_jid = ?2 AND read_flag = 0 AND is_from_me = 0 \
+                 AND edit_author_unproven = 0 \
                  ORDER BY ts DESC, id DESC LIMIT ?3"
             ))?;
             let rows = stmt.query_map(
@@ -8145,7 +10586,8 @@ impl Store {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT COUNT(*) FROM messages \
-             WHERE session = ?1 AND read_flag = 0 AND is_from_me = 0",
+             WHERE session = ?1 AND read_flag = 0 AND is_from_me = 0 \
+             AND edit_author_unproven = 0",
         )?;
         let mut rows = stmt.query(params![session.as_str()])?;
         match rows.next()? {
@@ -8403,7 +10845,8 @@ impl Store {
         let marked: Vec<MessageId> = if ids.is_empty() {
             let mut stmt = conn.prepare(
                 "SELECT id FROM messages WHERE session = ?1 AND chat_jid = ?2 \
-                 AND read_flag = 0 AND is_from_me = 0 ORDER BY ts ASC, id ASC",
+                 AND read_flag = 0 AND is_from_me = 0 AND edit_author_unproven = 0 \
+                 ORDER BY ts ASC, id ASC",
             )?;
             let rows = stmt.query_map(params![session.as_str(), chat.as_str()], |row| {
                 let raw: String = row.get(0)?;
@@ -8418,7 +10861,8 @@ impl Store {
             let placeholders: Vec<&str> = ids.iter().map(|_| "?").collect();
             let sql = format!(
                 "SELECT id FROM messages WHERE session = ? AND chat_jid = ? \
-                 AND read_flag = 0 AND is_from_me = 0 AND id IN ({}) \
+                 AND read_flag = 0 AND is_from_me = 0 AND edit_author_unproven = 0 \
+                 AND id IN ({}) \
                  ORDER BY ts ASC, id ASC",
                 placeholders.join(", ")
             );
@@ -8463,7 +10907,8 @@ impl Store {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT id FROM messages WHERE session = ?1 AND chat_jid = ?2 \
-             AND read_flag = 0 AND is_from_me = 0 ORDER BY ts ASC, id ASC",
+             AND read_flag = 0 AND is_from_me = 0 AND edit_author_unproven = 0 \
+             ORDER BY ts ASC, id ASC",
         )?;
         let rows = stmt.query_map(params![session.as_str(), chat.as_str()], |row| {
             let raw: String = row.get(0)?;
@@ -8528,8 +10973,10 @@ impl Store {
         let changed = conn.execute(
             "UPDATE messages SET read_flag = 0 \
              WHERE session = ?1 AND chat_jid = ?2 AND is_from_me = 0 \
+             AND edit_author_unproven = 0 \
              AND id = (SELECT id FROM messages \
                        WHERE session = ?1 AND chat_jid = ?2 AND is_from_me = 0 \
+                       AND edit_author_unproven = 0 \
                        ORDER BY ts DESC, id DESC LIMIT 1)",
             params![session.as_str(), chat.as_str()],
         )?;
@@ -8537,9 +10984,9 @@ impl Store {
     }
 
     pub fn delete_chat(&self, session: &SessionId, chat: &Jid) -> Result<(), StoreError> {
-        let resolved = self.canonical_chat(session, chat);
-        let chat = &resolved;
         let conn = self.lock();
+        let resolved = canonical_chat_conn(&conn, session.as_str(), chat);
+        let chat = &resolved;
         // One transaction for the whole deletion, like
         // remove_session: a failure partway must not leave the
         // chat half deleted.
@@ -8558,6 +11005,10 @@ impl Store {
         )?;
         tx.execute(
             "DELETE FROM superseded_edit_payloads WHERE session = ?1 AND chat_jid = ?2",
+            params![session.as_str(), chat.as_str()],
+        )?;
+        tx.execute(
+            "DELETE FROM unproven_edit_claims WHERE session = ?1 AND chat_jid = ?2",
             params![session.as_str(), chat.as_str()],
         )?;
         tx.execute(
@@ -8587,9 +11038,9 @@ impl Store {
     }
 
     pub fn clear_chat(&self, session: &SessionId, chat: &Jid) -> Result<usize, StoreError> {
-        let resolved = self.canonical_chat(session, chat);
-        let chat = &resolved;
         let conn = self.lock();
+        let resolved = canonical_chat_conn(&conn, session.as_str(), chat);
+        let chat = &resolved;
         // One transaction for the whole clearing, like
         // remove_session: a failure partway must not leave the
         // chat half cleared.
@@ -8608,6 +11059,10 @@ impl Store {
         )?;
         tx.execute(
             "DELETE FROM superseded_edit_payloads WHERE session = ?1 AND chat_jid = ?2",
+            params![session.as_str(), chat.as_str()],
+        )?;
+        tx.execute(
+            "DELETE FROM unproven_edit_claims WHERE session = ?1 AND chat_jid = ?2",
             params![session.as_str(), chat.as_str()],
         )?;
         let changed = tx.execute(
@@ -9966,6 +12421,3861 @@ mod tests {
             "an unregistered session is absent in the read-only check"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_edit_delivery_from_refuses_a_non_author_edit() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        let mut original = msg("m1", &chat, &sender, 100, Some("old caption"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(100),
+            file_name: None,
+        });
+        store.upsert_message(&session, &original).unwrap();
+        let forged_media = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        };
+        let non_author = EditAuthor {
+            sender_jid: other.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let (outcome, snapshot, seq) = store
+            .apply_edit_delivery_snapshot_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "forged caption",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(200_000),
+                MessageKind::Image,
+                Some(&forged_media),
+                &non_author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Refused);
+        assert!(snapshot.is_none(), "a refused edit carries no snapshot");
+        assert_eq!(seq, 0);
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("old caption"));
+        assert_eq!(fetched.media, original.media);
+        assert!(
+            store
+                .get_message(&session, &chat, &MessageId("edit-1".to_owned()))
+                .unwrap()
+                .is_none(),
+            "a refused edit id must not resolve as an alias"
+        );
+        // The same edit from the author applies.
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "author caption",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(200_000),
+                MessageKind::Image,
+                Some(&forged_media),
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("author caption"));
+    }
+
+    #[test]
+    fn apply_edit_delivery_from_binds_own_messages_to_the_account() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        // A message the account sent in the group.
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &chat, &sender, 100, Some("own wording"), true),
+            )
+            .unwrap();
+        // Another member's edit of it is refused even when the
+        // sender form matches the stored sender: direction
+        // disagrees.
+        let member = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "forged wording",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &member,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Refused);
+        // The account's own edit from another device applies,
+        // whatever identity form it arrives under.
+        let own_lid = Jid::parse("27170734866654@lid").unwrap();
+        let own = EditAuthor {
+            sender_jid: own_lid,
+            sender_alt: None,
+            is_from_me: true,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "own edited wording",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &own,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        // And the account cannot edit a member's message either.
+        store
+            .upsert_message(
+                &session,
+                &msg("m2", &chat, &sender, 100, Some("member wording"), false),
+            )
+            .unwrap();
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m2".to_owned()),
+                "account forged wording",
+                Some(&MessageId("edit-3".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &own,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Refused);
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m2".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("member wording"));
+    }
+
+    #[test]
+    fn upsert_edited_message_refuses_a_non_author_fallback() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &chat, &sender, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        // The fallback shape: the edited body under the target
+        // id, sent by another member. The row already exists,
+        // so the fallback must refuse instead of applying over
+        // the author's message.
+        let mut fallback = msg("m1", &chat, &other, 200, Some("forged wording"), false);
+        fallback.edit_timestamp_ms = Some(200_000);
+        let (stored, snapshot, seq) = store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        assert!(!stored, "a non-author fallback must not store");
+        assert!(snapshot.is_none());
+        assert_eq!(seq, 0);
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("original wording"));
+        // The author's fallback over the same row still applies.
+        let mut fallback = msg("m1", &chat, &sender, 200, Some("author wording"), false);
+        fallback.edit_timestamp_ms = Some(200_000);
+        let (stored, _snapshot, _seq) = store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-2".to_owned())),
+            )
+            .unwrap();
+        assert!(stored, "the author fallback must store");
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("author wording"));
+    }
+
+    #[test]
+    fn upsert_message_displaces_an_unproven_fallback_from_another_author() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        // A non-author edit arrives before the original, at a far
+        // future ordering key: the fallback stores it under the
+        // edit sender, with authorship unproven.
+        let mut fallback = msg("m1", &chat, &other, 200, Some("forged wording"), false);
+        fallback.edit_timestamp_ms = Some(9_000_000_000);
+        let (stored, snapshot, _seq) = store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        assert!(stored, "the fallback body is stored pending arbitration");
+        assert!(snapshot.is_some(), "the fallback returns its row");
+        // The author's original displaces the forged row whole:
+        // body, sender, alias, and the forged ordering watermark.
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &chat, &sender, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("original wording"));
+        assert_eq!(fetched.sender_jid, sender);
+        assert!(
+            store
+                .get_message(&session, &chat, &MessageId("edit-1".to_owned()))
+                .unwrap()
+                .is_none(),
+            "the forged edit id must not resolve as an alias"
+        );
+        // The author's edit at an ordinary key applies: the
+        // forged watermark must not stale-block it.
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "author edited wording",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+    }
+
+    #[test]
+    fn upsert_message_displacement_resets_the_forged_read_state() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        // An own-direction fallback claiming the id carries the
+        // read state of an account-sent message.
+        let mut fallback = msg("m1", &chat, &sender, 200, Some("forged wording"), true);
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        // The incoming original displaces it: the message is
+        // the author's incoming message, unread until read.
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &chat, &sender, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        let read_flag: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT read_flag FROM messages \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'",
+                params![session.as_str(), chat.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            read_flag, 0,
+            "displacement must not keep the forged row's read state"
+        );
+    }
+
+    #[test]
+    fn deleting_history_deletes_retained_claims() {
+        for mode in 0..3 {
+            let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+            let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+            let mut fallback = msg("m1", &chat, &other, 200, Some("forged wording"), false);
+            fallback.edit_timestamp_ms = Some(200_000);
+            store
+                .upsert_edited_message_snapshot(
+                    &session,
+                    &fallback,
+                    Some(&MessageId("edit-1".to_owned())),
+                )
+                .unwrap();
+            let author = EditAuthor {
+                sender_jid: sender.clone(),
+                sender_alt: None,
+                is_from_me: false,
+            };
+            let outcome = store
+                .apply_edit_delivery_from(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "author edited wording",
+                    Some(&MessageId("edit-2".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                    &author,
+                )
+                .unwrap();
+            assert_eq!(outcome, EditOutcome::Deferred);
+            match mode {
+                0 => {
+                    store.clear_chat(&session, &chat).unwrap();
+                }
+                1 => {
+                    store.delete_chat(&session, &chat).unwrap();
+                }
+                _ => {
+                    store.remove_session(&session).unwrap();
+                    store.register_session(&session, false).unwrap();
+                }
+            }
+            let claims: i64 = {
+                let conn = store.lock();
+                conn.query_row(
+                    "SELECT COUNT(*) FROM unproven_edit_claims WHERE session = ?1",
+                    params![session.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            };
+            assert_eq!(claims, 0, "mode {mode} must delete retained claims");
+            store
+                .upsert_message(
+                    &session,
+                    &msg("m1", &chat, &sender, 100, Some("original wording"), false),
+                )
+                .unwrap();
+            let fetched = store
+                .get_message(&session, &chat, &MessageId("m1".to_owned()))
+                .unwrap()
+                .expect("the original must be stored");
+            assert_eq!(fetched.body.as_deref(), Some("original wording"));
+        }
+    }
+
+    #[test]
+    fn merge_rejects_an_opposite_direction_lid_fallback_whole() {
+        let (store, session, _group, _sender) = fixtures().expect("edit authorization fixtures");
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        let mut fallback = msg("m1", &lid, &lid, 200, Some("forged wording"), true);
+        fallback.edit_timestamp_ms = Some(9_000_000_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the original must survive the merge");
+        assert_eq!(fetched.body.as_deref(), Some("original wording"));
+        let read_flag: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT read_flag FROM messages \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'",
+                params![session.as_str(), pn.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(read_flag, 0, "the rejected fallback must not mark it read");
+        let author = EditAuthor {
+            sender_jid: pn.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "author edited wording",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Applied,
+            "the rejected fallback watermark must not stale-block the author"
+        );
+    }
+
+    #[test]
+    fn merge_arbitrates_retained_claims_against_the_proven_original() {
+        let (store, session, _group, _sender) = fixtures().expect("edit authorization fixtures");
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        let mut fallback = msg("m1", &lid, &lid, 200, Some("forged wording"), true);
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let author = EditAuthor {
+            sender_jid: pn.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "author edited wording",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Deferred);
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the original must survive the merge");
+        assert_eq!(
+            fetched.body.as_deref(),
+            Some("author edited wording"),
+            "the merge must apply the genuine retained claim"
+        );
+        let claims: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT COUNT(*) FROM unproven_edit_claims WHERE session = ?1",
+                params![session.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(claims, 0, "the merge must resolve the claim");
+    }
+
+    #[test]
+    fn confirmation_arbitrates_a_newer_retained_claim() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg(
+            "m1",
+            &chat,
+            &sender,
+            200,
+            Some("older edited wording"),
+            false,
+        );
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let lid_author = EditAuthor {
+            sender_jid: lid.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "newer edited wording",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+                &lid_author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Deferred);
+        let mut original = msg("m1", &chat, &sender, 100, Some("original wording"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(
+            fetched.body.as_deref(),
+            Some("newer edited wording"),
+            "confirmation must not discard the newer genuine claim"
+        );
+    }
+
+    #[test]
+    fn claim_application_does_not_rebind_an_owned_edit_id() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        let mut fallback = msg("m1", &chat, &other, 200, Some("forged wording"), false);
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "author edited wording",
+                Some(&MessageId("shared".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Deferred);
+        store
+            .upsert_message(
+                &session,
+                &msg("m2", &chat, &sender, 100, Some("second original"), false),
+            )
+            .unwrap();
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m2".to_owned()),
+                "second edited wording",
+                Some(&MessageId("shared".to_owned())),
+                Some(250_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &chat, &sender, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("author edited wording"));
+        let aliased = store
+            .get_message(&session, &chat, &MessageId("shared".to_owned()))
+            .unwrap()
+            .expect("the shared edit id must still resolve");
+        assert_eq!(aliased.id.0, "m2");
+        assert_eq!(aliased.body.as_deref(), Some("second edited wording"));
+    }
+
+    #[test]
+    fn same_id_recovery_is_authorized_against_the_literal_row() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("e2", &chat, &sender, 100, Some("ordinary wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m2", &chat, &other, 100, Some("other wording"), false),
+            )
+            .unwrap();
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let (outcome, _snapshot, _seq) = store
+            .apply_edit_delivery_snapshot_from(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let other_author = EditAuthor {
+            sender_jid: other,
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m2".to_owned()),
+                "A",
+                Some(&MessageId("e2".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &other_author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let (outcome, snapshot, _seq) = store
+            .apply_edit_delivery_snapshot_from(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the retry must recover its literal row");
+        assert_eq!(snapshot.id.0, "e2");
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn provisional_rows_carry_no_publication_mark() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let mut fallback = msg("m1", &chat, &sender, 200, Some("edited wording"), false);
+        fallback.edit_timestamp_ms = Some(200_000);
+        let (_stored, snapshot, seq) = store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        assert!(snapshot.expect("fallback snapshot").author_unproven);
+        assert_eq!(seq, 0);
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let (outcome, snapshot, seq) = store
+            .apply_edit_delivery_snapshot_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "newer edited wording",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        assert!(snapshot.expect("edit snapshot").author_unproven);
+        assert_eq!(seq, 0, "an unproven row must not carry a mark sequence");
+        let (pending, pending_seq): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'",
+                params![session.as_str(), chat.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!((pending, pending_seq), (0, 0));
+    }
+
+    #[test]
+    fn merge_move_keeps_an_unproven_row_unmarked() {
+        let (store, session, _group, _sender) = fixtures().expect("edit authorization fixtures");
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg("m1", &lid, &lid, 200, Some("edited wording"), false);
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let (pending, pending_seq, unproven): (i64, i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq, edit_author_unproven \
+                 FROM messages WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'",
+                params![session.as_str(), pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(unproven, 1);
+        assert_eq!(
+            (pending, pending_seq),
+            (0, 0),
+            "a moved unproven row must stay unmarked"
+        );
+    }
+
+    #[test]
+    fn a_caption_claim_keeps_an_earlier_media_claim() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        let mut fallback = msg("m1", &chat, &other, 200, Some("forged wording"), false);
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let edited_media = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "first caption",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(200_000),
+                MessageKind::Image,
+                Some(&edited_media),
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Deferred);
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "newer caption",
+                Some(&MessageId("edit-3".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Deferred);
+        let mut original = msg("m1", &chat, &sender, 100, Some("original caption"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(100),
+            file_name: None,
+        });
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("newer caption"));
+        assert_eq!(
+            fetched.media,
+            Some(edited_media),
+            "the caption claim must not erase the media replacement"
+        );
+    }
+
+    #[test]
+    fn same_id_retry_recovers_the_target_it_wrote_through_an_alias() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m2", &chat, &sender, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m2".to_owned()),
+                "pre wording",
+                Some(&MessageId("x1".to_owned())),
+                Some(100_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let (outcome, _snapshot, _seq) = store
+            .apply_edit_delivery_snapshot_from(
+                &session,
+                &chat,
+                &MessageId("x1".to_owned()),
+                "A",
+                Some(&MessageId("x1".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        store
+            .upsert_message(
+                &session,
+                &msg("x1", &chat, &other, 300, Some("other wording"), false),
+            )
+            .unwrap();
+        let (outcome, snapshot, _seq) = store
+            .apply_edit_delivery_snapshot_from(
+                &session,
+                &chat,
+                &MessageId("x1".to_owned()),
+                "A",
+                Some(&MessageId("x1".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the retry must recover the target it wrote");
+        assert_eq!(snapshot.id.0, "m2");
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn merge_preserves_the_losing_provisional_copy_as_a_claim() {
+        let (store, session, _group, _sender) = fixtures().expect("edit authorization fixtures");
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut forged = msg("m1", &pn, &pn, 200, Some("forged wording"), true);
+        forged.edit_timestamp_ms = Some(9_000_000_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &forged,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let mut genuine = msg("m1", &lid, &lid, 200, Some("author edited wording"), false);
+        genuine.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &genuine,
+                Some(&MessageId("edit-2".to_owned())),
+            )
+            .unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(
+            fetched.body.as_deref(),
+            Some("author edited wording"),
+            "the losing provisional copy must survive as a claim"
+        );
+        assert_eq!(fetched.sender_jid, pn);
+    }
+
+    #[test]
+    fn confirmation_keeps_a_distinct_equal_key_claim() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg(
+            "m1",
+            &chat,
+            &sender,
+            200,
+            Some("older edited wording"),
+            false,
+        );
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let lid_author = EditAuthor {
+            sender_jid: lid.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "equal key wording",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &lid_author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Deferred);
+        let mut original = msg("m1", &chat, &sender, 100, Some("original wording"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("equal key wording"));
+    }
+
+    #[test]
+    fn retained_media_is_checked_against_its_own_key() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg("m1", &chat, &sender, 200, Some("fallback caption"), false);
+        fallback.kind = MessageKind::Image;
+        fallback.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        });
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let lid_author = EditAuthor {
+            sender_jid: lid.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let stale_media = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/gif".to_owned()),
+            size_bytes: Some(300),
+            file_name: None,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "stale caption",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(100_000),
+                MessageKind::Image,
+                Some(&stale_media),
+                &lid_author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Deferred);
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "newer caption",
+                Some(&MessageId("edit-3".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+                &lid_author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Deferred);
+        let mut original = msg("m1", &chat, &sender, 100, Some("original caption"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(100),
+            file_name: None,
+        });
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("newer caption"));
+        assert_eq!(
+            fetched
+                .media
+                .as_ref()
+                .and_then(|media| media.mime.as_deref()),
+            Some("image/png"),
+            "media older than the accepted media must not replace it"
+        );
+    }
+
+    #[test]
+    fn caption_change_keeps_the_standing_media_acceptance_key() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg("m1", &chat, &sender, 200, Some("fallback caption"), false);
+        fallback.kind = MessageKind::Image;
+        fallback.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        });
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let sender_author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "caption at 250",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(250_000),
+                MessageKind::Text,
+                None,
+                &sender_author,
+            )
+            .unwrap();
+        let lid_author = EditAuthor {
+            sender_jid: lid.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let stale_media = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/gif".to_owned()),
+            size_bytes: Some(300),
+            file_name: None,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "stale caption",
+                Some(&MessageId("edit-3".to_owned())),
+                Some(100_000),
+                MessageKind::Image,
+                Some(&stale_media),
+                &lid_author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Deferred);
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "newer caption",
+                Some(&MessageId("edit-4".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+                &lid_author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Deferred);
+        let mut original = msg("m1", &chat, &sender, 100, Some("original caption"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(100),
+            file_name: None,
+        });
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("newer caption"));
+        assert_eq!(
+            fetched
+                .media
+                .as_ref()
+                .and_then(|media| media.mime.as_deref()),
+            Some("image/png"),
+            "a caption change must not erase the standing media acceptance key"
+        );
+    }
+
+    #[test]
+    fn merge_claim_arbitration_preserves_media_across_identity_forms() {
+        let (store, session, _group, _sender) = fixtures().expect("edit authorization fixtures");
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("original caption"), false),
+            )
+            .unwrap();
+        let mut forged = msg("m1", &lid, &lid, 200, Some("forged wording"), true);
+        forged.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &forged,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let pn_author = EditAuthor {
+            sender_jid: pn.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let edited_media = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "media caption",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(200_000),
+                MessageKind::Image,
+                Some(&edited_media),
+                &pn_author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Deferred);
+        let lid_author = EditAuthor {
+            sender_jid: lid.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "newer caption",
+                Some(&MessageId("edit-3".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+                &lid_author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Deferred);
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("newer caption"));
+        assert_eq!(
+            fetched.media,
+            Some(edited_media),
+            "merge arbitration must preserve the retained media"
+        );
+    }
+
+    #[test]
+    fn merge_preserves_a_captionless_media_copy_as_a_claim() {
+        let (store, session, _group, _sender) = fixtures().expect("edit authorization fixtures");
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut forged = msg("m1", &pn, &pn, 200, Some("forged wording"), true);
+        forged.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &forged,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let mut genuine = msg("m1", &lid, &lid, 200, None, false);
+        genuine.kind = MessageKind::Image;
+        genuine.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        });
+        genuine.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &genuine,
+                Some(&MessageId("edit-2".to_owned())),
+            )
+            .unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let mut original = msg("m1", &pn, &pn, 100, Some("original caption"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(100),
+            file_name: None,
+        });
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("original caption"));
+        assert_eq!(
+            fetched
+                .media
+                .as_ref()
+                .and_then(|media| media.mime.as_deref()),
+            Some("image/png"),
+            "the captionless media replacement must survive the merge"
+        );
+    }
+
+    #[test]
+    fn target_only_recovery_keeps_another_members_envelope_row() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m2", &chat, &sender, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        assert_eq!(
+            store
+                .apply_edit_delivery_from(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "pre wording",
+                    Some(&MessageId("x1".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                    &author,
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot_from(
+                    &session,
+                    &chat,
+                    &MessageId("x1".to_owned()),
+                    "A",
+                    Some(&MessageId("x1".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                    &author,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        store
+            .upsert_message(&session, &msg("x1", &chat, &other, 300, None, false))
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET edited = -1 \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = 'x1'",
+                params![session.as_str(), chat.as_str()],
+            )
+            .unwrap();
+        }
+        let (outcome, snapshot, _seq) = store
+            .apply_edit_delivery_snapshot_from(
+                &session,
+                &chat,
+                &MessageId("x1".to_owned()),
+                "A",
+                Some(&MessageId("x1".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        assert_eq!(snapshot.expect("target snapshot").id.0, "m2");
+        let envelope: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT COUNT(*) FROM messages \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = 'x1'",
+                params![session.as_str(), chat.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(envelope, 1, "another member's envelope row must stand");
+    }
+
+    #[test]
+    fn retained_caption_survives_a_captionless_media_claim() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let mut forged = msg("m1", &chat, &sender, 200, Some("forged wording"), true);
+        forged.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &forged,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        assert_eq!(
+            store
+                .apply_edit_delivery_from(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "retained caption",
+                    Some(&MessageId("edit-2".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                    &author
+                )
+                .unwrap(),
+            EditOutcome::Deferred
+        );
+        let mut media_claim = msg("m1", &chat, &sender, 300, None, false);
+        media_claim.kind = MessageKind::Image;
+        media_claim.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        });
+        media_claim.edit_timestamp_ms = Some(300_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &media_claim,
+                Some(&MessageId("edit-3".to_owned())),
+            )
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 100, Some("original caption"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(100),
+            file_name: None,
+        });
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("retained caption"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/png")
+        );
+    }
+
+    #[test]
+    fn applied_retry_claim_does_not_restore_an_older_caption() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg("m1", &chat, &sender, 200, Some("caption a"), false);
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "caption b",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        let lid_author = EditAuthor {
+            sender_jid: lid.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        assert_eq!(
+            store
+                .apply_edit_delivery_from(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    Some(&MessageId("edit-1".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                    &lid_author
+                )
+                .unwrap(),
+            EditOutcome::Deferred
+        );
+        let mut original = msg("m1", &chat, &sender, 100, Some("original wording"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+    }
+
+    #[test]
+    fn rejected_media_claim_alias_is_not_marked_applied() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg("m1", &chat, &sender, 200, Some("fallback caption"), false);
+        fallback.kind = MessageKind::Image;
+        fallback.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        });
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let lid_author = EditAuthor {
+            sender_jid: lid.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let stale = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/gif".to_owned()),
+            size_bytes: Some(300),
+            file_name: None,
+        };
+        assert_eq!(
+            store
+                .apply_edit_delivery_from(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "stale caption",
+                    Some(&MessageId("edit-2".to_owned())),
+                    Some(100_000),
+                    MessageKind::Image,
+                    Some(&stale),
+                    &lid_author
+                )
+                .unwrap(),
+            EditOutcome::Deferred
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery_from(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "newer caption",
+                    Some(&MessageId("edit-3".to_owned())),
+                    Some(300_000),
+                    MessageKind::Text,
+                    None,
+                    &lid_author
+                )
+                .unwrap(),
+            EditOutcome::Deferred
+        );
+        let mut original = msg("m1", &chat, &sender, 100, Some("original caption"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let applied: Vec<(String, i64)> = {
+            let conn = store.lock();
+            let mut stmt = conn.prepare("SELECT alias_id, applied FROM message_aliases WHERE session = ?1 AND chat_jid = ?2 AND alias_id IN ('edit-2', 'edit-3') ORDER BY alias_id").unwrap();
+            let rows = stmt
+                .query_map(params![session.as_str(), chat.as_str()], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .unwrap();
+            rows.collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        assert_eq!(
+            applied,
+            vec![("edit-2".to_owned(), 0), ("edit-3".to_owned(), 1)]
+        );
+    }
+
+    #[test]
+    fn merge_rejected_pn_copy_search_entry_is_removed() {
+        let (store, session, _group, _sender) = fixtures().expect("edit authorization fixtures");
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut forged = msg("m1", &pn, &pn, 200, Some("forgedsearchword"), true);
+        forged.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &forged,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &lid, &lid, 100, Some("genuinesearchword"), false),
+            )
+            .unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        assert!(store
+            .search(
+                &session,
+                "forgedsearchword",
+                Some(&pn),
+                None,
+                None,
+                None,
+                10
+            )
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store
+                .search(
+                    &session,
+                    "genuinesearchword",
+                    Some(&pn),
+                    None,
+                    None,
+                    None,
+                    10
+                )
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn migrated_media_claim_keeps_its_media_over_the_original() {
+        let dir = std::env::temp_dir().join(format!(
+            "whandlr-b54-claim-migration-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("whandlr.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE unproven_edit_claims (session TEXT NOT NULL, chat_jid TEXT NOT NULL, target_id TEXT NOT NULL, author_key TEXT NOT NULL, sender_jid TEXT NOT NULL, sender_alt TEXT, is_from_me INTEGER NOT NULL DEFAULT 0, edit_id TEXT, body TEXT NOT NULL, kind TEXT, media_json TEXT, order_key INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session, chat_jid, target_id, author_key));").unwrap();
+            conn.execute("INSERT INTO unproven_edit_claims VALUES ('alpha', '120207012345678901@g.us', 'm1', '0:6281234567890@s.whatsapp.net', '6281234567890@s.whatsapp.net', NULL, 0, 'edit-9', 'migrated caption', 'image', '{\"kind\":\"image\",\"mime\":\"image/png\",\"size_bytes\":200}', 300000)", []).unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let session = SessionId::new("alpha").unwrap();
+        store.register_session(&session, false).unwrap();
+        let chat = Jid::parse("120207012345678901@g.us").unwrap();
+        let sender = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let mut forged = msg("m1", &chat, &sender, 200, Some("forged wording"), true);
+        forged.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &forged,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 100, Some("original caption"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(100),
+            file_name: None,
+        });
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("migrated caption"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/png")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confirming_a_captionless_fallback_restores_the_original_caption() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let mut fallback = msg("m1", &chat, &sender, 200, None, false);
+        fallback.kind = MessageKind::Image;
+        fallback.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        });
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 100, Some("original caption"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(100),
+            file_name: None,
+        });
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("original caption"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/png")
+        );
+    }
+
+    #[test]
+    fn provisional_rows_are_excluded_from_read_selection() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        store
+            .upsert_message(
+                &session,
+                &msg("m0", &chat, &sender, 100, Some("confirmed wording"), false),
+            )
+            .unwrap();
+        let mut fallback = msg(
+            "m1",
+            &chat,
+            &sender,
+            200,
+            Some("provisional wording"),
+            false,
+        );
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        assert_eq!(
+            store.mark_read_preview(&session, &chat).unwrap(),
+            vec![MessageId("m0".to_owned())]
+        );
+        assert_eq!(
+            store
+                .mark_read(&session, &chat, &[MessageId("m1".to_owned())])
+                .unwrap(),
+            Vec::<MessageId>::new()
+        );
+        assert_eq!(
+            store.mark_read(&session, &chat, &[]).unwrap(),
+            vec![MessageId("m0".to_owned())]
+        );
+    }
+
+    #[test]
+    fn retained_caption_keeps_its_own_ordering_key() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg("m1", &chat, &sender, 250, Some("caption b"), false);
+        fallback.kind = MessageKind::Image;
+        fallback.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(100),
+            file_name: None,
+        });
+        fallback.edit_timestamp_ms = Some(250_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let lid_author = EditAuthor {
+            sender_jid: lid.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        assert_eq!(
+            store
+                .apply_edit_delivery_from(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    Some(&MessageId("edit-2".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                    &lid_author
+                )
+                .unwrap(),
+            EditOutcome::Deferred
+        );
+        let mut media_claim = msg("m1", &chat, &lid, 300, None, false);
+        media_claim.kind = MessageKind::Image;
+        media_claim.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        });
+        media_claim.edit_timestamp_ms = Some(300_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &media_claim,
+                Some(&MessageId("edit-3".to_owned())),
+            )
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 100, Some("original caption"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/png")
+        );
+    }
+
+    #[test]
+    fn current_format_zero_key_media_claim_survives_reopen() {
+        let dir = std::env::temp_dir().join(format!("whandlr-b54-zero-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("whandlr.db");
+        {
+            let store = Store::open(&path).unwrap();
+            let conn = store.lock();
+            conn.execute("INSERT INTO unproven_edit_claims (session, chat_jid, target_id, author_key, sender_jid, is_from_me, edit_id, body, kind, media_json, order_key, media_order_key, media_edit_id) VALUES ('alpha', 'chat', 'm1', '0:sender', 'sender', 0, 'edit-3', 'caption', 'image', '{}', 300000, 0, NULL)", []).unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let key: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT media_order_key FROM unproven_edit_claims WHERE target_id = 'm1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(key, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn applied_caption_filter_keeps_fresh_retained_media() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg("m1", &chat, &sender, 200, Some("caption a"), false);
+        fallback.kind = MessageKind::Image;
+        fallback.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(100),
+            file_name: None,
+        });
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let lid_author = EditAuthor {
+            sender_jid: lid.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        assert_eq!(
+            store
+                .apply_edit_delivery_from(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    Some(&MessageId("edit-1".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                    &lid_author
+                )
+                .unwrap(),
+            EditOutcome::Deferred
+        );
+        let mut media_claim = msg("m1", &chat, &lid, 300, None, false);
+        media_claim.kind = MessageKind::Image;
+        media_claim.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        });
+        media_claim.edit_timestamp_ms = Some(300_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &media_claim,
+                Some(&MessageId("edit-3".to_owned())),
+            )
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 100, Some("original caption"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption a"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/png")
+        );
+    }
+
+    #[test]
+    fn replayed_media_claim_does_not_restore_older_media() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let png = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(1),
+            file_name: None,
+        };
+        let gif = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/gif".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        };
+        let mut fallback = msg("m1", &chat, &sender, 200, Some("caption a"), false);
+        fallback.kind = MessageKind::Image;
+        fallback.media = Some(png.clone());
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "caption b",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(200_000),
+                MessageKind::Image,
+                Some(&gif),
+                &author,
+            )
+            .unwrap();
+        let lid_author = EditAuthor {
+            sender_jid: lid.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        assert_eq!(
+            store
+                .apply_edit_delivery_from(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "caption a",
+                    Some(&MessageId("edit-1".to_owned())),
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                    &lid_author
+                )
+                .unwrap(),
+            EditOutcome::Deferred
+        );
+        let mut original = msg("m1", &chat, &sender, 100, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/gif")
+        );
+    }
+
+    #[test]
+    fn media_only_claim_compares_with_the_standing_media_key() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg("m1", &chat, &sender, 100, Some("caption a"), false);
+        fallback.kind = MessageKind::Image;
+        fallback.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(1),
+            file_name: None,
+        });
+        fallback.edit_timestamp_ms = Some(100_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "caption at 300",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        let mut claim = msg("m1", &chat, &lid, 200, None, false);
+        claim.kind = MessageKind::Image;
+        claim.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        claim.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(&session, &claim, Some(&MessageId("edit-3".to_owned())))
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption at 300"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/png")
+        );
+    }
+
+    #[test]
+    fn deferred_media_payload_identity_uses_its_own_caption() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut forged = msg("m1", &chat, &sender, 200, Some("forged"), true);
+        forged.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &forged,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let lid_author = EditAuthor {
+            sender_jid: lid.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let png = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        };
+        assert_eq!(
+            store
+                .apply_edit_delivery_from(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "media caption",
+                    Some(&MessageId("edit-2".to_owned())),
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                    &lid_author
+                )
+                .unwrap(),
+            EditOutcome::Deferred
+        );
+        assert_eq!(
+            store
+                .apply_edit_delivery_from(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "later caption",
+                    Some(&MessageId("edit-3".to_owned())),
+                    Some(300_000),
+                    MessageKind::Text,
+                    None,
+                    &lid_author
+                )
+                .unwrap(),
+            EditOutcome::Deferred
+        );
+        let mut original = msg("m1", &chat, &sender, 100, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let hash: Option<String> = {
+            let conn = store.lock();
+            conn.query_row("SELECT edit_payload_hash FROM messages WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'", params![session.as_str(), chat.as_str()], |row| row.get(0)).unwrap()
+        };
+        let media_json = serde_json::to_string(&png).unwrap();
+        assert_eq!(
+            hash,
+            Some(edit_payload_hash(
+                Some("media caption"),
+                "image",
+                Some(&media_json)
+            ))
+        );
+    }
+
+    #[test]
+    fn losing_copy_claim_keeps_caption_and_media_provenance() {
+        let (store, session, _group, _sender) = fixtures().expect("fixtures");
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut forged = msg("m1", &pn, &pn, 300, Some("forged"), true);
+        forged.edit_timestamp_ms = Some(300_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &forged,
+                Some(&MessageId("edit-0".to_owned())),
+            )
+            .unwrap();
+        let mut genuine = msg("m1", &lid, &lid, 100, Some("media caption"), false);
+        genuine.kind = MessageKind::Image;
+        genuine.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        genuine.edit_timestamp_ms = Some(100_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &genuine,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let lid_author = EditAuthor {
+            sender_jid: lid.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        store
+            .apply_edit_delivery_from(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "later caption",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+                &lid_author,
+            )
+            .unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 400, Some("trigger"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let mut original = msg("m1", &pn, &pn, 50, Some("original"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(1),
+            file_name: None,
+        });
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("later caption"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/png")
+        );
+        let payload_ts: Option<i64> = {
+            let conn = store.lock();
+            conn.query_row("SELECT edit_payload_ts FROM messages WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'", params![session.as_str(), pn.as_str()], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(payload_ts, Some(100_000));
+        let payload_hash: Option<String> = {
+            let conn = store.lock();
+            conn.query_row("SELECT edit_payload_hash FROM messages WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'", params![session.as_str(), pn.as_str()], |row| row.get(0)).unwrap()
+        };
+        let media_json = serde_json::to_string(&fetched.media).unwrap();
+        assert_eq!(
+            payload_hash.as_deref(),
+            Some(edit_payload_hash(Some("media caption"), "image", Some(&media_json)).as_str())
+        );
+        let via_alias = store
+            .get_message(&session, &pn, &MessageId("edit-1".to_owned()))
+            .unwrap()
+            .expect("media edit alias resolves");
+        assert_eq!(via_alias.id.0, "m1");
+    }
+
+    #[test]
+    fn fallback_caption_keeps_media_payload_identity_through_merge() {
+        let (store, session, _group, _sender) = fixtures().expect("fixtures");
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut forged = msg("m1", &pn, &pn, 300, Some("forged"), true);
+        forged.edit_timestamp_ms = Some(300_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &forged,
+                Some(&MessageId("edit-0".to_owned())),
+            )
+            .unwrap();
+        let mut genuine = msg("m1", &lid, &lid, 100, Some("media caption"), false);
+        genuine.kind = MessageKind::Image;
+        genuine.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        genuine.edit_timestamp_ms = Some(100_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &genuine,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let mut caption = msg("m1", &lid, &lid, 300, Some("later caption"), false);
+        caption.edit_timestamp_ms = Some(300_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &caption,
+                Some(&MessageId("edit-2".to_owned())),
+            )
+            .unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 400, Some("trigger"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let mut original = msg("m1", &pn, &pn, 50, Some("original"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(1),
+            file_name: None,
+        });
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("later caption"));
+        let payload_hash: Option<String> = {
+            let conn = store.lock();
+            conn.query_row("SELECT edit_payload_hash FROM messages WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'", params![session.as_str(), pn.as_str()], |row| row.get(0)).unwrap()
+        };
+        let media_json = serde_json::to_string(&fetched.media).unwrap();
+        assert_eq!(
+            payload_hash.as_deref(),
+            Some(edit_payload_hash(Some("media caption"), "image", Some(&media_json)).as_str())
+        );
+    }
+
+    #[test]
+    fn retained_media_survives_original_media_under_caption_fallback() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg("m1", &chat, &sender, 300, Some("caption at 300"), false);
+        fallback.edit_timestamp_ms = Some(300_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-2".to_owned())),
+            )
+            .unwrap();
+        let mut claim = msg("m1", &chat, &lid, 200, None, false);
+        claim.kind = MessageKind::Image;
+        claim.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        claim.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(&session, &claim, Some(&MessageId("edit-3".to_owned())))
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(1),
+            file_name: None,
+        });
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption at 300"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/png")
+        );
+    }
+
+    #[test]
+    fn replayed_applied_edit_does_not_erase_retained_distinct_edit() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut first = msg("m1", &chat, &sender, 200, Some("first"), false);
+        first.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(&session, &first, Some(&MessageId("edit-1".to_owned())))
+            .unwrap();
+        let mut distinct = msg("m1", &chat, &lid, 200, Some("distinct"), false);
+        distinct.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &distinct,
+                Some(&MessageId("edit-2".to_owned())),
+            )
+            .unwrap();
+        let mut replay = msg("m1", &chat, &lid, 200, Some("first"), false);
+        replay.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &replay,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("distinct"));
+    }
+
+    #[test]
+    fn fresh_no_id_media_claim_replaces_standing_media() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg("m1", &chat, &sender, 200, Some("caption"), false);
+        fallback.kind = MessageKind::Image;
+        fallback.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(&session, &fallback, None)
+            .unwrap();
+        let mut claim = msg("m1", &chat, &lid, 200, Some("caption"), false);
+        claim.kind = MessageKind::Image;
+        claim.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/gif".to_owned()),
+            size_bytes: Some(3),
+            file_name: None,
+        });
+        claim.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(&session, &claim, None)
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/gif")
+        );
+    }
+
+    #[test]
+    fn select_claim_prefers_eligible_equal_key_media_donor() {
+        let base = UnprovenEditClaim {
+            target_id: "m1".to_owned(),
+            sender_jid: "6285196519731@s.whatsapp.net".to_owned(),
+            sender_alt: None,
+            is_from_me: false,
+            edit_id: Some("edit-2".to_owned()),
+            body: Some("caption".to_owned()),
+            kind: Some("image".to_owned()),
+            media_json: Some("png".to_owned()),
+            order_key: 300_000,
+            media_order_key: 200_000,
+            media_edit_id: None,
+            caption_order_key: 300_000,
+            media_body: Some("caption".to_owned()),
+            media_payload_hash: Some("png-hash".to_owned()),
+        };
+        let mut donor = base.clone();
+        donor.edit_id = Some("edit-3".to_owned());
+        donor.body = None;
+        donor.media_json = Some("gif".to_owned());
+        donor.order_key = 200_000;
+        donor.media_edit_id = Some("edit-3".to_owned());
+        donor.caption_order_key = 0;
+        donor.media_payload_hash = Some("gif-hash".to_owned());
+        let chosen = select_claim(
+            vec![base, donor],
+            100_000,
+            Some("original"),
+            Some("edit-1"),
+            Some(200_000),
+            None,
+            Some("png-hash"),
+        )
+        .expect("chosen");
+        assert_eq!(chosen.media_json.as_deref(), Some("gif"));
+        assert_eq!(chosen.media_edit_id.as_deref(), Some("edit-3"));
+    }
+
+    #[test]
+    fn caption_writer_provenance_keeps_text_landing() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg("m1", &chat, &sender, 100, Some("original caption"), false);
+        fallback.kind = MessageKind::Image;
+        fallback.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(1),
+            file_name: None,
+        });
+        fallback.edit_timestamp_ms = Some(100_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let mut media_claim = msg("m1", &chat, &lid, 200, None, false);
+        media_claim.kind = MessageKind::Image;
+        media_claim.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        media_claim.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &media_claim,
+                Some(&MessageId("edit-2".to_owned())),
+            )
+            .unwrap();
+        let mut caption_claim = msg("m1", &chat, &lid, 300, Some("later caption"), false);
+        caption_claim.edit_timestamp_ms = Some(300_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &caption_claim,
+                Some(&MessageId("edit-3".to_owned())),
+            )
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let (body_hash, text_landed): (Option<String>, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT body_payload_hash, body_text_landed FROM messages \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'",
+                params![session.as_str(), chat.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(body_hash, None);
+        assert_eq!(text_landed, 1);
+    }
+
+    #[test]
+    fn merge_confirmation_copies_original_media_to_caption_fallback() {
+        let (store, session, _group, _sender) = fixtures().expect("fixtures");
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg("m1", &pn, &pn, 300, Some("later caption"), false);
+        fallback.edit_timestamp_ms = Some(300_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let mut original = msg("m1", &lid, &lid, 50, Some("original"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        store.upsert_message(&session, &original).unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 400, Some("trigger"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("later caption"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/png")
+        );
+        let media_from_edit: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT media_from_edit FROM messages \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'",
+                params![session.as_str(), pn.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_ne!(media_from_edit, 1);
+    }
+
+    #[test]
+    fn superseded_payload_claim_does_not_restore_displaced_media() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        for mime in ["image/png", "image/gif"] {
+            let mut edit = msg("m1", &chat, &sender, 200, Some("caption"), false);
+            edit.kind = MessageKind::Image;
+            edit.media = Some(MediaMeta {
+                kind: MessageKind::Image,
+                mime: Some(mime.to_owned()),
+                size_bytes: Some(2),
+                file_name: None,
+            });
+            edit.edit_timestamp_ms = Some(200_000);
+            store
+                .upsert_edited_message_snapshot(&session, &edit, None)
+                .unwrap();
+        }
+        let mut retry = msg("m1", &chat, &lid, 200, Some("caption"), false);
+        retry.kind = MessageKind::Image;
+        retry.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        retry.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(&session, &retry, None)
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/gif")
+        );
+    }
+
+    #[test]
+    fn arbitration_records_displaced_payload() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg("m1", &chat, &sender, 200, Some("caption"), false);
+        fallback.kind = MessageKind::Image;
+        fallback.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(&session, &fallback, None)
+            .unwrap();
+        let mut claim = msg("m1", &chat, &lid, 200, Some("caption"), false);
+        claim.kind = MessageKind::Image;
+        claim.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/gif".to_owned()),
+            size_bytes: Some(3),
+            file_name: None,
+        });
+        claim.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(&session, &claim, None)
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let png = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        };
+        store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "caption",
+                None,
+                Some(200_000),
+                MessageKind::Image,
+                Some(&png),
+                &author,
+            )
+            .unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/gif")
+        );
+    }
+
+    #[test]
+    fn media_only_claim_keeps_caption_writer() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg("m1", &chat, &sender, 100, Some("caption"), false);
+        fallback.edit_timestamp_ms = Some(100_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET body_address = 'x', body_text_landed = 1, \
+                 body_text_edit_id = NULL, body_text_address = 'x' \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'",
+                params![session.as_str(), chat.as_str()],
+            )
+            .unwrap();
+        }
+        let mut claim = msg("m1", &chat, &lid, 200, None, false);
+        claim.kind = MessageKind::Image;
+        claim.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        claim.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(&session, &claim, Some(&MessageId("edit-2".to_owned())))
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let (address, landed, text_address): (Option<String>, i64, Option<String>) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT body_address, body_text_landed, body_text_address FROM messages \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'",
+                params![session.as_str(), chat.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(address.as_deref(), Some("x"));
+        assert_eq!(landed, 1);
+        assert_eq!(text_address.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn merge_adoption_keeps_caption_under_captionless_media_edit() {
+        let (store, session, _group, _sender) = fixtures().expect("fixtures");
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let original = msg("m1", &pn, &pn, 50, Some("original caption"), false);
+        store.upsert_message(&session, &original).unwrap();
+        let mut fallback = msg("m1", &lid, &lid, 200, None, false);
+        fallback.kind = MessageKind::Image;
+        fallback.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 400, Some("trigger"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("original caption"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/png")
+        );
+    }
+
+    #[test]
+    fn fresh_distinct_id_claim_restores_superseded_payload() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        for mime in ["image/png", "image/gif"] {
+            let mut edit = msg("m1", &chat, &sender, 200, Some("caption"), false);
+            edit.kind = MessageKind::Image;
+            edit.media = Some(MediaMeta {
+                kind: MessageKind::Image,
+                mime: Some(mime.to_owned()),
+                size_bytes: Some(2),
+                file_name: None,
+            });
+            edit.edit_timestamp_ms = Some(200_000);
+            store
+                .upsert_edited_message_snapshot(&session, &edit, None)
+                .unwrap();
+        }
+        let mut fresh = msg("m1", &chat, &lid, 200, Some("caption"), false);
+        fresh.kind = MessageKind::Image;
+        fresh.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        fresh.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fresh,
+                Some(&MessageId("edit-fresh".to_owned())),
+            )
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/png")
+        );
+    }
+
+    #[test]
+    fn superseded_media_claim_suppresses_its_caption() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        for (body, mime) in [("caption a", "image/png"), ("caption b", "image/gif")] {
+            let mut edit = msg("m1", &chat, &sender, 200, Some(body), false);
+            edit.kind = MessageKind::Image;
+            edit.media = Some(MediaMeta {
+                kind: MessageKind::Image,
+                mime: Some(mime.to_owned()),
+                size_bytes: Some(2),
+                file_name: None,
+            });
+            edit.edit_timestamp_ms = Some(200_000);
+            store
+                .upsert_edited_message_snapshot(&session, &edit, None)
+                .unwrap();
+        }
+        let mut retry = msg("m1", &chat, &lid, 200, Some("caption a"), false);
+        retry.kind = MessageKind::Image;
+        retry.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        retry.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(&session, &retry, None)
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/gif")
+        );
+    }
+
+    #[test]
+    fn merge_checks_source_discard_ledger_for_moved_claims() {
+        let (store, session, _group, _sender) = fixtures().expect("fixtures");
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut proven = msg("m1", &pn, &pn, 50, Some("caption"), false);
+        proven.kind = MessageKind::Image;
+        proven.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/webp".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        store.upsert_message(&session, &proven).unwrap();
+        let mut proven_edit = msg("m1", &pn, &pn, 100, Some("caption"), false);
+        proven_edit.kind = MessageKind::Image;
+        proven_edit.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/webp".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        proven_edit.edit_timestamp_ms = Some(100_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &proven_edit,
+                Some(&MessageId("edit-pn".to_owned())),
+            )
+            .unwrap();
+        let mut lid_row = msg("m1", &lid, &lid, 100, Some("caption"), false);
+        lid_row.edit_timestamp_ms = Some(100_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &lid_row,
+                Some(&MessageId("edit-lid".to_owned())),
+            )
+            .unwrap();
+        let mut claim = msg("m1", &lid, &pn, 200, Some("caption"), false);
+        claim.kind = MessageKind::Image;
+        claim.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        claim.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(&session, &claim, None)
+            .unwrap();
+        for mime in ["image/png", "image/gif"] {
+            let mut edit = msg("m1", &lid, &lid, 200, Some("caption"), false);
+            edit.kind = MessageKind::Image;
+            edit.media = Some(MediaMeta {
+                kind: MessageKind::Image,
+                mime: Some(mime.to_owned()),
+                size_bytes: Some(2),
+                file_name: None,
+            });
+            edit.edit_timestamp_ms = Some(200_000);
+            store
+                .upsert_edited_message_snapshot(&session, &edit, None)
+                .unwrap();
+        }
+        let (claims, discards): (i64, i64) = {
+            let conn = store.lock();
+            (
+                conn.query_row(
+                    "SELECT COUNT(*) FROM unproven_edit_claims \
+                     WHERE session = ?1 AND chat_jid = ?2 AND target_id = 'm1'",
+                    params![session.as_str(), lid.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap(),
+                conn.query_row(
+                    "SELECT COUNT(*) FROM superseded_edit_payloads \
+                     WHERE session = ?1 AND chat_jid = ?2 AND msg_id = 'm1'",
+                    params![session.as_str(), lid.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap(),
+            )
+        };
+        assert_eq!(claims, 1);
+        assert_eq!(discards, 1);
+        let mut trigger = msg("in2", &lid, &lid, 400, Some("trigger"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/webp")
+        );
+    }
+
+    #[test]
+    fn merge_adoption_identical_captionless_media_sets_no_mark() {
+        let (store, session, _group, _sender) = fixtures().expect("fixtures");
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut original = msg("m1", &pn, &pn, 50, Some("caption"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        store.upsert_message(&session, &original).unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET pending_publish = 0, pending_publish_seq = 1 \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'",
+                params![session.as_str(), pn.as_str()],
+            )
+            .unwrap();
+        }
+        let mut fallback = msg("m1", &lid, &lid, 200, None, false);
+        fallback.kind = MessageKind::Image;
+        fallback.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 400, Some("trigger"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let pending: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish FROM messages \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'",
+                params![session.as_str(), pn.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(pending, 0);
+    }
+
+    #[test]
+    fn migrated_claim_null_hash_does_not_record_unchanged_payload() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg("m1", &chat, &sender, 200, Some("caption"), false);
+        fallback.kind = MessageKind::Image;
+        fallback.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(&session, &fallback, None)
+            .unwrap();
+        let mut claim = msg("m1", &chat, &lid, 200, Some("caption"), false);
+        claim.kind = MessageKind::Image;
+        claim.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        claim.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &claim,
+                Some(&MessageId("edit-fresh".to_owned())),
+            )
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE unproven_edit_claims SET media_payload_hash = NULL \
+                 WHERE session = ?1 AND chat_jid = ?2 AND target_id = 'm1'",
+                params![session.as_str(), chat.as_str()],
+            )
+            .unwrap();
+        }
+        let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let superseded: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT COUNT(*) FROM superseded_edit_payloads \
+                 WHERE session = ?1 AND chat_jid = ?2 AND msg_id = 'm1'",
+                params![session.as_str(), chat.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(superseded, 0);
+    }
+
+    #[test]
+    fn merge_adoption_proven_captionless_copy_clears_caption() {
+        let (store, session, _group, _sender) = fixtures().expect("fixtures");
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let original = msg("m1", &pn, &pn, 50, Some("original caption"), false);
+        store.upsert_message(&session, &original).unwrap();
+        let mut lid_original = msg("m1", &lid, &lid, 50, None, false);
+        lid_original.kind = MessageKind::Image;
+        lid_original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(1),
+            file_name: None,
+        });
+        store.upsert_message(&session, &lid_original).unwrap();
+        let mut edit = msg("m1", &lid, &lid, 200, None, false);
+        edit.kind = MessageKind::Image;
+        edit.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        edit.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(&session, &edit, Some(&MessageId("edit-1".to_owned())))
+            .unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 400, Some("trigger"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body, None);
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/png")
+        );
+    }
+
+    #[test]
+    fn carried_alias_claim_does_not_restore_superseded_payload() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        for mime in ["image/png", "image/gif"] {
+            let mut edit = msg("m1", &chat, &sender, 200, Some("caption"), false);
+            edit.kind = MessageKind::Image;
+            edit.media = Some(MediaMeta {
+                kind: MessageKind::Image,
+                mime: Some(mime.to_owned()),
+                size_bytes: Some(2),
+                file_name: None,
+            });
+            edit.edit_timestamp_ms = Some(200_000);
+            store
+                .upsert_edited_message_snapshot(&session, &edit, None)
+                .unwrap();
+        }
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id, applied) \
+                 VALUES (?1, ?2, 'edit-carried', 'm1', 0)",
+                params![session.as_str(), chat.as_str()],
+            )
+            .unwrap();
+        }
+        let mut retry = msg("m1", &chat, &lid, 200, Some("caption"), false);
+        retry.kind = MessageKind::Image;
+        retry.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        retry.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &retry,
+                Some(&MessageId("edit-carried".to_owned())),
+            )
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/gif")
+        );
+    }
+
+    #[test]
+    fn self_id_claim_does_not_restore_superseded_payload() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        for mime in ["image/png", "image/gif"] {
+            let mut edit = msg("m1", &chat, &sender, 200, Some("caption"), false);
+            edit.kind = MessageKind::Image;
+            edit.media = Some(MediaMeta {
+                kind: MessageKind::Image,
+                mime: Some(mime.to_owned()),
+                size_bytes: Some(2),
+                file_name: None,
+            });
+            edit.edit_timestamp_ms = Some(200_000);
+            store
+                .upsert_edited_message_snapshot(&session, &edit, None)
+                .unwrap();
+        }
+        let mut retry = msg("m1", &chat, &lid, 200, Some("caption"), false);
+        retry.kind = MessageKind::Image;
+        retry.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        retry.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(&session, &retry, Some(&MessageId("m1".to_owned())))
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/gif")
+        );
+    }
+
+    #[test]
+    fn fresh_caption_claim_beats_superseded_equal_key_claim() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        for (body, mime) in [("caption a", "image/png"), ("caption b", "image/gif")] {
+            let mut edit = msg("m1", &chat, &sender, 200, Some(body), false);
+            edit.kind = MessageKind::Image;
+            edit.media = Some(MediaMeta {
+                kind: MessageKind::Image,
+                mime: Some(mime.to_owned()),
+                size_bytes: Some(2),
+                file_name: None,
+            });
+            edit.edit_timestamp_ms = Some(200_000);
+            store
+                .upsert_edited_message_snapshot(&session, &edit, None)
+                .unwrap();
+        }
+        let mut fresh = msg("m1", &chat, &sender, 200, Some("caption c"), false);
+        fresh.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fresh,
+                Some(&MessageId("edit-fresh".to_owned())),
+            )
+            .unwrap();
+        let mut replay = msg("m1", &chat, &lid, 200, Some("caption a"), false);
+        replay.kind = MessageKind::Image;
+        replay.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        replay.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(&session, &replay, None)
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption c"));
+    }
+
+    #[test]
+    fn unproven_fallback_body_never_reaches_chat_preview() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let attacker = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        let mut forged = msg("m1", &chat, &attacker, 200, Some("forged wording"), false);
+        forged.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(&session, &forged, None)
+            .unwrap();
+        let chats = store.list_chats(&session, 10, false, None).unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_ne!(chats[0].last_preview.as_deref(), Some("forged wording"));
+        let original = msg("m1", &chat, &sender, 50, Some("original wording"), false);
+        store.upsert_message(&session, &original).unwrap();
+        let chats = store.list_chats(&session, 10, false, None).unwrap();
+        assert_eq!(chats[0].last_preview.as_deref(), Some("original wording"));
+    }
+
+    #[test]
+    fn discarded_caption_claim_does_not_replace_confirmed_caption() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut confirmed = msg("m1", &chat, &sender, 200, Some("caption b"), false);
+        confirmed.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(&session, &confirmed, None)
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO superseded_edits (session, chat_jid, msg_id, edit_ts, body_hash, media_form) \
+                 VALUES (?1, ?2, 'm1', 200000, ?3, 1)",
+                params![session.as_str(), chat.as_str(), hash_token("caption a")],
+            )
+            .unwrap();
+        }
+        let mut claim = msg("m1", &chat, &lid, 200, Some("caption a"), false);
+        claim.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(&session, &claim, None)
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+    }
+
+    #[test]
+    fn retained_caption_and_media_select_independently() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let attacker = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        let mut fallback = msg("m1", &chat, &attacker, 100, Some("fallback"), false);
+        fallback.edit_timestamp_ms = Some(100_000);
+        store
+            .upsert_edited_message_snapshot(&session, &fallback, None)
+            .unwrap();
+        let mut caption = msg("m1", &chat, &sender, 300, Some("retained caption"), false);
+        caption.edit_timestamp_ms = Some(300_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &caption,
+                Some(&MessageId("edit-caption".to_owned())),
+            )
+            .unwrap();
+        let mut media = msg("m1", &chat, &lid, 400, None, false);
+        media.kind = MessageKind::Image;
+        media.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        media.edit_timestamp_ms = Some(400_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &media,
+                Some(&MessageId("edit-media".to_owned())),
+            )
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("retained caption"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/png")
+        );
+    }
+
+    #[test]
+    fn provisional_insert_keeps_confirmed_chat_activity() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        store
+            .upsert_message(
+                &session,
+                &msg("m0", &chat, &sender, 100, Some("confirmed"), false),
+            )
+            .unwrap();
+        let attacker = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        let mut forged = msg("m1", &chat, &attacker, 300, Some("forged"), false);
+        forged.edit_timestamp_ms = Some(300_000);
+        store
+            .upsert_edited_message_snapshot(&session, &forged, None)
+            .unwrap();
+        let chats = store.list_chats(&session, 10, false, None).unwrap();
+        assert_eq!(chats[0].last_preview.as_deref(), Some("confirmed"));
+        store
+            .upsert_message(
+                &session,
+                &msg("m2", &chat, &sender, 200, Some("newer"), false),
+            )
+            .unwrap();
+        let chats = store.list_chats(&session, 10, false, None).unwrap();
+        assert_eq!(chats[0].last_preview.as_deref(), Some("newer"));
+    }
+
+    #[test]
+    fn discarded_text_caption_claim_ignores_unrelated_media() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut confirmed = msg("m1", &chat, &sender, 200, Some("caption b"), false);
+        confirmed.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(&session, &confirmed, None)
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO superseded_edits (session, chat_jid, msg_id, edit_ts, body_hash, media_form) \
+                 VALUES (?1, ?2, 'm1', 200000, ?3, 0)",
+                params![session.as_str(), chat.as_str(), hash_token("caption a")],
+            )
+            .unwrap();
+        }
+        let mut media = msg("m1", &chat, &lid, 300, None, false);
+        media.kind = MessageKind::Image;
+        media.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        media.edit_timestamp_ms = Some(300_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &media,
+                Some(&MessageId("edit-media".to_owned())),
+            )
+            .unwrap();
+        let mut claim = msg("m1", &chat, &lid, 200, Some("caption a"), false);
+        claim.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(&session, &claim, None)
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/png")
+        );
+    }
+
+    #[test]
+    fn discarded_caption_delivery_media_is_rejected() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut confirmed = msg("m1", &chat, &sender, 200, Some("caption b"), false);
+        confirmed.kind = MessageKind::Image;
+        confirmed.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        confirmed.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(&session, &confirmed, None)
+            .unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO superseded_edits (session, chat_jid, msg_id, edit_ts, body_hash, media_form) \
+                 VALUES (?1, ?2, 'm1', 200000, ?3, 1)",
+                params![session.as_str(), chat.as_str(), hash_token("caption a")],
+            )
+            .unwrap();
+        }
+        let mut claim = msg("m1", &chat, &lid, 200, Some("caption a"), false);
+        claim.kind = MessageKind::Image;
+        claim.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/gif".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        claim.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(&session, &claim, None)
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/jpeg")
+        );
+    }
+
+    #[test]
+    fn merge_confirmation_restores_a_captionless_fallback_caption() {
+        let (store, session, _group, _sender) = fixtures().expect("fixtures");
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg("m1", &pn, &pn, 200, None, false);
+        fallback.kind = MessageKind::Image;
+        fallback.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &lid, &lid, 100, Some("original caption"), false),
+            )
+            .unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("original caption"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/png")
+        );
+    }
+
+    #[test]
+    fn caption_only_fallback_does_not_block_retained_media() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg("m1", &chat, &sender, 300, Some("caption at 300"), false);
+        fallback.edit_timestamp_ms = Some(300_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let lid_author = EditAuthor {
+            sender_jid: lid.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let png = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        };
+        assert_eq!(
+            store
+                .apply_edit_delivery_from(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "media caption",
+                    Some(&MessageId("edit-2".to_owned())),
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                    &lid_author
+                )
+                .unwrap(),
+            EditOutcome::Deferred
+        );
+        let mut original = msg("m1", &chat, &sender, 100, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption at 300"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/png")
+        );
+    }
+
+    #[test]
+    fn unread_paths_exclude_provisional_rows() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        store
+            .upsert_message(
+                &session,
+                &msg("m0", &chat, &sender, 100, Some("confirmed"), false),
+            )
+            .unwrap();
+        store.mark_read(&session, &chat, &[]).unwrap();
+        let mut fallback = msg("m1", &chat, &sender, 200, Some("provisional"), false);
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        assert_eq!(store.unread_count(&session).unwrap(), 0);
+        assert!(store.unread(&session, 10, 10).unwrap().is_empty());
+        assert!(store
+            .list_chats(&session, 10, true, None)
+            .unwrap()
+            .is_empty());
+        store.mark_chat_unread(&session, &chat).unwrap();
+        assert_eq!(store.unread_count(&session).unwrap(), 1);
+        assert_eq!(
+            store.mark_read_preview(&session, &chat).unwrap(),
+            vec![MessageId("m0".to_owned())]
+        );
+    }
+
+    #[test]
+    fn apply_edit_delivery_from_matches_the_author_across_devices() {
+        let (store, session, chat, _sender) = fixtures().expect("edit authorization fixtures");
+        let device_two = Jid::parse("6281234567890:2@s.whatsapp.net").unwrap();
+        let device_five = Jid::parse("6281234567890:5@s.whatsapp.net").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg(
+                    "m1",
+                    &chat,
+                    &device_two,
+                    100,
+                    Some("original wording"),
+                    false,
+                ),
+            )
+            .unwrap();
+        // The same account editing from another linked device:
+        // the device component is not part of the author
+        // identity.
+        let author = EditAuthor {
+            sender_jid: device_five,
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "edited from another device",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("edited from another device"));
+    }
+
+    #[test]
+    fn apply_edit_delivery_from_recovers_a_retry_after_its_address_became_an_alias() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &chat, &sender, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m2", &chat, &other, 100, Some("other wording"), false),
+            )
+            .unwrap();
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let (outcome, _snapshot, _seq) = store
+            .apply_edit_delivery_snapshot_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "edited wording",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        // The edited message's address later became an alias
+        // for another member's row. The author's exact retry
+        // recovers only its own literal row and its pending
+        // announcement; it must not be refused for the alias
+        // target it never writes.
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES (?1, ?2, 'm1', 'm2')",
+                params![session.as_str(), chat.as_str()],
+            )
+            .unwrap();
+        }
+        let (outcome, snapshot, _seq) = store
+            .apply_edit_delivery_snapshot_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "edited wording",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        assert_eq!(
+            snapshot.as_ref().and_then(|snap| snap.body.as_deref()),
+            Some("edited wording"),
+            "the retry must recover its own pending announcement"
+        );
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m2".to_owned()))
+            .unwrap()
+            .expect("the other row must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("other wording"));
+    }
+
+    #[test]
+    fn apply_edit_delivery_from_propagates_an_unreadable_author() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &chat, &sender, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        // Corrupt the stored author metadata so it cannot
+        // decode: the edit must fail rather than skip the
+        // author check and write the row.
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET sender_jid = X'FF' \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'",
+                params![session.as_str(), chat.as_str()],
+            )
+            .unwrap();
+        }
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let result = store.apply_edit_delivery_from(
+            &session,
+            &chat,
+            &MessageId("m1".to_owned()),
+            "edited wording",
+            Some(&MessageId("edit-1".to_owned())),
+            Some(200_000),
+            MessageKind::Text,
+            None,
+            &author,
+        );
+        assert!(
+            result.is_err(),
+            "an unreadable stored author must propagate, not skip the check"
+        );
     }
 
     #[test]
@@ -19972,10 +26282,13 @@ mod tests {
         assert_eq!(row_seq, 1, "the mark must carry a nonzero sequence");
     }
 
-    // The same rule for a fallback edit stored through its
-    // snapshot entry point.
+    // A fallback edit stored through its snapshot entry point
+    // carries unproven authorship until the original arbitrates,
+    // so issuing its snapshot marks nothing: the row is held
+    // unpublished. The confirming original marks it for the
+    // announcement then, with a nonzero sequence for its ack.
     #[test]
-    fn edited_message_snapshot_issue_marks_the_row_for_its_ack() {
+    fn edited_message_snapshot_issue_holds_an_unproven_row_unmarked() {
         let Some((store, session, chat, sender)) = fixtures() else {
             return;
         };
@@ -19987,11 +26300,13 @@ mod tests {
             .upsert_edited_message_snapshot(&session, &fallback, None)
             .unwrap();
         assert!(stored, "the fallback edit is stored");
-        assert!(snapshot.is_some(), "a stored fallback edit returns its row");
-        assert_eq!(
-            seq, 1,
-            "issuing the fallback snapshot must advance the mark sequence"
+        assert!(
+            snapshot
+                .expect("a stored fallback edit returns its row")
+                .author_unproven,
+            "the fallback row carries unproven authorship"
         );
+        assert_eq!(seq, 0, "an unproven row issues no publish mark");
         let (pending, row_seq): (i64, i64) = {
             let conn = store.lock();
             conn.query_row(
@@ -20002,10 +26317,26 @@ mod tests {
             )
             .unwrap()
         };
-        assert_eq!(
-            pending, 1,
-            "issuing the fallback snapshot must mark the row"
-        );
+        assert_eq!(pending, 0, "an unproven row must not be marked");
+        assert_eq!(row_seq, 0, "an unproven row carries no mark sequence");
+        // The author's original confirms the row and marks it.
+        store
+            .upsert_message(
+                &session,
+                &msg("m2", &chat, &sender, 100, Some("caption"), false),
+            )
+            .unwrap();
+        let (pending, row_seq): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm2'",
+                rusqlite::params![chat.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(pending, 1, "the confirming original must mark the row");
         assert_eq!(row_seq, 1, "the mark must carry a nonzero sequence");
     }
 
