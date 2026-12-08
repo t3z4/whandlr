@@ -11470,6 +11470,50 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn session_remove_after_keep_dir_deletes_the_retained_directory() -> TestResult {
+        // A keep-dir removal drops the registry row and keeps the
+        // directory. A later plain removal of the same id is the
+        // full deletion path for that retained directory: without
+        // it the leftover credentials could only be removed by
+        // hand, outside every supported surface.
+        let (daemon, cfg, id) = daemon_with_session("remove-retained-dir").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        std::fs::write(dir.join("keep.txt"), "retained")?;
+        daemon
+            .remove_session_keep_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        assert!(dir.is_dir(), "the retained directory survives keep_dir");
+        daemon
+            .remove_session(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        assert!(
+            !dir.exists(),
+            "a plain removal after keep_dir must delete the retained directory"
+        );
+        let rows = daemon.store().list_audit(Some(&id), 100)?;
+        assert!(
+            rows.iter().any(|row| {
+                row.action == "session_remove_retained_dir"
+                    && row.decision == "allow"
+                    && row.session == id.as_str()
+            }),
+            "the retained directory deletion must leave an audit row: {rows:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn session_create_and_remove_race_leaves_consistent_state() -> TestResult {
         let (daemon, cfg, id) = daemon_with_session("race-create-remove").await?;
