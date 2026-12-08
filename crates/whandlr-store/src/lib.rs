@@ -1243,7 +1243,14 @@ type StandingClaimRow = (
     Option<String>,
 );
 
-type ClaimTargetRow = (String, i64, i64, Option<String>, Option<String>, Option<i64>);
+type ClaimTargetRow = (
+    String,
+    i64,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+);
 
 type MergeClaimRow = (
     String,
@@ -1498,7 +1505,13 @@ fn suppress_applied_caption(
     chat: &str,
     mut claim: UnprovenEditClaim,
 ) -> Option<UnprovenEditClaim> {
-    if alias_already_applied(conn, session, chat, claim.edit_id.as_deref(), &claim.target_id) {
+    if alias_already_applied(
+        conn,
+        session,
+        chat,
+        claim.edit_id.as_deref(),
+        &claim.target_id,
+    ) {
         claim.body = None;
         claim.caption_order_key = 0;
         claim.edit_id = claim.media_edit_id.clone();
@@ -1682,12 +1695,12 @@ fn apply_deferred_claim(
     let media_eligible = claim.media_json.is_some()
         && (standing_media.is_none()
             || match standing_payload_ts {
-            None => true,
-            Some(payload_ts) => {
-                claim.media_order_key > payload_ts
-                    || (claim.media_order_key == payload_ts
-                        && claim.media_edit_id.as_deref() != standing_edit_id.as_deref())
-            }
+                None => true,
+                Some(payload_ts) => {
+                    claim.media_order_key > payload_ts
+                        || (claim.media_order_key == payload_ts
+                            && claim.media_edit_id.as_deref() != standing_edit_id.as_deref())
+                }
             });
     let effective_body = claim.body.clone().or_else(|| standing_body.clone());
     let (effective_kind, effective_media) = if media_eligible {
@@ -2041,9 +2054,8 @@ fn merge_lid_thread(
                          WHERE session = ?1 AND chat_jid = ?2 \
                            AND canonical_id = ?3 AND applied = 1",
                     )?;
-                    let rows = stmt.query_map(params![session, lid, id], |row| {
-                        row.get::<_, String>(0)
-                    })?;
+                    let rows =
+                        stmt.query_map(params![session, lid, id], |row| row.get::<_, String>(0))?;
                     let mut applied = Vec::new();
                     for row in rows {
                         applied.push(row?);
@@ -6037,14 +6049,8 @@ impl Store {
                     );
                     delete_claims(&tx)?;
                 } else {
-                    deferred_claim = select_claim(
-                        matching_claims(claims),
-                        i64::MIN,
-                        None,
-                        None,
-                        None,
-                        None,
-                    );
+                    deferred_claim =
+                        select_claim(matching_claims(claims), i64::MIN, None, None, None, None);
                     delete_claims(&tx)?;
                     tx.execute(
                         "DELETE FROM message_aliases \
