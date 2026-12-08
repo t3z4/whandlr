@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ fix a local owner change committing before its audit row, so a failed audit write left the owner changed with no row and a retry could not reconstruct the previous owner: the change and its `owner_change` row now commit in one transaction on both the daemon and offline paths, and a failed audit write rolls the change back and reports an error
 + fix a text retry overwriting the alias target when the same-key media write that kept its text landing carried a distinct edit id: the literal match now applies the latest-writer id and address checks only when the retained landing does not identify the retry
 + fix a text retry overwriting the alias target or recovering the literal row instead of its pending target when a media write at the same caption and key through another address recorded itself as the latest writer while keeping the text landing: a retained landing now identifies the retry by its own address and edit id in both the literal match and the target check, while media retries keep the latest-writer checks
 + fix a first text edit being dropped as a duplicate when an earlier text landing arrived through another address and a media write at the same caption and key recorded this row as the writer, and a negative-keyed text landing being cleared by a media edit on the other route: each row now records the address its text landing arrived through and the landing evidence must name the delivery's address, while a recorded nonzero body key retains the landing regardless of the route flag

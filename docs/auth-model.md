@@ -141,6 +141,12 @@ and the result:
   owner, each masked, in `old -> new` form, or just the attempted
   owner masked when no owner was bound, the attempted owner
   equals the bound owner, or the bound owner could not be read).
+  A successful change and its audit row commit in one
+  transaction, on both the daemon gate and the offline
+  `session owner-set` path, so a failed audit write leaves the
+  previous owner bound, reports an error, and a retry can still
+  record the transition instead of leaving a changed owner with
+  no row.
 - `token_create`: a token mint succeeded on the daemon path or from
   the local CLI (`whandlr token create`). The raw token and its hash
   never enter the log.
