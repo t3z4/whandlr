@@ -1201,12 +1201,22 @@ fn clear_retained_purge_record(record: &Path) -> Result<(), SessionError> {
         ))
     })?;
     if let Some(parent) = record.parent() {
-        sync_dir(parent).map_err(|err| {
-            SessionError::Validation(format!(
+        if let Err(err) = sync_dir(parent) {
+            // The unlink is not durable and the record is gone,
+            // so a retry would find nothing to clear and the id
+            // would be reusable over a record that power loss
+            // can resurrect. Restore the record so the
+            // quarantine stands until a retry releases it
+            // durably.
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(record);
+            return Err(SessionError::Validation(format!(
                 "retained purge record {} removal sync: {err}; retry the retained directory deletion to finish cleanup",
                 record.display()
-            ))
-        })?;
+            )));
+        }
     }
     Ok(())
 }
