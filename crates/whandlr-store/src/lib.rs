@@ -18969,8 +18969,9 @@ mod tests {
                 .0,
             EditOutcome::Applied
         );
-        // An edit of m2 addressed with e2 as its edit id makes
-        // e2 an alias for m2 and leaves m2 holding T.
+        // An edit of m2 at key 0 addressed with e2 as its edit
+        // id makes e2 an alias for m2 and leaves m2 holding T
+        // at a watermark an explicit-zero edit can still pass.
         assert_eq!(
             store
                 .apply_edit_delivery_snapshot(
@@ -18979,7 +18980,7 @@ mod tests {
                     &MessageId("m2".to_owned()),
                     "T",
                     Some(&MessageId("e2".to_owned())),
-                    Some(100_000),
+                    Some(0),
                     MessageKind::Text,
                     None,
                 )
