@@ -14901,7 +14901,9 @@ mod tests {
                 file_name: None,
             });
             edit.edit_timestamp_ms = Some(200_000);
-            store.upsert_edited_message_snapshot(&session, &edit, None).unwrap();
+            store
+                .upsert_edited_message_snapshot(&session, &edit, None)
+                .unwrap();
         }
         let mut retry = msg("m1", &chat, &lid, 200, Some("caption"), false);
         retry.kind = MessageKind::Image;
@@ -14912,7 +14914,9 @@ mod tests {
             file_name: None,
         });
         retry.edit_timestamp_ms = Some(200_000);
-        store.upsert_edited_message_snapshot(&session, &retry, None).unwrap();
+        store
+            .upsert_edited_message_snapshot(&session, &retry, None)
+            .unwrap();
         let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
         original.sender_alt = Some(lid);
         store.upsert_message(&session, &original).unwrap();
@@ -14939,7 +14943,9 @@ mod tests {
             file_name: None,
         });
         fallback.edit_timestamp_ms = Some(200_000);
-        store.upsert_edited_message_snapshot(&session, &fallback, None).unwrap();
+        store
+            .upsert_edited_message_snapshot(&session, &fallback, None)
+            .unwrap();
         let mut claim = msg("m1", &chat, &lid, 200, Some("caption"), false);
         claim.kind = MessageKind::Image;
         claim.media = Some(MediaMeta {
@@ -14949,7 +14955,9 @@ mod tests {
             file_name: None,
         });
         claim.edit_timestamp_ms = Some(200_000);
-        store.upsert_edited_message_snapshot(&session, &claim, None).unwrap();
+        store
+            .upsert_edited_message_snapshot(&session, &claim, None)
+            .unwrap();
         let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
         original.sender_alt = Some(lid);
         store.upsert_message(&session, &original).unwrap();
@@ -15020,11 +15028,7 @@ mod tests {
         });
         claim.edit_timestamp_ms = Some(200_000);
         store
-            .upsert_edited_message_snapshot(
-                &session,
-                &claim,
-                Some(&MessageId("edit-2".to_owned())),
-            )
+            .upsert_edited_message_snapshot(&session, &claim, Some(&MessageId("edit-2".to_owned())))
             .unwrap();
         let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
         original.sender_alt = Some(lid);
