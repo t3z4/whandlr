@@ -29850,10 +29850,7 @@ mod tests {
             .iter()
             .find(|row| row.action == "owner_change")
             .expect("the owner_change row must survive a retention prune failure");
-        assert_eq!(
-            row.target,
-            format!("{} -> {}", old.masked(), next.masked())
-        );
+        assert_eq!(row.target, format!("{} -> {}", old.masked(), next.masked()));
     }
 
     /// Seed a split history for one pair: an incoming message under
