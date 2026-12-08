@@ -1253,7 +1253,8 @@ fn retain_unproven_claim(
          ON CONFLICT (session, chat_jid, target_id, author_key) DO UPDATE SET \
           sender_jid = excluded.sender_jid, sender_alt = excluded.sender_alt, \
           edit_id = excluded.edit_id, body = excluded.body, \
-          kind = excluded.kind, media_json = excluded.media_json, \
+          kind = COALESCE(excluded.kind, unproven_edit_claims.kind), \
+          media_json = COALESCE(excluded.media_json, unproven_edit_claims.media_json), \
           order_key = excluded.order_key \
          WHERE excluded.order_key >= unproven_edit_claims.order_key",
         params![
@@ -1506,14 +1507,95 @@ fn merge_lid_thread(
     lid: &str,
     pn: &str,
 ) -> Result<(), StoreError> {
-    // An unproven LID fallback copy whose phone number copy is
-    // proven in the opposite direction is a non-author forgery
-    // the proven original arbitrates against. Reject it whole
-    // before any merge step combines state for the shared id,
-    // so its edit watermark, read state, aliases, ordering
-    // records, and search row cannot leak onto the survivor.
-    // Retained claims against it stay: they move below and are
+    // An unproven LID fallback copy with an opposite-direction
+    // phone number copy cannot stand beside it. When the phone
+    // number copy is proven, the LID copy is a non-author
+    // forgery the proven original arbitrates against. When
+    // both copies are provisional, neither arbitrates the
+    // other, so the losing LID copy is first preserved as a
+    // retained claim in the phone number thread: if the
+    // original later confirms its author, arbitration applies
+    // it instead of losing the genuine edit with the deleted
+    // copy. Either way the LID copy is rejected whole before
+    // any merge step combines state for the shared id, so its
+    // edit watermark, read state, aliases, ordering records,
+    // and search row cannot leak onto the survivor. Retained
+    // claims against it stay: they move below and are
     // arbitrated against the proven original.
+    {
+        let losing: Vec<(
+            String,
+            String,
+            i64,
+            Option<String>,
+            String,
+            Option<String>,
+            i64,
+            i64,
+            Option<String>,
+        )> = {
+            let mut stmt = tx.prepare(
+                "SELECT m.id, m.sender_jid, m.is_from_me, m.body, m.kind, \
+                        m.media_json, m.media_from_edit, m.edit_ts, m.body_edit_id \
+                 FROM messages AS m \
+                 JOIN messages AS dup \
+                   ON dup.session = m.session AND dup.chat_jid = ?3 \
+                  AND dup.id = m.id \
+                 WHERE m.session = ?1 AND m.chat_jid = ?2 \
+                   AND m.edit_author_unproven = 1 \
+                   AND dup.edit_author_unproven = 1 \
+                   AND dup.is_from_me != m.is_from_me \
+                   AND m.body IS NOT NULL",
+            )?;
+            let rows = stmt.query_map(params![session, lid, pn], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                ))
+            })?;
+            let mut losing = Vec::new();
+            for row in rows {
+                losing.push(row?);
+            }
+            losing
+        };
+        for (id, sender, from_me, body, kind, media_json, media_from_edit, edit_ts, edit_id) in
+            losing
+        {
+            let Ok(sender_jid) = Jid::parse(&sender) else {
+                continue;
+            };
+            let author = EditAuthor {
+                sender_jid,
+                sender_alt: None,
+                is_from_me: from_me != 0,
+            };
+            let (kind, media_json) = if media_from_edit == 1 {
+                (Some(kind.as_str()), media_json.as_deref())
+            } else {
+                (None, None)
+            };
+            retain_unproven_claim(
+                tx,
+                session,
+                pn,
+                &id,
+                &author,
+                edit_id.as_deref(),
+                body.as_deref().unwrap_or_default(),
+                kind,
+                media_json,
+                edit_ts,
+            )?;
+        }
+    }
     for (table, id_column) in [
         ("messages_fts", "msg_id"),
         ("message_aliases", "canonical_id"),
@@ -1531,7 +1613,6 @@ fn merge_lid_thread(
                                WHERE m.session = ?1 AND m.chat_jid = ?2 \
                                  AND m.id = {table}.{id_column} \
                                  AND m.edit_author_unproven = 1 \
-                                 AND dup.edit_author_unproven = 0 \
                                  AND dup.is_from_me != m.is_from_me)"
             ),
             params![session, lid, pn],
@@ -1543,7 +1624,6 @@ fn merge_lid_thread(
            AND EXISTS (SELECT 1 FROM messages AS dup \
                        WHERE dup.session = ?1 AND dup.chat_jid = ?3 \
                          AND dup.id = messages.id \
-                         AND dup.edit_author_unproven = 0 \
                          AND dup.is_from_me != messages.is_from_me)",
         params![session, lid, pn],
     )?;
@@ -3250,13 +3330,19 @@ fn merge_lid_thread(
     {
         use rusqlite::OptionalExtension;
         let claims = load_unproven_claims(tx, session, pn, None)?;
-        let mut targets: Vec<String> = Vec::new();
+        let mut groups: Vec<(String, Vec<&UnprovenEditClaim>)> = Vec::new();
+        let mut group_index: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
         for claim in &claims {
-            if !targets.contains(&claim.target_id) {
-                targets.push(claim.target_id.clone());
+            match group_index.get(claim.target_id.as_str()) {
+                Some(&index) => groups[index].1.push(claim),
+                None => {
+                    group_index.insert(claim.target_id.as_str(), groups.len());
+                    groups.push((claim.target_id.clone(), vec![claim]));
+                }
             }
         }
-        for target in targets {
+        for (target, group) in groups {
             let row: Option<(String, i64, i64, String, i64)> = tx
                 .query_row(
                     "SELECT sender_jid, is_from_me, edit_ts, kind, edit_author_unproven \
@@ -3280,9 +3366,8 @@ fn merge_lid_thread(
             if unproven != 0 {
                 continue;
             }
-            let chosen = claims
-                .iter()
-                .filter(|claim| claim.target_id == target)
+            let chosen = group
+                .into_iter()
                 .filter(|claim| claim.order_key > edit_ts)
                 .filter(|claim| claim_matches_author(tx, session, &sender, from_me != 0, claim))
                 .max_by_key(|claim| claim.order_key);
@@ -7310,13 +7395,39 @@ impl Store {
                     }
                     None => false,
                 };
+            // The mirror shape: the same-id delivery itself
+            // wrote the alias target through this address, so
+            // its retry only collects the target's pending
+            // announcement. An unrelated row that later
+            // occupied the literal address cannot refuse it;
+            // authorize against the target alone. A delivery
+            // that did not write the target keeps the full
+            // check, since it can still write either row.
+            let same_id_target_recovery = edit_id.is_none()
+                && target != original_id
+                && match edit_ts {
+                    Some(key) => same_id_target_written_by_delivery(
+                        &tx,
+                        session,
+                        chat,
+                        original_id,
+                        target,
+                        new_body,
+                        key,
+                        &media_update,
+                        &delivery_payload_hash,
+                    ),
+                    None => false,
+                };
             let literal_only = literal_retry || same_id_literal_recovery;
             let mut candidates: Vec<&str> = if literal_only {
                 vec![original_id.0.as_str()]
+            } else if same_id_target_recovery {
+                vec![target.0.as_str()]
             } else {
                 vec![original_id.0.as_str(), target.0.as_str()]
             };
-            if !literal_only {
+            if !literal_only && !same_id_target_recovery {
                 if let Some(alias_target) = alias_target.as_deref() {
                     candidates.push(alias_target);
                 }
@@ -7347,7 +7458,9 @@ impl Store {
                         author,
                         edit_id.map(|id| id.0.as_str()),
                         new_body,
-                        media_update.as_ref().map(|(kind, _)| kind_str(*kind)),
+                        media_update.as_ref().and_then(|(kind, media)| {
+                            media.as_ref().map(|_| kind_str(*kind))
+                        }),
                         media_json.as_ref().and_then(|json| json.as_deref()),
                         edit_ts.unwrap_or(0),
                     )?;
