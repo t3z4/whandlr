@@ -553,9 +553,7 @@ fn b46_fallback_edit_surfaces_when_the_original_confirms_it() {
         .unwrap();
     assert!(stored, "the fallback edit must land");
     assert!(
-        snapshot
-            .as_ref()
-            .is_some_and(|snap| snap.author_unproven),
+        snapshot.as_ref().is_some_and(|snap| snap.author_unproven),
         "the fallback row carries unproven authorship"
     );
     // A redelivery while unproven surfaces nothing to publish.
@@ -581,7 +579,10 @@ fn b46_fallback_edit_surfaces_when_the_original_confirms_it() {
     // surfaces as the enrichment, marked for its ack.
     let original = msg("m1", &chat, &sender, 100, Some("original wording"), false);
     let (stored, enriched, seq) = store.upsert_message_snapshot(&session, &original).unwrap();
-    assert!(!stored, "the original body does not replace the edited body");
+    assert!(
+        !stored,
+        "the original body does not replace the edited body"
+    );
     assert_eq!(
         enriched.as_ref().and_then(|snap| snap.body.as_deref()),
         Some("edited wording"),
