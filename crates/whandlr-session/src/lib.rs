@@ -2074,7 +2074,7 @@ impl Daemon {
                 leave_purge_failed_marker(&dir, id);
                 return Err(SessionError::Validation(format!(
                     "retained session dir removal: {err}; retry the retained directory deletion to finish cleanup"
-                )))
+                )));
             }
         }
         lock(&self.pairing_attempts).remove(id);
