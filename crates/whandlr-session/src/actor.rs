@@ -1048,20 +1048,24 @@ impl SessionActor {
                 // names exactly the row the event announced. The
                 // chat comes back with the persist call, bound to
                 // the persist's own transaction for a plain
-                // delivery: it is the form the store filed the
-                // row under, so a pairing learned by another
-                // delivery after the persist cannot redirect the
-                // clear that follows the send onto a row the
-                // persist never saw. A plain delivery that
-                // teaches a pairing itself still reports the
-                // phone number thread, since the persist resolved
-                // it after inserting the pairing; only a pairing
+                // delivery and an edit delivery alike: it is the
+                // form the store filed the row under, so a
+                // pairing learned by another delivery after the
+                // persist cannot redirect the clear that follows
+                // the send onto a row the persist never saw. A
+                // plain delivery that teaches a pairing itself
+                // still reports the phone number thread, since
+                // the persist resolved it after inserting the
+                // pairing; only a pairing
                 // learned after the persist leaves the delivery
                 // chat standing, and clearing under it then
                 // matches no row, which is the point: the merged
-                // row keeps its mark. An edit delivery still
-                // reports the chat looked up after its persist
-                // returns, as before. The row id is never
+                // row keeps its mark. An edit delivery, applied,
+                // recovered as a duplicate, or stored through
+                // the fallback, likewise reports the chat its
+                // persist transaction resolved; no delivery path
+                // looks the canonical chat up again after its
+                // persist returns. The row id is never
                 // resolved again after persistence: another
                 // writer could insert an alias between the two
                 // store calls and redirect the acknowledgement
