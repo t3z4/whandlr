@@ -24158,6 +24158,245 @@ mod tests {
     }
 
     #[test]
+    fn a_text_retry_matches_its_landing_after_a_media_write_through_an_alias() {
+        // CodeRabbit review 6237215336 on PR #55: a text edit
+        // A at key 200000 lands directly on e2, then a media
+        // edit A/PNG at the same key through alias x keeps the
+        // caption and the text landing while recording x as
+        // the latest writer. After e2 becomes an alias for m2
+        // holding B, the original text retry failed the
+        // latest-writer address check before it could use the
+        // saved landing, and overwrote m2. The landing's own
+        // address identifies the retry; the latest writer
+        // check stays for media retries.
+        let (store, session, chat, sender) = fixtures().expect("edit recovery fixtures");
+        let png = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        };
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("B"), false);
+        store.upsert_message(&session, &second).unwrap();
+        // An edit of e2 with x as its edit id makes x an alias
+        // for e2.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "ordinary wording",
+                    Some(&MessageId("x".to_owned())),
+                    Some(150_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // The text edit A lands directly on e2.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // The media edit A/PNG at the same key through alias
+        // x keeps the caption and the text landing.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("x".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // An edit of m2 addressed with e2 as its edit id makes
+        // e2 an alias for m2 and leaves m2 holding B.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // The original text retry stops at literal e2; m2
+        // keeps B.
+        let (outcome, snapshot, _seq) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the text retry recovers the literal row");
+        assert_eq!(snapshot.id.0, "e2");
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m2".to_owned()))
+            .unwrap()
+            .expect("m2 must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn a_retained_text_landing_identifies_the_pending_alias_target() {
+        // CodeRabbit review 6237215336 on PR #55: the retry
+        // wrote m2 through the e2 alias and marked it, then a
+        // persist-only media edit directly on m2 at the same
+        // caption and key retained the text landing through
+        // e2 while recording m2 as the latest writer. After a
+        // merge makes the literal e2 row match, the bypass
+        // rejected m2 on the latest-writer address and the
+        // retry recovered the literal row, leaving m2 pending.
+        // The landing's address and edit id identify the
+        // target for a text retry.
+        let (store, session, _group, _sender) = fixtures().expect("edit recovery fixtures");
+        let png = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let pn_copy = msg("e2", &pn, &pn, 100, Some("plain wording"), false);
+        store.upsert_message(&session, &pn_copy).unwrap();
+        let lid_copy = msg("e2", &lid, &lid, 100, Some("plain wording"), false);
+        store.upsert_message(&session, &lid_copy).unwrap();
+        let second = msg("m2", &pn, &pn, 100, Some("second original"), false);
+        store.upsert_message(&session, &second).unwrap();
+        // The lid copy takes the edit, so the merge later
+        // copies its body onto the phone number row.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &lid,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // e2 becomes an alias for m2, which holds B.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &pn,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // The text edit A through the e2 alias writes m2 and
+        // marks it pending.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &pn,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // A persist-only media edit directly on m2 at the
+        // same caption and key retains the text landing.
+        assert_eq!(
+            store
+                .apply_edit_delivery(
+                    &session,
+                    &pn,
+                    &MessageId("m2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap(),
+            EditOutcome::Applied
+        );
+        // The merge makes the literal e2 row match the retry.
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        // The retry recovers m2, the row it wrote and marked,
+        // not the literal row.
+        let (outcome, snapshot, _seq) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &pn,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the retry recovers the pending alias target");
+        assert_eq!(snapshot.id.0, "m2");
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
     fn edit_snapshot_carries_the_canonical_row_id() {
         // CodeRabbit review 6216877804 on PR #55: the
         // acknowledgement must use the row the snapshot came
