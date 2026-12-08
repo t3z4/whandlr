@@ -7628,6 +7628,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn token_create_rolls_back_when_the_audit_insert_fails() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("token-create-audit-failure").await?;
+        let db_path = cfg.data_dir.join("whandlr.db");
+        set_audit_insert_failure(&db_path, true)?;
+        // The audit insert fails, so both mints must roll back with
+        // it and surface an error instead of returning a raw token:
+        // a minted credential with no audit row must not exist.
+        let admin = daemon.create_token(&Caller::Local, "admin", None);
+        assert!(
+            admin.is_err(),
+            "a failed audit write must surface as an error and return no raw admin token"
+        );
+        let session = daemon.create_token(&Caller::Local, "session", Some(&id));
+        assert!(
+            session.is_err(),
+            "a failed audit write must surface as an error and return no raw session token"
+        );
+        let token_rows: i64 = rusqlite::Connection::open(&db_path)?.query_row(
+            "SELECT COUNT(*) FROM tokens",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(token_rows, 0, "a failed mint must persist no token row");
+        assert!(
+            daemon
+                .audit_list(&Caller::Local, Some(&id), 100)?
+                .iter()
+                .all(|row| row.action != "token_create"),
+            "a failed mint must leave no token_create audit row"
+        );
+        // Once the audit table accepts rows again the retries mint
+        // usable tokens and write exactly one allow row per mint, in
+        // the established shape.
+        set_audit_insert_failure(&db_path, false)?;
+        let admin_raw = daemon.create_token(&Caller::Local, "admin", None)?;
+        assert_eq!(daemon.authenticate(&admin_raw), Some(Caller::Admin));
+        let session_raw = daemon.create_token(&Caller::Local, "session", Some(&id))?;
+        assert_eq!(
+            daemon.authenticate(&session_raw),
+            Some(Caller::Session(id.clone()))
+        );
+        let rows = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        let mint_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.action == "token_create" && row.decision == "allow")
+            .collect();
+        assert_eq!(mint_rows.len(), 2, "each retry must write one allow row");
+        let admin_row = mint_rows
+            .iter()
+            .find(|row| row.target == "admin")
+            .ok_or("the admin mint allow row must exist")?;
+        assert_eq!(admin_row.session, "");
+        assert_eq!(admin_row.caller, "local");
+        assert_eq!(admin_row.result, "done");
+        assert!(!admin_row.content_hash.is_empty());
+        assert!(admin_row.operation_id.is_none());
+        let session_row = mint_rows
+            .iter()
+            .find(|row| row.target == "session")
+            .ok_or("the session mint allow row must exist")?;
+        assert_eq!(session_row.session, id.as_str());
+        assert_eq!(session_row.caller, "local");
+        assert_eq!(session_row.result, "done");
+        assert!(!session_row.content_hash.is_empty());
+        assert!(session_row.operation_id.is_none());
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn owner_change_survives_a_reconnect_bind_with_the_paired_lid() -> TestResult {
         let (daemon, cfg, id) = daemon_with_session("owner-change-rebind").await?;
         daemon.start_session(&Caller::Local, &id).await?;
