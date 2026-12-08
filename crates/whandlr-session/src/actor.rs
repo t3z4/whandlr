@@ -793,10 +793,7 @@ fn persist_incoming_message_impl(
             // original's arrival publishes the edited body when
             // it confirms the author, or itself as the
             // correction when it displaces a forgery.
-            if snapshot
-                .as_ref()
-                .is_some_and(|row| row.author_unproven)
-            {
+            if snapshot.as_ref().is_some_and(|row| row.author_unproven) {
                 return Ok(None);
             }
             // The chat is looked up after the edit's persist
@@ -2718,9 +2715,7 @@ mod tests {
             Some("original wording"),
             None,
         ));
-        let published = rx
-            .try_recv()
-            .expect("the displacing original must publish");
+        let published = rx.try_recv().expect("the displacing original must publish");
         let published = published.message.expect("the correction carries a message");
         assert_eq!(published.body.as_deref(), Some("original wording"));
         assert_eq!(published.sender_jid, author);

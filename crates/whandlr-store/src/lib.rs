@@ -1211,7 +1211,11 @@ fn merge_lid_thread(
                          AND dup.is_from_me = messages.is_from_me)",
         params![session, lid, pn],
     )?;
-    for table in ["message_aliases", "superseded_edits", "superseded_edit_payloads"] {
+    for table in [
+        "message_aliases",
+        "superseded_edits",
+        "superseded_edit_payloads",
+    ] {
         let id_column = if table == "message_aliases" {
             "canonical_id"
         } else {
