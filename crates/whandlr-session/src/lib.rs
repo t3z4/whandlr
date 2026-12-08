@@ -2273,10 +2273,9 @@ impl Daemon {
             // a pre-existing record from an earlier failed purge
             // until cleanup succeeds.
             if purge_record_created {
-                if let Err(remove_err) = std::fs::remove_file(&purge_record) {
+                if let Err(clear_err) = clear_retained_purge_record(&purge_record) {
                     return Err(SessionError::Validation(format!(
-                        "retained purge audit failed ({err}) and its purge record {} could not be cleared ({remove_err}); retry the retained directory deletion",
-                        purge_record.display()
+                        "retained purge audit failed ({err}) and its purge record could not be released durably ({clear_err})"
                     )));
                 }
             }
@@ -12236,13 +12235,27 @@ mod tests {
                 Confirmation::TypedExact(id.as_str().to_owned()),
             )
             .await?;
+        // Each quarantine guard on its own: first the external
+        // purge record with no in-directory marker, then the
+        // in-directory marker with no external record, so neither
+        // can mask removal of the other guard.
+        let (record, _) = write_retained_purge_record(&cfg.data_dir, &id)?;
+        assert!(record.exists(), "the purge record must exist");
+        assert!(
+            !dir.join(".whandlr-purge-failed").exists(),
+            "no in-directory marker in the external-record case"
+        );
+        let denied = daemon.create_session(&Caller::Local, id.clone(), false);
+        assert!(
+            matches!(denied, Err(SessionError::Validation(_))),
+            "an external purge record alone must refuse creation: {denied:?}"
+        );
+        clear_retained_purge_record(&record)?;
         leave_purge_failed_marker(&dir, &id);
         assert!(
             dir.join(".whandlr-purge-failed").exists(),
             "the purge-failed marker must be left in the directory"
         );
-        let (record, _) = write_retained_purge_record(&cfg.data_dir, &id)?;
-        assert!(record.exists(), "the purge record must exist");
         let denied = daemon.create_session(&Caller::Local, id.clone(), false);
         assert!(
             matches!(denied, Err(SessionError::Validation(_))),
