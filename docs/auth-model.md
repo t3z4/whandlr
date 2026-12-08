@@ -159,12 +159,15 @@ and the result:
   write rolls the mint back, reports an error, and returns no raw
   token instead of leaving a usable credential with no row. The raw
   token and its hash never enter the log.
-- `session_remove_retained_dir`: a retained session directory,
-  left behind by a removal that kept the directory, was deleted
-  through a later plain session removal (result
-  `retained_dir_delete`). The row is written before the deletion,
-  so a failed audit write leaves the directory in place instead
-  of deleting retained credentials with no record.
+- `session_remove_retained_dir`: an explicit deletion of a
+  retained session directory, left behind by a removal that kept
+  the directory, was authorized (result `retained_dir_delete`).
+  The row records the authorized attempt, not a completed
+  deletion: it is written before the recursive removal, so a
+  failed audit write leaves the directory in place instead of
+  deleting retained credentials with no record, and a removal
+  that then fails can leave the row behind while the directory
+  still holds credentials.
 - `set_allowlist` and `set_writes_enabled`: a successful change to
   either policy switch (result `done`). The change and its audit
   row commit in one transaction, so a failed audit write rolls

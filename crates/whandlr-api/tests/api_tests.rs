@@ -1020,11 +1020,13 @@ async fn api_remove_session_keep_dir_keeps_the_directory() {
 }
 
 #[tokio::test]
-async fn api_plain_delete_after_keep_dir_deletes_the_retained_directory() {
+async fn api_retained_dir_delete_after_keep_dir_deletes_the_directory() {
     // The retained directory left by ?keep_dir=true has a full
-    // deletion path through the same endpoint: a later plain
-    // DELETE of the same id, with the same admin token and typed
-    // confirmation, removes the directory itself.
+    // deletion path through the same endpoint, but only when
+    // asked for explicitly: ?retained_dir=true with the same
+    // admin token and typed confirmation removes the directory
+    // itself, while a plain DELETE of the gone id stays not
+    // found and leaves the directory alone.
     let daemon = fake_daemon("keep-dir-then-delete").await;
     started_session(&daemon, "alpha").await;
     let dir = std::env::temp_dir()
@@ -1059,12 +1061,47 @@ async fn api_plain_delete_after_keep_dir_deletes_the_retained_directory() {
     .await;
     assert_eq!(
         status,
+        StatusCode::NOT_FOUND,
+        "plain delete of a gone session stays not found: {body}"
+    );
+    assert!(
+        dir.is_dir(),
+        "a plain delete must not remove the retained directory"
+    );
+    let app = router(Arc::clone(&daemon));
+    let (status, body) = call_confirm(
+        app,
+        Method::DELETE,
+        "/v1/sessions/alpha?keep_dir=true&retained_dir=true",
+        Some(&token),
+        None,
+        Some("alpha"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "keep_dir and retained_dir cannot combine: {body}"
+    );
+    assert!(dir.is_dir(), "a refused combination deletes nothing");
+    let app = router(Arc::clone(&daemon));
+    let (status, body) = call_confirm(
+        app,
+        Method::DELETE,
+        "/v1/sessions/alpha?retained_dir=true",
+        Some(&token),
+        None,
+        Some("alpha"),
+    )
+    .await;
+    assert_eq!(
+        status,
         StatusCode::OK,
-        "plain delete of the retained directory: {body}"
+        "retained_dir delete of the retained directory: {body}"
     );
     assert!(
         !dir.exists(),
-        "the plain delete must remove the retained directory"
+        "the retained_dir delete must remove the retained directory"
     );
 }
 

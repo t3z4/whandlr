@@ -1855,12 +1855,12 @@ impl Daemon {
         result
     }
 
-    /// Remove a session and its directory. When the registry row
-    /// is already gone but a retained directory remains, for
-    /// example after `remove_session_keep_dir`, this deletes that
-    /// retained directory instead: the same admin or local caller
-    /// and the same typed confirmation as a session removal, so
-    /// leftover credentials always have a supported deletion path.
+    /// Remove a session and its directory. A retained directory
+    /// left by `remove_session_keep_dir` is deleted only through
+    /// `remove_retained_session_dir`, never as a side effect of a
+    /// plain removal of an id whose row is already gone: a stale
+    /// plain cleanup must not erase a newer session's retained
+    /// credentials after the id was reused.
     pub async fn remove_session(
         &self,
         caller: &Caller,
@@ -2031,17 +2031,7 @@ impl Daemon {
         if !matches!(caller, Caller::Admin | Caller::Local) {
             return Err(self.forbidden(caller, id, "session_remove", ""));
         }
-        if self.store.session(id)?.is_none() {
-            // No registry row: a plain removal deletes a retained
-            // directory left by an earlier keep-dir removal, so
-            // the leftover credentials have a full deletion path
-            // through the same surface. A keep-dir removal of a
-            // session that is already gone stays a plain not found.
-            if keep_dir {
-                return Err(SessionError::NotFound);
-            }
-            return self.remove_retained_session_dir_locked(caller, id, confirmation);
-        }
+        self.session_record(id)?;
         self.check_confirmation(
             caller,
             id,
@@ -11609,12 +11599,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_remove_after_keep_dir_deletes_the_retained_directory() -> TestResult {
+    async fn retained_dir_deletion_after_keep_dir_deletes_the_directory() -> TestResult {
         // A keep-dir removal drops the registry row and keeps the
-        // directory. A later plain removal of the same id is the
-        // full deletion path for that retained directory: without
-        // it the leftover credentials could only be removed by
-        // hand, outside every supported surface.
+        // directory. The explicit retained-dir deletion is the
+        // full deletion path for that directory: without it the
+        // leftover credentials could only be removed by hand,
+        // outside every supported surface. A plain removal of the
+        // gone id must not do it as a side effect, so a stale
+        // cleanup cannot erase a newer session's retained
+        // credentials after the id was reused.
         let (daemon, cfg, id) = daemon_with_session("remove-retained-dir").await?;
         daemon.start_session(&Caller::Local, &id).await?;
         let dir = cfg.data_dir.join("sessions").join(id.as_str());
@@ -11627,8 +11620,23 @@ mod tests {
             )
             .await?;
         assert!(dir.is_dir(), "the retained directory survives keep_dir");
-        daemon
+        let plain = daemon
             .remove_session(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await;
+        assert!(
+            matches!(plain, Err(SessionError::NotFound)),
+            "a plain removal of a gone session stays not found: {plain:?}"
+        );
+        assert!(
+            dir.is_dir(),
+            "a plain removal must not delete the retained directory"
+        );
+        daemon
+            .remove_retained_session_dir(
                 &Caller::Local,
                 &id,
                 Confirmation::TypedExact(id.as_str().to_owned()),
@@ -11636,7 +11644,7 @@ mod tests {
             .await?;
         assert!(
             !dir.exists(),
-            "a plain removal after keep_dir must delete the retained directory"
+            "the explicit retained deletion must delete the retained directory"
         );
         let rows = daemon.store().list_audit(Some(&id), 100)?;
         assert!(
@@ -11701,6 +11709,17 @@ mod tests {
             matches!(again, Err(SessionError::NotFound)),
             "removing a session with no row and no retained directory stays not found: {again:?}"
         );
+        let retained = daemon
+            .remove_retained_session_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await;
+        assert!(
+            matches!(retained, Err(SessionError::NotFound)),
+            "deleting a retained directory that is not there is not found: {retained:?}"
+        );
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
@@ -11727,7 +11746,7 @@ mod tests {
         std::fs::write(outside.join("victim.txt"), "victim")?;
         std::os::unix::fs::symlink(&outside, &dir)?;
         let denied = daemon
-            .remove_session(
+            .remove_retained_session_dir(
                 &Caller::Local,
                 &id,
                 Confirmation::TypedExact(id.as_str().to_owned()),
@@ -11765,7 +11784,7 @@ mod tests {
             )
             .await?;
         daemon
-            .remove_session(
+            .remove_retained_session_dir(
                 &Caller::Local,
                 &id,
                 Confirmation::TypedExact(id.as_str().to_owned()),
@@ -11794,7 +11813,7 @@ mod tests {
             )
             .await?;
         let scoped = daemon
-            .remove_session(
+            .remove_retained_session_dir(
                 &Caller::Session(id.clone()),
                 &id,
                 Confirmation::TypedExact(id.as_str().to_owned()),
@@ -11805,7 +11824,7 @@ mod tests {
             "a session scoped caller must not delete a retained directory: {scoped:?}"
         );
         let unconfirmed = daemon
-            .remove_session(
+            .remove_retained_session_dir(
                 &Caller::Admin,
                 &id,
                 Confirmation::TypedExact("wrong".to_owned()),

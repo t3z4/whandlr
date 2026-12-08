@@ -293,13 +293,15 @@ enum SessionCommand {
         #[arg(long)]
         yes: bool,
     },
-    /// Remove a session and its local data. When the session is
-    /// already gone but its directory was retained by an earlier
-    /// removal, this deletes that retained directory.
+    /// Remove a session and its local data.
     Remove {
         id: String,
         #[arg(long)]
         yes: bool,
+        /// Delete a retained session directory whose session is
+        /// already gone, instead of removing a live session.
+        #[arg(long)]
+        retained_dir: bool,
     },
     /// Show one session.
     Status { id: String },
@@ -1363,6 +1365,21 @@ impl Rest {
         }
     }
 
+    /// Whether the daemon honours `?retained_dir=true` on session
+    /// removal, from the same health feature flags. A daemon that
+    /// predates the flag reads as not supporting it, so the
+    /// caller refuses rather than sending a request the daemon
+    /// would carry out as a plain session removal.
+    async fn daemon_supports_retained_dir_delete(&self) -> bool {
+        match self.get("/v1/health").await {
+            Ok(health) => health_supports_feature(
+                &health,
+                whandlr_core::SESSION_REMOVE_RETAINED_DIR_FEATURE,
+            ),
+            Err(_) => false,
+        }
+    }
+
     async fn get(&self, path: &str) -> CliResult<Value> {
         self.request(reqwest::Method::GET, path, None, false).await
     }
@@ -1400,15 +1417,19 @@ impl Rest {
 /// than the flag is never sent a preservation request it would
 /// carry out as a full deletion.
 fn health_supports_keep_dir(health: &Value) -> bool {
+    health_supports_feature(health, whandlr_core::SESSION_REMOVE_KEEP_DIR_FEATURE)
+}
+
+/// Whether a `GET /v1/health` body advertises one feature flag:
+/// the `data.features` array must contain it. Anything else, a
+/// missing array, a missing data object, or a non-string entry,
+/// reads as unsupported.
+fn health_supports_feature(health: &Value, flag: &str) -> bool {
     health
         .get("data")
         .and_then(|data| data.get("features"))
         .and_then(Value::as_array)
-        .map(|features| {
-            features.iter().any(|feature| {
-                feature.as_str() == Some(whandlr_core::SESSION_REMOVE_KEEP_DIR_FEATURE)
-            })
-        })
+        .map(|features| features.iter().any(|feature| feature.as_str() == Some(flag)))
         .unwrap_or(false)
 }
 
@@ -5407,7 +5428,11 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
             print_value(cli, &value, render_sessions);
             Ok(())
         }
-        SessionCommand::Remove { id, yes } => {
+        SessionCommand::Remove {
+            id,
+            yes,
+            retained_dir,
+        } => {
             let sid = parse_session(id)?;
             require_type_name_confirmation(*yes, sid.as_str(), "session remove")?;
             // Surface a client build failure (for example a missing
@@ -5420,9 +5445,25 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                      refuses to delete a session registry behind the daemon's back",
                 )
             })?;
-            let value = rest
-                .delete_with_confirm_value(&format!("/v1/sessions/{}", sid.as_str()), sid.as_str())
-                .await?;
+            // A daemon older than the retained-dir option ignores
+            // the parameter and would carry the request out as a
+            // plain removal, deleting a live session the operator
+            // meant to keep. Send it only to a daemon that
+            // advertises the capability.
+            if *retained_dir && !rest.daemon_supports_retained_dir_delete().await {
+                return Err(CliError::validation(format!(
+                    "refusing to delete the retained directory of session {}: the daemon at {} predates retained-dir deletion, so it would treat the request as a plain session removal; upgrade the daemon or delete <data-dir>/sessions/{} by hand with the daemon stopped",
+                    sid.as_str(),
+                    rest.base,
+                    sid.as_str()
+                )));
+            }
+            let path = if *retained_dir {
+                format!("/v1/sessions/{}?retained_dir=true", sid.as_str())
+            } else {
+                format!("/v1/sessions/{}", sid.as_str())
+            };
+            let value = rest.delete_with_confirm_value(&path, sid.as_str()).await?;
             print_value(cli, &value, render_generic);
             Ok(())
         }
@@ -13189,6 +13230,7 @@ mod tests {
                 action: SessionCommand::Remove {
                     id: "main".to_owned(),
                     yes: true,
+                    retained_dir: false,
                 },
             }),
         };

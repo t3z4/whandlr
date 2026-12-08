@@ -18,6 +18,14 @@ pub const VERSION: &str = "0.6.1";
 /// it deletes the whole session directory for any removal, so
 /// a client must not send it a keep-dir request.
 pub const SESSION_REMOVE_KEEP_DIR_FEATURE: &str = "session_remove_keep_dir";
+/// Feature flag a daemon advertises in the `GET /v1/health`
+/// response when its session removal honours
+/// `?retained_dir=true`, deleting a retained session directory
+/// whose registry row is already gone. A daemon without it is
+/// older than the option: it ignores the parameter, so the same
+/// request would remove a live session instead, and a client
+/// must not send it a retained-dir request.
+pub const SESSION_REMOVE_RETAINED_DIR_FEATURE: &str = "session_remove_retained_dir";
 pub const DEFAULT_MAX_SESSIONS: usize = 20;
 pub const DEFAULT_PAGE_SIZE: usize = 50;
 pub const MAX_PAGE_SIZE: usize = 500;
