@@ -1681,7 +1681,6 @@ fn apply_deferred_claim(
                     row.get(8)?,
                     row.get(9)?,
                     row.get(10)?,
-                    row.get(11)?,
                 ))
             },
         )
@@ -2030,6 +2029,7 @@ fn merge_lid_thread(
                     row.get(8)?,
                     row.get(9)?,
                     row.get(10)?,
+                    row.get(11)?,
                 ))
             })?;
             let mut losing = Vec::new();
