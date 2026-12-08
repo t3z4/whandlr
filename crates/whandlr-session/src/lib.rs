@@ -2311,10 +2311,15 @@ impl Daemon {
             // Persist the directory removal before clearing the
             // record, or power loss could resurrect the directory
             // without its quarantine.
-            let sync_target = if sessions_dir.exists() {
-                &sessions_dir
-            } else {
-                &self.cfg.data_dir
+            let sync_target = match std::fs::symlink_metadata(&sessions_dir) {
+                Ok(_) => &sessions_dir,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => &self.cfg.data_dir,
+                Err(err) => {
+                    return Err(SessionError::Validation(format!(
+                        "retained session directory removal sync {}: {err}; retry the retained directory deletion",
+                        sessions_dir.display()
+                    )))
+                }
             };
             sync_dir(sync_target).map_err(|err| {
                 SessionError::Validation(format!(

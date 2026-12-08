@@ -1563,6 +1563,15 @@ impl SessionActor {
         if lock_file.try_lock_exclusive().is_err() {
             return;
         }
+        // Recheck the purge quarantine after taking the lock: a
+        // purge that began while this actor was stalled in
+        // startup must not be raced by it.
+        if let Some(data_dir) = self.session_dir.parent().and_then(|p| p.parent()) {
+            let record = data_dir.join("retained-purges").join(self.id.as_str());
+            if std::fs::symlink_metadata(&record).is_ok() {
+                return;
+            }
+        }
         // The locked file must still be the one linked at
         // session.lock: a retained purge can have deleted the
         // directory under a stalled actor, and locking the

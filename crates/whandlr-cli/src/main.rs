@@ -5471,7 +5471,7 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
             // operator gets the upgrade path instead.
             if *retained_dir && !rest.daemon_supports_retained_dir_delete().await {
                 return Err(CliError::validation(format!(
-                    "refusing to delete the retained directory of session {}: the daemon at {} predates retained-dir deletion; upgrade the daemon, or with the daemon stopped and no registry row for the id, delete <data-dir>/sessions/{} by hand",
+                    "refusing to delete the retained directory of session {}: the daemon at {} predates retained-dir deletion; upgrade the daemon, or follow the README manual cleanup: stop all whandlr processes, keep them stopped until the registry-row check and deletion are complete, and delete <data-dir>/sessions/{} by hand only when no registry row exists for the id",
                     sid.as_str(),
                     rest.base,
                     sid.as_str()
