@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ fix the daemon lock staying held after its guard was dropped when a child forked in between still held an inherited duplicate of the lock descriptor, which flaked the lock test under parallel runs and could briefly refuse a successor daemon: dropping the guard now unlocks explicitly, and the lock descriptor is named close-on-exec at open
 + fix `session owner-set` opening the writable store and creating the audit key before the target session was confirmed under the daemon lock, so a mistyped session id that reached the offline change still left those side effects behind a failed command: the target is now confirmed read-only under the lock first, and the audit key is created only after the target is confirmed
 + fix an allowlist or writes_enabled change committing before its audit row, so a failed audit write left a policy switch changed with no row: each change and its audit row now commit in one transaction, and a failed audit write rolls the change back and reports an error
 + fix the owner prompt job-control tests forking the multithreaded test process and running the prompt reader without exec, which could hang or flake on state held by other test threads: the session leader and the reader now run in fresh execed helper processes, with the same stop, resume, and cancel assertions

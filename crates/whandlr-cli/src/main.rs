@@ -1963,10 +1963,26 @@ fn pid_holds_daemon_lock_strict(_dir: &std::path::Path, _pid: i32) -> Option<boo
     None
 }
 
+/// A held daemon lock. Dropping it unlocks explicitly instead of
+/// only closing the descriptor: flock rides the open file
+/// description, so a child forked while the lock is held inherits
+/// a duplicate descriptor that would keep a close-only release
+/// locked until that child execs or exits, while an explicit
+/// unlock releases the lock at once. The descriptor is also
+/// close-on-exec (std sets that on every open; the lock opens
+/// below name it), so an execed child never carries the lock.
+struct DaemonLockGuard(std::fs::File);
+
+impl Drop for DaemonLockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Hold the daemon lock for `dir` without blocking, so stale-record
 /// cleanup serializes with daemon startup: while stop holds the lock,
-/// a successor cannot take it and publish its pid. Returns the open
-/// file while the lock is held; dropping it releases the lock. A
+/// a successor cannot take it and publish its pid. Returns the guard
+/// while the lock is held; dropping it releases the lock. A
 /// missing lock file is created by the open, exactly as the guarded
 /// daemon open creates it.
 ///
@@ -1985,7 +2001,7 @@ fn pid_holds_daemon_lock_strict(_dir: &std::path::Path, _pid: i32) -> Option<boo
 /// traversable data directory could let another local account hold
 /// the daemon's lock and refuse its startup.
 #[cfg(unix)]
-fn hold_daemon_lock(dir: &std::path::Path) -> Option<std::fs::File> {
+fn hold_daemon_lock(dir: &std::path::Path) -> Option<DaemonLockGuard> {
     use fs2::FileExt;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let lock_path = dir.join("daemon.lock");
@@ -1997,18 +2013,20 @@ fn hold_daemon_lock(dir: &std::path::Path) -> Option<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     options.mode(0o600);
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
     let file = options.open(&lock_path).ok()?;
     let handle_meta = file.metadata().ok()?;
     if !handle_meta.is_file() || handle_meta.nlink() > 1 {
         return None;
     }
     let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-    file.try_lock_exclusive().ok().map(|()| file)
+    file.try_lock_exclusive()
+        .ok()
+        .map(|()| DaemonLockGuard(file))
 }
 
 #[cfg(not(unix))]
-fn hold_daemon_lock(dir: &std::path::Path) -> Option<std::fs::File> {
+fn hold_daemon_lock(dir: &std::path::Path) -> Option<DaemonLockGuard> {
     use fs2::FileExt;
     let lock_path = dir.join("daemon.lock");
     // The same discipline as the Unix open above: refuse a
@@ -2056,7 +2074,7 @@ fn hold_daemon_lock(dir: &std::path::Path) -> Option<std::fs::File> {
         }
     }
     if handle_meta.is_file() && file.try_lock_exclusive().is_ok() {
-        Some(file)
+        Some(DaemonLockGuard(file))
     } else {
         None
     }
@@ -11760,10 +11778,52 @@ mod tests {
             probe.try_lock_exclusive().is_err(),
             "a second holder must not take the lock while it is held"
         );
+        // A child forked while the guard is held inherits a
+        // duplicate of the guard descriptor, and flock rides the
+        // open file description, so a release that only closes
+        // the guard leaves the lock held until that child execs
+        // or exits. Parallel tests fork and spawn children all
+        // the time, which is how this test used to flake. Hold
+        // such a child open across the release: the lock must
+        // still free at once.
+        #[cfg(unix)]
+        let (inherited_child, release_write) = {
+            let mut pipe = [0 as libc::c_int; 2];
+            #[cfg(not(target_vendor = "apple"))]
+            let created = unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) };
+            #[cfg(target_vendor = "apple")]
+            let created = unsafe { libc::pipe(pipe.as_mut_ptr()) };
+            assert_eq!(created, 0, "creating the release pipe failed");
+            let child = unsafe { libc::fork() };
+            assert!(child >= 0, "forking the inheriting child failed");
+            if child == 0 {
+                // Only async-signal-safe calls, and never return
+                // into test code: block until the parent closes
+                // the write end, holding the inherited guard
+                // descriptor the whole time.
+                unsafe {
+                    libc::close(pipe[1]);
+                    let mut byte = [0u8; 1];
+                    libc::read(pipe[0], byte.as_mut_ptr().cast(), 1);
+                    libc::_exit(0);
+                }
+            }
+            unsafe {
+                libc::close(pipe[0]);
+            }
+            (child, pipe[1])
+        };
         drop(guard);
+        let freed = probe.try_lock_exclusive().is_ok();
+        #[cfg(unix)]
+        unsafe {
+            libc::close(release_write);
+            let mut status = 0;
+            libc::waitpid(inherited_child, &mut status, 0);
+        }
         assert!(
-            probe.try_lock_exclusive().is_ok(),
-            "releasing the guard must free the lock"
+            freed,
+            "releasing the guard must free the lock even while a forked child still holds an inherited duplicate of its descriptor"
         );
         let _ = probe.unlock();
         let _ = std::fs::remove_dir_all(&dir);
