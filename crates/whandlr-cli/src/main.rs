@@ -31,6 +31,7 @@ use whandlr_core::{Confirmation, Jid, JidKind, OperationId, OwnInfo, SessionId};
 use whandlr_policy::Caller;
 use whandlr_session::{
     audit_content_hash, AdapterMode, Daemon, DaemonConfig, OfflineOwnerChange, PairingMethod,
+    SessionError,
 };
 use whandlr_store::{hash_token, AuditEntry, PreviousOwnerRead, Store};
 
@@ -4864,19 +4865,25 @@ impl Drop for OwnerPromptSigintGuard {
 /// effect. The offline change takes the daemon lock for the whole
 /// change, so a running daemon refuses it with the same outcome
 /// the daemon start refusal produced; a store or audit key failure
-/// is reported the same way, and a failure in the change itself
-/// (a missing session, a bad number, a refused confirmation) keeps
-/// the old `changing the trusted owner failed` wording.
+/// is reported the same way. The target session is confirmed
+/// under the lock before the writable store opens or the audit
+/// key is created, so a missing session writes nothing and keeps
+/// the old `changing the trusted owner failed` wording, as does a
+/// failure in the change itself (a bad number, a refused
+/// confirmation).
 fn set_owner_without_daemon(dir: &Path, sid: &SessionId, new_owner: &Jid) -> CliResult<()> {
-    let change = OfflineOwnerChange::begin(dir).map_err(|e| {
-        CliError::rejected(format!(
+    let change = OfflineOwnerChange::begin(dir, sid).map_err(|e| match e {
+        SessionError::NotFound => {
+            CliError::general(format!("changing the trusted owner failed: {e}"))
+        }
+        e => CliError::rejected(format!(
             "could not start an in-process daemon ({e}). If the main daemon is \
              already running it holds the session lock; stop it first, then \
              run this command again."
-        ))
+        )),
     })?;
     change
-        .set_owner(sid, new_owner, &Confirmation::InteractiveLocal)
+        .set_owner(new_owner, &Confirmation::InteractiveLocal)
         .map_err(|e| CliError::general(format!("changing the trusted owner failed: {e}")))
 }
 
@@ -5042,10 +5049,11 @@ fn audit_owner_set_cancelled(dir: &Path, sid: &SessionId, new_owner: &Jid) {
 }
 
 /// Check that the `session owner-set` target session exists,
-/// before the owner change touches the store. The change opens the
-/// local store, takes the daemon lock, and loads the audit key, so
-/// a mistyped session id must fail here instead of after those
-/// writes have already happened. The failure is worded exactly like
+/// before the owner change touches the store. The change takes
+/// the daemon lock and confirms the target under it before the
+/// writable store opens or the audit key is created, but a
+/// mistyped session id still fails here first, before even the
+/// lock file is touched. The failure is worded exactly like
 /// the one the daemon path produced for a missing session, so the
 /// command's outcome for a bad id does not change.
 ///
@@ -5071,8 +5079,9 @@ fn audit_owner_set_cancelled(dir: &Path, sid: &SessionId, new_owner: &Jid) {
 /// check open the store; a store that fails to open (corrupt,
 /// symlinked, or otherwise refused) or a session read that
 /// fails defers there as well, because the offline change reaches
-/// the same store open before any owner write, so deferral
-/// reintroduces no side effect.
+/// the same store open before any owner write and confirms the
+/// target there before creating the audit key, so deferral adds
+/// no side effect beyond the open that decides.
 fn ensure_owner_set_session_exists(dir: &Path, sid: &SessionId) -> CliResult<()> {
     match daemon_lock_state(dir) {
         DaemonLockState::Held | DaemonLockState::Indeterminate => return Ok(()),
