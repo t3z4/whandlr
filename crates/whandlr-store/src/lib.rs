@@ -1357,6 +1357,10 @@ fn retain_unproven_claim_full(
         i64::from(author.is_from_me),
         account_form(&author.sender_jid)
     );
+    // A fallback edit id naming the target itself is no edit
+    // identity, matching the direct replay path.
+    let edit_id = edit_id.filter(|id| *id != target);
+    let media_edit_id = media_edit_id.filter(|id| *id != target);
     // A replay of an edit already applied to the target must
     // not overwrite a retained distinct component at an equal
     // key: suppress each applied component before the upsert,
@@ -1656,6 +1660,43 @@ fn suppress_applied_caption(
             claim.edit_id = None;
         }
     }
+    let media_superseded = (claim.media_edit_id.is_none()
+        || claim.media_edit_id.as_deref() == Some(claim.target_id.as_str())
+        || alias_exists(
+            conn,
+            session,
+            chat,
+            claim.media_edit_id.as_deref(),
+            &claim.target_id,
+        ))
+        && claim.media_payload_hash.as_deref().is_some_and(|hash| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM superseded_edit_payloads \
+                 WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                   AND edit_ts = ?4 AND payload_hash = ?5)",
+                params![session, chat, claim.target_id, claim.media_order_key, hash],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|found| found != 0)
+            .unwrap_or(false)
+        });
+    if media_superseded {
+        if claim.body.is_some()
+            && claim.body == claim.media_body
+            && claim.caption_order_key == claim.media_order_key
+            && claim.edit_id == claim.media_edit_id
+        {
+            claim.body = None;
+            claim.caption_order_key = 0;
+            claim.edit_id = None;
+        }
+        claim.kind = None;
+        claim.media_json = None;
+        claim.media_order_key = 0;
+        claim.media_edit_id = None;
+        claim.media_body = None;
+        claim.media_payload_hash = None;
+    }
     if claim.body.is_none() && claim.media_json.is_none() {
         return None;
     }
@@ -1853,6 +1894,7 @@ fn apply_deferred_claim(
                 }
             });
     let media_superseded = (claim.media_edit_id.is_none()
+        || claim.media_edit_id.as_deref() == Some(claim.target_id.as_str())
         || alias_exists(
             tx,
             session,
