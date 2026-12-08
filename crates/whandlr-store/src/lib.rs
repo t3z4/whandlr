@@ -1563,10 +1563,7 @@ fn apply_deferred_claim(
     let effective_body = claim.body.clone().or_else(|| standing_body.clone());
     let (effective_kind, effective_media) = if media_eligible {
         (
-            claim
-                .kind
-                .clone()
-                .unwrap_or_else(|| standing_kind.clone()),
+            claim.kind.clone().unwrap_or_else(|| standing_kind.clone()),
             claim.media_json.clone(),
         )
     } else {
@@ -1610,11 +1607,7 @@ fn apply_deferred_claim(
     } else if media_eligible {
         (0, None, None)
     } else {
-        (
-            1,
-            claim.edit_id.clone(),
-            Some(claim.target_id.clone()),
-        )
+        (1, claim.edit_id.clone(), Some(claim.target_id.clone()))
     };
     tx.execute(
         "UPDATE messages SET body = ?4, edited = 1, \
@@ -3659,7 +3652,15 @@ fn merge_lid_thread(
             }
         }
         for (target, group) in groups {
-            let row: Option<(String, i64, i64, String, i64, Option<String>, Option<String>)> = tx
+            let row: Option<(
+                String,
+                i64,
+                i64,
+                String,
+                i64,
+                Option<String>,
+                Option<String>,
+            )> = tx
                 .query_row(
                     "SELECT sender_jid, is_from_me, edit_ts, kind, edit_author_unproven, \
                             body, body_edit_id \
@@ -4343,9 +4344,7 @@ impl Store {
             "ALTER TABLE unproven_edit_claims ADD COLUMN media_edit_id TEXT",
             [],
         );
-        conn.prepare(
-            "SELECT media_order_key, media_edit_id FROM unproven_edit_claims LIMIT 0",
-        )?;
+        conn.prepare("SELECT media_order_key, media_edit_id FROM unproven_edit_claims LIMIT 0")?;
         // A captionless media claim stores no body, distinct
         // from an explicit empty caption, so the claim body
         // column is nullable. Claim tables created by the
@@ -5757,8 +5756,7 @@ impl Store {
                     );
                     delete_claims(&tx)?;
                 } else {
-                    deferred_claim =
-                        select_claim(matching_claims(claims), i64::MIN, None, None);
+                    deferred_claim = select_claim(matching_claims(claims), i64::MIN, None, None);
                     delete_claims(&tx)?;
                     tx.execute(
                         "DELETE FROM message_aliases \
@@ -7978,7 +7976,7 @@ impl Store {
                             session.as_str(),
                             chat.as_str(),
                             &original_id.0,
-                                author,
+                            author,
                         )?;
                         let (recovery, seq) =
                             duplicate_recovery(&tx, session, chat, original_id, want_snapshot)?;
@@ -8636,7 +8634,7 @@ impl Store {
                             session.as_str(),
                             chat.as_str(),
                             &addressed.0,
-                                author,
+                            author,
                         )?;
                     }
                     let (recovery, seq) =
@@ -8723,7 +8721,7 @@ impl Store {
                                     session.as_str(),
                                     chat.as_str(),
                                     &addressed.0,
-                                author,
+                                    author,
                                 )?;
                             }
                             let (recovery, seq) =
@@ -8777,7 +8775,7 @@ impl Store {
                             session.as_str(),
                             chat.as_str(),
                             &edit_id.0,
-                                author,
+                            author,
                         )?;
                     }
                 }
@@ -8790,7 +8788,7 @@ impl Store {
                         session.as_str(),
                         chat.as_str(),
                         &addressed.0,
-                                author,
+                        author,
                     )?;
                 }
                 tx.commit()?;
@@ -9102,14 +9100,26 @@ impl Store {
                 // delete_confirmed_envelope_row). The cleanup
                 // is not part of the adjudication above, so it
                 // also runs for an address-only edit id.
-                delete_confirmed_envelope_row(&tx, session.as_str(), chat.as_str(), &edit_id.0, author)?;
+                delete_confirmed_envelope_row(
+                    &tx,
+                    session.as_str(),
+                    chat.as_str(),
+                    &edit_id.0,
+                    author,
+                )?;
             }
         }
         // An address-only edit records no alias, but the
         // address it came through can still shadow one:
         // reconcile that envelope too.
         if let Some(addressed) = addressed_id {
-            delete_confirmed_envelope_row(&tx, session.as_str(), chat.as_str(), &addressed.0, author)?;
+            delete_confirmed_envelope_row(
+                &tx,
+                session.as_str(),
+                chat.as_str(),
+                &addressed.0,
+                author,
+            )?;
         }
         // Refresh the chat row from the newest stored message, the
         // same source upsert_message maintains, so a preview that
@@ -12555,7 +12565,14 @@ mod tests {
     fn confirmation_keeps_a_distinct_equal_key_claim() {
         let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
         let lid = Jid::parse("27170734866654@lid").unwrap();
-        let mut fallback = msg("m1", &chat, &sender, 200, Some("older edited wording"), false);
+        let mut fallback = msg(
+            "m1",
+            &chat,
+            &sender,
+            200,
+            Some("older edited wording"),
+            false,
+        );
         fallback.edit_timestamp_ms = Some(200_000);
         store
             .upsert_edited_message_snapshot(
@@ -12668,7 +12685,10 @@ mod tests {
             .expect("the target must be stored");
         assert_eq!(fetched.body.as_deref(), Some("newer caption"));
         assert_eq!(
-            fetched.media.as_ref().and_then(|media| media.mime.as_deref()),
+            fetched
+                .media
+                .as_ref()
+                .and_then(|media| media.mime.as_deref()),
             Some("image/png"),
             "media older than the accepted media must not replace it"
         );
@@ -12801,7 +12821,10 @@ mod tests {
             .expect("the target must be stored");
         assert_eq!(fetched.body.as_deref(), Some("original caption"));
         assert_eq!(
-            fetched.media.as_ref().and_then(|media| media.mime.as_deref()),
+            fetched
+                .media
+                .as_ref()
+                .and_then(|media| media.mime.as_deref()),
             Some("image/png"),
             "the captionless media replacement must survive the merge"
         );
