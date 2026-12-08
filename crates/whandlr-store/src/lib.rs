@@ -9195,6 +9195,40 @@ impl Store {
     /// keeps the stored LID for the bound owner and stores none
     /// for a different owner.
     pub fn set_owner_deriving_lid(&self, session: &SessionId, pn: &Jid) -> Result<(), StoreError> {
+        self.set_owner_deriving_lid_inner(session, pn, None)
+    }
+
+    /// Change the trusted owner principal and record the change in
+    /// the audit log in the same transaction, deriving the LID from
+    /// history as `set_owner_deriving_lid` does. The owner write and
+    /// its `owner_change` row commit together or not at all: when
+    /// the audit write fails, the change rolls back, so the previous
+    /// owner stays bound and a retry can still reconstruct the
+    /// transition instead of leaving a changed owner with no row.
+    /// The row's target names the previous and new owners, each
+    /// masked (`old -> new`), or just the new owner masked when no
+    /// different owner was bound; the previous owner is read inside
+    /// this transaction, so the row names the owner this change
+    /// actually replaced. The entry's target field is ignored;
+    /// every other field is stored as given. An error from this
+    /// call always means the change did not commit: the retention
+    /// prune after the commit is best-effort, so a prune failure
+    /// never reports a committed change as failed.
+    pub fn set_owner_deriving_lid_audited(
+        &self,
+        session: &SessionId,
+        pn: &Jid,
+        entry: &AuditEntry,
+    ) -> Result<(), StoreError> {
+        self.set_owner_deriving_lid_inner(session, pn, Some(entry))
+    }
+
+    fn set_owner_deriving_lid_inner(
+        &self,
+        session: &SessionId,
+        pn: &Jid,
+        audit: Option<&AuditEntry>,
+    ) -> Result<(), StoreError> {
         let mut conn = self.lock();
         // Immediate, as in `set_owner`: the derivation reads and
         // the owner write must not be separated by another
@@ -9204,7 +9238,50 @@ impl Store {
         let lid = lid.filter(|lid| lid.kind() == JidKind::Lid);
         let previous = Self::owner_jid_in_tx(&tx, session)?;
         Self::set_owner_in_tx(&tx, session, pn, lid.as_ref(), previous.as_deref())?;
+        if let Some(entry) = audit {
+            // The success row's target carries both owners, masked,
+            // old first, so an operator can reconstruct the change
+            // from the audit log alone. When there was no previous
+            // owner (or it did not change), the target is just the
+            // new owner masked, like the other single principal
+            // rows. The row is inserted in this same transaction,
+            // so an audit failure rolls the owner change back with
+            // it instead of leaving a changed owner with no row.
+            let previous = previous.and_then(|raw| Jid::parse(&raw).ok());
+            let target = match &previous {
+                Some(old) if *old != *pn => format!("{} -> {}", old.masked(), pn.masked()),
+                _ => pn.masked(),
+            };
+            tx.execute(
+                "INSERT INTO audit \
+                 (ts_unix, caller, session, action, target, content_hash, decision, result, operation_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    entry.ts_unix,
+                    entry.caller,
+                    entry.session,
+                    entry.action,
+                    target,
+                    entry.content_hash,
+                    entry.decision,
+                    entry.result,
+                    entry.operation_id,
+                ],
+            )?;
+        }
         tx.commit()?;
+        // Retention runs after the commit, but best-effort here,
+        // unlike `append_audit`: a prune failure must not report a
+        // committed change as failed, so an error from the audited
+        // change always means the change rolled back. The prune is
+        // re-attempted by the next audit append.
+        if let Some(entry) = audit {
+            let _ = conn.execute(
+                "DELETE FROM audit WHERE session = ?1 AND id NOT IN \
+                 (SELECT id FROM audit WHERE session = ?1 ORDER BY id DESC LIMIT 10000)",
+                params![entry.session],
+            );
+        }
         Ok(())
     }
 
@@ -29719,6 +29796,61 @@ mod tests {
             1,
             "the retry must write exactly one owner_bind row"
         );
+    }
+
+    #[test]
+    fn set_owner_deriving_lid_audited_keeps_the_change_when_retention_fails() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let old = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let next = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        store.set_owner(&session, &old, None).unwrap();
+        let entry = AuditEntry {
+            id: 0,
+            ts_unix: 1,
+            caller: "local".to_owned(),
+            session: session.as_str().to_owned(),
+            action: "owner_change".to_owned(),
+            target: String::new(),
+            content_hash: String::new(),
+            decision: "allow".to_owned(),
+            result: "done".to_owned(),
+            operation_id: None,
+        };
+        {
+            let conn = store.lock();
+            // Seed one row past the retention cap so the prune
+            // after the change really has a row to delete, and
+            // abort any audit delete.
+            conn.execute(
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 10001) \
+                 INSERT INTO audit (ts_unix, caller, session, action, target, content_hash, decision, result, operation_id) \
+                 SELECT 1, 'local', ?1, 'seed', 'seed', '', 'deny', 'seed', NULL FROM cnt",
+                params![session.as_str()],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_audit_delete \
+                 BEFORE DELETE ON audit \
+                 BEGIN SELECT RAISE(ABORT, 'injected audit delete failure'); END",
+            )
+            .unwrap();
+        }
+        // The prune after the commit fails, but the change and its
+        // row are durable: only a rolled-back change may report an
+        // error, so the caller never mistakes a committed change
+        // for a failed one.
+        store
+            .set_owner_deriving_lid_audited(&session, &next, &entry)
+            .unwrap();
+        assert_eq!(store.owner_jid(&session).unwrap(), Some(next.clone()));
+        let rows = store.list_audit(Some(&session), 100).unwrap();
+        let row = rows
+            .iter()
+            .find(|row| row.action == "owner_change")
+            .expect("the owner_change row must survive a retention prune failure");
+        assert_eq!(row.target, format!("{} -> {}", old.masked(), next.masked()));
     }
 
     /// Seed a split history for one pair: an incoming message under
