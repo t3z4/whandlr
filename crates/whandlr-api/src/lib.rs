@@ -673,7 +673,7 @@ async fn openapi(State(state): State<ApiState>, req: axum::extract::Request) -> 
             },
             "/v1/sessions/{id}": {
                 "get": { "summary": "session status" },
-                "delete": { "summary": "remove a session and its stored data (keep_dir=true keeps the session directory)" }
+                "delete": { "summary": "remove a session and its stored data (keep_dir=true keeps the session directory; a later plain delete of the same id deletes that retained directory)" }
             },
             "/v1/sessions/{id}/start": { "post": { "summary": "start a session" } },
             "/v1/sessions/{id}/stop": { "post": { "summary": "stop a session" } },
@@ -793,7 +793,7 @@ async fn openapi(State(state): State<ApiState>, req: axum::extract::Request) -> 
             "Cursor": { "name": "cursor", "in": "query", "schema": { "type": "string" }, "description": "the next_cursor value from the previous page" },
             "Query": { "name": "query", "in": "query", "schema": { "type": "string" }, "description": "name or JID substring filter" },
             "OnlyUnread": { "name": "only_unread", "in": "query", "schema": { "type": "boolean" } },
-            "KeepDir": { "name": "keep_dir", "in": "query", "schema": { "type": "boolean" }, "description": "on session removal, drop the registry row but leave the session directory on disk, with a .whandlr-retained record left in it when the directory accepts one, naming the removed session" },
+            "KeepDir": { "name": "keep_dir", "in": "query", "schema": { "type": "boolean" }, "description": "on session removal, drop the registry row but leave the session directory on disk, with a .whandlr-retained record left in it when the directory accepts one, naming the removed session; delete the retained directory later with a plain DELETE of the same id" },
             "Chat": { "name": "chat", "in": "query", "schema": { "type": "string" }, "description": "chat JID" },
             "ChatRequired": { "name": "chat", "in": "query", "required": true, "schema": { "type": "string" }, "description": "chat JID" },
             "TimeoutSecs": { "name": "timeout_secs", "in": "query", "schema": { "type": "integer" }, "description": "max seconds to wait for a new message" },
@@ -1093,7 +1093,8 @@ async fn remove_session(
 /// add over a directory that pre-existed the run cleans up with
 /// this, so the directory, which may hold another session's
 /// credentials, survives. Without it removal deletes the
-/// directory too.
+/// directory too, including a retained directory whose registry
+/// row an earlier keep-dir removal already dropped.
 #[derive(Debug, Deserialize)]
 struct RemoveQuery {
     keep_dir: Option<bool>,

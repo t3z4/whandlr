@@ -142,6 +142,7 @@ npx skills add t3z4/whandlr --all
 - whandlr is unofficial and is not affiliated with WhatsApp LLC or Meta Platforms, Inc. It links to an existing account as a companion device, like WhatsApp Web.
 - Using an unofficial client can get an account restricted or banned. Use a number you can afford to lose, and keep volumes low.
 - Credential export is not supported. Session credentials never leave the daemon data directory.
+- Removing a session deletes its directory under `<data-dir>/sessions/<id>`. A removal that keeps the directory (the failed-add cleanup, or `DELETE /v1/sessions/<id>?keep_dir=true`) leaves a `.whandlr-retained` record in it when the directory accepts one. Delete that retained directory later with the same removal surface: `whandlr session remove <id>`, a plain `DELETE /v1/sessions/<id>`, or the MCP `session_remove` tool, each with the usual admin or local caller and typed confirmation. With the daemon stopped, the local cleanup is to delete `<data-dir>/sessions/<id>` by hand.
 - The daemon binds to 127.0.0.1 by default. LAN mode serves HTTPS only, with a self-signed certificate, and still requires a token; use it only on a trusted network.
 
 ## Documentation

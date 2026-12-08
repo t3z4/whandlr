@@ -279,7 +279,7 @@ fn write_tool_definitions() -> Vec<Value> {
             "Log a session out of WhatsApp and drop its linked device. Write class: Confirmed. The user is asked to confirm first when the client supports elicitation; without elicitation support the call fails with CONFIRMATION_REQUIRED.",
             json!({ "account_id": account_prop() }), &["account_id"], false),
         tool_destructive("session_remove", "Remove session",
-            "Remove a session from the daemon entirely, including its stored data. This is the most destructive session action. Write class: Confirmed. The user is asked to confirm first when the client supports elicitation; without elicitation support the call fails with CONFIRMATION_REQUIRED.",
+            "Remove a session from the daemon entirely, including its stored data. When the session is already gone but its directory was retained by an earlier removal, this deletes that retained directory. This is the most destructive session action. Write class: Confirmed. The user is asked to confirm first when the client supports elicitation; without elicitation support the call fails with CONFIRMATION_REQUIRED.",
             json!({ "account_id": account_prop() }), &["account_id"], false),
         tool("chat_archive", "Archive or unarchive chat",
             "Archive a chat, or unarchive it with archived=false. Write class: Light. The chat must be in the session write allowlist.",

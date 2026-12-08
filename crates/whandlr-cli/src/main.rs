@@ -293,7 +293,9 @@ enum SessionCommand {
         #[arg(long)]
         yes: bool,
     },
-    /// Remove a session and its local data.
+    /// Remove a session and its local data. When the session is
+    /// already gone but its directory was retained by an earlier
+    /// removal, this deletes that retained directory.
     Remove {
         id: String,
         #[arg(long)]
