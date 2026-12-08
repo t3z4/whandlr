@@ -280,10 +280,12 @@ fn critic_a3_fallback_caption_discarded_by_merge_must_not_replay_over_winner() {
 /// legacy_key NULL when a same-key body discard exists, so when a later
 /// GIF edit at that key displaces the legacy PNG, the displaced-payload
 /// write (which requires legacy_key to equal the key) records nothing,
-/// and a replay of the superseded PNG at the same key applies instead
-/// of being refused. The post-upgrade state below is built by hand
-/// (the row the GIF edit left, plus the pre-upgrade body discard the
-/// migration saw); the replay must be refused.
+/// and a replay of the superseded PNG at the same key must still be
+/// refused. The fixture starts from the pre-upgrade database (a legacy
+/// edited PNG row plus the same-key body discard, in the old schema
+/// without the provenance columns) and drives the real path: opening
+/// the store runs the migration, the GIF edit displaces the PNG, and
+/// only then does the PNG replay arrive.
 #[test]
 fn critic_b3_superseded_legacy_photo_replay_must_not_replace_newer_edit() {
     let dir = std::path::PathBuf::from(format!(
@@ -295,27 +297,102 @@ fn critic_b3_superseded_legacy_photo_replay_must_not_replace_newer_edit() {
     let db = dir.join("whandlr.db");
     let session = SessionId::new("alpha").unwrap();
     let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+    let png_json = serde_json::to_string(&media_meta("image/png", 200)).unwrap();
     {
-        let store = Store::open(&db).unwrap();
-        store.register_session(&session, false).unwrap();
-    }
-    let gif = media_meta("image/gif", 300);
-    let gif_json = serde_json::to_string(&gif).unwrap();
-    let gif_hash = whandlr_store::hash_token(&format!("1caption a\0image\0{gif_json}"));
-    {
+        // Pre-upgrade schema: no media_legacy, legacy_key, payload
+        // identity, keyed, or media_form columns yet.
         let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.execute(
-            "INSERT INTO messages (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts, edit_payload_hash, edit_payload_ts, edit_keyed, media_from_edit, media_legacy, legacy_key) VALUES ('alpha', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 1, 200000, ?3, 200000, 1, 1, 0, NULL)",
-            rusqlite::params![pn.as_str(), gif_json, gif_hash],
+        conn.execute_batch(
+            "CREATE TABLE messages (\
+                 session TEXT NOT NULL, chat_jid TEXT NOT NULL, id TEXT NOT NULL, \
+                 sender_jid TEXT NOT NULL, ts INTEGER NOT NULL, \
+                 kind TEXT NOT NULL DEFAULT 'text', body TEXT, media_json TEXT, \
+                 is_from_me INTEGER NOT NULL DEFAULT 0, quoted_id TEXT, \
+                 read_flag INTEGER NOT NULL DEFAULT 0, \
+                 edited INTEGER NOT NULL DEFAULT 0, \
+                 edit_ts INTEGER NOT NULL DEFAULT 0, \
+                 PRIMARY KEY (session, chat_jid, id));\
+             CREATE TABLE superseded_edits (\
+                 session TEXT NOT NULL, chat_jid TEXT NOT NULL, \
+                 msg_id TEXT NOT NULL, edit_ts INTEGER NOT NULL, \
+                 body_hash TEXT NOT NULL, \
+                 PRIMARY KEY (session, chat_jid, msg_id, edit_ts, body_hash));",
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO superseded_edits (session, chat_jid, msg_id, edit_ts, body_hash, media_form) VALUES ('alpha', ?1, 'm1', 200000, ?2, 0)",
+            "INSERT INTO messages \
+             (session, chat_jid, id, sender_jid, ts, kind, body, media_json, edited, edit_ts) \
+             VALUES ('alpha', ?1, 'm1', ?1, 100, 'image', 'caption a', ?2, 1, 200000)",
+            rusqlite::params![pn.as_str(), png_json],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO superseded_edits \
+             (session, chat_jid, msg_id, edit_ts, body_hash) \
+             VALUES ('alpha', ?1, 'm1', 200000, ?2)",
             rusqlite::params![pn.as_str(), whandlr_store::hash_token("caption b")],
         )
         .unwrap();
     }
+    // Opening the store runs the real migration over that state.
+    {
+        let store = Store::open(&db).unwrap();
+        store.register_session(&session, false).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let (media_legacy, legacy_key): (i64, Option<i64>) = conn
+            .query_row(
+                "SELECT media_legacy, legacy_key FROM messages WHERE id = 'm1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(media_legacy, 1, "the migration must mark the legacy row");
+        assert_eq!(
+            legacy_key, None,
+            "the same-key body discard must leave the legacy key unknown"
+        );
+    }
     let store = Store::open(&db).unwrap();
+    // The GIF edit at the same key displaces the legacy PNG through
+    // the real edit path.
+    assert_eq!(
+        store
+            .apply_edit_delivery(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "caption a",
+                None,
+                Some(200_000),
+                MessageKind::Image,
+                Some(&media_meta("image/gif", 300)),
+            )
+            .unwrap(),
+        EditOutcome::Applied,
+        "the GIF edit must displace the legacy PNG"
+    );
+    let held = store
+        .get_message(&session, &pn, &MessageId("m1".to_owned()))
+        .unwrap()
+        .expect("row must exist");
+    assert_eq!(held.media, Some(media_meta("image/gif", 300)));
+    {
+        // With legacy_key unknown, the displacement records no
+        // payload discard: this missing record is the B3 hole the
+        // replay below must not slip through.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let recorded: i64 = conn
+            .query_row("SELECT COUNT(*) FROM superseded_edit_payloads", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            recorded, 0,
+            "the unknown legacy key must leave the displacement unrecorded"
+        );
+    }
     let outcome = store
         .apply_edit_delivery_from(
             &session,
@@ -338,6 +415,7 @@ fn critic_b3_superseded_legacy_photo_replay_must_not_replace_newer_edit() {
         .get_message(&session, &pn, &MessageId("m1".to_owned()))
         .unwrap()
         .expect("row must exist");
+    assert_eq!(held.body.as_deref(), Some("caption a"));
     assert_eq!(
         held.media,
         Some(media_meta("image/gif", 300)),
