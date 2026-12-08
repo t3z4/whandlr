@@ -2823,6 +2823,33 @@ impl Daemon {
         self.audit_target(caller, id, action, &chat.masked(), hash, result, op);
     }
 
+    /// The allow audit row `audit_target` writes, built without
+    /// writing it, for callers that commit the row in the same
+    /// transaction as the change it records.
+    #[allow(clippy::too_many_arguments)]
+    fn allow_audit_entry(
+        caller: &Caller,
+        id: &SessionId,
+        action: &str,
+        target: &str,
+        hash: &str,
+        result: &str,
+        op: Option<&OperationId>,
+    ) -> AuditEntry {
+        AuditEntry {
+            id: 0,
+            ts_unix: now_unix(),
+            caller: caller.label(),
+            session: id.as_str().to_owned(),
+            action: action.to_owned(),
+            target: target.to_owned(),
+            content_hash: hash.to_owned(),
+            decision: "allow".to_owned(),
+            result: result.to_owned(),
+            operation_id: op.map(|o| o.0.clone()),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn audit_target(
         &self,
@@ -2834,18 +2861,7 @@ impl Daemon {
         result: &str,
         op: Option<&OperationId>,
     ) {
-        let entry = AuditEntry {
-            id: 0,
-            ts_unix: now_unix(),
-            caller: caller.label(),
-            session: id.as_str().to_owned(),
-            action: action.to_owned(),
-            target: target.to_owned(),
-            content_hash: hash.to_owned(),
-            decision: "allow".to_owned(),
-            result: result.to_owned(),
-            operation_id: op.map(|o| o.0.clone()),
-        };
+        let entry = Self::allow_audit_entry(caller, id, action, target, hash, result, op);
         let _ = self.store.append_audit(&entry);
     }
 
@@ -3744,14 +3760,19 @@ impl Daemon {
         // while writes stayed enabled, refusing every send.
         let stored = serde_json::to_string(&validated)
             .map_err(|e| SessionError::Validation(format!("storing the allowlist: {e}")))?;
-        self.store.set_meta(id, "allowlist", &stored)?;
+        // The persisted allowlist and its audit row commit in one
+        // transaction, so a failed audit write rolls the change
+        // back and surfaces an error instead of leaving a changed
+        // allowlist with no row. The in-memory policy updates only
+        // after that commit, so it never diverges from the store.
+        let hash = content_hash(&self.audit_key, "set_allowlist");
+        let entry = Self::allow_audit_entry(caller, id, "set_allowlist", "", &hash, "done", None);
+        self.store.set_allowlist_audited(id, &stored, &entry)?;
         {
             let mut policies = lock(&self.policies);
             let policy = policies.entry(id.clone()).or_default();
             policy.set_allowlist(id, validated);
         }
-        let hash = content_hash(&self.audit_key, "set_allowlist");
-        self.audit_target(caller, id, "set_allowlist", "", &hash, "done", None);
         Ok(())
     }
 
@@ -3773,7 +3794,10 @@ impl Daemon {
             return Err(self.forbidden(caller, id, "set_writes_enabled", ""));
         }
         self.session_record(id)?;
-        self.store.set_writes_enabled(id, enabled)?;
+        // The setting and its audit row commit in one transaction,
+        // so a failed audit write rolls the change back and
+        // surfaces an error instead of leaving writes toggled with
+        // no row.
         let hash = content_hash(
             &self.audit_key,
             if enabled {
@@ -3782,7 +3806,9 @@ impl Daemon {
                 "set_writes_enabled:false"
             },
         );
-        self.audit_target(caller, id, "set_writes_enabled", "", &hash, "done", None);
+        let entry =
+            Self::allow_audit_entry(caller, id, "set_writes_enabled", "", &hash, "done", None);
+        self.store.set_writes_enabled_audited(id, enabled, &entry)?;
         Ok(())
     }
 
