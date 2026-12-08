@@ -6930,7 +6930,8 @@ impl Store {
                             &addressed.0,
                         )?;
                     }
-                    let (recovery, seq) = duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
+                    let (recovery, seq) =
+                        duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
                     tx.commit()?;
                     return Ok((EditOutcome::Duplicate, recovery, seq));
                 }
