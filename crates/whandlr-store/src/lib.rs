@@ -1488,9 +1488,7 @@ fn suppress_applied_caption(
         claim.body = None;
         claim.caption_order_key = 0;
         claim.edit_id = claim.media_edit_id.clone();
-        if claim.media_json.is_none() {
-            return None;
-        }
+        claim.media_json.as_ref()?;
     }
     Some(claim)
 }
