@@ -1355,9 +1355,7 @@ fn retain_unproven_claim_full(
     );
     let media_payload_hash = match (media_payload_hash, kind, media_json) {
         (Some(hash), _, _) => Some(hash.to_owned()),
-        (None, Some(kind), Some(media)) => {
-            Some(edit_payload_hash(media_body, kind, Some(media)))
-        }
+        (None, Some(kind), Some(media)) => Some(edit_payload_hash(media_body, kind, Some(media))),
         _ => None,
     };
     conn.execute(
