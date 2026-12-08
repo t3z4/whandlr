@@ -4101,19 +4101,32 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
     };
     let new_owner = Jid::parse(&format!("{digits}@s.whatsapp.net"))
         .map_err(|e| CliError::validation(format!("invalid owner number: {e}")))?;
-    println!("Session: {sid}");
-    println!("New trusted owner: +{digits}");
-    // The SIGINT guard covers the prompt and the audit that
-    // follows it: a second Ctrl-C during the denial write must
-    // not kill the process before the row is written. The guard
-    // is dropped before the owner change itself, so SIGINT
-    // during the change keeps its default behaviour.
+    // The SIGINT guard covers the prompt header, the prompt,
+    // and the audit that follows them: the header prints
+    // through the prompt's cancellable output path, so a
+    // Ctrl-C while a stalled stdout blocks the header write
+    // still cancels with a denial row instead of killing the
+    // process unaudited, and a second Ctrl-C during the denial
+    // write must not kill the process before the row is
+    // written. The guard is dropped before the owner change
+    // itself, so SIGINT during the change keeps its default
+    // behaviour.
     #[cfg(unix)]
     let guard = OwnerPromptSigintGuard::install();
     #[cfg(unix)]
-    let prompt_result = prompt_owner_confirmation("Type the new owner number to confirm: ", &guard);
+    let prompt_result = prompt_owner_confirmation(
+        &format!(
+            "Session: {sid}\nNew trusted owner: +{digits}\n\
+             Type the new owner number to confirm: "
+        ),
+        &guard,
+    );
     #[cfg(not(unix))]
-    let prompt_result = prompt_owner_confirmation("Type the new owner number to confirm: ");
+    let prompt_result = {
+        println!("Session: {sid}");
+        println!("New trusted owner: +{digits}");
+        prompt_owner_confirmation("Type the new owner number to confirm: ")
+    };
     #[cfg(unix)]
     let outcome = dispatch_owner_set_prompt(
         &data_dir(cli),

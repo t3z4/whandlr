@@ -311,3 +311,231 @@ fn owner_set_interrupt_audits_through_the_cli() {
     );
     drop(store);
 }
+
+/// A forked test child plus the master end of its terminal,
+/// cleaned up on drop like `PtyChild`.
+struct BlockedStdoutChild {
+    pid: libc::pid_t,
+    master: libc::c_int,
+    reaped: bool,
+}
+
+impl Drop for BlockedStdoutChild {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.master);
+            if !self.reaped {
+                libc::kill(self.pid, libc::SIGKILL);
+                libc::waitpid(self.pid, std::ptr::null_mut(), 0);
+            }
+        }
+    }
+}
+
+/// Whether some thread of the child is blocked in `write(1, ..)`:
+/// the header write to the full terminal. Linux exposes the
+/// in-flight syscall per thread under /proc; elsewhere there is
+/// no such probe and the caller falls back to a settle wait.
+#[cfg(target_os = "linux")]
+fn child_blocked_writing_stdout(pid: libc::pid_t) -> bool {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return false;
+    };
+    for task in tasks.flatten() {
+        let Ok(syscall) = std::fs::read_to_string(task.path().join("syscall")) else {
+            continue;
+        };
+        let mut fields = syscall.split_whitespace();
+        // write is syscall 1 on x86_64 and 64 on aarch64; the
+        // first argument is the descriptor, printed in hex.
+        let number = fields.next();
+        if (number == Some("1") || number == Some("64")) && fields.next() == Some("0x1") {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn child_blocked_writing_stdout(_pid: libc::pid_t) -> bool {
+    false
+}
+
+#[test]
+fn owner_set_interrupt_during_blocked_header_write_audits_through_the_cli() {
+    // The prompt header prints before the confirmation line is
+    // read. With the terminal output queue full the header write blocks; a
+    // Ctrl-C there must still cancel with a denial audit row
+    // instead of killing the process unaudited, so the SIGINT
+    // guard has to cover the header write itself.
+    let dir = temp_dir("owner-set-blocked-header");
+    let db = dir.path().join("whandlr.db");
+    let sid = SessionId::new("owner-set-blocked-header").expect("session id");
+    let old = Jid::parse("15550100001@s.whatsapp.net").expect("old owner");
+    {
+        let store = Store::open(&db).expect("open store");
+        store
+            .register_session(&sid, false)
+            .expect("register session");
+        store.set_owner(&sid, &old, None).expect("set owner");
+    }
+    let mut master = 0;
+    let mut slave = 0;
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        0,
+        "creating the test pty failed"
+    );
+    // Fill the terminal output queue completely so the
+    // child's first stdout write blocks: stdout is the
+    // terminal itself, so the header line flushes on its
+    // newline instead of staying in a block buffer the way a
+    // pipe would. Write to the slave nonblocking until the
+    // queue refuses more; the master is never drained.
+    let flags = unsafe { libc::fcntl(slave, libc::F_GETFL) };
+    assert!(flags >= 0, "reading the terminal flags failed");
+    assert_eq!(
+        unsafe { libc::fcntl(slave, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0,
+        "setting the terminal nonblocking failed"
+    );
+    let filler = [b'x'; 4096];
+    loop {
+        let written = unsafe { libc::write(slave, filler.as_ptr().cast(), filler.len()) };
+        if written < 0 {
+            assert_eq!(
+                std::io::Error::last_os_error().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "filling the terminal output queue failed"
+            );
+            break;
+        }
+    }
+    // The child inherits the file status flags, so the slave
+    // goes back to blocking before the fork: its header write
+    // must stall in the kernel, not fail with EAGAIN.
+    assert_eq!(
+        unsafe { libc::fcntl(slave, libc::F_SETFL, flags) },
+        0,
+        "restoring the terminal flags failed"
+    );
+    let args: Vec<std::ffi::CString> = [
+        env!("CARGO_BIN_EXE_whandlr").to_string(),
+        "--data-dir".to_string(),
+        dir.path().to_string_lossy().into_owned(),
+        "session".to_string(),
+        "owner-set".to_string(),
+        sid.as_str().to_string(),
+        "15550100009".to_string(),
+    ]
+    .into_iter()
+    .map(|arg| std::ffi::CString::new(arg).expect("arg without a nul byte"))
+    .collect();
+    let mut argv: Vec<*const libc::c_char> = args.iter().map(|arg| arg.as_ptr()).collect();
+    argv.push(std::ptr::null_mut());
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "forking the test child failed");
+    if pid == 0 {
+        unsafe {
+            libc::setsid();
+            libc::dup2(slave, libc::STDIN_FILENO);
+            libc::dup2(slave, libc::STDOUT_FILENO);
+            libc::dup2(slave, libc::STDERR_FILENO);
+            libc::close(master);
+            libc::close(slave);
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = libc::SIG_DFL;
+            libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+            let Some(&prog) = argv.first() else {
+                libc::_exit(127);
+            };
+            libc::execv(prog, argv.as_ptr());
+            libc::_exit(127);
+        }
+    }
+    unsafe {
+        libc::close(slave);
+    }
+    let mut child = BlockedStdoutChild {
+        pid,
+        master,
+        reaped: false,
+    };
+    // Wait until the header write is actually blocked, so the
+    // signal lands inside it and not during startup: on Linux
+    // the in-flight write syscall is the proof; elsewhere a
+    // settle wait plus a still-running child is the closest
+    // probe. The terminal output queue is never drained.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut blocked = false;
+    while std::time::Instant::now() <= deadline {
+        if child_blocked_writing_stdout(child.pid) {
+            blocked = true;
+            break;
+        }
+        let mut status = 0;
+        let done = unsafe { libc::waitpid(child.pid, &mut status, libc::WNOHANG) };
+        assert_ne!(
+            done, child.pid,
+            "the CLI exited before its header write blocked, status {status}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    #[cfg(not(target_os = "linux"))]
+    if !blocked {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        blocked = true;
+    }
+    assert!(blocked, "the header write did not block within 10 seconds");
+    assert_eq!(
+        unsafe { libc::kill(child.pid, libc::SIGINT) },
+        0,
+        "sending SIGINT to the child failed"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut status = 0;
+    let waited = loop {
+        let done = unsafe { libc::waitpid(child.pid, &mut status, libc::WNOHANG) };
+        if done == child.pid {
+            break true;
+        }
+        if std::time::Instant::now() > deadline {
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    if !waited {
+        panic!("the CLI did not exit within 10 seconds of SIGINT during the header write");
+    }
+    child.reaped = true;
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 4,
+        "SIGINT during the blocked header write must exit rejected (4), got status {status}"
+    );
+    let store = Store::open(&db).expect("reopen store");
+    assert_eq!(
+        store.owner_jid(&sid).expect("read owner"),
+        Some(old),
+        "a cancelled owner change must not move the owner"
+    );
+    let rows = store.list_audit(Some(&sid), 100).expect("list audit");
+    let denials: Vec<_> = rows
+        .iter()
+        .filter(|row| row.action == "owner_change" && row.decision == "deny")
+        .collect();
+    assert_eq!(
+        denials.len(),
+        1,
+        "SIGINT during the blocked header write must write exactly one denial row, wrote {}",
+        denials.len()
+    );
+    drop(store);
+}

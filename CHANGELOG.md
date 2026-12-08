@@ -3,6 +3,7 @@
 ## Unreleased
 
 + fix the owner prompt job-control tests forking the multithreaded test process and running the prompt reader without exec, which could hang or flake on state held by other test threads: the session leader and the reader now run in fresh execed helper processes, with the same stop, resume, and cancel assertions
++ fix a Ctrl-C while the `session owner-set` prompt header was printing to a stalled stdout killing the process before any audit row was written: the header now prints under the same SIGINT guard as the confirmation prompt, so the interrupted attempt is cancelled and a denial is attempted
 + fix a `whandlr token create` mint committing before its audit row, so a failed audit write printed a usable credential with no row: the CLI token and its `token_create` row now commit in one transaction, like the daemon mint, and a failed audit write rolls the mint back, reports an error, and prints no raw token
 + fix a daemon token mint committing before its audit row, so a failed audit write returned a usable credential with no row: the token and its `token_create` row now commit in one transaction, and a failed audit write rolls the mint back, reports an error, and returns no raw token
 + fix a local owner change committing before its audit row, so a failed audit write left the owner changed with no row and a retry could not reconstruct the previous owner: the change and its `owner_change` row now commit in one transaction on both the daemon and offline paths, and a failed audit write rolls the change back and reports an error
