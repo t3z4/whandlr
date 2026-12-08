@@ -9543,7 +9543,10 @@ mod tests {
     /// child can dup it onto its fixed helper slot without
     /// clobbering another descriptor it still needs.
     #[cfg(unix)]
-    fn move_fd_above(fd: libc::c_int, min: libc::c_int) -> Result<libc::c_int, Box<dyn std::error::Error>> {
+    fn move_fd_above(
+        fd: libc::c_int,
+        min: libc::c_int,
+    ) -> Result<libc::c_int, Box<dyn std::error::Error>> {
         let moved = unsafe { libc::fcntl(fd, libc::F_DUPFD, min) };
         if moved < 0 {
             return Err(format!("moving descriptor {fd} above {min} failed").into());
@@ -9592,8 +9595,8 @@ mod tests {
         let slave = move_fd_above(slave, 10)?;
         let ready_read = move_fd_above(ready_read, 10)?;
         let ready_write = move_fd_above(ready_write, 10)?;
-        let exec = JobControlExec::build(mode)
-            .ok_or("building the job-control helper exec failed")?;
+        let exec =
+            JobControlExec::build(mode).ok_or("building the job-control helper exec failed")?;
         let argv = exec.argv_ptrs();
         let envp = exec.env_ptrs();
         let unblock = job_control_unblock_set();
@@ -9644,7 +9647,10 @@ mod tests {
                     libc::close(master);
                     libc::close(slave);
                 }
-                return Err(format!("the {mode} job-control check did not return within 10 seconds").into());
+                return Err(format!(
+                    "the {mode} job-control check did not return within 10 seconds"
+                )
+                .into());
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         };
