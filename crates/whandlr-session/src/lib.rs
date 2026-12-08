@@ -3857,26 +3857,20 @@ impl Daemon {
             pn.as_str(),
             &pn.masked(),
         )?;
-        let previous = self.store.owner_jid(id)?;
         // The LID is derived from history inside the store
         // transaction that writes the owner, so a live bind cannot
         // rotate it between a lookup and the write and have the
         // stale value written back over it. An unambiguous history
         // adopts its one LID; an ambiguous one keeps the stored
         // LID when the requested owner is already bound and stores
-        // none for a different owner.
-        self.store.set_owner_deriving_lid(id, &pn)?;
-        let hash = content_hash(&self.audit_key, "owner_change");
-        // The success row's target carries both owners, masked, old
-        // first, so an operator can reconstruct the change from the
-        // audit log alone. When there was no previous owner (or it
-        // did not change), the target is just the new owner masked,
-        // like the other single principal rows.
-        let target = match &previous {
-            Some(old) if *old != pn => format!("{} -> {}", old.masked(), pn.masked()),
-            _ => pn.masked(),
-        };
-        self.audit_target(caller, id, "owner_change", &target, &hash, "done", None);
+        // none for a different owner. The success audit row is
+        // written in that same transaction, with its target naming
+        // both owners masked, old first: when the audit write
+        // fails, the change rolls back and the error surfaces, so
+        // a changed owner always has its row and a retry can still
+        // reconstruct the transition.
+        let entry = owner_change_audit_entry(caller, id, &self.audit_key);
+        self.store.set_owner_deriving_lid_audited(id, &pn, &entry)?;
         Ok(())
     }
 }
@@ -3963,36 +3957,18 @@ impl OfflineOwnerChange {
             }
             return Err(err);
         }
-        let previous = self.store.owner_jid(id)?;
-        // Adopt a LID from history only when the mapping is
-        // unambiguous; with several historical LIDs the new owner
-        // starts with no LID and the next live bind presents the
-        // current one.
-        let lid = self.store.lid_for_pn_unambiguous(id, &pn)?;
-        self.store.set_owner(id, &pn, lid.as_ref())?;
-        let hash = content_hash(&self.audit_key, "owner_change");
-        // The success row's target carries both owners, masked, old
-        // first, so an operator can reconstruct the change from the
-        // audit log alone. When there was no previous owner (or it
-        // did not change), the target is just the new owner masked,
-        // like the other single principal rows.
-        let target = match &previous {
-            Some(old) if *old != pn => format!("{} -> {}", old.masked(), pn.masked()),
-            _ => pn.masked(),
-        };
-        let entry = AuditEntry {
-            id: 0,
-            ts_unix: now_unix(),
-            caller: Caller::Local.label(),
-            session: id.as_str().to_owned(),
-            action: "owner_change".to_owned(),
-            target,
-            content_hash: hash,
-            decision: "allow".to_owned(),
-            result: "done".to_owned(),
-            operation_id: None,
-        };
-        let _ = self.store.append_audit(&entry);
+        // The same audited store write the daemon gate performs:
+        // the LID is derived from history inside the transaction
+        // (an unambiguous mapping adopts its one LID; with several
+        // historical LIDs a different new owner starts with no LID
+        // and the next live bind presents the current one), and
+        // the success audit row commits in that same transaction,
+        // naming both owners masked, old first. When the audit
+        // write fails, the change rolls back and the error
+        // surfaces instead of reporting a changed owner with no
+        // row.
+        let entry = owner_change_audit_entry(&Caller::Local, id, &self.audit_key);
+        self.store.set_owner_deriving_lid_audited(id, &pn, &entry)?;
         Ok(())
     }
 }
@@ -4000,6 +3976,25 @@ impl OfflineOwnerChange {
 impl Drop for OfflineOwnerChange {
     fn drop(&mut self) {
         let _ = self.daemon_lock_file.unlock();
+    }
+}
+
+/// Build the success audit row for an owner change. The target is
+/// left empty here: the store fills it inside the change
+/// transaction from the previous owner it reads there, so the row
+/// names the owner the change actually replaced.
+fn owner_change_audit_entry(caller: &Caller, id: &SessionId, audit_key: &[u8; 32]) -> AuditEntry {
+    AuditEntry {
+        id: 0,
+        ts_unix: now_unix(),
+        caller: caller.label(),
+        session: id.as_str().to_owned(),
+        action: "owner_change".to_owned(),
+        target: String::new(),
+        content_hash: content_hash(audit_key, "owner_change"),
+        decision: "allow".to_owned(),
+        result: "done".to_owned(),
+        operation_id: None,
     }
 }
 
