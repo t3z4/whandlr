@@ -724,7 +724,6 @@ fn persist_incoming_message_impl(
                 tracing::warn!(
                     session = %session,
                     target = %edit_of.0,
-                    sender = %message.sender_jid,
                     "incoming edit sender is not the stored message author; edit refused"
                 );
                 return Ok(None);
