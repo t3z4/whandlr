@@ -83,7 +83,10 @@ fn reserve_closed_port() -> (u16, std::os::fd::OwnedFd) {
             libc::close(fd);
             panic!("getsockname: {err}");
         }
-        (u16::from_be(bound.sin_port), std::os::fd::OwnedFd::from_raw_fd(fd))
+        (
+            u16::from_be(bound.sin_port),
+            std::os::fd::OwnedFd::from_raw_fd(fd),
+        )
     }
 }
 

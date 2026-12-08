@@ -7798,17 +7798,18 @@ mod tests {
     #[cfg(not(unix))]
     type ClosedPortGuard = ();
 
-    fn offline_cli(
-        dir: &Path,
-    ) -> Result<(Cli, ClosedPortGuard), Box<dyn std::error::Error>> {
+    fn offline_cli(dir: &Path) -> Result<(Cli, ClosedPortGuard), Box<dyn std::error::Error>> {
         let (port, guard) = reserve_closed_port()?;
-        Ok((Cli {
-            json: false,
-            data_dir: Some(dir.to_path_buf()),
-            api_url: Some(format!("http://127.0.0.1:{port}")),
-            token: None,
-            command: None,
-        }, guard))
+        Ok((
+            Cli {
+                json: false,
+                data_dir: Some(dir.to_path_buf()),
+                api_url: Some(format!("http://127.0.0.1:{port}")),
+                token: None,
+                command: None,
+            },
+            guard,
+        ))
     }
 
     #[tokio::test]
