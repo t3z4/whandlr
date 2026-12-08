@@ -1967,6 +1967,39 @@ impl Daemon {
                 dir.display()
             )));
         }
+        // Verified release of the previous actor's directory
+        // lock: a keep-dir removal can drop the row after a
+        // bounded stop wait even if the actor has not joined, and
+        // deleting the directory under a still-running actor
+        // would unlink its lock pathname while it owns the
+        // original lock, letting a later actor take a replacement
+        // lock independently. Probe the lock and hold it across
+        // the deletion; a held lock refuses.
+        let lock_path = dir.join("session.lock");
+        let _dir_lock = match std::fs::symlink_metadata(&lock_path) {
+            Ok(_) => {
+                let file = open_lock_file_guarded(&lock_path).map_err(|err| {
+                    SessionError::Validation(format!(
+                        "retained session directory lock {}: {err}",
+                        lock_path.display()
+                    ))
+                })?;
+                file.try_lock_exclusive().map_err(|_| {
+                    SessionError::Validation(format!(
+                        "retained session directory {} is still locked by its previous actor; retry once it has stopped",
+                        dir.display()
+                    ))
+                })?;
+                Some(file)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(SessionError::Validation(format!(
+                    "retained session directory lock {}: {err}",
+                    lock_path.display()
+                )))
+            }
+        };
         // The row is keyed to a retained-dir pseudo session
         // naming the removed id, never to the id itself and never
         // to the empty daemon-level key: a successor session
@@ -11844,6 +11877,53 @@ mod tests {
             std::fs::read_to_string(&outside)?,
             "outside",
             "an inner link target must survive the deletion"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retained_dir_deletion_refuses_a_still_locked_directory() -> TestResult {
+        // A keep-dir removal can drop the row while the previous
+        // actor still owns the session directory lock. Deleting
+        // the directory then would unlink the lock pathname under
+        // the running actor, so the deletion must refuse until
+        // the lock is released.
+        let (daemon, cfg, id) = daemon_with_session("remove-retained-locked").await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        daemon
+            .remove_session_keep_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        let lock_file = open_lock_file_guarded(&dir.join("session.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        let denied = daemon
+            .remove_retained_session_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::Validation(_))),
+            "a still locked retained directory must refuse deletion: {denied:?}"
+        );
+        assert!(dir.is_dir(), "the locked retained directory must survive");
+        drop(lock_file);
+        daemon
+            .remove_retained_session_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        assert!(
+            !dir.exists(),
+            "the retained directory deletes once the lock is released"
         );
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
