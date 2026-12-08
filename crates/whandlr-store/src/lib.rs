@@ -1243,6 +1243,7 @@ type StandingClaimRow = (
     i64,
     Option<String>,
     Option<String>,
+    Option<String>,
 );
 
 type ClaimTargetRow = (
@@ -1665,7 +1666,7 @@ fn apply_deferred_claim(
         .query_row(
             "SELECT body, kind, media_json, edit_payload_ts, body_edit_id, \
                     body_payload_hash, body_ts, media_from_edit, media_legacy, \
-                    body_text_edit_id, body_text_address \
+                    body_text_edit_id, body_text_address, edit_payload_hash \
              FROM messages WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
             params![session, chat, claim.target_id],
             |row| {
@@ -1681,6 +1682,7 @@ fn apply_deferred_claim(
                     row.get(8)?,
                     row.get(9)?,
                     row.get(10)?,
+                    row.get(11)?,
                 ))
             },
         )
@@ -1697,6 +1699,7 @@ fn apply_deferred_claim(
         standing_media_legacy,
         standing_text_edit_id,
         standing_text_address,
+        standing_payload_hash,
     ) = standing.unwrap_or_else(|| {
         (
             None,
@@ -1742,7 +1745,7 @@ fn apply_deferred_claim(
             })
         })
     } else {
-        None
+        standing_payload_hash.clone()
     };
     let body_supplied = claim.body.is_some();
     let body_ts = if body_supplied {
@@ -1807,10 +1810,11 @@ fn apply_deferred_claim(
                 standing_media_legacy
             },
             claim_payload_hash,
-            // A caption change clears the payload identity
-            // hash above, but the standing media keeps its
-            // acceptance key: erasing it would let older
-            // retained media replace newer standing media.
+            // A caption change keeps the standing media
+            // payload identity and its acceptance key above:
+            // erasing either would lose the media delivery
+            // provenance or let older retained media replace
+            // newer standing media.
             if media_eligible {
                 Some(claim.media_order_key)
             } else {
@@ -9289,7 +9293,7 @@ impl Store {
                 } else {
                     tx.execute(
                         "UPDATE messages SET body = ?4, edited = 1, edit_ts = ?5, body_ts = ?6, \
-                         edit_keyed = ?7, edit_payload_hash = NULL, \
+                         edit_keyed = ?7, \
                          media_legacy = 0, body_address = ?8, body_edit_id = ?9, body_payload_hash = NULL, body_text_landed = 1, body_text_edit_id = ?9, body_text_address = ?8 \
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                         params![
