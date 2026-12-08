@@ -18594,7 +18594,6 @@ mod tests {
         assert_eq!(snapshot.body.as_deref(), Some("B"));
     }
 
-
     #[test]
     fn edit_snapshot_carries_the_canonical_row_id() {
         // CodeRabbit review 6216877804 on PR #55: the
