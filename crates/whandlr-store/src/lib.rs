@@ -18237,43 +18237,36 @@ mod tests {
 
     #[test]
     fn a_recorded_alias_id_survives_normalization_against_the_target() {
-        // CodeRabbit review 6225272678 on PR #55: when the edit
-        // id equals the resolved target, normalization discards
-        // it unless the alias table links it to the original
-        // address. An id recorded against a different row is
-        // discarded too, so the retry runs as a same-id delivery
-        // and can overwrite the target at a newer key, even
-        // though that edit already landed on the row its alias
-        // names.
-        let (store, session, chat, sender) = fixtures().expect("edit recovery fixtures");
-        for id in ["x", "y", "z"] {
-            let plain = msg(id, &chat, &sender, 100, Some("ordinary wording"), false);
+        // CodeRabbit reviews 6225272678 and 6235406627 on
+        // PR #55: normalization dropped a recorded edit id
+        // because it equals the resolved target, after probing
+        // only for an alias naming the literal address. An id
+        // recorded against a different row was discarded, so
+        // the retry ran as a same-id delivery and could
+        // overwrite the target at a newer key, even though
+        // that edit already landed on the row its alias names.
+        // The two aliases live in separate threads, so they
+        // only meet when the merge retains both: the phone
+        // number thread keeps x -> y, the merge carries
+        // y -> z into it, and the retry addressed to x
+        // resolves to y with edit id y, entering the
+        // normalization branch the fix changed.
+        let (store, session, _group, _sender) =
+            fixtures().expect("edit recovery fixtures");
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        for id in ["x", "y"] {
+            let plain = msg(id, &pn, &pn, 100, Some("ordinary wording"), false);
             store.upsert_message(&session, &plain).unwrap();
         }
-        // Edit y lands on z, recording the alias y -> z.
+        // In the phone number thread, edit x lands on y,
+        // recording the alias x -> y and leaving y holding By
+        // at key 100000.
         assert_eq!(
             store
                 .apply_edit_delivery_snapshot(
                     &session,
-                    &chat,
-                    &MessageId("z".to_owned()),
-                    "Bz",
-                    Some(&MessageId("y".to_owned())),
-                    Some(100_000),
-                    MessageKind::Text,
-                    None,
-                )
-                .unwrap()
-                .0,
-            EditOutcome::Applied
-        );
-        // Edit x, addressed to y, resolves through y -> z and
-        // lands on z, recording the alias x -> z.
-        assert_eq!(
-            store
-                .apply_edit_delivery_snapshot(
-                    &session,
-                    &chat,
+                    &pn,
                     &MessageId("y".to_owned()),
                     "By",
                     Some(&MessageId("x".to_owned())),
@@ -18285,16 +18278,40 @@ mod tests {
                 .0,
             EditOutcome::Applied
         );
-        // The retry of edit y, addressed to x at a newer key,
-        // resolves to z. The recorded y -> z alias proves the
-        // edit already landed on that row, so the retry is a
-        // duplicate that recovers z's pending announcement,
-        // whose body the newer edit x wrote, instead of
-        // overwriting it.
+        // In the separate LID thread, edit y lands on z,
+        // recording the alias y -> z.
+        let lid_plain = msg("z", &lid, &lid, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &lid_plain).unwrap();
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &lid,
+                    &MessageId("z".to_owned()),
+                    "Bz",
+                    Some(&MessageId("y".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // Learning the pairing merges the threads: x -> y
+        // stays, y -> z is carried into the phone number
+        // thread, and y keeps By.
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        // The retry of edit y, addressed to x at a key above
+        // y's watermark, resolves to y. The recorded y -> z
+        // alias proves the edit already landed elsewhere, so
+        // the retry is a silent duplicate and y keeps By.
         let (outcome, snapshot) = store
             .apply_edit_delivery_snapshot(
                 &session,
-                &chat,
+                &pn,
                 &MessageId("x".to_owned()),
                 "overwrite",
                 Some(&MessageId("y".to_owned())),
@@ -18304,9 +18321,10 @@ mod tests {
             )
             .unwrap();
         assert_eq!(outcome, EditOutcome::Duplicate);
-        let snapshot = snapshot.expect("the landed edit recovers its row");
-        assert_eq!(snapshot.id.0, "z");
-        assert_eq!(snapshot.body.as_deref(), Some("By"));
+        assert!(
+            snapshot.is_none(),
+            "the retry of an edit that landed on another row recovers nothing here"
+        );
     }
 
     #[test]
@@ -18592,6 +18610,192 @@ mod tests {
         let snapshot = snapshot.expect("the exact retry recovers the pending announcement");
         assert_eq!(snapshot.id.0, "m1");
         assert_eq!(snapshot.body.as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn a_text_retry_stops_at_the_literal_row_after_a_media_write_at_the_same_key() {
+        // CodeRabbit review 6235406627 on PR #55: a same-id
+        // text edit A at key 200000 lands on literal e2, then
+        // a media edit A/PNG at the same key lands on the same
+        // row and records the media form as the body writer.
+        // After e2 becomes an alias for m2 holding B at key
+        // 100000, a retry of the text edit no longer matches
+        // the literal row on form, reaches m2, and overwrites
+        // B. The row must keep evidence that the text delivery
+        // landed at that body and key, so its retry stops at
+        // the literal row, while a first text delivery with
+        // only the media edit behind it still applies.
+        let (store, session, chat, sender) = fixtures().expect("edit recovery fixtures");
+        let png = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        };
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("B"), false);
+        store.upsert_message(&session, &second).unwrap();
+        // The text edit writes A at key 200000 on literal e2.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // The media edit writes A/PNG at the same key on e2.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // An edit of m2 addressed with e2 as its edit id makes
+        // e2 an alias for m2 and leaves m2 holding B.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // The retry of the text edit stops at literal e2 and
+        // recovers its pending announcement; m2 keeps B.
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the text retry recovers the literal row");
+        assert_eq!(snapshot.id.0, "e2");
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn a_media_retry_stops_at_the_literal_row_after_a_text_write_at_the_same_key() {
+        // The mirror of the text retry above: a media edit
+        // A/PNG at key 200000 lands on literal e2, then a text
+        // edit A at the same key lands on the same row. After
+        // e2 becomes an alias for m2 holding B at key 100000,
+        // a retry of the media edit must stop at the literal
+        // row instead of rewriting m2.
+        let (store, session, chat, sender) = fixtures().expect("edit recovery fixtures");
+        let png = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        };
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("B"), false);
+        store.upsert_message(&session, &second).unwrap();
+        // The media edit writes A/PNG at key 200000 on e2.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // The text edit writes A at the same key on e2.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // An edit of m2 addressed with e2 as its edit id makes
+        // e2 an alias for m2 and leaves m2 holding B.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // The retry of the media edit stops at literal e2.
+        let (outcome, snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Image,
+                Some(&png),
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the media retry recovers the literal row");
+        assert_eq!(snapshot.id.0, "e2");
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
     }
 
     #[test]
