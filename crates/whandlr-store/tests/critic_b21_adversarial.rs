@@ -191,10 +191,10 @@ fn critic_a3_fallback_caption_discarded_by_merge_must_not_replay_over_winner() {
                 &MessageId("m1".to_owned()),
                 "caption b",
                 None,
-                &author(&lid),
                 None,
                 MessageKind::Image,
                 None,
+                &author(&lid),
             )
             .unwrap(),
         EditOutcome::Applied
@@ -323,10 +323,10 @@ fn critic_b3_superseded_legacy_photo_replay_must_not_replace_newer_edit() {
             &MessageId("m1".to_owned()),
             "caption a",
             None,
-            &author(&pn),
             Some(200_000),
             MessageKind::Image,
             Some(&media_meta("image/png", 200)),
+            &author(&pn),
         )
         .unwrap();
     assert_ne!(

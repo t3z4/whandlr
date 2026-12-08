@@ -913,9 +913,9 @@ fn identity_forms(conn: &Connection, session: &str, jid: &Jid) -> Vec<String> {
             }
         }
         JidKind::User => {
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT lid FROM lid_pn_map WHERE session = ?1 AND pn = ?2",
-            ) {
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT lid FROM lid_pn_map WHERE session = ?1 AND pn = ?2")
+            {
                 if let Ok(rows) = stmt.query_map(params![session, jid.as_str()], |row| {
                     row.get::<_, String>(0)
                 }) {
@@ -6416,8 +6416,7 @@ impl Store {
             if let Some(alias_target) = alias_target.as_deref() {
                 candidates.push(alias_target);
             }
-            if edit_refused_for_author(&tx, session.as_str(), chat.as_str(), &candidates, author)?
-            {
+            if edit_refused_for_author(&tx, session.as_str(), chat.as_str(), &candidates, author)? {
                 return Ok((EditOutcome::Refused, None, 0));
             }
         }
@@ -7834,6 +7833,7 @@ impl Store {
     /// deliveries go through `apply_edit_delivery_from`, which
     /// binds the edit to its sender.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) fn apply_edit_delivery(
         &self,
         session: &SessionId,
@@ -7876,6 +7876,7 @@ impl Store {
     /// sequence on a duplicate recovery, and 0 when no row was
     /// applied and nothing was recovered.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) fn apply_edit_delivery_snapshot(
         &self,
         session: &SessionId,
