@@ -152,12 +152,11 @@ and the result:
   record the transition instead of leaving a changed owner with
   no row.
 - `token_create`: a token mint succeeded on the daemon path or from
-  the local CLI (`whandlr token create`). On the daemon path the
-  token and its audit row commit in one transaction, so a failed
-  audit write rolls the mint back, reports an error, and returns no
-  raw token instead of leaving a usable credential with no row. The
-  local CLI writes the same row after its mint. The raw token and
-  its hash never enter the log.
+  the local CLI (`whandlr token create`). On both paths the token
+  and its audit row commit in one transaction, so a failed audit
+  write rolls the mint back, reports an error, and returns no raw
+  token instead of leaving a usable credential with no row. The raw
+  token and its hash never enter the log.
 - `set_allowlist` and `set_writes_enabled`: a successful change to
   either policy switch (result `done`).
 
