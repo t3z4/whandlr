@@ -1244,6 +1244,8 @@ type StandingClaimRow = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
+    i64,
 );
 
 type ClaimTargetRow = (
@@ -1387,6 +1389,47 @@ fn retain_unproven_claim_full(
         (None, Some(kind), Some(media)) => Some(edit_payload_hash(media_body, kind, Some(media))),
         _ => None,
     };
+    // A payload already recorded superseded at its acceptance
+    // key must not return through a deferred claim: the author
+    // gate can defer a retry before the ledger check the
+    // direct path runs.
+    let (kind, media_json, media_order_key, media_edit_id, media_body, media_payload_hash) =
+        if let Some(hash) = media_payload_hash.as_deref() {
+            let superseded = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM superseded_edit_payloads \
+                     WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                       AND edit_ts = ?4 AND payload_hash = ?5)",
+                    params![session, chat, target, media_order_key, hash],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(|found| found != 0)
+                .unwrap_or(false);
+            if superseded {
+                (None, None, 0, None, None, None)
+            } else {
+                (
+                    kind,
+                    media_json,
+                    media_order_key,
+                    media_edit_id,
+                    media_body,
+                    media_payload_hash,
+                )
+            }
+        } else {
+            (
+                kind,
+                media_json,
+                media_order_key,
+                media_edit_id,
+                media_body,
+                media_payload_hash,
+            )
+        };
+    if body.is_none() && media_json.is_none() {
+        return Ok(());
+    }
     conn.execute(
         "INSERT INTO unproven_edit_claims \
          (session, chat_jid, target_id, author_key, sender_jid, sender_alt, \
@@ -1715,7 +1758,8 @@ fn apply_deferred_claim(
         .query_row(
             "SELECT body, kind, media_json, edit_payload_ts, body_edit_id, \
                     body_payload_hash, body_ts, media_from_edit, media_legacy, \
-                    body_text_edit_id, body_text_address, edit_payload_hash \
+                    body_text_edit_id, body_text_address, edit_payload_hash, \
+                    body_address, body_text_landed \
              FROM messages WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
             params![session, chat, claim.target_id],
             |row| {
@@ -1732,6 +1776,8 @@ fn apply_deferred_claim(
                     row.get(9)?,
                     row.get(10)?,
                     row.get(11)?,
+                    row.get(12)?,
+                    row.get(13)?,
                 ))
             },
         )
@@ -1749,6 +1795,8 @@ fn apply_deferred_claim(
         standing_text_edit_id,
         standing_text_address,
         standing_payload_hash,
+        standing_body_address,
+        standing_text_landed,
     ) = standing.unwrap_or_else(|| {
         (
             None,
@@ -1763,6 +1811,8 @@ fn apply_deferred_claim(
             None,
             None,
             None,
+            None,
+            0,
         )
     });
     let media_eligible = claim.media_json.is_some()
@@ -1780,6 +1830,32 @@ fn apply_deferred_claim(
                                         != standing_payload_hash.as_deref())))
                 }
             });
+    let media_superseded = claim.media_payload_hash.as_deref().is_some_and(|hash| {
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM superseded_edit_payloads \
+             WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+               AND edit_ts = ?4 AND payload_hash = ?5)",
+            params![session, chat, claim.target_id, claim.media_order_key, hash],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|found| found != 0)
+        .unwrap_or(false)
+    });
+    let media_eligible = media_eligible && !media_superseded;
+    if media_eligible {
+        if let (Some(previous), Some(previous_ts)) =
+            (standing_payload_hash.as_deref(), standing_payload_ts)
+        {
+            if Some(previous) != claim.media_payload_hash.as_deref() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO superseded_edit_payloads \
+                     (session, chat_jid, msg_id, edit_ts, payload_hash) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![session, chat, claim.target_id, previous_ts, previous],
+                )?;
+            }
+        }
+    }
     let effective_body = claim.body.clone().or_else(|| standing_body.clone());
     let (effective_kind, effective_media) = if media_eligible {
         (
@@ -1832,7 +1908,7 @@ fn apply_deferred_claim(
     };
     let (text_landed, text_edit_id, text_address) = if !body_supplied {
         (
-            i64::from(standing_text_edit_id.is_some()),
+            standing_text_landed,
             standing_text_edit_id.clone(),
             standing_text_address.clone(),
         )
@@ -1847,7 +1923,7 @@ fn apply_deferred_claim(
          kind = ?7, media_json = ?8, \
          media_from_edit = ?9, media_legacy = ?10, \
          edit_payload_hash = ?11, edit_payload_ts = ?12, \
-         body_address = ?3, body_edit_id = ?13, \
+         body_address = ?18, body_edit_id = ?13, \
          body_payload_hash = ?14, \
          body_text_landed = ?15, body_text_edit_id = ?16, \
          body_text_address = ?17, \
@@ -1890,6 +1966,11 @@ fn apply_deferred_claim(
             text_landed,
             text_edit_id,
             text_address,
+            if body_supplied {
+                Some(claim.target_id.as_str())
+            } else {
+                standing_body_address.as_deref()
+            },
         ],
     )?;
     let mut alias_marks: Vec<(&str, bool)> = Vec::new();
@@ -2409,30 +2490,54 @@ fn merge_lid_thread(
     // any thread, so no copy's in-flight ack can land on the
     // new mark.
     tx.execute(
-        "UPDATE messages SET body = (\
+        "UPDATE messages SET body = CASE WHEN (\
              SELECT dup.body FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
-             body_ts = (\
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             THEN messages.body ELSE (\
+             SELECT dup.body FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
+             body_ts = CASE WHEN (\
+             SELECT dup.body FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             THEN messages.body_ts ELSE (\
              SELECT dup.body_ts FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
-             body_address = (\
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
+             body_address = CASE WHEN (\
+             SELECT dup.body FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             THEN messages.body_address ELSE (\
              SELECT dup.body_address FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
-             body_edit_id = (\
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
+             body_edit_id = CASE WHEN (\
+             SELECT dup.body FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             THEN messages.body_edit_id ELSE (\
              SELECT dup.body_edit_id FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
-             body_payload_hash = (\
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
+             body_payload_hash = CASE WHEN (\
+             SELECT dup.body FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             THEN messages.body_payload_hash ELSE (\
              SELECT dup.body_payload_hash FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
-             body_text_landed = (\
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
+             body_text_landed = CASE WHEN (\
+             SELECT dup.body FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             THEN messages.body_text_landed ELSE (\
              SELECT dup.body_text_landed FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
-             body_text_edit_id = (\
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
+             body_text_edit_id = CASE WHEN (\
+             SELECT dup.body FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             THEN messages.body_text_edit_id ELSE (\
              SELECT dup.body_text_edit_id FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
-             body_text_address = (\
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
+             body_text_address = CASE WHEN (\
+             SELECT dup.body FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             THEN messages.body_text_address ELSE (\
              SELECT dup.body_text_address FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
              kind = CASE WHEN (\
              SELECT dup.media_from_edit FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 THEN (\
