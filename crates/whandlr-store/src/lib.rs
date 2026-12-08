@@ -14339,6 +14339,73 @@ mod tests {
     }
 
     #[test]
+    fn fallback_caption_keeps_media_payload_identity_through_merge() {
+        let (store, session, _group, _sender) = fixtures().expect("fixtures");
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut forged = msg("m1", &pn, &pn, 300, Some("forged"), true);
+        forged.edit_timestamp_ms = Some(300_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &forged,
+                Some(&MessageId("edit-0".to_owned())),
+            )
+            .unwrap();
+        let mut genuine = msg("m1", &lid, &lid, 100, Some("media caption"), false);
+        genuine.kind = MessageKind::Image;
+        genuine.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        genuine.edit_timestamp_ms = Some(100_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &genuine,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let mut caption = msg("m1", &lid, &lid, 300, Some("later caption"), false);
+        caption.edit_timestamp_ms = Some(300_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &caption,
+                Some(&MessageId("edit-2".to_owned())),
+            )
+            .unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 400, Some("trigger"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let mut original = msg("m1", &pn, &pn, 50, Some("original"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(1),
+            file_name: None,
+        });
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("later caption"));
+        let payload_hash: Option<String> = {
+            let conn = store.lock();
+            conn.query_row("SELECT edit_payload_hash FROM messages WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'", params![session.as_str(), pn.as_str()], |row| row.get(0)).unwrap()
+        };
+        let media_json = serde_json::to_string(&fetched.media).unwrap();
+        assert_eq!(
+            payload_hash.as_deref(),
+            Some(edit_payload_hash(Some("media caption"), "image", Some(&media_json)).as_str())
+        );
+    }
+
+    #[test]
     fn merge_confirmation_restores_a_captionless_fallback_caption() {
         let (store, session, _group, _sender) = fixtures().expect("fixtures");
         let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
