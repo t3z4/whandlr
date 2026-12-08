@@ -12145,10 +12145,7 @@ mod tests {
             !dir.exists(),
             "the retained deletion must still finish the cleanup"
         );
-        assert!(
-            !record.exists(),
-            "a finished purge must clear its record"
-        );
+        assert!(!record.exists(), "a finished purge must clear its record");
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
