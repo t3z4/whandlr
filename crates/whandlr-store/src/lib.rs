@@ -681,7 +681,7 @@ fn same_id_target_written_by_delivery(
                     && delivery_media_matches(
                         &written_kind,
                         written_media.as_deref(),
-                        &media_update,
+                        media_update,
                     )
                     && (writer_identifies || landing_identifies)
             },
