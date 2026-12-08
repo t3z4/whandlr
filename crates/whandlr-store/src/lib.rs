@@ -4593,6 +4593,87 @@ impl Store {
         for (lid, pn) in &pending_merges {
             merge_lid_thread(&tx, session.as_str(), lid, pn)?;
         }
+        // Authorship arbitration for a fallback row: an edit
+        // that arrived before its original was stored under the
+        // edit sender with authorship unproven, because no
+        // stored author existed to bind it against. This plain
+        // delivery is the original arbitrating it. An original
+        // from the same author confirms the row: the edited
+        // body stands under the protection below, and the row
+        // is marked for the announcement it was held from. An
+        // original from a different author proves the edit was
+        // a non-author forgery claiming the id: the forged row
+        // is displaced whole, its edit aliases and ordering
+        // records removed and its edit state reset, so the
+        // upsert below stores the original as the message and
+        // the author's later edit is not locked out by the
+        // forged watermark. The mark sequence is kept and
+        // advanced past any ack the forged row issued, so a
+        // stale ack cannot clear the correction's mark. A row
+        // whose authorship is already proven is untouched:
+        // only an unproven fallback row yields.
+        {
+            use rusqlite::OptionalExtension;
+            let unproven_row: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT sender_jid, is_from_me FROM messages \
+                     WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
+                       AND edit_author_unproven = 1",
+                    params![session.as_str(), chat_jid.as_str(), msg.id.0],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((stored_sender, stored_from_me)) = unproven_row {
+                let author = EditAuthor::from_message(msg);
+                if edit_author_matches(
+                    &tx,
+                    session.as_str(),
+                    &stored_sender,
+                    stored_from_me != 0,
+                    &author,
+                ) {
+                    tx.execute(
+                        "UPDATE messages SET edit_author_unproven = 0, \
+                         pending_publish = 1, \
+                         pending_publish_seq = pending_publish_seq \
+                             + CASE WHEN pending_publish = 0 THEN 1 ELSE 0 END \
+                         WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                        params![session.as_str(), chat_jid.as_str(), msg.id.0],
+                    )?;
+                } else {
+                    tx.execute(
+                        "DELETE FROM message_aliases \
+                         WHERE session = ?1 AND chat_jid = ?2 AND canonical_id = ?3",
+                        params![session.as_str(), chat_jid.as_str(), msg.id.0],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM superseded_edits \
+                         WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
+                        params![session.as_str(), chat_jid.as_str(), msg.id.0],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM superseded_edit_payloads \
+                         WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
+                        params![session.as_str(), chat_jid.as_str(), msg.id.0],
+                    )?;
+                    tx.execute(
+                        "UPDATE messages SET body = NULL, media_json = NULL, \
+                         edited = 0, edit_ts = 0, body_ts = 0, winner_rowid = 0, \
+                         body_address = NULL, body_edit_id = NULL, \
+                         body_payload_hash = NULL, body_text_landed = 0, \
+                         body_text_edit_id = NULL, body_text_address = NULL, \
+                         edit_payload_hash = NULL, edit_payload_ts = NULL, \
+                         edit_keyed = NULL, media_from_edit = 0, media_legacy = 0, \
+                         legacy_key = NULL, edit_author_unproven = 0, \
+                         pending_publish = 1, pending_publish_repair = 0, \
+                         pending_publish_seq = pending_publish_seq \
+                             + CASE WHEN pending_publish = 0 THEN 1 ELSE 0 END \
+                         WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                        params![session.as_str(), chat_jid.as_str(), msg.id.0],
+                    )?;
+                }
+            }
+        }
         // The stored timestamp of an existing row, read before
         // the upsert rewrites it: a delivery that corrects the
         // timestamp (the original of a message first stored by an
