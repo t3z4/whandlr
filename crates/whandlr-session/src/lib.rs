@@ -1082,6 +1082,21 @@ fn retained_purge_record_path(data_dir: &Path, id: &SessionId) -> PathBuf {
     data_dir.join("retained-purges").join(id.as_str())
 }
 
+/// Sync a directory entry to stable storage, so a purge record
+/// or a directory removal survives power loss in the order the
+/// purge flow establishes. A no-op off Unix.
+fn sync_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(path)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
 /// Write the purge record for `id`, creating its directory, and
 /// report whether this call created it. An existing record is a
 /// retry of an earlier failed purge and stands; only a record
@@ -1104,6 +1119,14 @@ fn write_retained_purge_record(
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
+        // Persist the retained-purges directory entry itself
+        // before any deletion relies on the record inside it.
+        sync_dir(data_dir).map_err(|err| {
+            SessionError::Validation(format!(
+                "retained purge record directory {}: {err}",
+                parent.display()
+            ))
+        })?;
     }
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -1123,12 +1146,9 @@ fn write_retained_purge_record(
             // must not stay blocked.
             let written = std::io::Write::write_all(&mut file, content.as_bytes())
                 .and_then(|()| file.sync_all())
-                .and_then(|()| {
-                    #[cfg(unix)]
-                    if let Some(parent) = record.parent() {
-                        std::fs::File::open(parent)?.sync_all()?;
-                    }
-                    Ok(())
+                .and_then(|()| match record.parent() {
+                    Some(parent) => sync_dir(parent),
+                    None => Ok(()),
                 });
             if let Err(err) = written {
                 drop(file);
@@ -1140,7 +1160,28 @@ fn write_retained_purge_record(
             }
             Ok((record, true))
         }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok((record, false)),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            // A record from an earlier attempt may never have
+            // reached stable storage: sync it and its directory
+            // before this retry deletes anything. It stays a
+            // pre-existing record either way, so an audit failure
+            // cannot clear it.
+            let synced = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&record)
+                .and_then(|file| file.sync_all())
+                .and_then(|()| match record.parent() {
+                    Some(parent) => sync_dir(parent),
+                    None => Ok(()),
+                });
+            synced.map_err(|err| {
+                SessionError::Validation(format!(
+                    "retained purge record {}: {err}",
+                    record.display()
+                ))
+            })?;
+            Ok((record, false))
+        }
         Err(err) => Err(SessionError::Validation(format!(
             "retained purge record {}: {err}",
             record.display()
@@ -2092,6 +2133,20 @@ impl Daemon {
         ) && std::fs::symlink_metadata(&purge_record).is_ok()
         {
             self.store.append_audit(&audit_entry(caller))?;
+            // Persist the directory removal before clearing the
+            // record, or power loss could resurrect the directory
+            // without its quarantine.
+            let sync_target = if sessions_dir.exists() {
+                &sessions_dir
+            } else {
+                &self.cfg.data_dir
+            };
+            sync_dir(sync_target).map_err(|err| {
+                SessionError::Validation(format!(
+                    "retained session directory removal sync {}: {err}; retry the retained directory deletion",
+                    sync_target.display()
+                ))
+            })?;
             std::fs::remove_file(&purge_record).map_err(|err| {
                 SessionError::Validation(format!(
                     "retained purge record {}: {err}",
@@ -2214,6 +2269,15 @@ impl Daemon {
                 )));
             }
         }
+        // Persist the directory removal before clearing the
+        // record, or power loss could resurrect a partly deleted
+        // directory without its quarantine.
+        sync_dir(&sessions_dir).map_err(|err| {
+            SessionError::Validation(format!(
+                "retained session directory removal sync {}: {err}; retry the retained directory deletion to finish cleanup",
+                sessions_dir.display()
+            ))
+        })?;
         // The directory is gone: clear the purge record. A
         // failure here leaves the record behind, and a retry of
         // the retained deletion clears it through the
