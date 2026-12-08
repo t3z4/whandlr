@@ -11760,10 +11760,52 @@ mod tests {
             probe.try_lock_exclusive().is_err(),
             "a second holder must not take the lock while it is held"
         );
+        // A child forked while the guard is held inherits a
+        // duplicate of the guard descriptor, and flock rides the
+        // open file description, so a release that only closes
+        // the guard leaves the lock held until that child execs
+        // or exits. Parallel tests fork and spawn children all
+        // the time, which is how this test used to flake. Hold
+        // such a child open across the release: the lock must
+        // still free at once.
+        #[cfg(unix)]
+        let (inherited_child, release_write) = {
+            let mut pipe = [0 as libc::c_int; 2];
+            #[cfg(not(target_vendor = "apple"))]
+            let created = unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) };
+            #[cfg(target_vendor = "apple")]
+            let created = unsafe { libc::pipe(pipe.as_mut_ptr()) };
+            assert_eq!(created, 0, "creating the release pipe failed");
+            let child = unsafe { libc::fork() };
+            assert!(child >= 0, "forking the inheriting child failed");
+            if child == 0 {
+                // Only async-signal-safe calls, and never return
+                // into test code: block until the parent closes
+                // the write end, holding the inherited guard
+                // descriptor the whole time.
+                unsafe {
+                    libc::close(pipe[1]);
+                    let mut byte = [0u8; 1];
+                    libc::read(pipe[0], byte.as_mut_ptr().cast(), 1);
+                    libc::_exit(0);
+                }
+            }
+            unsafe {
+                libc::close(pipe[0]);
+            }
+            (child, pipe[1])
+        };
         drop(guard);
+        let freed = probe.try_lock_exclusive().is_ok();
+        #[cfg(unix)]
+        unsafe {
+            libc::close(release_write);
+            let mut status = 0;
+            libc::waitpid(inherited_child, &mut status, 0);
+        }
         assert!(
-            probe.try_lock_exclusive().is_ok(),
-            "releasing the guard must free the lock"
+            freed,
+            "releasing the guard must free the lock even while a forked child still holds an inherited duplicate of its descriptor"
         );
         let _ = probe.unlock();
         let _ = std::fs::remove_dir_all(&dir);
