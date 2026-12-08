@@ -8261,8 +8261,8 @@ mod tests {
     }
 
     #[test]
-    fn owner_set_without_daemon_unjudgeable_store_missing_target_creates_no_audit_key(
-    ) -> TestResult {
+    fn owner_set_without_daemon_unjudgeable_store_missing_target_creates_no_audit_key() -> TestResult
+    {
         // When the read-only existence check cannot judge the
         // store (WAL content with no shared memory index), the
         // offline change has to open the store to decide, but the
