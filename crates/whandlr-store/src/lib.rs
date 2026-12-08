@@ -11817,6 +11817,191 @@ mod tests {
     }
 
     #[test]
+    fn a_caption_claim_keeps_an_earlier_media_claim() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        let mut fallback = msg("m1", &chat, &other, 200, Some("forged wording"), false);
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let edited_media = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "first caption",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(200_000),
+                MessageKind::Image,
+                Some(&edited_media),
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Deferred);
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "newer caption",
+                Some(&MessageId("edit-3".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Deferred);
+        let mut original = msg("m1", &chat, &sender, 100, Some("original caption"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(100),
+            file_name: None,
+        });
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("newer caption"));
+        assert_eq!(
+            fetched.media,
+            Some(edited_media),
+            "the caption claim must not erase the media replacement"
+        );
+    }
+
+    #[test]
+    fn same_id_retry_recovers_the_target_it_wrote_through_an_alias() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m2", &chat, &sender, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m2".to_owned()),
+                "pre wording",
+                Some(&MessageId("x1".to_owned())),
+                Some(100_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let (outcome, _snapshot, _seq) = store
+            .apply_edit_delivery_snapshot_from(
+                &session,
+                &chat,
+                &MessageId("x1".to_owned()),
+                "A",
+                Some(&MessageId("x1".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        store
+            .upsert_message(
+                &session,
+                &msg("x1", &chat, &other, 300, Some("other wording"), false),
+            )
+            .unwrap();
+        let (outcome, snapshot, _seq) = store
+            .apply_edit_delivery_snapshot_from(
+                &session,
+                &chat,
+                &MessageId("x1".to_owned()),
+                "A",
+                Some(&MessageId("x1".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the retry must recover the target it wrote");
+        assert_eq!(snapshot.id.0, "m2");
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn merge_preserves_the_losing_provisional_copy_as_a_claim() {
+        let (store, session, _group, _sender) = fixtures().expect("edit authorization fixtures");
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut forged = msg("m1", &pn, &pn, 200, Some("forged wording"), true);
+        forged.edit_timestamp_ms = Some(9_000_000_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &forged,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let mut genuine = msg("m1", &lid, &lid, 200, Some("author edited wording"), false);
+        genuine.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &genuine,
+                Some(&MessageId("edit-2".to_owned())),
+            )
+            .unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(
+            fetched.body.as_deref(),
+            Some("author edited wording"),
+            "the losing provisional copy must survive as a claim"
+        );
+        assert_eq!(fetched.sender_jid, pn);
+    }
+
+    #[test]
     fn apply_edit_delivery_from_matches_the_author_across_devices() {
         let (store, session, chat, _sender) = fixtures().expect("edit authorization fixtures");
         let device_two = Jid::parse("6281234567890:2@s.whatsapp.net").unwrap();
