@@ -298,6 +298,7 @@ type LiteralRow = (
     Option<String>,
     Option<String>,
     Option<i64>,
+    Option<String>,
 );
 
 /// Whether the literal row a no-id delivery addresses still holds
@@ -335,7 +336,11 @@ type LiteralRow = (
 /// edit, not a replay. A known writer address must name this
 /// delivery: a row written through another address holds a
 /// different delivery's content, even when body and key
-/// coincide. A media-bearing delivery must prove the row
+/// coincide. A text delivery matches only a body a text
+/// delivery wrote: a media-written body at the same caption
+/// and key is a different delivery, and matching it would
+/// drop a first text edit through the alias as a replay.
+/// A media-bearing delivery must prove the row
 /// accepted that payload: media a text edit left standing is
 /// inherited, not accepted, so the stored payload hash and the
 /// key it was written at must both agree with the delivery.
@@ -355,7 +360,7 @@ fn literal_row_matches_delivery(
     use rusqlite::OptionalExtension;
     let literal: Option<LiteralRow> = tx
         .query_row(
-            "SELECT body, kind, media_json, body_ts, edited, body_edit_id, edit_keyed, body_address, edit_payload_hash, edit_payload_ts FROM messages \
+            "SELECT body, kind, media_json, body_ts, edited, body_edit_id, edit_keyed, body_address, edit_payload_hash, edit_payload_ts, body_payload_hash FROM messages \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
             params![session.as_str(), chat.as_str(), original_id.0],
             |row| {
@@ -370,6 +375,7 @@ fn literal_row_matches_delivery(
                     row.get(7)?,
                     row.get(8)?,
                     row.get(9)?,
+                    row.get(10)?,
                 ))
             },
         )
@@ -385,6 +391,7 @@ fn literal_row_matches_delivery(
         literal_body_address,
         literal_payload_hash,
         literal_payload_ts,
+        literal_body_payload_hash,
     )) = literal
     else {
         return Ok(false);
@@ -404,6 +411,16 @@ fn literal_row_matches_delivery(
         .as_deref()
         .is_some_and(|address| address != original_id.0.as_str())
     {
+        return Ok(false);
+    }
+    // A text delivery matches only a body a text delivery
+    // wrote, the same form rule the target check applies: a
+    // media-written body at the same caption and key is a
+    // different delivery, so matching it would drop a first
+    // text edit through the alias as a replay. A NULL writer
+    // payload is a text-form write or a legacy row whose
+    // writer was never recorded, and still matches.
+    if !matches!(media_update, Some((_, Some(_)))) && literal_body_payload_hash.is_some() {
         return Ok(false);
     }
     // A media-bearing delivery must prove the literal row
@@ -5244,11 +5261,15 @@ impl Store {
         // as its own id takes the literal path, and an id equal
         // to the target never reaches the alias block as a
         // distinct id. One shape keeps its id: an id the alias
-        // table records against the literal address is a distinct
-        // edit that landed there, even when the address has since
-        // resolved to a new target, so dropping it would let the
-        // retry apply over the new target instead of stopping as
-        // the recorded edit's duplicate.
+        // table records in this chat is a distinct edit that
+        // already landed on the row its alias names, even when
+        // the address has since resolved to a new target, so
+        // dropping it would let the retry apply over the new
+        // target instead of stopping as the recorded edit's
+        // duplicate. The recorded row need not name the literal
+        // address: an edit recorded against any other row has
+        // still landed, and only an unrecorded target-self id
+        // is the same-id form this normalization exists for.
         let edit_id = if delivery_aware {
             match edit_id {
                 Some(id) if id == original_id => None,
@@ -5256,8 +5277,8 @@ impl Store {
                     let recorded: bool = tx
                         .query_row(
                             "SELECT EXISTS (SELECT 1 FROM message_aliases \
-                             WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3 AND canonical_id = ?4)",
-                            params![session.as_str(), chat.as_str(), id.0, original_id.0],
+                             WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3)",
+                            params![session.as_str(), chat.as_str(), id.0],
                             |row| row.get::<_, i64>(0),
                         )
                         .unwrap_or(0)
@@ -5323,17 +5344,21 @@ impl Store {
                     // key, which a fallback derives from the
                     // stanza time; only a keyless zero, with no
                     // flag and no value, cannot stand for a key.
-                    // The payload is the last proof: when the
-                    // target's payload was written together with
-                    // its body, at the same key, the retry must
-                    // carry that payload, so a text retry cannot
-                    // claim a media-bearing edit on the target;
-                    // a payload an earlier delivery left standing
-                    // at another key still belongs to the text
-                    // form that kept it.
+                    // The delivery form is the last proof: the
+                    // row records the payload identity of the
+                    // delivery that wrote its body, so a text
+                    // retry cannot claim a media-bearing edit on
+                    // the target and a media retry must carry
+                    // the payload the body was written with. The
+                    // latest media record proves neither: a
+                    // captionless write can replace it, at the
+                    // same key or a newer one, while leaving the
+                    // body key and writer intact, so the current
+                    // media match above is the only check it
+                    // still feeds.
                     let target_written_by_this_delivery: bool = tx
                         .query_row(
-                            "SELECT body_address, body_ts, body_edit_id, body, kind, media_json, edit_payload_hash, edit_payload_ts, edit_keyed, body_payload_hash FROM messages \
+                            "SELECT body_address, body_ts, body_edit_id, body, kind, media_json, edit_keyed, body_payload_hash FROM messages \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                             params![session.as_str(), chat.as_str(), target.0],
                             |row| {
@@ -5344,10 +5369,8 @@ impl Store {
                                     row.get::<_, Option<String>>(3)?,
                                     row.get::<_, String>(4)?,
                                     row.get::<_, Option<String>>(5)?,
-                                    row.get::<_, Option<String>>(6)?,
-                                    row.get::<_, Option<i64>>(7)?,
-                                    row.get::<_, Option<i64>>(8)?,
-                                    row.get::<_, Option<String>>(9)?,
+                                    row.get::<_, Option<i64>>(6)?,
+                                    row.get::<_, Option<String>>(7)?,
                                 ))
                             },
                         )
@@ -5360,8 +5383,6 @@ impl Store {
                                 written_body,
                                 written_kind,
                                 written_media,
-                                written_payload_hash,
-                                written_payload_ts,
                                 written_keyed,
                                 written_body_payload_hash,
                             )| {
@@ -5389,25 +5410,6 @@ impl Store {
                                                 == delivery_payload_hash.as_deref()
                                         } else {
                                             written_body_payload_hash.is_none()
-                                        }
-                                    }
-                                    && {
-                                        // The latest media record only constrains a media
-                                        // retry: a text retry whose body write was text-form
-                                        // already passed the form check above, and a
-                                        // captionless write at the same key must not block
-                                        // it from collecting the target it wrote.
-                                        if !matches!(&media_update, Some((_, Some(_)))) {
-                                            true
-                                        } else {
-                                            match &written_payload_hash {
-                                                None => true,
-                                                Some(hash) => {
-                                                    written_payload_ts != Some(key)
-                                                        || delivery_payload_hash.as_deref()
-                                                            == Some(hash.as_str())
-                                                }
-                                            }
                                         }
                                     }
                             },
@@ -5519,18 +5521,85 @@ impl Store {
                         // that landed on the literal row, so it
                         // recovers that row, not the row the
                         // address now resolves to.
-                        let recovery = if alias_target == target.0 {
-                            duplicate_recovery(&tx, session, chat, target, want_snapshot)?
+                        // The alias alone is not evidence the
+                        // retry owns the pending announcement: a
+                        // stale refusal records the same alias to
+                        // keep its redelivery idempotent, and that
+                        // edit never wrote the row. Recovery
+                        // requires the retry to identify the
+                        // announcement it collects, the same
+                        // proof every other recovery path asks
+                        // for: the stored body is the retry's
+                        // body at the retry's key, in the form
+                        // the retry carries. A retry that cannot
+                        // prove it stays a silent duplicate, and
+                        // the announcement waits for the retry
+                        // of the edit that wrote it.
+                        let recovery_row = if alias_target == target.0 {
+                            Some(target.clone())
                         } else if alias_target == original_id.0 {
-                            duplicate_recovery(
-                                &tx,
-                                session,
-                                chat,
-                                &MessageId(alias_target.clone()),
-                                want_snapshot,
-                            )?
+                            Some(MessageId(alias_target.clone()))
                         } else {
                             None
+                        };
+                        let recovery = match recovery_row {
+                            Some(row_id) => {
+                                type RecoveryRow = (
+                                    Option<String>,
+                                    i64,
+                                    String,
+                                    Option<String>,
+                                    Option<String>,
+                                );
+                                let stored: Option<RecoveryRow> = tx
+                                    .query_row(
+                                        "SELECT body, body_ts, kind, media_json, body_payload_hash FROM messages \
+                                         WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                                        params![session.as_str(), chat.as_str(), row_id.0],
+                                        |row| {
+                                            Ok((
+                                                row.get(0)?,
+                                                row.get(1)?,
+                                                row.get(2)?,
+                                                row.get(3)?,
+                                                row.get(4)?,
+                                            ))
+                                        },
+                                    )
+                                    .ok();
+                                let identifies = stored.is_some_and(
+                                    |(body, body_ts, kind, media_json, body_payload_hash)| {
+                                        body.as_deref() == Some(new_body)
+                                            && edit_ts.is_none_or(|key| key == body_ts)
+                                            && delivery_media_matches(
+                                                &kind,
+                                                media_json.as_deref(),
+                                                &media_update,
+                                            )
+                                            && if matches!(
+                                                &media_update,
+                                                Some((_, Some(_)))
+                                            ) {
+                                                body_payload_hash.as_deref()
+                                                    == delivery_payload_hash.as_deref()
+                                            } else {
+                                                body_payload_hash.is_none()
+                                            }
+                                    },
+                                );
+                                if identifies {
+                                    duplicate_recovery(
+                                        &tx,
+                                        session,
+                                        chat,
+                                        &row_id,
+                                        want_snapshot,
+                                    )?
+                                } else {
+                                    None
+                                }
+                            }
+                            None => None,
                         };
                         return Ok((EditOutcome::Duplicate, recovery));
                     }
