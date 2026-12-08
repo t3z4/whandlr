@@ -9857,7 +9857,9 @@ mod tests {
                 {
                     libc::_exit(126);
                 }
-                libc::close(master);
+                // Slots 3 and 4 now hold the readiness and go
+                // pipe ends, so only the original descriptors
+                // above them close here.
                 libc::close(ready_read);
                 libc::close(ready_write);
                 libc::close(go_read);
