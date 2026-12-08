@@ -1075,6 +1075,22 @@ async fn api_retained_dir_delete_after_keep_dir_deletes_the_directory() {
     let (status, body) = call_confirm(
         app,
         Method::DELETE,
+        "/v1/sessions/alpha/retained-dir?keep_dir=true",
+        Some(&token),
+        None,
+        Some("alpha"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "keep_dir on the retained-dir route is a conflict: {body}"
+    );
+    assert!(dir.is_dir(), "a refused combination deletes nothing");
+    let app = router(Arc::clone(&daemon));
+    let (status, body) = call_confirm(
+        app,
+        Method::DELETE,
         "/v1/sessions/alpha/retained-dir",
         Some(&token),
         None,

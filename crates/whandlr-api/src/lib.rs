@@ -1120,9 +1120,15 @@ async fn remove_retained_session_dir(
     State(state): State<ApiState>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    ApiQuery(query): ApiQuery<RemoveQuery>,
 ) -> ApiResult<Response> {
     let caller = authenticate(&state, &headers)?;
     let id = parse_session(&id)?;
+    if query.keep_dir.unwrap_or(false) {
+        return Err(ApiError::validation(
+            "keep_dir cannot be combined with retained directory deletion",
+        ));
+    }
     state
         .daemon
         .remove_retained_session_dir(&caller, &id, typed_confirmation(&headers))
