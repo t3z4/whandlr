@@ -1189,6 +1189,28 @@ fn write_retained_purge_record(
     }
 }
 
+/// Clear a purge record and sync its parent directory, so the
+/// release of the quarantine is durable before the id can be
+/// reused: an unlink lost to power loss would resurrect the
+/// record over a healthy successor session.
+fn clear_retained_purge_record(record: &Path) -> Result<(), SessionError> {
+    std::fs::remove_file(record).map_err(|err| {
+        SessionError::Validation(format!(
+            "retained purge record {}: {err}; retry the retained directory deletion to finish cleanup",
+            record.display()
+        ))
+    })?;
+    if let Some(parent) = record.parent() {
+        sync_dir(parent).map_err(|err| {
+            SessionError::Validation(format!(
+                "retained purge record {} removal sync: {err}; retry the retained directory deletion to finish cleanup",
+                record.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 impl Daemon {
     pub async fn new_fake(data_dir: &Path) -> Result<Arc<Self>, SessionError> {
         Self::start(DaemonConfig {
@@ -2147,12 +2169,7 @@ impl Daemon {
                     sync_target.display()
                 ))
             })?;
-            std::fs::remove_file(&purge_record).map_err(|err| {
-                SessionError::Validation(format!(
-                    "retained purge record {}: {err}",
-                    purge_record.display()
-                ))
-            })?;
+            clear_retained_purge_record(&purge_record)?;
             return Ok(());
         }
         for (path, what) in [
@@ -2282,12 +2299,7 @@ impl Daemon {
         // failure here leaves the record behind, and a retry of
         // the retained deletion clears it through the
         // missing-directory recovery above.
-        std::fs::remove_file(&purge_record).map_err(|err| {
-            SessionError::Validation(format!(
-                "retained purge record {}: {err}; retry the retained directory deletion to finish cleanup",
-                purge_record.display()
-            ))
-        })?;
+        clear_retained_purge_record(&purge_record)?;
         lock(&self.pairing_attempts).remove(id);
         lock(&self.policies).remove(id);
         lock(&self.hub).remove(id);
