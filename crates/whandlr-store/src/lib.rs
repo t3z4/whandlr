@@ -1855,20 +1855,6 @@ fn apply_deferred_claim(
         && claim.body == claim.media_body
         && claim.caption_order_key == claim.media_order_key
         && claim.edit_id == claim.media_edit_id;
-    if media_eligible {
-        if let (Some(previous), Some(previous_ts)) =
-            (standing_payload_hash.as_deref(), standing_payload_ts)
-        {
-            if Some(previous) != claim.media_payload_hash.as_deref() {
-                tx.execute(
-                    "INSERT OR IGNORE INTO superseded_edit_payloads \
-                     (session, chat_jid, msg_id, edit_ts, payload_hash) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![session, chat, claim.target_id, previous_ts, previous],
-                )?;
-            }
-        }
-    }
     let effective_body = if caption_superseded {
         standing_body.clone()
     } else {
@@ -1895,6 +1881,20 @@ fn apply_deferred_claim(
     } else {
         standing_payload_hash.clone()
     };
+    if media_eligible {
+        if let (Some(previous), Some(previous_ts)) =
+            (standing_payload_hash.as_deref(), standing_payload_ts)
+        {
+            if Some(previous) != claim_payload_hash.as_deref() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO superseded_edit_payloads \
+                     (session, chat_jid, msg_id, edit_ts, payload_hash) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![session, chat, claim.target_id, previous_ts, previous],
+                )?;
+            }
+        }
+    }
     let body_supplied = claim.body.is_some() && !caption_superseded;
     let body_ts = if body_supplied {
         claim.caption_order_key
@@ -2510,48 +2510,64 @@ fn merge_lid_thread(
         "UPDATE messages SET body = CASE WHEN (\
              SELECT dup.body FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             AND (SELECT dup.edit_author_unproven FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 \
              THEN messages.body ELSE (\
              SELECT dup.body FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
              body_ts = CASE WHEN (\
              SELECT dup.body FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             AND (SELECT dup.edit_author_unproven FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 \
              THEN messages.body_ts ELSE (\
              SELECT dup.body_ts FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
              body_address = CASE WHEN (\
              SELECT dup.body FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             AND (SELECT dup.edit_author_unproven FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 \
              THEN messages.body_address ELSE (\
              SELECT dup.body_address FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
              body_edit_id = CASE WHEN (\
              SELECT dup.body FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             AND (SELECT dup.edit_author_unproven FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 \
              THEN messages.body_edit_id ELSE (\
              SELECT dup.body_edit_id FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
              body_payload_hash = CASE WHEN (\
              SELECT dup.body FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             AND (SELECT dup.edit_author_unproven FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 \
              THEN messages.body_payload_hash ELSE (\
              SELECT dup.body_payload_hash FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
              body_text_landed = CASE WHEN (\
              SELECT dup.body FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             AND (SELECT dup.edit_author_unproven FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 \
              THEN messages.body_text_landed ELSE (\
              SELECT dup.body_text_landed FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
              body_text_edit_id = CASE WHEN (\
              SELECT dup.body FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             AND (SELECT dup.edit_author_unproven FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 \
              THEN messages.body_text_edit_id ELSE (\
              SELECT dup.body_text_edit_id FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
              body_text_address = CASE WHEN (\
              SELECT dup.body FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NULL \
+             AND (SELECT dup.edit_author_unproven FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 \
              THEN messages.body_text_address ELSE (\
              SELECT dup.body_text_address FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
@@ -2635,9 +2651,7 @@ fn merge_lid_thread(
              SELECT dup.edit_ts FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id)), \
              edited = 1, winner_rowid = 0, edit_author_unproven = 0, \
-             pending_publish = CASE WHEN COALESCE((\
-             SELECT dup.body FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), messages.body) IS NOT messages.body OR (((\
+             pending_publish = CASE WHEN CASE WHEN (SELECT dup.edit_author_unproven FROM messages AS dup WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 THEN COALESCE((SELECT dup.body FROM messages AS dup WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), messages.body) ELSE (SELECT dup.body FROM messages AS dup WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END IS NOT messages.body OR (((\
              SELECT dup.media_from_edit FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 OR (\
              messages.media_json IS NULL AND (\
@@ -2651,9 +2665,7 @@ fn merge_lid_thread(
              SELECT dup.media_json FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT messages.media_json OR messages.pending_publish_seq = 0 OR (messages.pending_publish_repair = 1 AND messages.pending_publish = 0)) \
              THEN 1 ELSE messages.pending_publish END, \
-             pending_publish_seq = CASE WHEN COALESCE((\
-             SELECT dup.body FROM messages AS dup \
-             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), messages.body) IS NOT messages.body OR (((\
+             pending_publish_seq = CASE WHEN CASE WHEN (SELECT dup.edit_author_unproven FROM messages AS dup WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 THEN COALESCE((SELECT dup.body FROM messages AS dup WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), messages.body) ELSE (SELECT dup.body FROM messages AS dup WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END IS NOT messages.body OR (((\
              SELECT dup.media_from_edit FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 OR (\
              messages.media_json IS NULL AND (\
