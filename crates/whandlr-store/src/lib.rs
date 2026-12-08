@@ -808,6 +808,7 @@ CREATE TABLE IF NOT EXISTS unproven_edit_claims (
     order_key INTEGER NOT NULL DEFAULT 0,
     media_order_key INTEGER NOT NULL DEFAULT 0,
     media_edit_id TEXT,
+    caption_order_key INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session, chat_jid, target_id, author_key)
 );
 CREATE TABLE IF NOT EXISTS superseded_edits (
@@ -1264,6 +1265,7 @@ struct UnprovenEditClaim {
     order_key: i64,
     media_order_key: i64,
     media_edit_id: Option<String>,
+    caption_order_key: i64,
 }
 
 /// Retain an edit that conflicts only with unproven fallback
@@ -1299,6 +1301,7 @@ fn retain_unproven_claim(
         order_key,
         if media_json.is_some() { order_key } else { 0 },
         if media_json.is_some() { edit_id } else { None },
+        if body.is_some() { order_key } else { 0 },
     )
 }
 
@@ -1323,6 +1326,7 @@ fn retain_unproven_claim_full(
     order_key: i64,
     media_order_key: i64,
     media_edit_id: Option<&str>,
+    caption_order_key: i64,
 ) -> Result<(), StoreError> {
     let author_key = format!(
         "{}:{}",
@@ -1333,19 +1337,22 @@ fn retain_unproven_claim_full(
         "INSERT INTO unproven_edit_claims \
          (session, chat_jid, target_id, author_key, sender_jid, sender_alt, \
           is_from_me, edit_id, body, kind, media_json, order_key, \
-          media_order_key, media_edit_id) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
+          media_order_key, media_edit_id, caption_order_key) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15) \
          ON CONFLICT (session, chat_jid, target_id, author_key) DO UPDATE SET \
           sender_jid = CASE WHEN excluded.order_key >= unproven_edit_claims.order_key \
               THEN excluded.sender_jid ELSE unproven_edit_claims.sender_jid END, \
           sender_alt = CASE WHEN excluded.order_key >= unproven_edit_claims.order_key \
               THEN excluded.sender_alt ELSE unproven_edit_claims.sender_alt END, \
           edit_id = CASE WHEN excluded.body IS NOT NULL \
-              AND excluded.order_key >= unproven_edit_claims.order_key \
+              AND excluded.caption_order_key >= unproven_edit_claims.caption_order_key \
               THEN excluded.edit_id ELSE unproven_edit_claims.edit_id END, \
           body = CASE WHEN excluded.body IS NOT NULL \
-              AND excluded.order_key >= unproven_edit_claims.order_key \
+              AND excluded.caption_order_key >= unproven_edit_claims.caption_order_key \
               THEN excluded.body ELSE unproven_edit_claims.body END, \
+          caption_order_key = CASE WHEN excluded.body IS NOT NULL \
+              AND excluded.caption_order_key >= unproven_edit_claims.caption_order_key \
+              THEN excluded.caption_order_key ELSE unproven_edit_claims.caption_order_key END, \
           order_key = MAX(excluded.order_key, unproven_edit_claims.order_key), \
           kind = CASE WHEN excluded.media_json IS NOT NULL \
               AND (unproven_edit_claims.media_json IS NULL \
@@ -1378,6 +1385,7 @@ fn retain_unproven_claim_full(
             order_key,
             media_order_key,
             media_edit_id,
+            caption_order_key,
         ],
     )?;
     Ok(())
@@ -1392,7 +1400,8 @@ fn load_unproven_claims(
 ) -> Result<Vec<UnprovenEditClaim>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT target_id, sender_jid, sender_alt, is_from_me, edit_id, body, \
-                kind, media_json, order_key, media_order_key, media_edit_id \
+                kind, media_json, order_key, media_order_key, media_edit_id, \
+                caption_order_key \
          FROM unproven_edit_claims \
          WHERE session = ?1 AND chat_jid = ?2 \
            AND (?3 IS NULL OR target_id = ?3)",
@@ -1410,6 +1419,7 @@ fn load_unproven_claims(
             order_key: row.get(8)?,
             media_order_key: row.get(9)?,
             media_edit_id: row.get(10)?,
+            caption_order_key: row.get(11)?,
         })
     })?;
     let mut claims = Vec::new();
@@ -1466,6 +1476,25 @@ fn claim_caption_already_applied(
     .unwrap_or(false)
 }
 
+/// Suppress a claim caption that already landed while
+/// keeping any fresh retained media for arbitration.
+fn suppress_applied_caption(
+    conn: &Connection,
+    session: &str,
+    chat: &str,
+    mut claim: UnprovenEditClaim,
+) -> Option<UnprovenEditClaim> {
+    if claim_caption_already_applied(conn, session, chat, &claim) {
+        claim.body = None;
+        claim.caption_order_key = 0;
+        claim.edit_id = claim.media_edit_id.clone();
+        if claim.media_json.is_none() {
+            return None;
+        }
+    }
+    Some(claim)
+}
+
 /// Whether a retained claim may apply over a standing row at
 /// its edit watermark: a newer key always may; an equal key
 /// may when the claim is a distinct edit from the one that
@@ -1477,10 +1506,13 @@ fn claim_eligible(
     standing_body: Option<&str>,
     standing_edit_id: Option<&str>,
 ) -> bool {
-    if claim.order_key > watermark {
+    if claim.body.is_none() {
+        return false;
+    }
+    if claim.caption_order_key > watermark {
         return true;
     }
-    if claim.order_key < watermark {
+    if claim.caption_order_key < watermark {
         return false;
     }
     match claim.edit_id.as_deref() {
@@ -1501,9 +1533,18 @@ fn select_claim(
     standing_body: Option<&str>,
     standing_edit_id: Option<&str>,
 ) -> Option<UnprovenEditClaim> {
+    let media_eligible = |claim: &UnprovenEditClaim| {
+        claim.media_json.is_some()
+            && (claim.media_order_key > watermark
+                || (claim.media_order_key == watermark
+                    && claim.media_edit_id.as_deref() != standing_edit_id))
+    };
     let mut chosen = candidates
         .iter()
-        .filter(|claim| claim_eligible(claim, watermark, standing_body, standing_edit_id))
+        .filter(|claim| {
+            claim_eligible(claim, watermark, standing_body, standing_edit_id)
+                || media_eligible(claim)
+        })
         .max_by_key(|claim| claim.order_key)?
         .clone();
     if let Some(donor) = candidates
@@ -1517,6 +1558,14 @@ fn select_claim(
             chosen.media_order_key = donor.media_order_key;
             chosen.media_edit_id = donor.media_edit_id.clone();
         }
+    }
+    if !claim_eligible(&chosen, watermark, standing_body, standing_edit_id) {
+        // Only the media arbitrates: the retained caption is
+        // older than the standing caption and must not
+        // replace it under the media update's key.
+        chosen.body = None;
+        chosen.caption_order_key = 0;
+        chosen.edit_id = chosen.media_edit_id.clone();
     }
     Some(chosen)
 }
@@ -1623,7 +1672,7 @@ fn apply_deferred_claim(
     };
     let body_supplied = claim.body.is_some();
     let body_ts = if body_supplied {
-        claim.order_key
+        claim.caption_order_key
     } else {
         standing_body_ts
     };
@@ -3674,6 +3723,7 @@ fn merge_lid_thread(
             claim.order_key,
             claim.media_order_key,
             claim.media_edit_id.as_deref(),
+            claim.caption_order_key,
         )?;
     }
     tx.execute(
@@ -3738,10 +3788,8 @@ fn merge_lid_thread(
             }
             let matching: Vec<UnprovenEditClaim> = group
                 .into_iter()
-                .filter(|claim| {
-                    claim_matches_author(tx, session, &sender, from_me != 0, claim)
-                        && !claim_caption_already_applied(tx, session, pn, claim)
-                })
+                .filter(|claim| claim_matches_author(tx, session, &sender, from_me != 0, claim))
+                .filter_map(|claim| suppress_applied_caption(tx, session, pn, claim))
                 .collect();
             let chosen = select_claim(
                 matching,
@@ -4387,29 +4435,31 @@ impl Store {
         // Same for the retained claim media identity: media
         // folded into a claim keeps its own order key and edit
         // id, apart from the caption claim that carries it.
-        let _ = conn.execute(
-            "ALTER TABLE unproven_edit_claims ADD COLUMN media_order_key INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
+        let media_key_added = conn
+            .execute(
+                "ALTER TABLE unproven_edit_claims ADD COLUMN media_order_key INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .is_ok();
         let _ = conn.execute(
             "ALTER TABLE unproven_edit_claims ADD COLUMN media_edit_id TEXT",
             [],
         );
         conn.prepare("SELECT media_order_key, media_edit_id FROM unproven_edit_claims LIMIT 0")?;
-        // Claims stored before the media identity columns
-        // existed carry the default zero key and no media edit
-        // id, which does not prove the media was accepted at
-        // key zero: the old format could fold earlier media
-        // into a later caption claim. Mark that provenance
-        // unknown with a negative key: it may replace the
-        // original media, never media an accepted edit
-        // supplied.
-        conn.execute(
-            "UPDATE unproven_edit_claims SET media_order_key = -1 \
-             WHERE media_json IS NOT NULL AND media_order_key = 0 \
-               AND media_edit_id IS NULL AND order_key > 0",
-            [],
-        )?;
+        let caption_key_added = conn
+            .execute(
+                "ALTER TABLE unproven_edit_claims ADD COLUMN caption_order_key INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .is_ok();
+        if caption_key_added {
+            conn.execute(
+                "UPDATE unproven_edit_claims SET caption_order_key = order_key \
+                 WHERE body IS NOT NULL",
+                [],
+            )?;
+        }
+        conn.prepare("SELECT caption_order_key FROM unproven_edit_claims LIMIT 0")?;
         // A captionless media claim stores no body, distinct
         // from an explicit empty caption, so the claim body
         // column is nullable. Claim tables created by the
@@ -4430,6 +4480,23 @@ impl Store {
             }
             not_null
         };
+        if media_key_added || claim_body_not_null {
+            // Claims stored before the media identity columns
+            // existed carry the default zero key and no media
+            // edit id, which does not prove the media was
+            // accepted at key zero: the old format could fold
+            // earlier media into a later caption claim. Mark
+            // that provenance unknown with a negative key: it
+            // may replace the original media, never media an
+            // accepted edit supplied. Current-format zero-key
+            // claims are left unchanged.
+            conn.execute(
+                "UPDATE unproven_edit_claims SET media_order_key = -1 \
+                 WHERE media_json IS NOT NULL AND media_order_key = 0 \
+                   AND media_edit_id IS NULL AND order_key > 0",
+                [],
+            )?;
+        }
         if claim_body_not_null {
             let migration = conn.unchecked_transaction()?;
             migration.execute_batch(
@@ -4448,15 +4515,16 @@ impl Store {
                     order_key INTEGER NOT NULL DEFAULT 0,\
                     media_order_key INTEGER NOT NULL DEFAULT 0,\
                     media_edit_id TEXT,\
+                    caption_order_key INTEGER NOT NULL DEFAULT 0,\
                     PRIMARY KEY (session, chat_jid, target_id, author_key)\
                  );\
                  INSERT INTO unproven_edit_claims_new \
                     (session, chat_jid, target_id, author_key, sender_jid, sender_alt,\
                      is_from_me, edit_id, body, kind, media_json, order_key,\
-                     media_order_key, media_edit_id)\
+                     media_order_key, media_edit_id, caption_order_key)\
                  SELECT session, chat_jid, target_id, author_key, sender_jid, sender_alt,\
                         is_from_me, edit_id, body, kind, media_json, order_key,\
-                        media_order_key, media_edit_id \
+                        media_order_key, media_edit_id, caption_order_key \
                  FROM unproven_edit_claims;\
                  DROP TABLE unproven_edit_claims;\
                  ALTER TABLE unproven_edit_claims_new RENAME TO unproven_edit_claims;",
@@ -5755,12 +5823,10 @@ impl Store {
                             msg.sender_jid.as_str(),
                             msg.is_from_me,
                             claim,
-                        ) && !claim_caption_already_applied(
-                            &tx,
-                            session.as_str(),
-                            chat_jid.as_str(),
-                            claim,
                         )
+                    })
+                    .filter_map(|claim| {
+                        suppress_applied_caption(&tx, session.as_str(), chat_jid.as_str(), claim)
                     })
                     .collect::<Vec<_>>()
             };
