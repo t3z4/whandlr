@@ -1820,7 +1820,11 @@ fn select_claim(
             chosen.kind = None;
             chosen.media_json = None;
             chosen.media_order_key = 0;
-            chosen.media_edit_id = None;
+            chosen.media_edit_id = candidates
+                .iter()
+                .filter(|claim| claim.media_json.is_some())
+                .max_by_key(|claim| claim.media_order_key)
+                .and_then(|claim| claim.media_edit_id.clone());
             chosen.media_body = None;
             chosen.media_payload_hash = None;
         }
