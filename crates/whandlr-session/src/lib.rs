@@ -1129,8 +1129,10 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
         // directory handle, and sync_all flushes it, so the
         // purge durability ordering holds on Windows too.
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        // FlushFileBuffers requires write access on the handle.
         std::fs::OpenOptions::new()
             .read(true)
+            .write(true)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)?
             .sync_all()?;
