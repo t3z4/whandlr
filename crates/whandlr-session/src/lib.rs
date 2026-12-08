@@ -3912,16 +3912,26 @@ pub struct OfflineOwnerChange {
     store: Store,
     audit_key: [u8; 32],
     daemon_lock_file: std::fs::File,
+    target: SessionId,
 }
 
 impl OfflineOwnerChange {
-    /// Take the daemon lock, open the local store, and load (or
-    /// create) the audit key, in the same order and with the same
-    /// guarded discipline `Daemon::start` uses, but without any of
-    /// the start's per-session work. Every failure here is a
-    /// `Daemon::start` failure, so the caller reports it as one.
-    /// The lock is held until this value is dropped.
-    pub fn begin(data_dir: &Path) -> Result<Self, SessionError> {
+    /// Take the daemon lock, confirm the target session exists,
+    /// open the local store, and load (or create) the audit key,
+    /// with the same guarded discipline `Daemon::start` uses, but
+    /// without any of the start's per-session work. The target is
+    /// confirmed under the lock before the store is opened for
+    /// writing or the audit key is created: a read-only existence
+    /// check decides first, so a missing
+    /// target fails as not found with no writable store open and
+    /// no audit key created. Only when that check cannot judge
+    /// the store (an unrecovered journal, WAL content with no
+    /// index, and the like) does the writable open decide, and
+    /// even then the audit key waits until the target is
+    /// confirmed in the opened store. Every other failure here is
+    /// a `Daemon::start` failure, so the caller reports it as
+    /// one. The lock is held until this value is dropped.
+    pub fn begin(data_dir: &Path, target: &SessionId) -> Result<Self, SessionError> {
         std::fs::create_dir_all(data_dir)
             .map_err(|e| SessionError::Locked(format!("daemon data dir: {e}")))?;
         #[cfg(unix)]
@@ -3940,26 +3950,46 @@ impl OfflineOwnerChange {
         lock_file
             .try_lock_exclusive()
             .map_err(|_| SessionError::Locked("daemon".to_owned()))?;
-        let store = Store::open(&data_dir.join("whandlr.db"))?;
+        let db_path = data_dir.join("whandlr.db");
+        // Confirm the target before the writable open: opening
+        // the store runs maintenance and creating the audit key
+        // writes a file, and neither may happen for a session
+        // that does not exist. The read-only check writes
+        // nothing, and under the daemon lock no daemon can add or
+        // remove the session between the check and the change. An
+        // unjudgeable store defers to the writable open below,
+        // which is the only way to decide there; the target is
+        // then confirmed in the opened store before the audit
+        // key is created, so a missing target still creates no
+        // key.
+        if Store::session_exists_read_only(&db_path, target) == Some(false) {
+            return Err(SessionError::NotFound);
+        }
+        let store = Store::open(&db_path)?;
+        if store.session(target)?.is_none() {
+            return Err(SessionError::NotFound);
+        }
         let audit_key = load_or_create_audit_key(data_dir)?;
         Ok(Self {
             store,
             audit_key,
             daemon_lock_file: lock_file,
+            target: target.clone(),
         })
     }
 
-    /// Change the trusted owner of one session, with the exact
-    /// checks, LID derivation, store write, and audit row
-    /// `Daemon::set_owner` performs for that session, and no write
-    /// to any other session. The caller is always local: this runs
-    /// in-process from the CLI, never over REST or MCP.
+    /// Change the trusted owner of the session `begin` confirmed,
+    /// with the exact checks, LID derivation, store write, and
+    /// audit row `Daemon::set_owner` performs for that session,
+    /// and no write to any other session. The caller is always
+    /// local: this runs in-process from the CLI, never over REST
+    /// or MCP.
     pub fn set_owner(
         &self,
-        id: &SessionId,
         new_owner: &Jid,
         confirmation: &Confirmation,
     ) -> Result<(), SessionError> {
+        let id = &self.target;
         self.store.session(id)?.ok_or(SessionError::NotFound)?;
         let pn = pn_form(new_owner).ok_or_else(|| {
             SessionError::Validation(
@@ -7601,8 +7631,8 @@ mod tests {
             store.set_owner(&alpha, &old, None)?;
         }
         set_audit_insert_failure(&db_path, true)?;
-        let change = OfflineOwnerChange::begin(&cfg.data_dir)?;
-        let result = change.set_owner(&alpha, &next, &Confirmation::InteractiveLocal);
+        let change = OfflineOwnerChange::begin(&cfg.data_dir, &alpha)?;
+        let result = change.set_owner(&next, &Confirmation::InteractiveLocal);
         assert!(
             result.is_err(),
             "a failed audit write must surface as an error: {result:?}"
@@ -7624,8 +7654,8 @@ mod tests {
             );
         }
         set_audit_insert_failure(&db_path, false)?;
-        let change = OfflineOwnerChange::begin(&cfg.data_dir)?;
-        change.set_owner(&alpha, &next, &Confirmation::InteractiveLocal)?;
+        let change = OfflineOwnerChange::begin(&cfg.data_dir, &alpha)?;
+        change.set_owner(&next, &Confirmation::InteractiveLocal)?;
         drop(change);
         let store = Store::open(&db_path)?;
         assert_eq!(store.owner_jid(&alpha)?, Some(next.clone()));
@@ -8028,8 +8058,8 @@ mod tests {
             );
         }
         let next = jid("15550100009@s.whatsapp.net")?;
-        let change = OfflineOwnerChange::begin(&cfg.data_dir)?;
-        change.set_owner(&alpha, &next, &Confirmation::InteractiveLocal)?;
+        let change = OfflineOwnerChange::begin(&cfg.data_dir, &alpha)?;
+        change.set_owner(&next, &Confirmation::InteractiveLocal)?;
         drop(change);
         let store = Store::open(&cfg.data_dir.join("whandlr.db"))?;
         assert_eq!(store.owner_jid(&alpha)?, Some(next.clone()));
@@ -8077,25 +8107,24 @@ mod tests {
             let store = Store::open(&cfg.data_dir.join("whandlr.db"))?;
             store.register_session(&alpha, false)?;
         }
-        let change = OfflineOwnerChange::begin(&cfg.data_dir)?;
-        let missing = sid("ghost")?;
-        let next = jid("15550100009@s.whatsapp.net")?;
+        let change = OfflineOwnerChange::begin(&cfg.data_dir, &alpha)?;
         assert!(
             matches!(
-                change.set_owner(&missing, &next, &Confirmation::InteractiveLocal),
-                Err(SessionError::NotFound)
-            ),
-            "a missing target session must fail as not found"
-        );
-        assert!(
-            matches!(
-                OfflineOwnerChange::begin(&cfg.data_dir),
+                OfflineOwnerChange::begin(&cfg.data_dir, &alpha),
                 Err(SessionError::Locked(_))
             ),
             "a second change must refuse while the first holds the daemon lock"
         );
         drop(change);
-        let _again = OfflineOwnerChange::begin(&cfg.data_dir)?;
+        let missing = sid("ghost")?;
+        assert!(
+            matches!(
+                OfflineOwnerChange::begin(&cfg.data_dir, &missing),
+                Err(SessionError::NotFound)
+            ),
+            "a missing target session must fail as not found"
+        );
+        let _again = OfflineOwnerChange::begin(&cfg.data_dir, &alpha)?;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
     }
