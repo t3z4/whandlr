@@ -13501,6 +13501,75 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn retained_caption_keeps_its_own_ordering_key() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg("m1", &chat, &sender, 250, Some("caption b"), false);
+        fallback.kind = MessageKind::Image;
+        fallback.media = Some(MediaMeta { kind: MessageKind::Image, mime: Some("image/jpeg".to_owned()), size_bytes: Some(100), file_name: None });
+        fallback.edit_timestamp_ms = Some(250_000);
+        store.upsert_edited_message_snapshot(&session, &fallback, Some(&MessageId("edit-1".to_owned()))).unwrap();
+        let lid_author = EditAuthor { sender_jid: lid.clone(), sender_alt: None, is_from_me: false };
+        assert_eq!(store.apply_edit_delivery_from(&session, &chat, &MessageId("m1".to_owned()), "caption a", Some(&MessageId("edit-2".to_owned())), Some(200_000), MessageKind::Text, None, &lid_author).unwrap(), EditOutcome::Deferred);
+        let mut media_claim = msg("m1", &chat, &lid, 300, None, false);
+        media_claim.kind = MessageKind::Image;
+        media_claim.media = Some(MediaMeta { kind: MessageKind::Image, mime: Some("image/png".to_owned()), size_bytes: Some(200), file_name: None });
+        media_claim.edit_timestamp_ms = Some(300_000);
+        store.upsert_edited_message_snapshot(&session, &media_claim, Some(&MessageId("edit-3".to_owned()))).unwrap();
+        let mut original = msg("m1", &chat, &sender, 100, Some("original caption"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store.get_message(&session, &chat, &MessageId("m1".to_owned())).unwrap().expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(fetched.media.as_ref().and_then(|m| m.mime.as_deref()), Some("image/png"));
+    }
+
+    #[test]
+    fn current_format_zero_key_media_claim_survives_reopen() {
+        let dir = std::env::temp_dir().join(format!("whandlr-b54-zero-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("whandlr.db");
+        {
+            let store = Store::open(&path).unwrap();
+            let conn = store.lock();
+            conn.execute("INSERT INTO unproven_edit_claims (session, chat_jid, target_id, author_key, sender_jid, is_from_me, edit_id, body, kind, media_json, order_key, media_order_key, media_edit_id) VALUES ('alpha', 'chat', 'm1', '0:sender', 'sender', 0, 'edit-3', 'caption', 'image', '{}', 300000, 0, NULL)", []).unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let key: i64 = {
+            let conn = store.lock();
+            conn.query_row("SELECT media_order_key FROM unproven_edit_claims WHERE target_id = 'm1'", [], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(key, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn applied_caption_filter_keeps_fresh_retained_media() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg("m1", &chat, &sender, 200, Some("caption a"), false);
+        fallback.kind = MessageKind::Image;
+        fallback.media = Some(MediaMeta { kind: MessageKind::Image, mime: Some("image/jpeg".to_owned()), size_bytes: Some(100), file_name: None });
+        fallback.edit_timestamp_ms = Some(200_000);
+        store.upsert_edited_message_snapshot(&session, &fallback, Some(&MessageId("edit-1".to_owned()))).unwrap();
+        let lid_author = EditAuthor { sender_jid: lid.clone(), sender_alt: None, is_from_me: false };
+        assert_eq!(store.apply_edit_delivery_from(&session, &chat, &MessageId("m1".to_owned()), "caption a", Some(&MessageId("edit-1".to_owned())), Some(200_000), MessageKind::Text, None, &lid_author).unwrap(), EditOutcome::Deferred);
+        let mut media_claim = msg("m1", &chat, &lid, 300, None, false);
+        media_claim.kind = MessageKind::Image;
+        media_claim.media = Some(MediaMeta { kind: MessageKind::Image, mime: Some("image/png".to_owned()), size_bytes: Some(200), file_name: None });
+        media_claim.edit_timestamp_ms = Some(300_000);
+        store.upsert_edited_message_snapshot(&session, &media_claim, Some(&MessageId("edit-3".to_owned()))).unwrap();
+        let mut original = msg("m1", &chat, &sender, 100, Some("original caption"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store.get_message(&session, &chat, &MessageId("m1".to_owned())).unwrap().expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption a"));
+        assert_eq!(fetched.media.as_ref().and_then(|m| m.mime.as_deref()), Some("image/png"));
+    }
+
     #[test]
     fn apply_edit_delivery_from_matches_the_author_across_devices() {
         let (store, session, chat, _sender) = fixtures().expect("edit authorization fixtures");
