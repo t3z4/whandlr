@@ -810,6 +810,7 @@ CREATE TABLE IF NOT EXISTS unproven_edit_claims (
     media_edit_id TEXT,
     caption_order_key INTEGER NOT NULL DEFAULT 0,
     media_body TEXT,
+    media_payload_hash TEXT,
     PRIMARY KEY (session, chat_jid, target_id, author_key)
 );
 CREATE TABLE IF NOT EXISTS superseded_edits (
@@ -1227,6 +1228,7 @@ type LosingProvisionalCopy = (
     Option<String>,
     i64,
     Option<i64>,
+    Option<String>,
 );
 
 type StandingClaimRow = (
@@ -1278,6 +1280,7 @@ struct UnprovenEditClaim {
     media_edit_id: Option<String>,
     caption_order_key: i64,
     media_body: Option<String>,
+    media_payload_hash: Option<String>,
 }
 
 /// Retain an edit that conflicts only with unproven fallback
@@ -1315,6 +1318,7 @@ fn retain_unproven_claim(
         if media_json.is_some() { edit_id } else { None },
         if body.is_some() { order_key } else { 0 },
         if media_json.is_some() { body } else { None },
+        None,
     )
 }
 
@@ -1341,18 +1345,26 @@ fn retain_unproven_claim_full(
     media_edit_id: Option<&str>,
     caption_order_key: i64,
     media_body: Option<&str>,
+    media_payload_hash: Option<&str>,
 ) -> Result<(), StoreError> {
     let author_key = format!(
         "{}:{}",
         i64::from(author.is_from_me),
         account_form(&author.sender_jid)
     );
+    let media_payload_hash = match (media_payload_hash, kind, media_json) {
+        (Some(hash), _, _) => Some(hash.to_owned()),
+        (None, Some(kind), Some(media)) => {
+            Some(edit_payload_hash(media_body, kind, Some(media)))
+        }
+        _ => None,
+    };
     conn.execute(
         "INSERT INTO unproven_edit_claims \
          (session, chat_jid, target_id, author_key, sender_jid, sender_alt, \
           is_from_me, edit_id, body, kind, media_json, order_key, \
-          media_order_key, media_edit_id, caption_order_key, media_body) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
+          media_order_key, media_edit_id, caption_order_key, media_body, media_payload_hash) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) \
          ON CONFLICT (session, chat_jid, target_id, author_key) DO UPDATE SET \
           sender_jid = CASE WHEN excluded.order_key >= unproven_edit_claims.order_key \
               THEN excluded.sender_jid ELSE unproven_edit_claims.sender_jid END, \
@@ -1387,7 +1399,11 @@ fn retain_unproven_claim_full(
           media_body = CASE WHEN excluded.media_json IS NOT NULL \
               AND (unproven_edit_claims.media_json IS NULL \
                    OR excluded.media_order_key >= unproven_edit_claims.media_order_key) \
-              THEN excluded.media_body ELSE unproven_edit_claims.media_body END",
+              THEN excluded.media_body ELSE unproven_edit_claims.media_body END, \
+          media_payload_hash = CASE WHEN excluded.media_json IS NOT NULL \
+              AND (unproven_edit_claims.media_json IS NULL \
+                   OR excluded.media_order_key >= unproven_edit_claims.media_order_key) \
+              THEN excluded.media_payload_hash ELSE unproven_edit_claims.media_payload_hash END",
         params![
             session,
             chat,
@@ -1405,6 +1421,7 @@ fn retain_unproven_claim_full(
             media_edit_id,
             caption_order_key,
             media_body,
+            media_payload_hash,
         ],
     )?;
     Ok(())
@@ -1420,7 +1437,7 @@ fn load_unproven_claims(
     let mut stmt = conn.prepare(
         "SELECT target_id, sender_jid, sender_alt, is_from_me, edit_id, body, \
                 kind, media_json, order_key, media_order_key, media_edit_id, \
-                caption_order_key, media_body \
+                caption_order_key, media_body, media_payload_hash \
          FROM unproven_edit_claims \
          WHERE session = ?1 AND chat_jid = ?2 \
            AND (?3 IS NULL OR target_id = ?3)",
@@ -1440,6 +1457,7 @@ fn load_unproven_claims(
             media_edit_id: row.get(10)?,
             caption_order_key: row.get(11)?,
             media_body: row.get(12)?,
+            media_payload_hash: row.get(13)?,
         })
     })?;
     let mut claims = Vec::new();
@@ -1528,6 +1546,7 @@ fn suppress_applied_caption(
         claim.media_order_key = 0;
         claim.media_edit_id = None;
         claim.media_body = None;
+        claim.media_payload_hash = None;
         if claim.body.is_none() {
             claim.edit_id = None;
         }
@@ -1608,6 +1627,7 @@ fn select_claim(
             chosen.media_order_key = donor.media_order_key;
             chosen.media_edit_id = donor.media_edit_id.clone();
             chosen.media_body = donor.media_body.clone();
+            chosen.media_payload_hash = donor.media_payload_hash.clone();
         }
     }
     if !claim_eligible(&chosen, watermark, standing_body, standing_edit_id) {
@@ -1661,6 +1681,7 @@ fn apply_deferred_claim(
                     row.get(8)?,
                     row.get(9)?,
                     row.get(10)?,
+                    row.get(11)?,
                 ))
             },
         )
@@ -1713,11 +1734,13 @@ fn apply_deferred_claim(
     };
     let claim_payload_hash = if media_eligible {
         effective_media.as_ref().map(|media| {
-            edit_payload_hash(
-                claim.media_body.as_deref(),
-                &effective_kind,
-                Some(media.as_str()),
-            )
+            claim.media_payload_hash.clone().unwrap_or_else(|| {
+                edit_payload_hash(
+                    claim.media_body.as_deref(),
+                    &effective_kind,
+                    Some(media.as_str()),
+                )
+            })
         })
     } else {
         None
@@ -1983,7 +2006,7 @@ fn merge_lid_thread(
             let mut stmt = tx.prepare(
                 "SELECT m.id, m.sender_jid, m.is_from_me, m.body, m.kind, \
                         m.media_json, m.media_from_edit, m.edit_ts, m.body_edit_id, \
-                        m.body_ts, m.edit_payload_ts \
+                        m.body_ts, m.edit_payload_ts, m.edit_payload_hash \
                  FROM messages AS m \
                  JOIN messages AS dup \
                    ON dup.session = m.session AND dup.chat_jid = ?3 \
@@ -2027,6 +2050,7 @@ fn merge_lid_thread(
             edit_id,
             body_ts,
             payload_ts,
+            payload_hash,
         ) in losing
         {
             let Ok(sender_jid) = Jid::parse(&sender) else {
@@ -2092,6 +2116,7 @@ fn merge_lid_thread(
                 media_edit_id.as_deref(),
                 body_ts,
                 media_body,
+                payload_hash.as_deref(),
             )?;
         }
     }
@@ -3833,6 +3858,7 @@ fn merge_lid_thread(
             claim.media_edit_id.as_deref(),
             claim.caption_order_key,
             claim.media_body.as_deref(),
+            claim.media_payload_hash.as_deref(),
         )?;
     }
     tx.execute(
@@ -4596,6 +4622,11 @@ impl Store {
             )?;
         }
         conn.prepare("SELECT media_body FROM unproven_edit_claims LIMIT 0")?;
+        let _ = conn.execute(
+            "ALTER TABLE unproven_edit_claims ADD COLUMN media_payload_hash TEXT",
+            [],
+        );
+        conn.prepare("SELECT media_payload_hash FROM unproven_edit_claims LIMIT 0")?;
         // A captionless media claim stores no body, distinct
         // from an explicit empty caption, so the claim body
         // column is nullable. Claim tables created by the
@@ -4653,15 +4684,16 @@ impl Store {
                     media_edit_id TEXT,\
                     caption_order_key INTEGER NOT NULL DEFAULT 0,\
                     media_body TEXT,\
+                    media_payload_hash TEXT,\
                     PRIMARY KEY (session, chat_jid, target_id, author_key)\
                  );\
                  INSERT INTO unproven_edit_claims_new \
                     (session, chat_jid, target_id, author_key, sender_jid, sender_alt,\
                      is_from_me, edit_id, body, kind, media_json, order_key,\
-                     media_order_key, media_edit_id, caption_order_key, media_body)\
+                     media_order_key, media_edit_id, caption_order_key, media_body, media_payload_hash)\
                  SELECT session, chat_jid, target_id, author_key, sender_jid, sender_alt,\
                         is_from_me, edit_id, body, kind, media_json, order_key,\
-                        media_order_key, media_edit_id, caption_order_key, media_body \
+                        media_order_key, media_edit_id, caption_order_key, media_body, media_payload_hash \
                  FROM unproven_edit_claims;\
                  DROP TABLE unproven_edit_claims;\
                  ALTER TABLE unproven_edit_claims_new RENAME TO unproven_edit_claims;",
