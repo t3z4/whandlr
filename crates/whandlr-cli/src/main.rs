@@ -9547,9 +9547,22 @@ mod tests {
         }
     }
 
+    /// Set close-on-exec on `fd`, so a subprocess spawned by a
+    /// parallel test cannot inherit a fixture descriptor and
+    /// keep it alive past the fixture dropping its own copy.
+    /// The forked helper child dup2s the descriptors it needs
+    /// onto fixed slots, and dup2 clears the flag on the
+    /// target, so the helpers still keep theirs across execve.
+    #[cfg(unix)]
+    fn set_close_on_exec(fd: &std::os::fd::OwnedFd) -> bool {
+        use std::os::fd::AsRawFd;
+        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) == 0 }
+    }
+
     /// Move `fd` to a number at or above `min`, so the forked
     /// child can dup it onto its fixed helper slot without
-    /// clobbering another descriptor it still needs.
+    /// clobbering another descriptor it still needs. The moved
+    /// descriptor is close-on-exec (see set_close_on_exec).
     #[cfg(unix)]
     fn move_fd_above(
         fd: std::os::fd::OwnedFd,
@@ -9557,13 +9570,20 @@ mod tests {
     ) -> Result<std::os::fd::OwnedFd, Box<dyn std::error::Error>> {
         use std::os::fd::{AsRawFd, FromRawFd};
         let raw = fd.as_raw_fd();
+        #[cfg(not(target_vendor = "apple"))]
+        let moved = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, min) };
+        #[cfg(target_vendor = "apple")]
         let moved = unsafe { libc::fcntl(raw, libc::F_DUPFD, min) };
         if moved < 0 {
             return Err(format!("moving descriptor {raw} above {min} failed").into());
         }
         // The original descriptor closes when `fd` drops at
         // the end of this function.
-        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(moved) })
+        let moved = unsafe { std::os::fd::OwnedFd::from_raw_fd(moved) };
+        if !set_close_on_exec(&moved) {
+            return Err(format!("moving descriptor {raw} above {min} failed").into());
+        }
+        Ok(moved)
     }
 
     /// Run one job-control scenario in a fresh helper process.
@@ -9602,22 +9622,34 @@ mod tests {
         );
         let master = unsafe { OwnedFd::from_raw_fd(master) };
         let slave = unsafe { OwnedFd::from_raw_fd(slave) };
-        let mut ready = [0 as libc::c_int; 2];
-        assert_eq!(
-            unsafe { libc::pipe(ready.as_mut_ptr()) },
-            0,
-            "creating the readiness pipe failed"
+        assert!(
+            set_close_on_exec(&master) && set_close_on_exec(&slave),
+            "setting close-on-exec on the test pty failed"
         );
+        let mut ready = [0 as libc::c_int; 2];
+        #[cfg(not(target_vendor = "apple"))]
+        let ready_created = unsafe { libc::pipe2(ready.as_mut_ptr(), libc::O_CLOEXEC) };
+        #[cfg(target_vendor = "apple")]
+        let ready_created = unsafe { libc::pipe(ready.as_mut_ptr()) };
+        assert_eq!(ready_created, 0, "creating the readiness pipe failed");
         let ready_read = unsafe { OwnedFd::from_raw_fd(ready[0]) };
         let ready_write = unsafe { OwnedFd::from_raw_fd(ready[1]) };
-        let mut go = [0 as libc::c_int; 2];
-        assert_eq!(
-            unsafe { libc::pipe(go.as_mut_ptr()) },
-            0,
-            "creating the go pipe failed"
+        assert!(
+            set_close_on_exec(&ready_read) && set_close_on_exec(&ready_write),
+            "setting close-on-exec on the readiness pipe failed"
         );
+        let mut go = [0 as libc::c_int; 2];
+        #[cfg(not(target_vendor = "apple"))]
+        let go_created = unsafe { libc::pipe2(go.as_mut_ptr(), libc::O_CLOEXEC) };
+        #[cfg(target_vendor = "apple")]
+        let go_created = unsafe { libc::pipe(go.as_mut_ptr()) };
+        assert_eq!(go_created, 0, "creating the go pipe failed");
         let go_read = unsafe { OwnedFd::from_raw_fd(go[0]) };
         let go_write = unsafe { OwnedFd::from_raw_fd(go[1]) };
+        assert!(
+            set_close_on_exec(&go_read) && set_close_on_exec(&go_write),
+            "setting close-on-exec on the go pipe failed"
+        );
         let master = move_fd_above(master, 10)?;
         let slave = move_fd_above(slave, 10)?;
         let ready_read = move_fd_above(ready_read, 10)?;
@@ -9753,13 +9785,18 @@ mod tests {
     /// job_control_scenario_closes_descriptors_when_relocation_fails.
     /// It runs in its own process because lowering
     /// RLIMIT_NOFILE is process-wide: in the shared test
-    /// process it would race tests running in parallel. The
-    /// soft limit leaves room for exactly the six descriptors
-    /// the scenario acquires (pty pair, ready pipe, go pipe),
-    /// so the first relocation must fail; every acquired
+    /// process it would race tests running in parallel. It
+    /// first closes every inherited descriptor above stdio,
+    /// so the open count is at most 3 no matter what the
+    /// parent test process had open; the soft limit then
+    /// leaves room for exactly the six descriptors the
+    /// scenario acquires (pty pair, ready pipe, go pipe)
+    /// while staying below the relocation floor of 10, so
+    /// the first relocation must fail. Every acquired
     /// descriptor has to be closed on that error path.
-    /// Exits JOB_CONTROL_OK when the scenario failed and the
-    /// open count is unchanged, 3 otherwise.
+    /// Exits JOB_CONTROL_OK when the scenario failed with
+    /// the relocation error and the open count is unchanged,
+    /// 3 otherwise.
     #[cfg(unix)]
     fn job_control_fd_leak_probe() -> ! {
         let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
@@ -9769,6 +9806,13 @@ mod tests {
             "reading RLIMIT_NOFILE failed"
         );
         let scan_max = limit.rlim_cur.min(65536) as libc::c_int;
+        for fd in 3..scan_max {
+            if unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0 {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+        }
         let before = count_open_descriptors(scan_max);
         limit.rlim_cur = (before + 6) as libc::rlim_t;
         assert_eq!(
@@ -9778,11 +9822,14 @@ mod tests {
         );
         let result = run_job_control_scenario("leader-resume", "fd leak probe");
         let after = count_open_descriptors(scan_max);
+        let relocation_failed = match &result {
+            Err(error) => error.to_string().contains("moving descriptor"),
+            Ok(()) => false,
+        };
         eprintln!(
-            "fd leak probe: before={before} after={after} scenario_err={}",
-            result.is_err()
+            "fd leak probe: before={before} after={after} relocation_failed={relocation_failed}"
         );
-        let ok = result.is_err() && after == before;
+        let ok = relocation_failed && after == before;
         unsafe {
             libc::_exit(if ok { JOB_CONTROL_OK } else { 3 });
         }
