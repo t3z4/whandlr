@@ -4303,10 +4303,12 @@ fn merge_lid_thread(
         "UPDATE chats SET last_ts = (\
              SELECT ts FROM messages \
              WHERE session = ?1 AND chat_jid = ?3 \
+               AND edit_author_unproven = 0 \
              ORDER BY ts DESC, rowid DESC LIMIT 1), \
              last_preview = (\
              SELECT SUBSTR(body, 1, 120) FROM messages \
              WHERE session = ?1 AND chat_jid = ?3 \
+               AND edit_author_unproven = 0 \
              ORDER BY ts DESC, rowid DESC LIMIT 1) \
          WHERE session = ?1 AND jid = ?3 \
            AND EXISTS (SELECT 1 FROM messages \
@@ -6856,6 +6858,7 @@ impl Store {
                     .query_row(
                         "SELECT body, ts FROM messages \
                          WHERE session = ?1 AND chat_jid = ?2 \
+                           AND edit_author_unproven = 0 \
                          ORDER BY ts DESC, rowid DESC LIMIT 1",
                         params![session.as_str(), chat_jid.as_str()],
                         |row| Ok((row.get(0)?, row.get(1)?)),
@@ -8144,15 +8147,19 @@ impl Store {
                 params![session.as_str(), chat_jid.as_str(), edit_id.0],
             )?;
         }
-        let surviving_body: Option<String> = tx.query_row(
-            "SELECT body FROM messages \
+        let (surviving_body, surviving_unproven): (Option<String>, i64) = tx.query_row(
+            "SELECT body, edit_author_unproven FROM messages \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
             params![session.as_str(), chat_jid.as_str(), target_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let preview: Option<String> = surviving_body
-            .as_ref()
-            .map(|body| body.chars().take(120).collect());
+        let preview: Option<String> = if surviving_unproven != 0 {
+            None
+        } else {
+            surviving_body
+                .as_ref()
+                .map(|body| body.chars().take(120).collect())
+        };
         if target_exists {
             // The row kept its original timestamp, so refresh the
             // chat row from the newest stored message, the same
@@ -8163,6 +8170,7 @@ impl Store {
                 .query_row(
                     "SELECT body, ts FROM messages \
                      WHERE session = ?1 AND chat_jid = ?2 \
+                       AND edit_author_unproven = 0 \
                      ORDER BY ts DESC, rowid DESC LIMIT 1",
                     params![session.as_str(), chat_jid.as_str()],
                     |row| Ok((row.get(0)?, row.get(1)?)),
@@ -9821,6 +9829,7 @@ impl Store {
             .query_row(
                 "SELECT body, ts FROM messages \
                  WHERE session = ?1 AND chat_jid = ?2 \
+                   AND edit_author_unproven = 0 \
                  ORDER BY ts DESC, rowid DESC LIMIT 1",
                 params![session.as_str(), chat.as_str()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
