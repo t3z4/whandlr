@@ -174,6 +174,12 @@ pub struct EditSnapshot {
     pub body: Option<String>,
     pub kind: MessageKind,
     pub media: Option<MediaMeta>,
+    /// The row was inserted by an edit that arrived before its
+    /// original, so the edit sender's authorship is unproven
+    /// until the original arbitrates: the caller must not
+    /// publish the row while this stands, because the edit may
+    /// be a non-author forgery claiming the target id.
+    pub author_unproven: bool,
 }
 
 /// One row of the merge's legacy discard scan: the losing
@@ -229,7 +235,7 @@ fn edit_snapshot(
     target: &str,
 ) -> Result<EditSnapshot, StoreError> {
     Ok(tx.query_row(
-        "SELECT body, kind, media_json FROM messages \
+        "SELECT body, kind, media_json, edit_author_unproven FROM messages \
          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
         params![session, chat_jid, target],
         |row| {
@@ -240,6 +246,7 @@ fn edit_snapshot(
                 body: row.get(0)?,
                 kind: kind_parse(&kind_raw),
                 media: media_raw.and_then(|text| serde_json::from_str::<MediaMeta>(&text).ok()),
+                author_unproven: row.get::<_, i64>(3)? != 0,
             })
         },
     )?)
@@ -256,7 +263,7 @@ fn edit_snapshot_opt(
     use rusqlite::OptionalExtension;
     Ok(conn
         .query_row(
-            "SELECT body, kind, media_json FROM messages \
+            "SELECT body, kind, media_json, edit_author_unproven FROM messages \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
             params![session, chat_jid, target],
             |row| {
@@ -267,6 +274,7 @@ fn edit_snapshot_opt(
                     body: row.get(0)?,
                     kind: kind_parse(&kind_raw),
                     media: media_raw.and_then(|text| serde_json::from_str::<MediaMeta>(&text).ok()),
+                    author_unproven: row.get::<_, i64>(3)? != 0,
                 })
             },
         )
@@ -655,6 +663,7 @@ CREATE TABLE IF NOT EXISTS messages (
     pending_publish INTEGER NOT NULL DEFAULT 0,
     pending_publish_seq INTEGER NOT NULL DEFAULT 0,
     pending_publish_repair INTEGER NOT NULL DEFAULT 0,
+    edit_author_unproven INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session, chat_jid, id)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_chat_ts
@@ -3330,6 +3339,18 @@ impl Store {
             "ALTER TABLE messages ADD COLUMN pending_publish_repair INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        // Same for the unproven authorship flag: a row the edit
+        // fallback inserted before its original was seen carries
+        // it until the original arbitrates, so a non-author edit
+        // that arrived first yields to the author's original
+        // instead of claiming the id. Rows stored before the
+        // flag existed keep the default: their provenance cannot
+        // be told apart from a confirmed edit after the fact.
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN edit_author_unproven INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        conn.prepare("SELECT edit_author_unproven FROM messages LIMIT 0")?;
         // Same for the media form flag on the discarded body
         // ledger: records that already exist were all written
         // before the payload ledger existed, so every one of
@@ -4910,6 +4931,10 @@ impl Store {
             body: surviving_body,
             kind: kind_parse(&surviving_kind),
             media: surviving_media,
+            // A plain delivery is the original arbitrating any
+            // unproven fallback row it names, so the row it
+            // leaves never carries unproven authorship.
+            author_unproven: false,
         };
         // A merge can commit a survivor change while no live
         // subscriber is told about it: the delivery that taught
@@ -5119,7 +5144,14 @@ impl Store {
         // so the staged pairings roll back with it, exactly as
         // the other refusals in this function behave. A target
         // that is still not stored refuses nothing: the edit
-        // is stored under the sender's own name below.
+        // is stored under the sender's own name below, marked
+        // with unproven authorship, because no stored author
+        // exists to bind it against yet. The mark holds the
+        // row unpublished and lets the later original arbitrate:
+        // an original from the same author confirms it, an
+        // original from a different author displaces it whole,
+        // so ordering a forged edit before the original cannot
+        // claim the target id or lock the author out.
         {
             let author = EditAuthor::from_message(msg);
             let alias_target: Option<String> = match edit_id {
@@ -6039,8 +6071,8 @@ impl Store {
                 "INSERT INTO messages \
                  (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
                   is_from_me, quoted_id, read_flag, edited, edit_ts, body_ts, \
-                  edit_payload_hash, edit_payload_ts, media_from_edit, edit_keyed, body_address, body_edit_id, body_payload_hash, body_text_landed, body_text_edit_id, body_text_address) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12, ?13, ?12, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                  edit_payload_hash, edit_payload_ts, media_from_edit, edit_keyed, body_address, body_edit_id, body_payload_hash, body_text_landed, body_text_edit_id, body_text_address, edit_author_unproven) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12, ?13, ?12, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, 1)",
                 params![
                     session.as_str(),
                     chat_jid.as_str(),
@@ -6212,7 +6244,16 @@ impl Store {
         // snapshot issue below applies, so the ack this
         // snapshot carries names the mark instance it created
         // and a stale ack for an earlier mark cannot clear it.
-        if !stale_edit && want_snapshot {
+        // A row whose authorship is still unproven marks
+        // nothing: it must not publish until the original
+        // arbitrates, and the arbitration marks it then.
+        let author_unproven: bool = tx.query_row(
+            "SELECT edit_author_unproven FROM messages \
+             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+            params![session.as_str(), chat_jid.as_str(), target_id],
+            |row| row.get::<_, i64>(0),
+        )? != 0;
+        if !stale_edit && want_snapshot && !author_unproven {
             tx.execute(
                 "UPDATE messages SET pending_publish = 1, \
                  pending_publish_seq = pending_publish_seq \
@@ -6245,7 +6286,10 @@ impl Store {
         // published row apart from one the overflow fallback
         // only persisted.
         let seq = pending_publish_seq(&tx, session.as_str(), chat_jid.as_str(), target_id)?;
-        let seq = if snapshot.is_some() {
+        let seq = if snapshot
+            .as_ref()
+            .is_some_and(|snapshot| !snapshot.author_unproven)
+        {
             let marked = tx.execute(
                 "UPDATE messages SET pending_publish = 1, pending_publish_seq = pending_publish_seq + 1 \
                  WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 AND pending_publish = 0",
@@ -7792,9 +7836,15 @@ impl Store {
         // row that carries no mark yet, on the same rule as the
         // plain delivery path: the sequence is what tells a
         // published row apart from one the overflow fallback
-        // only persisted.
+        // only persisted. A row whose authorship is still
+        // unproven marks nothing: an edit over a fallback row
+        // the original has not arbitrated yet must not publish,
+        // and the arbitration marks it then.
         let seq = pending_publish_seq(&tx, session.as_str(), chat.as_str(), &target.0)?;
-        let seq = if snapshot.is_some() {
+        let seq = if snapshot
+            .as_ref()
+            .is_some_and(|snapshot| !snapshot.author_unproven)
+        {
             let marked = tx.execute(
                 "UPDATE messages SET pending_publish = 1, pending_publish_seq = pending_publish_seq + 1 \
                  WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 AND pending_publish = 0",
