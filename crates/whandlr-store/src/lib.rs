@@ -5258,21 +5258,21 @@ impl Store {
                 )
             });
             tx.execute(
-                "UPDATE messages SET body = ?4, edited = 1, \\
-                 edit_ts = MAX(edit_ts, ?5), body_ts = ?5, \\
-                 kind = COALESCE(?6, kind), \\
-                 media_json = COALESCE(?7, media_json), \\
-                 media_from_edit = CASE WHEN ?7 IS NOT NULL THEN 1 ELSE media_from_edit END, \\
-                 edit_payload_hash = ?8, \\
-                 edit_payload_ts = CASE WHEN ?7 IS NOT NULL THEN ?5 ELSE edit_payload_ts END, \\
-                 body_address = ?3, body_edit_id = ?9, \\
-                 body_payload_hash = ?8, \\
-                 body_text_landed = CASE WHEN ?7 IS NULL THEN 1 ELSE 0 END, \\
-                 body_text_edit_id = CASE WHEN ?7 IS NULL THEN ?9 ELSE NULL END, \\
-                 body_text_address = CASE WHEN ?7 IS NULL THEN ?3 ELSE NULL END, \\
-                 pending_publish = 1, \\
-                 pending_publish_seq = pending_publish_seq \\
-                     + CASE WHEN pending_publish = 0 THEN 1 ELSE 0 END \\
+                "UPDATE messages SET body = ?4, edited = 1, \
+                 edit_ts = MAX(edit_ts, ?5), body_ts = ?5, \
+                 kind = COALESCE(?6, kind), \
+                 media_json = COALESCE(?7, media_json), \
+                 media_from_edit = CASE WHEN ?7 IS NOT NULL THEN 1 ELSE media_from_edit END, \
+                 edit_payload_hash = ?8, \
+                 edit_payload_ts = CASE WHEN ?7 IS NOT NULL THEN ?5 ELSE edit_payload_ts END, \
+                 body_address = ?3, body_edit_id = ?9, \
+                 body_payload_hash = ?8, \
+                 body_text_landed = CASE WHEN ?7 IS NULL THEN 1 ELSE 0 END, \
+                 body_text_edit_id = CASE WHEN ?7 IS NULL THEN ?9 ELSE NULL END, \
+                 body_text_address = CASE WHEN ?7 IS NULL THEN ?3 ELSE NULL END, \
+                 pending_publish = 1, \
+                 pending_publish_seq = pending_publish_seq \
+                     + CASE WHEN pending_publish = 0 THEN 1 ELSE 0 END \
                  WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                 params![
                     session.as_str(),
