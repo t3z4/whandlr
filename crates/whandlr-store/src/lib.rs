@@ -10280,7 +10280,14 @@ mod tests {
         store
             .upsert_message(
                 &session,
-                &msg("m1", &chat, &device_two, 100, Some("original wording"), false),
+                &msg(
+                    "m1",
+                    &chat,
+                    &device_two,
+                    100,
+                    Some("original wording"),
+                    false,
+                ),
             )
             .unwrap();
         // The same account editing from another linked device:
