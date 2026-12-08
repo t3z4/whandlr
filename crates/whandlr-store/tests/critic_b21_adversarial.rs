@@ -359,7 +359,7 @@ fn critic_b3_superseded_legacy_photo_replay_must_not_replace_newer_edit() {
     // the real edit path.
     assert_eq!(
         store
-            .apply_edit_delivery(
+            .apply_edit_delivery_from(
                 &session,
                 &pn,
                 &MessageId("m1".to_owned()),
@@ -368,6 +368,7 @@ fn critic_b3_superseded_legacy_photo_replay_must_not_replace_newer_edit() {
                 Some(200_000),
                 MessageKind::Image,
                 Some(&media_meta("image/gif", 300)),
+                &author(&pn),
             )
             .unwrap(),
         EditOutcome::Applied,
