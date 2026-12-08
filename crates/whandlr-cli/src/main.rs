@@ -6678,8 +6678,9 @@ mod tests {
     }
 
     /// Wait up to `secs` seconds for `pid` to stop with signal
-    /// `sig`, returning true when it did. Only syscalls, so it
-    /// is safe to call from a forked child. A wait that is
+    /// `sig`. Called from the execed job-control helper
+    /// process, never from a forked child of the test process.
+    /// A wait that is
     /// interrupted by a signal (for example SIGCHLD when the
     /// child stops) is retried, not treated as a failure.
     #[cfg(unix)]
@@ -8975,10 +8976,9 @@ mod tests {
 
     /// Reset the job-control signals to their default
     /// dispositions and unblock them: the test harness may
-    /// leave them ignored or blocked, which would keep a
-    /// forked child from stopping on SIGTSTP or SIGTTIN.
-    /// Only syscalls, so it is safe to call from a forked
-    /// child.
+    /// leave them ignored or blocked, which would keep the
+    /// execed helper process from stopping on SIGTSTP or
+    /// SIGTTIN.
     #[cfg(unix)]
     fn reset_job_control_signals() {
         for sig in [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU, libc::SIGCONT] {
@@ -9586,24 +9586,192 @@ mod tests {
         Ok(())
     }
 
+    /// Fixed descriptor numbers the execed job-control session
+    /// leader receives its pty pair, readiness pipe, and go
+    /// pipe on. The reader helper reuses slot 3 for the
+    /// readiness pipe write end and slot 4 for the go pipe
+    /// read end, with the terminal on stdin.
     #[cfg(unix)]
-    #[test]
-    fn owner_prompt_read_cancels_after_foregrounding_a_backgrounded_job() -> TestResult {
-        // The background branch must stay cancellable: once
-        // the job is foregrounded again, its blocking read
-        // waits for input, and a Ctrl-C recorded then must
-        // cancel the prompt without waiting for a typed line.
-        // A direct blocking read on the waiting thread would
-        // not notice the wake pipe, so the denial audit would
-        // wait for another input event. The setup mirrors the
-        // SIGTTIN test: the reader joins its own process group
-        // so the group is not orphaned, and the session leader
-        // moves it to the background while it runs.
+    const JOB_CONTROL_SLAVE_FD: libc::c_int = 3;
+    #[cfg(unix)]
+    const JOB_CONTROL_MASTER_FD: libc::c_int = 4;
+    #[cfg(unix)]
+    const JOB_CONTROL_READY_READ_FD: libc::c_int = 5;
+    #[cfg(unix)]
+    const JOB_CONTROL_READY_WRITE_FD: libc::c_int = 6;
+    #[cfg(unix)]
+    #[cfg(unix)]
+    const JOB_CONTROL_GO_READ_FD: libc::c_int = 7;
+    #[cfg(unix)]
+    const JOB_CONTROL_GO_WRITE_FD: libc::c_int = 8;
+    #[cfg(unix)]
+    const JOB_CONTROL_READER_READY_FD: libc::c_int = 3;
+    #[cfg(unix)]
+    const JOB_CONTROL_READER_GO_FD: libc::c_int = 4;
+    #[cfg(unix)]
+    const JOB_CONTROL_HELPER_ENV: &str = "WHANDLR_JOB_CONTROL_HELPER";
+    /// Success code for the helper processes, distinct from the
+    /// test harness exit code 0, so a helper that never ran
+    /// (for example the environment variable was lost) cannot
+    /// be mistaken for a passing check.
+    #[cfg(unix)]
+    const JOB_CONTROL_OK: libc::c_int = 42;
+
+    /// The argument and environment strings for execing this
+    /// test binary as a job-control helper, built before the
+    /// fork so the child only calls async-signal-safe
+    /// functions between fork and exec.
+    #[cfg(unix)]
+    struct JobControlExec {
+        args: Vec<std::ffi::CString>,
+        env: Vec<std::ffi::CString>,
+    }
+
+    #[cfg(unix)]
+    impl JobControlExec {
+        fn build(mode: &str) -> Option<Self> {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let exe = std::env::current_exe().ok()?;
+            let mut args = vec![CString::new(exe.as_os_str().as_bytes()).ok()?];
+            for arg in [
+                "--ignored",
+                "--exact",
+                "tests::job_control_helper_process",
+                "--test-threads=1",
+                "--nocapture",
+            ] {
+                args.push(CString::new(arg).ok()?);
+            }
+            let mut env = Vec::new();
+            for (key, value) in std::env::vars_os() {
+                if key.as_os_str().as_bytes() == JOB_CONTROL_HELPER_ENV.as_bytes() {
+                    continue;
+                }
+                let mut entry = key.as_os_str().as_bytes().to_vec();
+                entry.push(b'=');
+                entry.extend_from_slice(value.as_os_str().as_bytes());
+                env.push(CString::new(entry).ok()?);
+            }
+            env.push(CString::new(format!("{JOB_CONTROL_HELPER_ENV}={mode}")).ok()?);
+            Some(Self { args, env })
+        }
+
+        fn argv_ptrs(&self) -> Vec<*const libc::c_char> {
+            let mut ptrs: Vec<*const libc::c_char> =
+                self.args.iter().map(|arg| arg.as_ptr()).collect();
+            ptrs.push(std::ptr::null());
+            ptrs
+        }
+
+        fn env_ptrs(&self) -> Vec<*const libc::c_char> {
+            let mut ptrs: Vec<*const libc::c_char> =
+                self.env.iter().map(|entry| entry.as_ptr()).collect();
+            ptrs.push(std::ptr::null());
+            ptrs
+        }
+    }
+
+    /// The signal set the forked child unblocks before exec.
+    /// Built before the fork; the child only passes it to
+    /// sigprocmask.
+    #[cfg(unix)]
+    fn job_control_unblock_set() -> libc::sigset_t {
+        let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut set);
+            for sig in [
+                libc::SIGINT,
+                libc::SIGTSTP,
+                libc::SIGTTIN,
+                libc::SIGTTOU,
+                libc::SIGCONT,
+            ] {
+                libc::sigaddset(&mut set, sig);
+            }
+        }
+        set
+    }
+
+    /// Reset the signals the helper depends on to their
+    /// default dispositions and unblock them, in the forked
+    /// child between fork and exec: an ignored disposition
+    /// survives exec, so it must be cleared here, and only
+    /// async-signal-safe calls may run in that window.
+    #[cfg(unix)]
+    fn reset_signals_before_exec(unblock: &libc::sigset_t) {
+        unsafe {
+            for sig in [
+                libc::SIGINT,
+                libc::SIGTSTP,
+                libc::SIGTTIN,
+                libc::SIGTTOU,
+                libc::SIGCONT,
+            ] {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+            libc::sigprocmask(libc::SIG_UNBLOCK, unblock, std::ptr::null_mut());
+        }
+    }
+
+    /// Set close-on-exec on `fd`, so a subprocess spawned by a
+    /// parallel test cannot inherit a fixture descriptor and
+    /// keep it alive past the fixture dropping its own copy.
+    /// The forked helper child dup2s the descriptors it needs
+    /// onto fixed slots, and dup2 clears the flag on the
+    /// target, so the helpers still keep theirs across execve.
+    #[cfg(unix)]
+    fn set_close_on_exec(fd: &std::os::fd::OwnedFd) -> bool {
+        use std::os::fd::AsRawFd;
+        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) == 0 }
+    }
+
+    /// Move `fd` to a number at or above `min`, so the forked
+    /// child can dup it onto its fixed helper slot without
+    /// clobbering another descriptor it still needs. The moved
+    /// descriptor is close-on-exec (see set_close_on_exec).
+    #[cfg(unix)]
+    fn move_fd_above(
+        fd: std::os::fd::OwnedFd,
+        min: libc::c_int,
+    ) -> Result<std::os::fd::OwnedFd, Box<dyn std::error::Error>> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let raw = fd.as_raw_fd();
+        #[cfg(not(target_vendor = "apple"))]
+        let moved = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, min) };
+        #[cfg(target_vendor = "apple")]
+        let moved = unsafe { libc::fcntl(raw, libc::F_DUPFD, min) };
+        if moved < 0 {
+            return Err(format!("moving descriptor {raw} above {min} failed").into());
+        }
+        // The original descriptor closes when `fd` drops at
+        // the end of this function.
+        let moved = unsafe { std::os::fd::OwnedFd::from_raw_fd(moved) };
+        if !set_close_on_exec(&moved) {
+            return Err(format!("moving descriptor {raw} above {min} failed").into());
+        }
+        Ok(moved)
+    }
+
+    /// Run one job-control scenario in a fresh helper process.
+    /// The test process only forks and immediately execs this
+    /// test binary as the session leader helper: running the
+    /// Rust prompt reader, or the leader logic, in a child
+    /// forked from the multithreaded test process without exec
+    /// is unsound, because locks and allocator state held by
+    /// other test threads would be inherited half-held.
+    #[cfg(unix)]
+    fn run_job_control_scenario(mode: &str, failure: &str) -> TestResult {
         let _signal_lock = SIGNAL_GUARD_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reset_sigint_to_default();
-        reset_job_control_signals();
+        // Wrap each descriptor in OwnedFd as soon as it is
+        // acquired, before acquiring the next one, so every
+        // early return and panic after the first acquisition
+        // (a pipe assertion, a relocation failure, the helper
+        // status assertion) closes everything acquired so far
+        // instead of leaking it into later tests.
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         let mut master = 0;
         let mut slave = 0;
         assert_eq!(
@@ -9619,98 +9787,501 @@ mod tests {
             0,
             "creating the test pty failed"
         );
-        let mut ready = [0 as libc::c_int; 2];
-        assert_eq!(
-            unsafe { libc::pipe(ready.as_mut_ptr()) },
-            0,
-            "creating the readiness pipe failed"
+        let master = unsafe { OwnedFd::from_raw_fd(master) };
+        let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+        assert!(
+            set_close_on_exec(&master) && set_close_on_exec(&slave),
+            "setting close-on-exec on the test pty failed"
         );
+        let mut ready = [0 as libc::c_int; 2];
+        #[cfg(not(target_vendor = "apple"))]
+        let ready_created = unsafe { libc::pipe2(ready.as_mut_ptr(), libc::O_CLOEXEC) };
+        #[cfg(target_vendor = "apple")]
+        let ready_created = unsafe { libc::pipe(ready.as_mut_ptr()) };
+        assert_eq!(ready_created, 0, "creating the readiness pipe failed");
+        let ready_read = unsafe { OwnedFd::from_raw_fd(ready[0]) };
+        let ready_write = unsafe { OwnedFd::from_raw_fd(ready[1]) };
+        assert!(
+            set_close_on_exec(&ready_read) && set_close_on_exec(&ready_write),
+            "setting close-on-exec on the readiness pipe failed"
+        );
+        let mut go = [0 as libc::c_int; 2];
+        #[cfg(not(target_vendor = "apple"))]
+        let go_created = unsafe { libc::pipe2(go.as_mut_ptr(), libc::O_CLOEXEC) };
+        #[cfg(target_vendor = "apple")]
+        let go_created = unsafe { libc::pipe(go.as_mut_ptr()) };
+        assert_eq!(go_created, 0, "creating the go pipe failed");
+        let go_read = unsafe { OwnedFd::from_raw_fd(go[0]) };
+        let go_write = unsafe { OwnedFd::from_raw_fd(go[1]) };
+        assert!(
+            set_close_on_exec(&go_read) && set_close_on_exec(&go_write),
+            "setting close-on-exec on the go pipe failed"
+        );
+        let master = move_fd_above(master, 10)?;
+        let slave = move_fd_above(slave, 10)?;
+        let ready_read = move_fd_above(ready_read, 10)?;
+        let ready_write = move_fd_above(ready_write, 10)?;
+        let go_read = move_fd_above(go_read, 10)?;
+        let go_write = move_fd_above(go_write, 10)?;
+        let (master_fd, slave_fd) = (master.as_raw_fd(), slave.as_raw_fd());
+        let (ready_read_fd, ready_write_fd) = (ready_read.as_raw_fd(), ready_write.as_raw_fd());
+        let (go_read_fd, go_write_fd) = (go_read.as_raw_fd(), go_write.as_raw_fd());
+        let exec =
+            JobControlExec::build(mode).ok_or("building the job-control helper exec failed")?;
+        let argv = exec.argv_ptrs();
+        let envp = exec.env_ptrs();
+        let unblock = job_control_unblock_set();
         let first = unsafe { libc::fork() };
         assert!(first >= 0, "forking the session leader failed");
         if first == 0 {
+            // Only async-signal-safe calls between fork and
+            // exec, and never return into test code. Helper
+            // stdout goes to stderr so the libtest startup
+            // banner cannot pollute the outer harness stdout
+            // (for example a JSON format stream); the exit
+            // status stays the success check.
             unsafe {
-                libc::setsid();
-                libc::ioctl(slave, libc::TIOCSCTTY, 0);
+                if libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) < 0
+                    || libc::dup2(slave_fd, JOB_CONTROL_SLAVE_FD) < 0
+                    || libc::dup2(master_fd, JOB_CONTROL_MASTER_FD) < 0
+                    || libc::dup2(ready_read_fd, JOB_CONTROL_READY_READ_FD) < 0
+                    || libc::dup2(ready_write_fd, JOB_CONTROL_READY_WRITE_FD) < 0
+                    || libc::dup2(go_read_fd, JOB_CONTROL_GO_READ_FD) < 0
+                    || libc::dup2(go_write_fd, JOB_CONTROL_GO_WRITE_FD) < 0
+                {
+                    libc::_exit(126);
+                }
+                libc::close(slave_fd);
+                libc::close(master_fd);
+                libc::close(ready_read_fd);
+                libc::close(ready_write_fd);
+                libc::close(go_read_fd);
+                libc::close(go_write_fd);
             }
-            reset_job_control_signals();
+            reset_signals_before_exec(&unblock);
             unsafe {
-                libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+                if let Some(&prog) = argv.first() {
+                    libc::execve(prog, argv.as_ptr(), envp.as_ptr());
+                }
+                libc::_exit(127);
             }
-            let second = unsafe { libc::fork() };
-            assert!(second >= 0, "forking the reader failed");
-            if second == 0 {
-                unsafe {
-                    libc::setpgid(0, 0);
-                    libc::close(ready[0]);
-                    libc::close(master);
+        }
+        // The test process does not use the pipes.
+        drop(ready_read);
+        drop(ready_write);
+        drop(go_read);
+        drop(go_write);
+        // Bound the wait: a helper that never returns must fail
+        // the test instead of hanging the suite. The bound
+        // covers the leader phase budgets (two 5 second stop
+        // waits, the 200 ms cancel settle, the 5 second reader
+        // exit wait) with headroom, so a slow but successful
+        // scenario on a loaded runner is not killed early.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let status = loop {
+            let mut status = 0;
+            let waited = unsafe { libc::waitpid(first, &mut status, libc::WNOHANG) };
+            if waited == first {
+                break status;
+            }
+            if waited < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
                 }
-                reset_job_control_signals();
+                // ECHILD (for example an inherited SIGCHLD
+                // SIG_IGN auto-reaped the helper) or any other
+                // wait failure: the pid is no longer owned, so
+                // never signal it; it may have been reused.
+                return Err(format!(
+                    "the {mode} job-control helper exit status is unavailable: {err}"
+                )
+                .into());
+            }
+            if std::time::Instant::now() >= deadline {
                 unsafe {
-                    libc::dup2(slave, libc::STDIN_FILENO);
+                    libc::kill(first, libc::SIGKILL);
+                    libc::waitpid(first, std::ptr::null_mut(), 0);
                 }
-                let guard = OwnerPromptSigintGuard::install();
+                return Err(format!(
+                    "the {mode} job-control check did not return within 20 seconds"
+                )
+                .into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == JOB_CONTROL_OK,
+            "{failure} (helper exit status {})",
+            if libc::WIFEXITED(status) {
+                libc::WEXITSTATUS(status)
+            } else if libc::WIFSIGNALED(status) {
+                -libc::WTERMSIG(status)
+            } else {
+                -99
+            }
+        );
+        drop(master);
+        drop(slave);
+        Ok(())
+    }
+
+    /// Entry point for the execed job-control helper process.
+    /// Ignored in the ordinary run; the job-control tests exec
+    /// this test binary with --ignored --exact and the mode in
+    /// the environment, so the session leader and the prompt
+    /// reader each run in a fresh process instead of in a
+    /// child forked from the multithreaded test process.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "job-control helper process entry point, execed by the job-control tests"]
+    fn job_control_helper_process() {
+        let mode = std::env::var(JOB_CONTROL_HELPER_ENV).unwrap_or_default();
+        match mode.as_str() {
+            "reader" => job_control_reader_helper(),
+            "leader-cancel" => job_control_leader_helper(true),
+            "leader-resume" => job_control_leader_helper(false),
+            "fd-leak-probe" => job_control_fd_leak_probe(),
+            // A plain --ignored run selects this entry point
+            // with no mode: return normally. The scenario
+            // checks the helper exit status against
+            // JOB_CONTROL_OK, so this cannot pass a scenario.
+            "" => {}
+            _ => assert!(
+                matches!(
+                    mode.as_str(),
+                    "reader" | "leader-cancel" | "leader-resume" | "fd-leak-probe"
+                ),
+                "job_control_helper_process only runs as an execed helper with {JOB_CONTROL_HELPER_ENV} set, got {mode:?}"
+            ),
+        }
+    }
+
+    /// Count the open descriptors below `scan_max` without
+    /// opening anything, so the count itself cannot skew the
+    /// leak probe.
+    #[cfg(unix)]
+    fn count_open_descriptors(scan_max: libc::c_int) -> libc::c_int {
+        let mut count = 0;
+        for fd in 0..scan_max {
+            if unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0 {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// The descriptor-leak probe helper, execed by
+    /// job_control_scenario_closes_descriptors_when_relocation_fails.
+    /// It runs in its own process because lowering
+    /// RLIMIT_NOFILE is process-wide: in the shared test
+    /// process it would race tests running in parallel. It
+    /// first closes every inherited descriptor above stdio,
+    /// so the open count is at most 3 no matter what the
+    /// parent test process had open; the soft limit then
+    /// leaves room for exactly the six descriptors the
+    /// scenario acquires (pty pair, ready pipe, go pipe)
+    /// while staying below the relocation floor of 10, so
+    /// the first relocation must fail. Every acquired
+    /// descriptor has to be closed on that error path.
+    /// Exits JOB_CONTROL_OK when the scenario failed with
+    /// the relocation error and the open count is unchanged,
+    /// 3 otherwise.
+    #[cfg(unix)]
+    fn job_control_fd_leak_probe() -> ! {
+        let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0,
+            "reading RLIMIT_NOFILE failed"
+        );
+        let scan_max = limit.rlim_cur.min(65536) as libc::c_int;
+        for fd in 3..scan_max {
+            if unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0 {
                 unsafe {
-                    let byte = [1u8];
-                    libc::write(ready[1], byte.as_ptr().cast(), 1);
-                    libc::close(ready[1]);
-                }
-                // The shipped prompt path: the cancellable
-                // blocking reader on inherited stdin, so a
-                // regression in its job-control stop or
-                // cancellation fails this test, not just the
-                // poll-path fixtures.
-                let outcome = guard.read_line_blocking(libc::STDIN_FILENO, Vec::new());
-                let code = match outcome {
-                    Ok(Some(line)) => {
-                        if line == "15550100009\n" {
-                            0
-                        } else {
-                            3
-                        }
-                    }
-                    Ok(None) => 5,
-                    Err(_) => 4,
-                };
-                unsafe {
-                    libc::_exit(code as libc::c_int);
+                    libc::close(fd);
                 }
             }
+        }
+        let before = count_open_descriptors(scan_max);
+        limit.rlim_cur = (before + 6) as libc::rlim_t;
+        assert_eq!(
+            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) },
+            0,
+            "lowering RLIMIT_NOFILE failed"
+        );
+        let result = run_job_control_scenario("leader-resume", "fd leak probe");
+        let after = count_open_descriptors(scan_max);
+        let relocation_failed = match &result {
+            Err(error) => error.to_string().contains("moving descriptor"),
+            Ok(()) => false,
+        };
+        eprintln!(
+            "fd leak probe: before={before} after={after} relocation_failed={relocation_failed}"
+        );
+        let ok = relocation_failed && after == before;
+        unsafe {
+            libc::_exit(if ok { JOB_CONTROL_OK } else { 3 });
+        }
+    }
+
+    /// A relocation failure partway through scenario setup
+    /// must close every descriptor acquired so far, not leak
+    /// the ones not yet relocated into later tests. The probe
+    /// runs in an execed helper (see job_control_fd_leak_probe)
+    /// so its RLIMIT_NOFILE change cannot race parallel tests.
+    #[cfg(unix)]
+    #[test]
+    fn job_control_scenario_closes_descriptors_when_relocation_fails() -> TestResult {
+        let exe = std::env::current_exe()?;
+        let output = std::process::Command::new(exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "tests::job_control_helper_process",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(JOB_CONTROL_HELPER_ENV, "fd-leak-probe")
+            .output()?;
+        assert_eq!(
+            output.status.code(),
+            Some(JOB_CONTROL_OK),
+            "descriptor leak probe failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    /// The reader helper: the shipped prompt path, the
+    /// cancellable blocking reader on inherited stdin, so a
+    /// regression in its job-control stop or cancellation
+    /// fails the job-control tests, not just the poll-path
+    /// fixtures. Exits JOB_CONTROL_OK for the typed line, 5
+    /// for a SIGINT cancellation, 3 for a wrong line, 4 for a
+    /// read error.
+    #[cfg(unix)]
+    fn job_control_reader_helper() -> ! {
+        reset_job_control_signals();
+        reset_sigint_to_default();
+        let guard = OwnerPromptSigintGuard::install();
+        // Signal readiness only once the guard is installed,
+        // then wait for the leader's go byte before reading
+        // the terminal: the leader sends it only after
+        // foregrounding this process group, so the first
+        // terminal read cannot stop with SIGTTIN before the
+        // foreground handoff and pass the background stop
+        // assertion for the wrong reason.
+        unsafe {
+            let byte = [1u8];
+            libc::write(JOB_CONTROL_READER_READY_FD, byte.as_ptr().cast(), 1);
+            libc::close(JOB_CONTROL_READER_READY_FD);
+            let mut go = [0u8; 1];
+            if libc::read(JOB_CONTROL_READER_GO_FD, go.as_mut_ptr().cast(), 1) != 1 {
+                libc::_exit(1);
+            }
+            libc::close(JOB_CONTROL_READER_GO_FD);
+        }
+        let outcome = guard.read_line_blocking(libc::STDIN_FILENO, Vec::new());
+        let code = match outcome {
+            Ok(Some(line)) => {
+                if line == "15550100009\n" {
+                    JOB_CONTROL_OK
+                } else {
+                    3
+                }
+            }
+            Ok(None) => 5,
+            Err(_) => 4,
+        };
+        unsafe {
+            libc::_exit(code);
+        }
+    }
+
+    /// Wait up to five seconds for the reader to exit with
+    /// `expected`, killing it only if it is still running at
+    /// the deadline: a reader that already exited is reaped
+    /// by the wait, and its PID must never be signalled.
+    #[cfg(unix)]
+    fn wait_for_reader_exit(pid: libc::pid_t, expected: libc::c_int) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut status = 0;
+        let mut reaped = false;
+        let ok = loop {
+            let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            if waited == pid {
+                reaped = true;
+                break libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == expected;
+            }
+            if waited < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                // ECHILD or any other wait failure: the pid is
+                // no longer owned, so do not signal it below.
+                reaped = true;
+                break false;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        if !reaped {
             unsafe {
-                libc::setpgid(second, second);
-                libc::tcsetpgrp(slave, second);
-                libc::close(ready[1]);
+                libc::kill(pid, libc::SIGKILL);
+                libc::waitpid(pid, std::ptr::null_mut(), 0);
             }
-            let mut byte = [0u8; 1];
-            let read = unsafe { libc::read(ready[0], byte.as_mut_ptr().cast(), 1) };
+        }
+        ok
+    }
+
+    /// The session leader helper: takes the pty as its
+    /// controlling terminal, execs the reader helper in its
+    /// own process group so the group is not orphaned (an
+    /// orphaned background group gets EIO on a terminal read
+    /// instead of the SIGTTIN stop), foregrounds it, stops it
+    /// with SIGTSTP at a known point (the Ctrl-Z half of the
+    /// sequence), moves it to the background, resumes it, and
+    /// requires the SIGTTIN stop. Then, for the cancel
+    /// scenario, it
+    /// foregrounds the reader again and cancels it with
+    /// SIGINT; for the resume scenario it foregrounds the
+    /// reader and types the line, which must still reach
+    /// confirmation.
+    #[cfg(unix)]
+    fn job_control_leader_helper(cancel: bool) -> ! {
+        reset_job_control_signals();
+        reset_sigint_to_default();
+        let slave = JOB_CONTROL_SLAVE_FD;
+        let master = JOB_CONTROL_MASTER_FD;
+        let ready_read = JOB_CONTROL_READY_READ_FD;
+        let ready_write = JOB_CONTROL_READY_WRITE_FD;
+        let go_read = JOB_CONTROL_GO_READ_FD;
+        let go_write = JOB_CONTROL_GO_WRITE_FD;
+        unsafe {
+            if libc::setsid() < 0 || libc::ioctl(slave, libc::TIOCSCTTY, 0) != 0 {
+                libc::_exit(1);
+            }
+            // Ignore SIGTTOU so restoring the foreground group
+            // later, while this group is in the background,
+            // does not stop this process. The reader resets it
+            // to the default before exec.
+            libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+        }
+        let Some(exec) = JobControlExec::build("reader") else {
             unsafe {
-                libc::close(ready[0]);
+                libc::_exit(1);
             }
-            if read != 1 {
+        };
+        let argv = exec.argv_ptrs();
+        let envp = exec.env_ptrs();
+        let unblock = job_control_unblock_set();
+        let second = unsafe { libc::fork() };
+        if second < 0 {
+            unsafe {
+                libc::_exit(1);
+            }
+        }
+        if second == 0 {
+            // Only async-signal-safe calls between fork and
+            // exec, and never return into test code.
+            unsafe {
+                libc::setpgid(0, 0);
+                if libc::dup2(slave, libc::STDIN_FILENO) < 0
+                    || libc::dup2(ready_write, JOB_CONTROL_READER_READY_FD) < 0
+                    || libc::dup2(go_read, JOB_CONTROL_READER_GO_FD) < 0
+                {
+                    libc::_exit(126);
+                }
+                // Slots 3 and 4 now hold the readiness and go
+                // pipe ends, so only the original descriptors
+                // above them close here.
+                libc::close(ready_read);
+                libc::close(ready_write);
+                libc::close(go_read);
+                libc::close(go_write);
+            }
+            reset_signals_before_exec(&unblock);
+            unsafe {
+                if let Some(&prog) = argv.first() {
+                    libc::execve(prog, argv.as_ptr(), envp.as_ptr());
+                }
+                libc::_exit(127);
+            }
+        }
+        unsafe {
+            libc::setpgid(second, second);
+            libc::tcsetpgrp(slave, second);
+            libc::close(ready_write);
+            libc::close(go_read);
+        }
+        let mut byte = [0u8; 1];
+        let read = unsafe { libc::read(ready_read, byte.as_mut_ptr().cast(), 1) };
+        unsafe {
+            libc::close(ready_read);
+        }
+        if read != 1 {
+            unsafe {
+                libc::kill(second, libc::SIGKILL);
+                libc::waitpid(second, std::ptr::null_mut(), 0);
+                libc::_exit(1);
+            }
+        }
+        // Release the reader to read the terminal, now that
+        // its group is in the foreground, then stop it with
+        // SIGTSTP at a known point: without the stop, a read
+        // that blocked while still in the foreground might
+        // never take the SIGTTIN stop once backgrounded, and
+        // the scenario would flake on scheduling instead of
+        // testing the backgrounded read.
+        unsafe {
+            let byte = [1u8];
+            libc::write(go_write, byte.as_ptr().cast(), 1);
+            libc::close(go_write);
+            libc::kill(second, libc::SIGTSTP);
+        }
+        match wait_for_stop(second, libc::SIGTSTP, 5) {
+            StopOutcome::Stopped => {}
+            StopOutcome::Reaped => unsafe {
+                libc::_exit(1);
+            },
+            StopOutcome::Timeout => unsafe {
+                libc::kill(second, libc::SIGKILL);
+                libc::waitpid(second, std::ptr::null_mut(), 0);
+                libc::_exit(1);
+            },
+        }
+        // Move the terminal foreground group back to this
+        // group and resume the reader in the background (the
+        // `bg` half of the sequence). Its read must stop with
+        // SIGTTIN instead of polling until input arrives.
+        unsafe {
+            libc::tcsetpgrp(slave, libc::getpgrp());
+            libc::kill(second, libc::SIGCONT);
+        }
+        match wait_for_stop(second, libc::SIGTTIN, 5) {
+            StopOutcome::Stopped => {}
+            StopOutcome::Reaped => {
+                // The reader exited before the stop: it is
+                // already reaped, so its PID must not be
+                // signalled. Report the unexpected exit.
                 unsafe {
-                    libc::kill(second, libc::SIGKILL);
-                    libc::waitpid(second, std::ptr::null_mut(), 0);
                     libc::_exit(1);
                 }
             }
-            unsafe {
-                libc::tcsetpgrp(slave, libc::getpgrp());
-            }
-            match wait_for_stop(second, libc::SIGTTIN, 5) {
-                StopOutcome::Stopped => {}
-                StopOutcome::Reaped => {
-                    // The reader exited before the stop: it is
-                    // already reaped, so its PID must not be
-                    // signalled. Report the unexpected exit.
-                    unsafe {
-                        libc::_exit(1);
-                    }
-                }
-                StopOutcome::Timeout => unsafe {
-                    libc::kill(second, libc::SIGKILL);
-                    libc::waitpid(second, std::ptr::null_mut(), 0);
-                    libc::_exit(1);
-                },
-            }
+            StopOutcome::Timeout => unsafe {
+                // The reader kept polling instead of stopping:
+                // the foreground recheck is missing.
+                libc::kill(second, libc::SIGKILL);
+                libc::waitpid(second, std::ptr::null_mut(), 0);
+                libc::_exit(1);
+            },
+        }
+        let expected = if cancel {
             // Foreground the reader again and resume it, then
             // cancel it: the blocked read must notice the
             // recorded SIGINT and return None without input.
@@ -9722,64 +10293,44 @@ mod tests {
             unsafe {
                 libc::kill(second, libc::SIGINT);
             }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let mut status = 0;
-            // Track reaping separately from the exit code: a
-            // reader that exited with the wrong status is
-            // already reaped, and its PID must not be signalled
-            // (the OS may have reused it). Only a reader still
-            // running at the deadline gets SIGKILL.
-            let mut reaped = false;
-            let cancelled = loop {
-                let waited = unsafe { libc::waitpid(second, &mut status, libc::WNOHANG) };
-                if waited == second {
-                    reaped = true;
-                    break libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 5;
-                }
-                if waited < 0 || std::time::Instant::now() >= deadline {
-                    break false;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            };
+            5
+        } else {
+            // Foreground the reader again and resume it: the
+            // blocked read restarts, and the typed line must
+            // still reach confirmation.
+            let typed = "15550100009\n";
             unsafe {
-                if !reaped {
-                    libc::kill(second, libc::SIGKILL);
-                    libc::waitpid(second, std::ptr::null_mut(), 0);
-                }
-                libc::_exit(if cancelled { 0 } else { 2 });
+                libc::tcsetpgrp(slave, second);
+                libc::kill(second, libc::SIGCONT);
+                libc::write(master, typed.as_ptr().cast(), typed.len());
             }
-        }
-        unsafe {
-            libc::close(ready[0]);
-            libc::close(ready[1]);
-        }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let status = loop {
-            let mut status = 0;
-            let waited = unsafe { libc::waitpid(first, &mut status, libc::WNOHANG) };
-            if waited == first {
-                break status;
-            }
-            if waited < 0 || std::time::Instant::now() >= deadline {
-                unsafe {
-                    libc::kill(first, libc::SIGKILL);
-                    libc::waitpid(first, std::ptr::null_mut(), 0);
-                    libc::close(master);
-                    libc::close(slave);
-                }
-                return Err("the background-cancel check did not return within 10 seconds".into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            JOB_CONTROL_OK
         };
-        assert!(
-            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-            "a foregrounded backgrounded prompt must cancel on SIGINT without input"
-        );
+        let ok = wait_for_reader_exit(second, expected);
         unsafe {
-            libc::close(master);
-            libc::close(slave);
+            libc::_exit(if ok { JOB_CONTROL_OK } else { 2 });
         }
-        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_read_cancels_after_foregrounding_a_backgrounded_job() -> TestResult {
+        // The background branch must stay cancellable: once
+        // the job is foregrounded again, its blocking read
+        // waits for input, and a Ctrl-C recorded then must
+        // cancel the prompt without waiting for a typed line.
+        // A direct blocking read on the waiting thread would
+        // not notice the wake pipe, so the denial audit would
+        // wait for another input event. The scenario runs in
+        // execed helper processes (see
+        // run_job_control_scenario): the session leader moves
+        // the reader to the background while it runs, requires
+        // the SIGTTIN stop, foregrounds it again, and cancels
+        // it with SIGINT.
+        run_job_control_scenario(
+            "leader-cancel",
+            "a foregrounded backgrounded prompt must cancel on SIGINT without input",
+        )
     }
 
     #[cfg(unix)]
@@ -10114,235 +10665,15 @@ mod tests {
         // triggers the normal terminal-input stop; when the
         // job is foregrounded again the read restarts and
         // the typed line still reaches confirmation. The
-        // test moves the job to the background while it is
-        // running, which is the `bg` half of the sequence.
-        // Fork twice: the first child becomes a session
-        // leader and takes the pty as its controlling
-        // terminal; the second child joins its own process
-        // group and reads in the foreground, is moved to
-        // the background while running, and must stop with
-        // SIGTTIN. The reader needs its own group: a group
-        // whose only parent is in the same group is
-        // orphaned, and an orphaned background group gets
-        // EIO on a terminal read instead of the SIGTTIN
-        // stop. The children only call syscalls and exit,
-        // so no locks or allocator state from the test
-        // process can be observed after the fork.
-        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reset_sigint_to_default();
-        reset_job_control_signals();
-        let mut master = 0;
-        let mut slave = 0;
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            },
-            0,
-            "creating the test pty failed"
-        );
-        // A readiness pipe: the reader writes one byte just
-        // before entering the poll loop, so the session
-        // leader knows it is ready before moving it to the
-        // background.
-        let mut ready = [0 as libc::c_int; 2];
-        assert_eq!(
-            unsafe { libc::pipe(ready.as_mut_ptr()) },
-            0,
-            "creating the readiness pipe failed"
-        );
-        let first = unsafe { libc::fork() };
-        assert!(first >= 0, "forking the session leader failed");
-        if first == 0 {
-            // First child: a new session, with the pty as its
-            // controlling terminal. Its process group becomes
-            // the pty's foreground group.
-            unsafe {
-                libc::setsid();
-                libc::ioctl(slave, libc::TIOCSCTTY, 0);
-            }
-            reset_job_control_signals();
-            // Ignore SIGTTOU so restoring the foreground
-            // group later, while this group is in the
-            // background, does not stop this child.
-            unsafe {
-                libc::signal(libc::SIGTTOU, libc::SIG_IGN);
-            }
-            let second = unsafe { libc::fork() };
-            assert!(second >= 0, "forking the reader failed");
-            if second == 0 {
-                // Second child: the reader, in its own
-                // process group so the group is not orphaned.
-                // The job-control signals must stop it: reset
-                // them here too, so the child does not inherit
-                // an ignored or blocked disposition from the
-                // test harness.
-                unsafe {
-                    libc::setpgid(0, 0);
-                    libc::close(ready[0]);
-                    libc::close(master);
-                }
-                reset_job_control_signals();
-                // Read stdin from the terminal itself (dup the
-                // slave onto fd 0) and drive the shipped
-                // blocking reader on it, so a regression in
-                // its job-control stop fails this test, not
-                // just the poll-path fixtures.
-                unsafe {
-                    libc::dup2(slave, libc::STDIN_FILENO);
-                }
-                let guard = OwnerPromptSigintGuard::install();
-                // Signal readiness, then enter the blocking read.
-                unsafe {
-                    let byte = [1u8];
-                    libc::write(ready[1], byte.as_ptr().cast(), 1);
-                    libc::close(ready[1]);
-                }
-                let outcome = guard.read_line_blocking(libc::STDIN_FILENO, Vec::new());
-                let code = match outcome {
-                    Ok(Some(line)) => {
-                        if line == "15550100009\n" {
-                            0
-                        } else {
-                            3
-                        }
-                    }
-                    Ok(None) => 5,
-                    Err(_) => 4,
-                };
-                unsafe {
-                    libc::_exit(code as libc::c_int);
-                }
-            }
-            // First child: put the reader in its own group
-            // and foreground it, wait until it is about to
-            // read, then move the terminal's foreground group
-            // back to this group, so the reader is in the
-            // background while running. It must stop with
-            // SIGTTIN, instead of polling until input arrives.
-            unsafe {
-                libc::setpgid(second, second);
-                libc::tcsetpgrp(slave, second);
-                libc::close(ready[1]);
-            }
-            let mut byte = [0u8; 1];
-            let read = unsafe { libc::read(ready[0], byte.as_mut_ptr().cast(), 1) };
-            unsafe {
-                libc::close(ready[0]);
-            }
-            if read != 1 {
-                unsafe {
-                    libc::kill(second, libc::SIGKILL);
-                    libc::waitpid(second, std::ptr::null_mut(), 0);
-                    libc::_exit(1);
-                }
-            }
-            unsafe {
-                libc::tcsetpgrp(slave, libc::getpgrp());
-            }
-            match wait_for_stop(second, libc::SIGTTIN, 5) {
-                StopOutcome::Stopped => {}
-                StopOutcome::Reaped => {
-                    // The reader exited before the stop: it is
-                    // already reaped, so its PID must not be
-                    // signalled. Report the unexpected exit.
-                    unsafe {
-                        libc::_exit(1);
-                    }
-                }
-                StopOutcome::Timeout => unsafe {
-                    // The reader kept polling instead of
-                    // stopping: the foreground recheck is
-                    // missing. Clean up and fail.
-                    libc::kill(second, libc::SIGKILL);
-                    libc::waitpid(second, std::ptr::null_mut(), 0);
-                    libc::_exit(1);
-                },
-            }
-            // Foreground the reader again and resume it: the
-            // blocked read restarts, and the typed line must
-            // still reach confirmation.
-            let typed = "15550100009\n";
-            unsafe {
-                libc::tcsetpgrp(slave, second);
-                libc::kill(second, libc::SIGCONT);
-                libc::write(master, typed.as_ptr().cast(), typed.len());
-            }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let mut status = 0;
-            // Track reaping separately from the exit code: a
-            // reader that exited with the wrong status is
-            // already reaped, and its PID must not be signalled
-            // (the OS may have reused it). Only a reader still
-            // running at the deadline gets SIGKILL.
-            let mut reaped = false;
-            let exited = loop {
-                let waited = unsafe { libc::waitpid(second, &mut status, libc::WNOHANG) };
-                if waited == second {
-                    reaped = true;
-                    break libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
-                }
-                if waited < 0 || std::time::Instant::now() >= deadline {
-                    break false;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            };
-            unsafe {
-                if !reaped {
-                    libc::kill(second, libc::SIGKILL);
-                    libc::waitpid(second, std::ptr::null_mut(), 0);
-                }
-                libc::_exit(if exited { 0 } else { 2 });
-            }
-        }
-        // The test process does not use the readiness pipe.
-        unsafe {
-            libc::close(ready[0]);
-            libc::close(ready[1]);
-        }
-        // Bound the wait: a child that never returns must fail
-        // the test instead of hanging the suite.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let status = loop {
-            let mut status = 0;
-            let waited = unsafe { libc::waitpid(first, &mut status, libc::WNOHANG) };
-            if waited == first {
-                break status;
-            }
-            if waited < 0 || std::time::Instant::now() >= deadline {
-                unsafe {
-                    libc::kill(first, libc::SIGKILL);
-                    libc::waitpid(first, std::ptr::null_mut(), 0);
-                    libc::close(master);
-                    libc::close(slave);
-                }
-                return Err("the background-resume check did not return within 10 seconds".into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        };
-        assert!(
-            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
-            "a prompt resumed in the background must stop with SIGTTIN and still read the line once foregrounded (first child exit status {})",
-            if libc::WIFEXITED(status) {
-                libc::WEXITSTATUS(status)
-            } else if libc::WIFSIGNALED(status) {
-                -libc::WTERMSIG(status)
-            } else {
-                -99
-            }
-        );
-        unsafe {
-            libc::close(master);
-            libc::close(slave);
-        }
-        Ok(())
+        // scenario runs in execed helper processes (see
+        // run_job_control_scenario): the session leader moves
+        // the reader to the background while it runs, which is
+        // the `bg` half of the sequence, requires the SIGTTIN
+        // stop, then foregrounds it and types the line.
+        run_job_control_scenario(
+            "leader-resume",
+            "a prompt resumed in the background must stop with SIGTTIN and still read the line once foregrounded",
+        )
     }
 
     #[cfg(unix)]
