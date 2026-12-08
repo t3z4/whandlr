@@ -2374,6 +2374,14 @@ impl Daemon {
                 dir.display()
             )));
         }
+        // Record the purge outside the directory before probing
+        // the lock or deleting anything, and abort if the record
+        // cannot be written: actors acquiring the lock after the
+        // probe then observe the quarantine, and a failed or
+        // interrupted purge keeps the id out of session creation
+        // until cleanup finishes.
+        let (purge_record, purge_record_created) =
+            write_retained_purge_record(&self.cfg.data_dir, id)?;
         // Verified release of the previous actor's directory
         // lock: a keep-dir removal can drop the row after a
         // bounded stop wait even if the actor has not joined, and
@@ -2389,7 +2397,7 @@ impl Daemon {
         // in that case, so the stalled actor fails its own lock
         // attempt instead of recreating the directory after the
         // purge reports success.
-        let _dir_lock = {
+        let lock_probe = || -> Result<Option<std::fs::File>, SessionError> {
             // A retained directory can be non-writable, which
             // denies the write open of an existing lock file:
             // fall back to a guarded read-only open, which can
@@ -2429,15 +2437,19 @@ impl Daemon {
                     ))
                 })?;
             }
-            file
+            Ok(file)
         };
-        // Record the purge outside the directory before deletion
-        // begins, and abort if the record cannot be written: a
-        // failed or interrupted purge then keeps the id out of
-        // session creation until cleanup finishes, even when the
-        // directory itself refuses the in-directory marker.
-        let (purge_record, purge_record_created) =
-            write_retained_purge_record(&self.cfg.data_dir, id)?;
+        let _dir_lock = match lock_probe() {
+            Ok(lock) => lock,
+            Err(err) => {
+                // The purge never started: release a record this
+                // attempt created, keep a pre-existing one.
+                if purge_record_created {
+                    let _ = clear_retained_purge_record(&purge_record);
+                }
+                return Err(err);
+            }
+        };
         if let Err(err) = self.store.append_audit(&audit_entry(caller)) {
             // Nothing was deleted and no audit row exists: clear
             // a record this attempt created so the id is not
