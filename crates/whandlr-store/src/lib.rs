@@ -1208,6 +1208,21 @@ fn refusal_is_unproven_only(
 
 /// One edit retained against an unproven fallback row, waiting
 /// for the original to arbitrate between the claimants.
+/// A losing provisional merge copy read for claim retention:
+/// id, sender, direction, body, kind, media, media provenance,
+/// edit key, and body edit id.
+type LosingProvisionalCopy = (
+    String,
+    String,
+    i64,
+    Option<String>,
+    String,
+    Option<String>,
+    i64,
+    i64,
+    Option<String>,
+);
+
 struct UnprovenEditClaim {
     target_id: String,
     sender_jid: String,
@@ -1523,17 +1538,7 @@ fn merge_lid_thread(
     // claims against it stay: they move below and are
     // arbitrated against the proven original.
     {
-        let losing: Vec<(
-            String,
-            String,
-            i64,
-            Option<String>,
-            String,
-            Option<String>,
-            i64,
-            i64,
-            Option<String>,
-        )> = {
+        let losing: Vec<LosingProvisionalCopy> = {
             let mut stmt = tx.prepare(
                 "SELECT m.id, m.sender_jid, m.is_from_me, m.body, m.kind, \
                         m.media_json, m.media_from_edit, m.edit_ts, m.body_edit_id \
@@ -3335,7 +3340,11 @@ fn merge_lid_thread(
             std::collections::HashMap::new();
         for claim in &claims {
             match group_index.get(claim.target_id.as_str()) {
-                Some(&index) => groups[index].1.push(claim),
+                Some(&index) => {
+                    if let Some(group) = groups.get_mut(index) {
+                        group.1.push(claim);
+                    }
+                }
                 None => {
                     group_index.insert(claim.target_id.as_str(), groups.len());
                     groups.push((claim.target_id.clone(), vec![claim]));
