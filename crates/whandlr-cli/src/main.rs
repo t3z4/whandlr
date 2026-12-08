@@ -9420,9 +9420,10 @@ mod tests {
     }
 
     /// Fixed descriptor numbers the execed job-control session
-    /// leader receives its pty pair and readiness pipe on. The
-    /// reader helper reuses slot 3 for the readiness pipe write
-    /// end, with the terminal on stdin.
+    /// leader receives its pty pair, readiness pipe, and go
+    /// pipe on. The reader helper reuses slot 3 for the
+    /// readiness pipe write end and slot 4 for the go pipe
+    /// read end, with the terminal on stdin.
     #[cfg(unix)]
     const JOB_CONTROL_SLAVE_FD: libc::c_int = 3;
     #[cfg(unix)]
@@ -9432,7 +9433,14 @@ mod tests {
     #[cfg(unix)]
     const JOB_CONTROL_READY_WRITE_FD: libc::c_int = 6;
     #[cfg(unix)]
+    #[cfg(unix)]
+    const JOB_CONTROL_GO_READ_FD: libc::c_int = 7;
+    #[cfg(unix)]
+    const JOB_CONTROL_GO_WRITE_FD: libc::c_int = 8;
+    #[cfg(unix)]
     const JOB_CONTROL_READER_READY_FD: libc::c_int = 3;
+    #[cfg(unix)]
+    const JOB_CONTROL_READER_GO_FD: libc::c_int = 4;
     #[cfg(unix)]
     const JOB_CONTROL_HELPER_ENV: &str = "WHANDLR_JOB_CONTROL_HELPER";
     /// Success code for the helper processes, distinct from the
@@ -9544,17 +9552,18 @@ mod tests {
     /// clobbering another descriptor it still needs.
     #[cfg(unix)]
     fn move_fd_above(
-        fd: libc::c_int,
+        fd: std::os::fd::OwnedFd,
         min: libc::c_int,
-    ) -> Result<libc::c_int, Box<dyn std::error::Error>> {
-        let moved = unsafe { libc::fcntl(fd, libc::F_DUPFD, min) };
+    ) -> Result<std::os::fd::OwnedFd, Box<dyn std::error::Error>> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let raw = fd.as_raw_fd();
+        let moved = unsafe { libc::fcntl(raw, libc::F_DUPFD, min) };
         if moved < 0 {
-            return Err(format!("moving descriptor {fd} above {min} failed").into());
+            return Err(format!("moving descriptor {raw} above {min} failed").into());
         }
-        unsafe {
-            libc::close(fd);
-        }
-        Ok(moved)
+        // The original descriptor closes when `fd` drops at
+        // the end of this function.
+        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(moved) })
     }
 
     /// Run one job-control scenario in a fresh helper process.
@@ -9590,11 +9599,27 @@ mod tests {
             0,
             "creating the readiness pipe failed"
         );
+        let mut go = [0 as libc::c_int; 2];
+        assert_eq!(
+            unsafe { libc::pipe(go.as_mut_ptr()) },
+            0,
+            "creating the go pipe failed"
+        );
         let [ready_read, ready_write] = ready;
-        let master = move_fd_above(master, 10)?;
-        let slave = move_fd_above(slave, 10)?;
-        let ready_read = move_fd_above(ready_read, 10)?;
-        let ready_write = move_fd_above(ready_write, 10)?;
+        let [go_read, go_write] = go;
+        // Own every descriptor from acquisition, so a setup
+        // failure or a status assertion panic closes them all
+        // instead of leaking them into later tests.
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        let master = move_fd_above(unsafe { OwnedFd::from_raw_fd(master) }, 10)?;
+        let slave = move_fd_above(unsafe { OwnedFd::from_raw_fd(slave) }, 10)?;
+        let ready_read = move_fd_above(unsafe { OwnedFd::from_raw_fd(ready_read) }, 10)?;
+        let ready_write = move_fd_above(unsafe { OwnedFd::from_raw_fd(ready_write) }, 10)?;
+        let go_read = move_fd_above(unsafe { OwnedFd::from_raw_fd(go_read) }, 10)?;
+        let go_write = move_fd_above(unsafe { OwnedFd::from_raw_fd(go_write) }, 10)?;
+        let (master_fd, slave_fd) = (master.as_raw_fd(), slave.as_raw_fd());
+        let (ready_read_fd, ready_write_fd) = (ready_read.as_raw_fd(), ready_write.as_raw_fd());
+        let (go_read_fd, go_write_fd) = (go_read.as_raw_fd(), go_write.as_raw_fd());
         let exec =
             JobControlExec::build(mode).ok_or("building the job-control helper exec failed")?;
         let argv = exec.argv_ptrs();
@@ -9606,17 +9631,21 @@ mod tests {
             // Only async-signal-safe calls between fork and
             // exec, and never return into test code.
             unsafe {
-                if libc::dup2(slave, JOB_CONTROL_SLAVE_FD) < 0
-                    || libc::dup2(master, JOB_CONTROL_MASTER_FD) < 0
-                    || libc::dup2(ready_read, JOB_CONTROL_READY_READ_FD) < 0
-                    || libc::dup2(ready_write, JOB_CONTROL_READY_WRITE_FD) < 0
+                if libc::dup2(slave_fd, JOB_CONTROL_SLAVE_FD) < 0
+                    || libc::dup2(master_fd, JOB_CONTROL_MASTER_FD) < 0
+                    || libc::dup2(ready_read_fd, JOB_CONTROL_READY_READ_FD) < 0
+                    || libc::dup2(ready_write_fd, JOB_CONTROL_READY_WRITE_FD) < 0
+                    || libc::dup2(go_read_fd, JOB_CONTROL_GO_READ_FD) < 0
+                    || libc::dup2(go_write_fd, JOB_CONTROL_GO_WRITE_FD) < 0
                 {
                     libc::_exit(126);
                 }
-                libc::close(slave);
-                libc::close(master);
-                libc::close(ready_read);
-                libc::close(ready_write);
+                libc::close(slave_fd);
+                libc::close(master_fd);
+                libc::close(ready_read_fd);
+                libc::close(ready_write_fd);
+                libc::close(go_read_fd);
+                libc::close(go_write_fd);
             }
             reset_signals_before_exec(&unblock);
             unsafe {
@@ -9626,11 +9655,11 @@ mod tests {
                 libc::_exit(127);
             }
         }
-        // The test process does not use the readiness pipe.
-        unsafe {
-            libc::close(ready_read);
-            libc::close(ready_write);
-        }
+        // The test process does not use the pipes.
+        drop(ready_read);
+        drop(ready_write);
+        drop(go_read);
+        drop(go_write);
         // Bound the wait: a helper that never returns must fail
         // the test instead of hanging the suite.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -9644,8 +9673,6 @@ mod tests {
                 unsafe {
                     libc::kill(first, libc::SIGKILL);
                     libc::waitpid(first, std::ptr::null_mut(), 0);
-                    libc::close(master);
-                    libc::close(slave);
                 }
                 return Err(format!(
                     "the {mode} job-control check did not return within 10 seconds"
@@ -9665,10 +9692,8 @@ mod tests {
                 -99
             }
         );
-        unsafe {
-            libc::close(master);
-            libc::close(slave);
-        }
+        drop(master);
+        drop(slave);
         Ok(())
     }
 
@@ -9687,6 +9712,11 @@ mod tests {
             "reader" => job_control_reader_helper(),
             "leader-cancel" => job_control_leader_helper(true),
             "leader-resume" => job_control_leader_helper(false),
+            // A plain --ignored run selects this entry point
+            // with no mode: return normally. The scenario
+            // checks the helper exit status against
+            // JOB_CONTROL_OK, so this cannot pass a scenario.
+            "" => {}
             _ => assert!(
                 matches!(mode.as_str(), "reader" | "leader-cancel" | "leader-resume"),
                 "job_control_helper_process only runs as an execed helper with {JOB_CONTROL_HELPER_ENV} set, got {mode:?}"
@@ -9707,12 +9737,21 @@ mod tests {
         reset_sigint_to_default();
         let guard = OwnerPromptSigintGuard::install();
         // Signal readiness only once the guard is installed,
-        // so the leader backgrounds a reader that is about to
-        // block in the read, as the forked reader did.
+        // then wait for the leader's go byte before reading
+        // the terminal: the leader sends it only after
+        // foregrounding this process group, so the first
+        // terminal read cannot stop with SIGTTIN before the
+        // foreground handoff and pass the background stop
+        // assertion for the wrong reason.
         unsafe {
             let byte = [1u8];
             libc::write(JOB_CONTROL_READER_READY_FD, byte.as_ptr().cast(), 1);
             libc::close(JOB_CONTROL_READER_READY_FD);
+            let mut go = [0u8; 1];
+            if libc::read(JOB_CONTROL_READER_GO_FD, go.as_mut_ptr().cast(), 1) != 1 {
+                libc::_exit(1);
+            }
+            libc::close(JOB_CONTROL_READER_GO_FD);
         }
         let outcome = guard.read_line_blocking(libc::STDIN_FILENO, Vec::new());
         let code = match outcome {
@@ -9764,9 +9803,11 @@ mod tests {
     /// controlling terminal, execs the reader helper in its
     /// own process group so the group is not orphaned (an
     /// orphaned background group gets EIO on a terminal read
-    /// instead of the SIGTTIN stop), foregrounds it, moves it
-    /// to the background while it runs, and requires the
-    /// SIGTTIN stop. Then, for the cancel scenario, it
+    /// instead of the SIGTTIN stop), foregrounds it, stops it
+    /// with SIGTSTP at a known point (the Ctrl-Z half of the
+    /// sequence), moves it to the background, resumes it, and
+    /// requires the SIGTTIN stop. Then, for the cancel
+    /// scenario, it
     /// foregrounds the reader again and cancels it with
     /// SIGINT; for the resume scenario it foregrounds the
     /// reader and types the line, which must still reach
@@ -9779,6 +9820,8 @@ mod tests {
         let master = JOB_CONTROL_MASTER_FD;
         let ready_read = JOB_CONTROL_READY_READ_FD;
         let ready_write = JOB_CONTROL_READY_WRITE_FD;
+        let go_read = JOB_CONTROL_GO_READ_FD;
+        let go_write = JOB_CONTROL_GO_WRITE_FD;
         unsafe {
             if libc::setsid() < 0 || libc::ioctl(slave, libc::TIOCSCTTY, 0) != 0 {
                 libc::_exit(1);
@@ -9810,12 +9853,15 @@ mod tests {
                 libc::setpgid(0, 0);
                 if libc::dup2(slave, libc::STDIN_FILENO) < 0
                     || libc::dup2(ready_write, JOB_CONTROL_READER_READY_FD) < 0
+                    || libc::dup2(go_read, JOB_CONTROL_READER_GO_FD) < 0
                 {
                     libc::_exit(126);
                 }
                 libc::close(master);
                 libc::close(ready_read);
                 libc::close(ready_write);
+                libc::close(go_read);
+                libc::close(go_write);
             }
             reset_signals_before_exec(&unblock);
             unsafe {
@@ -9829,6 +9875,7 @@ mod tests {
             libc::setpgid(second, second);
             libc::tcsetpgrp(slave, second);
             libc::close(ready_write);
+            libc::close(go_read);
         }
         let mut byte = [0u8; 1];
         let read = unsafe { libc::read(ready_read, byte.as_mut_ptr().cast(), 1) };
@@ -9842,12 +9889,37 @@ mod tests {
                 libc::_exit(1);
             }
         }
+        // Release the reader to read the terminal, now that
+        // its group is in the foreground, then stop it with
+        // SIGTSTP at a known point: without the stop, a read
+        // that blocked while still in the foreground might
+        // never take the SIGTTIN stop once backgrounded, and
+        // the scenario would flake on scheduling instead of
+        // testing the backgrounded read.
+        unsafe {
+            let byte = [1u8];
+            libc::write(go_write, byte.as_ptr().cast(), 1);
+            libc::close(go_write);
+            libc::kill(second, libc::SIGTSTP);
+        }
+        match wait_for_stop(second, libc::SIGTSTP, 5) {
+            StopOutcome::Stopped => {}
+            StopOutcome::Reaped => unsafe {
+                libc::_exit(1);
+            },
+            StopOutcome::Timeout => unsafe {
+                libc::kill(second, libc::SIGKILL);
+                libc::waitpid(second, std::ptr::null_mut(), 0);
+                libc::_exit(1);
+            },
+        }
         // Move the terminal foreground group back to this
-        // group, so the reader is in the background while
-        // running. It must stop with SIGTTIN instead of
-        // polling until input arrives.
+        // group and resume the reader in the background (the
+        // `bg` half of the sequence). Its read must stop with
+        // SIGTTIN instead of polling until input arrives.
         unsafe {
             libc::tcsetpgrp(slave, libc::getpgrp());
+            libc::kill(second, libc::SIGCONT);
         }
         match wait_for_stop(second, libc::SIGTTIN, 5) {
             StopOutcome::Stopped => {}
