@@ -2820,6 +2820,64 @@ mod tests {
     }
 
     #[test]
+    fn actor_genuine_edit_before_the_original_survives_a_forged_claimant() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let id = SessionId::new("alpha").unwrap();
+        store.register_session(&id, false).unwrap();
+        let mut actor = test_actor(Arc::clone(&store), id.clone());
+        let chat = Jid::parse("120207012345678901@g.us").unwrap();
+        let author = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        let mut rx = actor.hub.subscribe();
+        // A forged edit claims the target first, then the
+        // author's genuine edit arrives, both before the
+        // original: neither publishes, and the provisional
+        // claimant must not veto the genuine edit.
+        actor.handle_event(message_event_from(
+            &id,
+            &chat,
+            &other,
+            "edit-1",
+            Some("forged wording"),
+            Some("m1"),
+        ));
+        actor.handle_event(message_event_from(
+            &id,
+            &chat,
+            &author,
+            "edit-2",
+            Some("author edited wording"),
+            Some("m1"),
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "no unproven edit may publish before the original"
+        );
+        // The original arbitrates for the author: the genuine
+        // edit is the body that stands and publishes.
+        actor.handle_event(message_event_from(
+            &id,
+            &chat,
+            &author,
+            "m1",
+            Some("original wording"),
+            None,
+        ));
+        let published = rx
+            .try_recv()
+            .expect("the arbitrating original must publish");
+        let published = published.message.expect("the publish carries a message");
+        assert_eq!(published.body.as_deref(), Some("author edited wording"));
+        assert_eq!(published.sender_jid, author);
+        let fetched = store
+            .get_message(&id, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("author edited wording"));
+        assert_eq!(fetched.sender_jid, author);
+    }
+
+    #[test]
     fn actor_routes_a_signalled_second_edit_to_the_marked_row() {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let id = SessionId::new("alpha").unwrap();

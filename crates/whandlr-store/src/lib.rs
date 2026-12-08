@@ -10673,6 +10673,44 @@ mod tests {
     }
 
     #[test]
+    fn upsert_message_displacement_resets_the_forged_read_state() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        // An own-direction fallback claiming the id carries the
+        // read state of an account-sent message.
+        let mut fallback = msg("m1", &chat, &sender, 200, Some("forged wording"), true);
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        // The incoming original displaces it: the message is
+        // the author's incoming message, unread until read.
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &chat, &sender, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        let read_flag: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT read_flag FROM messages \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'",
+                params![session.as_str(), chat.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            read_flag, 0,
+            "displacement must not keep the forged row's read state"
+        );
+    }
+
+    #[test]
     fn apply_edit_delivery_from_matches_the_author_across_devices() {
         let (store, session, chat, _sender) = fixtures().expect("edit authorization fixtures");
         let device_two = Jid::parse("6281234567890:2@s.whatsapp.net").unwrap();
