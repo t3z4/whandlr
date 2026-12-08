@@ -743,6 +743,19 @@ fn persist_incoming_message_impl(
                 );
                 return Ok(None);
             }
+            // An edit conflicting only with an unproven fallback
+            // row is retained as a claim for the original's
+            // arbitration: nothing publishes now, and the
+            // original's arrival applies it when its sender
+            // authored the original.
+            whandlr_store::EditOutcome::Deferred => {
+                tracing::warn!(
+                    session = %session,
+                    target = %edit_of.0,
+                    "incoming edit conflicts with an unproven fallback row; held for the original to arbitrate"
+                );
+                return Ok(None);
+            }
             whandlr_store::EditOutcome::Duplicate => {
                 // A recovered announcement for a row whose
                 // authorship is still unproven stays held, as on
