@@ -1970,9 +1970,10 @@ impl Daemon {
         // The row is daemon level (empty session, the removed id
         // as target): a successor session reusing the id purges
         // every audit row keyed to it on removal, and that must
-        // not erase the predecessor's cleanup record. Per-session
-        // audit listings include daemon-level rows, so the record
-        // stays visible.
+        // not erase the predecessor's cleanup record. The store
+        // audit query shows this row only to admin and local
+        // callers and to the removed id's own scoped listing, so
+        // unrelated session tokens cannot read it.
         let mut entry = Self::allow_audit_entry(
             caller,
             id,
@@ -11680,6 +11681,24 @@ mod tests {
                 row.action == "session_remove_retained_dir" && row.target == id.as_str()
             }),
             "the cleanup record must survive a successor removal: {rows:?}"
+        );
+        // The daemon-level row must not leak to an unrelated
+        // session scoped listing.
+        let beta = sid("beta")?;
+        daemon.create_session(&Caller::Local, beta.clone(), false)?;
+        let beta_rows = daemon.audit_list(&Caller::Session(beta), None, 100)?;
+        assert!(
+            beta_rows
+                .iter()
+                .all(|row| row.action != "session_remove_retained_dir"),
+            "an unrelated session must not read the cleanup record: {beta_rows:?}"
+        );
+        let alpha_rows = daemon.audit_list(&Caller::Session(id.clone()), None, 100)?;
+        assert!(
+            alpha_rows.iter().any(|row| {
+                row.action == "session_remove_retained_dir" && row.target == id.as_str()
+            }),
+            "the removed id's own listing must keep the cleanup record: {alpha_rows:?}"
         );
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);

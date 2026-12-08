@@ -169,7 +169,9 @@ and the result:
   that then fails can leave the row behind while the directory
   still holds credentials. The row is daemon level, with the
   removed id as its target, so a successor session reusing the
-  id cannot purge the record when it is removed.
+  id cannot purge the record when it is removed, and scoped
+  audit listings show it only to that id, never to unrelated
+  session tokens.
 - `set_allowlist` and `set_writes_enabled`: a successful change to
   either policy switch (result `done`). The change and its audit
   row commit in one transaction, so a failed audit write rolls

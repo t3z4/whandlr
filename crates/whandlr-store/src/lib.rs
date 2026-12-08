@@ -9649,7 +9649,11 @@ impl Store {
     /// session, such as the admin token over MCP warning): without
     /// them a per-session listing, which is the only audit surface
     /// the REST API and the CLI expose, could never show those
-    /// rows. An unscoped listing returns every row.
+    /// rows. The one exception is the retained-directory cleanup
+    /// record, a daemon-level row naming a removed session id as
+    /// its target so a successor removal cannot purge it: a
+    /// scoped listing shows it only to that id, never to an
+    /// unrelated session. An unscoped listing returns every row.
     pub fn list_audit(
         &self,
         session: Option<&SessionId>,
@@ -9659,7 +9663,9 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT id, ts_unix, caller, session, action, target, content_hash, \
              decision, result, operation_id FROM audit \
-             WHERE (?1 IS NULL OR session = ?1 OR session = '') ORDER BY id DESC LIMIT ?2",
+             WHERE (?1 IS NULL OR session = ?1 OR (session = '' AND \
+             (action <> 'session_remove_retained_dir' OR target = ?1))) \
+             ORDER BY id DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(
             params![
