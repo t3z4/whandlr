@@ -346,9 +346,10 @@ fn child_blocked_writing_stdout(pid: libc::pid_t) -> bool {
             continue;
         };
         let mut fields = syscall.split_whitespace();
-        // write is syscall 1 on both x86_64 and aarch64; the
+        // write is syscall 1 on x86_64 and 64 on aarch64; the
         // first argument is the descriptor, printed in hex.
-        if fields.next() == Some("1") && fields.next() == Some("0x1") {
+        let number = fields.next();
+        if (number == Some("1") || number == Some("64")) && fields.next() == Some("0x1") {
             return true;
         }
     }
