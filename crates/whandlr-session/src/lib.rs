@@ -1072,6 +1072,60 @@ fn leave_purge_failed_marker(dir: &Path, id: &SessionId) {
     }
 }
 
+/// Where a retained purge in progress is recorded, outside the
+/// session directory itself: a directory that became
+/// non-writable can refuse the in-directory marker, and the
+/// record must exist before deletion begins so a failed or
+/// interrupted purge keeps the id out of session creation until
+/// cleanup finishes.
+fn retained_purge_record_path(data_dir: &Path, id: &SessionId) -> PathBuf {
+    data_dir.join("retained-purges").join(id.as_str())
+}
+
+/// Write the purge record for `id`, creating its directory.
+/// An existing record is a retry of an earlier failed purge and
+/// stands. Any other failure aborts the purge before deletion.
+fn write_retained_purge_record(data_dir: &Path, id: &SessionId) -> Result<PathBuf, SessionError> {
+    let record = retained_purge_record_path(data_dir, id);
+    if let Some(parent) = record.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            SessionError::Validation(format!(
+                "retained purge record directory {}: {err}",
+                parent.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(&record) {
+        Ok(mut file) => {
+            let content = format!("session: {}\n", id.as_str());
+            std::io::Write::write_all(&mut file, content.as_bytes()).map_err(|err| {
+                SessionError::Validation(format!(
+                    "retained purge record {}: {err}",
+                    record.display()
+                ))
+            })?;
+            Ok(record)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(record),
+        Err(err) => Err(SessionError::Validation(format!(
+            "retained purge record {}: {err}",
+            record.display()
+        ))),
+    }
+}
+
 impl Daemon {
     pub async fn new_fake(data_dir: &Path) -> Result<Arc<Self>, SessionError> {
         Self::start(DaemonConfig {
@@ -1414,16 +1468,33 @@ impl Daemon {
 
     fn ensure_session_dir(&self, id: &SessionId) -> Result<PathBuf, SessionError> {
         let dir = self.session_dir(id);
-        // A directory whose retained purge failed partway carries
-        // a marker: adopting it would register a session over
-        // partly cleaned credentials and close the retained
-        // deletion recovery path, so creation and actor spawn
-        // refuse until the purge is retried and finishes.
-        if std::fs::symlink_metadata(dir.join(".whandlr-purge-failed")).is_ok() {
-            return Err(SessionError::Validation(format!(
-                "session dir {} is a retained directory whose purge failed; finish the retained directory deletion before reusing the id",
-                dir.display()
-            )));
+        // A retained purge in progress or failed partway is
+        // recorded outside the directory, and a failed purge also
+        // marks the directory itself: adopting either would
+        // register a session over partly cleaned credentials and
+        // close the retained deletion recovery path, so creation
+        // and actor spawn refuse until the purge finishes. A
+        // lookup failure other than absence also refuses, rather
+        // than adopting a directory whose state cannot be read.
+        for quarantine in [
+            retained_purge_record_path(&self.cfg.data_dir, id),
+            dir.join(".whandlr-purge-failed"),
+        ] {
+            match std::fs::symlink_metadata(&quarantine) {
+                Ok(_) => {
+                    return Err(SessionError::Validation(format!(
+                        "session dir {} is a retained directory whose purge has not finished; finish the retained directory deletion before reusing the id",
+                        dir.display()
+                    )))
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(SessionError::Validation(format!(
+                        "retained purge state {}: {err}",
+                        quarantine.display()
+                    )))
+                }
+            }
         }
         // A session dir planted as a symlink would move every state
         // file in it (the session database, the fake adapter state)
@@ -1964,6 +2035,49 @@ impl Daemon {
         }
         let sessions_dir = self.cfg.data_dir.join("sessions");
         let dir = sessions_dir.join(id.as_str());
+        // The audit row for this deletion, keyed to a
+        // retained-dir pseudo session naming the removed id,
+        // never to the id itself and never to the empty
+        // daemon-level key: a successor session reusing the id
+        // purges every audit row keyed to it on removal, and that
+        // must not erase the predecessor's cleanup record, while
+        // an older daemon rolled back onto this data directory
+        // includes empty-key rows in every scoped listing and
+        // must not disclose this one to unrelated session tokens.
+        // The store audit query shows the row only to admin and
+        // local callers and to the removed id's own scoped
+        // listing.
+        let audit_entry = |caller: &Caller| {
+            let mut entry = Self::allow_audit_entry(
+                caller,
+                id,
+                "session_remove_retained_dir",
+                id.as_str(),
+                &content_hash(&self.audit_key, "session_remove_retained_dir"),
+                "retained_dir_delete",
+                None,
+            );
+            entry.session = format!("retained-dir:{}", id.as_str());
+            entry
+        };
+        // A purge that removed the directory but could not clear
+        // its record leaves the record behind: a retry clears it
+        // and finishes, instead of reporting not found forever.
+        let purge_record = retained_purge_record_path(&self.cfg.data_dir, id);
+        if matches!(
+            std::fs::symlink_metadata(&dir),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        ) && std::fs::symlink_metadata(&purge_record).is_ok()
+        {
+            self.store.append_audit(&audit_entry(caller))?;
+            std::fs::remove_file(&purge_record).map_err(|err| {
+                SessionError::Validation(format!(
+                    "retained purge record {}: {err}",
+                    purge_record.display()
+                ))
+            })?;
+            return Ok(());
+        }
         for (path, what) in [
             (&sessions_dir, "sessions directory"),
             (&dir, "session directory"),
@@ -2041,28 +2155,19 @@ impl Daemon {
                 )))
             }
         };
-        // The row is keyed to a retained-dir pseudo session
-        // naming the removed id, never to the id itself and never
-        // to the empty daemon-level key: a successor session
-        // reusing the id purges every audit row keyed to it on
-        // removal, and that must not erase the predecessor's
-        // cleanup record, while an older daemon rolled back onto
-        // this data directory includes empty-key rows in every
-        // scoped listing and must not disclose this one to
-        // unrelated session tokens. The store audit query shows
-        // the row only to admin and local callers and to the
-        // removed id's own scoped listing.
-        let mut entry = Self::allow_audit_entry(
-            caller,
-            id,
-            "session_remove_retained_dir",
-            id.as_str(),
-            &content_hash(&self.audit_key, "session_remove_retained_dir"),
-            "retained_dir_delete",
-            None,
-        );
-        entry.session = format!("retained-dir:{}", id.as_str());
-        self.store.append_audit(&entry)?;
+        // Record the purge outside the directory before deletion
+        // begins, and abort if the record cannot be written: a
+        // failed or interrupted purge then keeps the id out of
+        // session creation until cleanup finishes, even when the
+        // directory itself refuses the in-directory marker.
+        let purge_record = write_retained_purge_record(&self.cfg.data_dir, id)?;
+        if let Err(err) = self.store.append_audit(&audit_entry(caller)) {
+            // Nothing was deleted and no audit row exists: clear
+            // the record so the id is not quarantined by a purge
+            // that never started.
+            let _ = std::fs::remove_file(&purge_record);
+            return Err(err.into());
+        }
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -2077,6 +2182,16 @@ impl Daemon {
                 )));
             }
         }
+        // The directory is gone: clear the purge record. A
+        // failure here leaves the record behind, and a retry of
+        // the retained deletion clears it through the
+        // missing-directory recovery above.
+        std::fs::remove_file(&purge_record).map_err(|err| {
+            SessionError::Validation(format!(
+                "retained purge record {}: {err}; retry the retained directory deletion to finish cleanup",
+                purge_record.display()
+            ))
+        })?;
         lock(&self.pairing_attempts).remove(id);
         lock(&self.policies).remove(id);
         lock(&self.hub).remove(id);
@@ -12008,6 +12123,8 @@ mod tests {
             dir.join(".whandlr-purge-failed").exists(),
             "the purge-failed marker must be left in the directory"
         );
+        let record = write_retained_purge_record(&cfg.data_dir, &id)?;
+        assert!(record.exists(), "the purge record must exist");
         let denied = daemon.create_session(&Caller::Local, id.clone(), false);
         assert!(
             matches!(denied, Err(SessionError::Validation(_))),
@@ -12027,6 +12144,10 @@ mod tests {
         assert!(
             !dir.exists(),
             "the retained deletion must still finish the cleanup"
+        );
+        assert!(
+            !record.exists(),
+            "a finished purge must clear its record"
         );
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
