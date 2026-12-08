@@ -1372,10 +1372,9 @@ impl Rest {
     /// would carry out as a plain session removal.
     async fn daemon_supports_retained_dir_delete(&self) -> bool {
         match self.get("/v1/health").await {
-            Ok(health) => health_supports_feature(
-                &health,
-                whandlr_core::SESSION_REMOVE_RETAINED_DIR_FEATURE,
-            ),
+            Ok(health) => {
+                health_supports_feature(&health, whandlr_core::SESSION_REMOVE_RETAINED_DIR_FEATURE)
+            }
             Err(_) => false,
         }
     }
@@ -1429,7 +1428,11 @@ fn health_supports_feature(health: &Value, flag: &str) -> bool {
         .get("data")
         .and_then(|data| data.get("features"))
         .and_then(Value::as_array)
-        .map(|features| features.iter().any(|feature| feature.as_str() == Some(flag)))
+        .map(|features| {
+            features
+                .iter()
+                .any(|feature| feature.as_str() == Some(flag))
+        })
         .unwrap_or(false)
 }
 

@@ -145,7 +145,10 @@ async fn api_health_without_auth() {
     assert_eq!(body["data"]["version"], json!(whandlr_core::VERSION));
     assert_eq!(
         body["data"]["features"],
-        json!([whandlr_core::SESSION_REMOVE_KEEP_DIR_FEATURE])
+        json!([
+            whandlr_core::SESSION_REMOVE_KEEP_DIR_FEATURE,
+            whandlr_core::SESSION_REMOVE_RETAINED_DIR_FEATURE
+        ])
     );
 }
 
