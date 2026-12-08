@@ -590,6 +590,105 @@ pub enum StoreError {
     InvalidPath(String),
 }
 
+/// Whether a same-id delivery itself wrote the alias target
+/// row through the literal address: the address, the body's
+/// key, the delivery's identity, the content, and the payload
+/// all agree. Shared by the literal recovery below and its
+/// author check, so both judge the recovery row the same way.
+#[allow(clippy::too_many_arguments)]
+fn same_id_target_written_by_delivery(
+    tx: &Connection,
+    session: &SessionId,
+    chat: &Jid,
+    original_id: &MessageId,
+    target: &MessageId,
+    new_body: &str,
+    key: i64,
+    media_update: &Option<(MessageKind, Option<&MediaMeta>)>,
+    delivery_payload_hash: &Option<String>,
+) -> bool {
+    let written: bool = tx
+        .query_row(
+            "SELECT body_address, body_ts, body_edit_id, body, kind, media_json, edit_keyed, body_payload_hash, body_text_landed, body_text_edit_id, body_text_address FROM messages \
+             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+            params![session.as_str(), chat.as_str(), target.0],
+            |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                ))
+            },
+        )
+        .ok()
+        .is_some_and(
+            |(
+                address,
+                written_key,
+                written_edit_id,
+                written_body,
+                written_kind,
+                written_media,
+                written_keyed,
+                written_body_payload_hash,
+                written_text_landed,
+                written_text_edit_id,
+                written_text_address,
+            )| {
+                // The body write must match the retry delivery form:
+                // a text retry collects only a body a text delivery
+                // wrote, a media retry only a body a media delivery
+                // wrote. The latest media record cannot prove this:
+                // a captionless write can replace it while leaving the
+                // body key and writer intact. A retained text
+                // landing identifies the target by its own
+                // address and edit id: a media write at the
+                // same caption and key through another address
+                // records itself as the latest writer while
+                // keeping the landing, so the latest-writer
+                // address cannot be required of a text retry
+                // the landing names. Media retries keep the
+                // latest-writer checks.
+                let retry_has_media =
+                    matches!(&media_update, Some((_, Some(_))));
+                let landing_identifies = !retry_has_media
+                    && written_text_landed != 0
+                    && written_text_edit_id.is_none()
+                    && written_text_address.as_deref().is_none_or(|address| {
+                        address == original_id.0.as_str()
+                    });
+                let writer_identifies =
+                    address.as_deref() == Some(original_id.0.as_str())
+                        && written_edit_id.is_none()
+                        && if retry_has_media {
+                            written_body_payload_hash.as_deref()
+                                == delivery_payload_hash.as_deref()
+                        } else {
+                            written_body_payload_hash.is_none()
+                                || landing_identifies
+                        };
+                written_key == key
+                    && (written_keyed.unwrap_or(0) != 0 || written_key != 0)
+                    && written_body.as_deref() == Some(new_body)
+                    && delivery_media_matches(
+                        &written_kind,
+                        written_media.as_deref(),
+                        &media_update,
+                    )
+                    && (writer_identifies || landing_identifies)
+            },
+        );
+    written
+}
+
 pub fn hash_token(raw: &str) -> String {
     let digest = Sha256::digest(raw.as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
@@ -1110,6 +1209,7 @@ fn refusal_is_unproven_only(
 /// One edit retained against an unproven fallback row, waiting
 /// for the original to arbitrate between the claimants.
 struct UnprovenEditClaim {
+    target_id: String,
     sender_jid: String,
     sender_alt: Option<String>,
     is_from_me: bool,
@@ -1171,6 +1271,145 @@ fn retain_unproven_claim(
             order_key,
         ],
     )?;
+    Ok(())
+}
+
+
+/// Load retained claims in one chat, optionally for one target.
+fn load_unproven_claims(
+    conn: &Connection,
+    session: &str,
+    chat: &str,
+    target: Option<&str>,
+) -> Result<Vec<UnprovenEditClaim>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT target_id, sender_jid, sender_alt, is_from_me, edit_id, body, \
+                kind, media_json, order_key \
+         FROM unproven_edit_claims \
+         WHERE session = ?1 AND chat_jid = ?2 \
+           AND (?3 IS NULL OR target_id = ?3)",
+    )?;
+    let rows = stmt.query_map(params![session, chat, target], |row| {
+        Ok(UnprovenEditClaim {
+            target_id: row.get(0)?,
+            sender_jid: row.get(1)?,
+            sender_alt: row.get(2)?,
+            is_from_me: row.get::<_, i64>(3)? != 0,
+            edit_id: row.get(4)?,
+            body: row.get(5)?,
+            kind: row.get(6)?,
+            media_json: row.get(7)?,
+            order_key: row.get(8)?,
+        })
+    })?;
+    let mut claims = Vec::new();
+    for claim in rows {
+        claims.push(claim?);
+    }
+    Ok(claims)
+}
+
+/// Whether a retained claim's sender authored a stored row.
+fn claim_matches_author(
+    conn: &Connection,
+    session: &str,
+    stored_sender: &str,
+    stored_from_me: bool,
+    claim: &UnprovenEditClaim,
+) -> bool {
+    let Ok(sender_jid) = Jid::parse(&claim.sender_jid) else {
+        return false;
+    };
+    let author = EditAuthor {
+        sender_jid,
+        sender_alt: claim
+            .sender_alt
+            .as_deref()
+            .and_then(|alt| Jid::parse(alt).ok()),
+        is_from_me: claim.is_from_me,
+    };
+    edit_author_matches(conn, session, stored_sender, stored_from_me, &author)
+}
+
+/// Apply a retained claim arbitration decided for, over its
+/// proven original row, in the caller's transaction: body,
+/// kind and media, writer identity, publication mark, search
+/// row, and the edit id alias when that id is not already
+/// bound to another message. An existing binding to a
+/// different message is never rebound.
+fn apply_deferred_claim(
+    tx: &Transaction,
+    session: &str,
+    chat: &str,
+    claim: &UnprovenEditClaim,
+    fallback_kind: &str,
+) -> Result<(), StoreError> {
+    let claim_payload_hash = claim.media_json.as_ref().map(|media| {
+        edit_payload_hash(
+            Some(&claim.body),
+            claim.kind.as_deref().unwrap_or(fallback_kind),
+            Some(media.as_str()),
+        )
+    });
+    tx.execute(
+        "UPDATE messages SET body = ?4, edited = 1, \
+         edit_ts = MAX(edit_ts, ?5), body_ts = ?5, \
+         kind = COALESCE(?6, kind), \
+         media_json = COALESCE(?7, media_json), \
+         media_from_edit = CASE WHEN ?7 IS NOT NULL THEN 1 ELSE media_from_edit END, \
+         edit_payload_hash = ?8, \
+         edit_payload_ts = CASE WHEN ?7 IS NOT NULL THEN ?5 ELSE edit_payload_ts END, \
+         body_address = ?3, body_edit_id = ?9, \
+         body_payload_hash = ?8, \
+         body_text_landed = CASE WHEN ?7 IS NULL THEN 1 ELSE 0 END, \
+         body_text_edit_id = CASE WHEN ?7 IS NULL THEN ?9 ELSE NULL END, \
+         body_text_address = CASE WHEN ?7 IS NULL THEN ?3 ELSE NULL END, \
+         pending_publish = 1, \
+         pending_publish_seq = pending_publish_seq \
+             + CASE WHEN pending_publish = 0 THEN 1 ELSE 0 END \
+         WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+        params![
+            session,
+            chat,
+            claim.target_id,
+            claim.body,
+            claim.order_key,
+            claim.kind,
+            claim.media_json,
+            claim_payload_hash,
+            claim.edit_id,
+        ],
+    )?;
+    if let Some(edit_id) = claim
+        .edit_id
+        .as_deref()
+        .filter(|edit_id| *edit_id != claim.target_id.as_str())
+    {
+        tx.execute(
+            "UPDATE message_aliases SET applied = 1 \
+             WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3 \
+               AND canonical_id = ?4",
+            params![session, chat, edit_id, claim.target_id],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO message_aliases \
+             (session, chat_jid, alias_id, canonical_id, applied) \
+             VALUES (?1, ?2, ?3, ?4, 1)",
+            params![session, chat, edit_id, claim.target_id],
+        )?;
+    }
+    tx.execute(
+        "DELETE FROM messages_fts \
+         WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
+        params![session, chat, claim.target_id],
+    )?;
+    if !claim.body.is_empty() {
+        tx.execute(
+            "INSERT INTO messages_fts (session, chat_jid, msg_id, body) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![session, chat, claim.target_id, claim.body],
+        )?;
+    }
     Ok(())
 }
 
@@ -1268,6 +1507,47 @@ fn merge_lid_thread(
     lid: &str,
     pn: &str,
 ) -> Result<(), StoreError> {
+    // An unproven LID fallback copy whose phone number copy is
+    // proven in the opposite direction is a non-author forgery
+    // the proven original arbitrates against. Reject it whole
+    // before any merge step combines state for the shared id,
+    // so its edit watermark, read state, aliases, ordering
+    // records, and search row cannot leak onto the survivor.
+    // Retained claims against it stay: they move below and are
+    // arbitrated against the proven original.
+    for (table, id_column) in [
+        ("messages_fts", "msg_id"),
+        ("message_aliases", "canonical_id"),
+        ("superseded_edits", "msg_id"),
+        ("superseded_edit_payloads", "msg_id"),
+    ] {
+        tx.execute(
+            &format!(
+                "DELETE FROM {table} \
+                 WHERE session = ?1 AND chat_jid = ?2 \
+                   AND EXISTS (SELECT 1 FROM messages AS m \
+                               JOIN messages AS dup \
+                                 ON dup.session = m.session AND dup.chat_jid = ?3 \
+                                AND dup.id = m.id \
+                               WHERE m.session = ?1 AND m.chat_jid = ?2 \
+                                 AND m.id = {table}.{id_column} \
+                                 AND m.edit_author_unproven = 1 \
+                                 AND dup.edit_author_unproven = 0 \
+                                 AND dup.is_from_me != m.is_from_me)"
+            ),
+            params![session, lid, pn],
+        )?;
+    }
+    tx.execute(
+        "DELETE FROM messages \
+         WHERE session = ?1 AND chat_jid = ?2 AND edit_author_unproven = 1 \
+           AND EXISTS (SELECT 1 FROM messages AS dup \
+                       WHERE dup.session = ?1 AND dup.chat_jid = ?3 \
+                         AND dup.id = messages.id \
+                         AND dup.edit_author_unproven = 0 \
+                         AND dup.is_from_me != messages.is_from_me)",
+        params![session, lid, pn],
+    )?;
     // An alias whose edit genuinely landed on the LID copy is
     // proven for that message: the LID row the migration (or a
     // direct edit) marked edited (1) is the record that its
@@ -2812,8 +3092,10 @@ fn merge_lid_thread(
     // order the divergence rule above compares, so a later merge
     // could take a later stored copy over the first stored one.
     tx.execute(
-        "UPDATE messages SET chat_jid = ?3, pending_publish = 1, \
-         pending_publish_seq = pending_publish_seq + 1 \
+        "UPDATE messages SET chat_jid = ?3, \
+         pending_publish = CASE WHEN edit_author_unproven = 1 THEN pending_publish ELSE 1 END, \
+         pending_publish_seq = CASE WHEN edit_author_unproven = 1 \
+             THEN pending_publish_seq ELSE pending_publish_seq + 1 END \
          WHERE session = ?1 AND chat_jid = ?2 \
            AND id NOT IN (SELECT id FROM messages \
                           WHERE session = ?1 AND chat_jid = ?3)",
@@ -2826,7 +3108,9 @@ fn merge_lid_thread(
           edit_payload_hash, edit_payload_ts, media_from_edit, pending_publish, pending_publish_seq, body_address, body_edit_id, body_payload_hash, body_text_landed, body_text_edit_id, body_text_address, edit_author_unproven) \
          SELECT session, ?3, id, sender_jid, ts, kind, body, media_json, \
           is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid, body_ts, \
-          edit_payload_hash, edit_payload_ts, media_from_edit, 1, pending_publish_seq + 1, body_address, body_edit_id, body_payload_hash, body_text_landed, body_text_edit_id, body_text_address, edit_author_unproven \
+          edit_payload_hash, edit_payload_ts, media_from_edit, \
+          CASE WHEN edit_author_unproven = 1 THEN pending_publish ELSE 1 END, \
+          CASE WHEN edit_author_unproven = 1 THEN pending_publish_seq ELSE pending_publish_seq + 1 END, body_address, body_edit_id, body_payload_hash, body_text_landed, body_text_edit_id, body_text_address, edit_author_unproven \
          FROM messages WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid, pn],
     )?;
@@ -2860,6 +3144,7 @@ fn merge_lid_thread(
                AND dup.kind IS messages.kind \
                AND dup.media_json IS messages.media_json), 0)) + 1 \
          WHERE session = ?1 AND chat_jid = ?3 AND pending_publish = 0 \
+           AND edit_author_unproven = 0 \
            AND EXISTS (SELECT 1 FROM messages AS dup \
                        WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
                          AND dup.id = messages.id \
@@ -2955,6 +3240,65 @@ fn merge_lid_thread(
         "DELETE FROM unproven_edit_claims WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid],
     )?;
+    // A merge can be the moment a retained claim's original
+    // becomes proven in the phone number thread, for a target
+    // no plain delivery in this transaction names. Arbitrate
+    // every claim now sitting here whose target row is proven:
+    // the newest claim from the row's author past its edit
+    // watermark applies, every other claim for that target is
+    // discarded, and claims whose row is still unproven or
+    // absent stay pending for the original.
+    {
+        use rusqlite::OptionalExtension;
+        let claims = load_unproven_claims(tx, session, pn, None)?;
+        let mut targets: Vec<String> = Vec::new();
+        for claim in &claims {
+            if !targets.contains(&claim.target_id) {
+                targets.push(claim.target_id.clone());
+            }
+        }
+        for target in targets {
+            let row: Option<(String, i64, i64, String, i64)> = tx
+                .query_row(
+                    "SELECT sender_jid, is_from_me, edit_ts, kind, edit_author_unproven \
+                     FROM messages \
+                     WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                    params![session, pn, target],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((sender, from_me, edit_ts, kind, unproven)) = row else {
+                continue;
+            };
+            if unproven != 0 {
+                continue;
+            }
+            let chosen = claims
+                .iter()
+                .filter(|claim| claim.target_id == target)
+                .filter(|claim| claim.order_key > edit_ts)
+                .filter(|claim| {
+                    claim_matches_author(tx, session, &sender, from_me != 0, claim)
+                })
+                .max_by_key(|claim| claim.order_key);
+            tx.execute(
+                "DELETE FROM unproven_edit_claims \
+                 WHERE session = ?1 AND chat_jid = ?2 AND target_id = ?3",
+                params![session, pn, target],
+            )?;
+            if let Some(claim) = chosen {
+                apply_deferred_claim(tx, session, pn, claim, &kind)?;
+            }
+        }
+    }
     // Apply the reopen marking rule at merge commit as well:
     // every unconfirmed alias now sitting in the phone number
     // chat whose row is still unknown (-1) is a possibly carried
@@ -4581,6 +4925,10 @@ impl Store {
             params![id.as_str()],
         )?;
         tx.execute(
+            "DELETE FROM unproven_edit_claims WHERE session = ?1",
+            params![id.as_str()],
+        )?;
+        tx.execute(
             "DELETE FROM lid_pn_map WHERE session = ?1",
             params![id.as_str()],
         )?;
@@ -4852,55 +5200,22 @@ impl Store {
         let mut deferred_claim: Option<UnprovenEditClaim> = None;
         {
             use rusqlite::OptionalExtension;
-            let claims: Vec<UnprovenEditClaim> = {
-                let mut stmt = tx.prepare(
-                    "SELECT sender_jid, sender_alt, is_from_me, edit_id, body, \
-                            kind, media_json, order_key \
-                     FROM unproven_edit_claims \
-                     WHERE session = ?1 AND chat_jid = ?2 AND target_id = ?3",
-                )?;
-                let rows = stmt.query_map(
-                    params![session.as_str(), chat_jid.as_str(), msg.id.0],
-                    |row| {
-                        Ok(UnprovenEditClaim {
-                            sender_jid: row.get(0)?,
-                            sender_alt: row.get(1)?,
-                            is_from_me: row.get::<_, i64>(2)? != 0,
-                            edit_id: row.get(3)?,
-                            body: row.get(4)?,
-                            kind: row.get(5)?,
-                            media_json: row.get(6)?,
-                            order_key: row.get(7)?,
-                        })
-                    },
-                )?;
-                let mut claims = Vec::new();
-                for claim in rows {
-                    claims.push(claim?);
-                }
-                claims
-            };
+            let claims = load_unproven_claims(
+                &tx,
+                session.as_str(),
+                chat_jid.as_str(),
+                Some(msg.id.0.as_str()),
+            )?;
             let matching_claim = |claims: Vec<UnprovenEditClaim>| {
                 claims
                     .into_iter()
                     .filter(|claim| {
-                        let claim_author = EditAuthor {
-                            sender_jid: match Jid::parse(&claim.sender_jid) {
-                                Ok(jid) => jid,
-                                Err(_) => return false,
-                            },
-                            sender_alt: claim
-                                .sender_alt
-                                .as_deref()
-                                .and_then(|alt| Jid::parse(alt).ok()),
-                            is_from_me: claim.is_from_me,
-                        };
-                        edit_author_matches(
+                        claim_matches_author(
                             &tx,
                             session.as_str(),
                             msg.sender_jid.as_str(),
                             msg.is_from_me,
-                            &claim_author,
+                            claim,
                         )
                     })
                     .max_by_key(|claim| claim.order_key)
@@ -4913,16 +5228,16 @@ impl Store {
                 )?;
                 Ok(())
             };
-            let unproven_row: Option<(String, i64)> = tx
+            let unproven_row: Option<(String, i64, i64)> = tx
                 .query_row(
-                    "SELECT sender_jid, is_from_me FROM messages \
+                    "SELECT sender_jid, is_from_me, edit_ts FROM messages \
                      WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
                        AND edit_author_unproven = 1",
                     params![session.as_str(), chat_jid.as_str(), msg.id.0],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()?;
-            if let Some((stored_sender, stored_from_me)) = unproven_row {
+            if let Some((stored_sender, stored_from_me, fallback_edit_ts)) = unproven_row {
                 let author = EditAuthor::from_message(msg);
                 if edit_author_matches(
                     &tx,
@@ -4939,6 +5254,13 @@ impl Store {
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                         params![session.as_str(), chat_jid.as_str(), msg.id.0],
                     )?;
+                    // A newer genuine claim retained against the
+                    // fallback (the same author under an identity
+                    // form the store did not know yet) applies
+                    // over the confirmed body below instead of
+                    // being discarded with the other claims.
+                    deferred_claim = matching_claim(claims)
+                        .filter(|claim| claim.order_key > fallback_edit_ts);
                     delete_claims(&tx)?;
                 } else {
                     deferred_claim = matching_claim(claims);
@@ -5250,57 +5572,13 @@ impl Store {
         // preview, search row, and announcement all carry the
         // genuine edited body, and the row is marked for it.
         if let Some(claim) = &deferred_claim {
-            let claim_payload_hash = claim.media_json.as_ref().map(|media| {
-                edit_payload_hash(
-                    Some(&claim.body),
-                    claim.kind.as_deref().unwrap_or_else(|| kind_str(msg.kind)),
-                    Some(media.as_str()),
-                )
-            });
-            tx.execute(
-                "UPDATE messages SET body = ?4, edited = 1, \
-                 edit_ts = MAX(edit_ts, ?5), body_ts = ?5, \
-                 kind = COALESCE(?6, kind), \
-                 media_json = COALESCE(?7, media_json), \
-                 media_from_edit = CASE WHEN ?7 IS NOT NULL THEN 1 ELSE media_from_edit END, \
-                 edit_payload_hash = ?8, \
-                 edit_payload_ts = CASE WHEN ?7 IS NOT NULL THEN ?5 ELSE edit_payload_ts END, \
-                 body_address = ?3, body_edit_id = ?9, \
-                 body_payload_hash = ?8, \
-                 body_text_landed = CASE WHEN ?7 IS NULL THEN 1 ELSE 0 END, \
-                 body_text_edit_id = CASE WHEN ?7 IS NULL THEN ?9 ELSE NULL END, \
-                 body_text_address = CASE WHEN ?7 IS NULL THEN ?3 ELSE NULL END, \
-                 pending_publish = 1, \
-                 pending_publish_seq = pending_publish_seq \
-                     + CASE WHEN pending_publish = 0 THEN 1 ELSE 0 END \
-                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
-                params![
-                    session.as_str(),
-                    chat_jid.as_str(),
-                    msg.id.0,
-                    claim.body,
-                    claim.order_key,
-                    claim.kind,
-                    claim.media_json,
-                    claim_payload_hash,
-                    claim.edit_id,
-                ],
+            apply_deferred_claim(
+                &tx,
+                session.as_str(),
+                chat_jid.as_str(),
+                claim,
+                kind_str(msg.kind),
             )?;
-            if let Some(edit_id) = claim
-                .edit_id
-                .as_deref()
-                .filter(|edit_id| *edit_id != msg.id.0.as_str())
-            {
-                tx.execute(
-                    "INSERT INTO message_aliases \
-                     (session, chat_jid, alias_id, canonical_id, applied) \
-                     VALUES (?1, ?2, ?3, ?4, 1) \
-                     ON CONFLICT (session, chat_jid, alias_id) \
-                     DO UPDATE SET canonical_id = excluded.canonical_id, \
-                                   applied = MAX(applied, excluded.applied)",
-                    params![session.as_str(), chat_jid.as_str(), edit_id, msg.id.0],
-                )?;
-            }
         }
         // The stored body is the surviving one: it differs from the
         // delivered body exactly when the rule above protected a
@@ -7001,12 +7279,47 @@ impl Store {
             let literal_retry = edit_id.is_some_and(|id| id != original_id)
                 && target != original_id
                 && alias_target.as_deref() == Some(original_id.0.as_str());
-            let mut candidates: Vec<&str> = if literal_retry {
+            // The same-id form of the same shape: a keyed
+            // no-id retry whose literal row still holds the
+            // delivery, and which did not itself write the
+            // alias target, short-circuits below to recovering
+            // the literal row only. Authorize it against that
+            // row alone; a delivery that wrote the target, or
+            // does not match the literal row, keeps the full
+            // check because it can fall through to a write.
+            let same_id_literal_recovery = edit_id.is_none()
+                && target != original_id
+                && match edit_ts {
+                    Some(key) => {
+                        literal_row_matches_delivery(
+                            &tx,
+                            session,
+                            chat,
+                            original_id,
+                            new_body,
+                            key,
+                            &media_update,
+                        )? && !same_id_target_written_by_delivery(
+                            &tx,
+                            session,
+                            chat,
+                            original_id,
+                            target,
+                            new_body,
+                            key,
+                            &media_update,
+                            &delivery_payload_hash,
+                        )
+                    }
+                    None => false,
+                };
+            let literal_only = literal_retry || same_id_literal_recovery;
+            let mut candidates: Vec<&str> = if literal_only {
                 vec![original_id.0.as_str()]
             } else {
                 vec![original_id.0.as_str(), target.0.as_str()]
             };
-            if !literal_retry {
+            if !literal_only {
                 if let Some(alias_target) = alias_target.as_deref() {
                     candidates.push(alias_target);
                 }
@@ -7024,7 +7337,7 @@ impl Store {
                     &candidates,
                     author,
                 )? {
-                    let claim_target = if literal_retry {
+                    let claim_target = if literal_only {
                         original_id.0.as_str()
                     } else {
                         target.0.as_str()
@@ -7109,85 +7422,17 @@ impl Store {
                     // body key and writer intact, so the current
                     // media match above is the only check it
                     // still feeds.
-                    let target_written_by_this_delivery: bool = tx
-                        .query_row(
-                            "SELECT body_address, body_ts, body_edit_id, body, kind, media_json, edit_keyed, body_payload_hash, body_text_landed, body_text_edit_id, body_text_address FROM messages \
-                             WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
-                            params![session.as_str(), chat.as_str(), target.0],
-                            |row| {
-                                Ok((
-                                    row.get::<_, Option<String>>(0)?,
-                                    row.get::<_, i64>(1)?,
-                                    row.get::<_, Option<String>>(2)?,
-                                    row.get::<_, Option<String>>(3)?,
-                                    row.get::<_, String>(4)?,
-                                    row.get::<_, Option<String>>(5)?,
-                                    row.get::<_, Option<i64>>(6)?,
-                                    row.get::<_, Option<String>>(7)?,
-                                    row.get::<_, i64>(8)?,
-                                    row.get::<_, Option<String>>(9)?,
-                                    row.get::<_, Option<String>>(10)?,
-                                ))
-                            },
-                        )
-                        .ok()
-                        .is_some_and(
-                            |(
-                                address,
-                                written_key,
-                                written_edit_id,
-                                written_body,
-                                written_kind,
-                                written_media,
-                                written_keyed,
-                                written_body_payload_hash,
-                                written_text_landed,
-                                written_text_edit_id,
-                                written_text_address,
-                            )| {
-                                // The body write must match the retry delivery form:
-                                // a text retry collects only a body a text delivery
-                                // wrote, a media retry only a body a media delivery
-                                // wrote. The latest media record cannot prove this:
-                                // a captionless write can replace it while leaving the
-                                // body key and writer intact. A retained text
-                                // landing identifies the target by its own
-                                // address and edit id: a media write at the
-                                // same caption and key through another address
-                                // records itself as the latest writer while
-                                // keeping the landing, so the latest-writer
-                                // address cannot be required of a text retry
-                                // the landing names. Media retries keep the
-                                // latest-writer checks.
-                                let retry_has_media =
-                                    matches!(&media_update, Some((_, Some(_))));
-                                let landing_identifies = !retry_has_media
-                                    && written_text_landed != 0
-                                    && written_text_edit_id.is_none()
-                                    && written_text_address.as_deref().is_none_or(|address| {
-                                        address == original_id.0.as_str()
-                                    });
-                                let writer_identifies =
-                                    address.as_deref() == Some(original_id.0.as_str())
-                                        && written_edit_id.is_none()
-                                        && if retry_has_media {
-                                            written_body_payload_hash.as_deref()
-                                                == delivery_payload_hash.as_deref()
-                                        } else {
-                                            written_body_payload_hash.is_none()
-                                                || landing_identifies
-                                        };
-                                written_key == key
-                                    && (written_keyed.unwrap_or(0) != 0 || written_key != 0)
-                                    && written_body.as_deref() == Some(new_body)
-                                    && delivery_media_matches(
-                                        &written_kind,
-                                        written_media.as_deref(),
-                                        &media_update,
-                                    )
-                                    && (writer_identifies || landing_identifies)
-                            },
-                        );
+                    let target_written_by_this_delivery = same_id_target_written_by_delivery(
+                        &tx,
+                        session,
+                        chat,
+                        original_id,
+                        target,
+                        new_body,
+                        key,
+                        &media_update,
+                        &delivery_payload_hash,
+                    );
                     if !target_written_by_this_delivery {
                         delete_confirmed_envelope_row(
                             &tx,
@@ -8156,7 +8401,8 @@ impl Store {
                 "UPDATE messages SET pending_publish = 1, \
                  pending_publish_seq = pending_publish_seq \
                      + CASE WHEN pending_publish = 0 THEN 1 ELSE 0 END \
-                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
+                   AND edit_author_unproven = 0",
                 params![session.as_str(), chat.as_str(), target.0],
             )?;
         }
@@ -9432,6 +9678,10 @@ impl Store {
             params![session.as_str(), chat.as_str()],
         )?;
         tx.execute(
+            "DELETE FROM unproven_edit_claims WHERE session = ?1 AND chat_jid = ?2",
+            params![session.as_str(), chat.as_str()],
+        )?;
+        tx.execute(
             "DELETE FROM messages WHERE session = ?1 AND chat_jid = ?2",
             params![session.as_str(), chat.as_str()],
         )?;
@@ -9479,6 +9729,10 @@ impl Store {
         )?;
         tx.execute(
             "DELETE FROM superseded_edit_payloads WHERE session = ?1 AND chat_jid = ?2",
+            params![session.as_str(), chat.as_str()],
+        )?;
+        tx.execute(
+            "DELETE FROM unproven_edit_claims WHERE session = ?1 AND chat_jid = ?2",
             params![session.as_str(), chat.as_str()],
         )?;
         let changed = tx.execute(
