@@ -1225,6 +1225,32 @@ type LosingProvisionalCopy = (
     Option<String>,
 );
 
+type StandingClaimRow = (
+    Option<String>,
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    i64,
+    i64,
+    i64,
+    Option<String>,
+    Option<String>,
+);
+
+type ClaimTargetRow = (String, i64, i64, Option<String>, Option<String>);
+
+type MergeClaimRow = (
+    String,
+    i64,
+    i64,
+    String,
+    i64,
+    Option<String>,
+    Option<String>,
+);
+
 #[derive(Clone)]
 struct UnprovenEditClaim {
     target_id: String,
@@ -1488,19 +1514,7 @@ fn apply_deferred_claim(
     // its own order key beats the key that supplied that
     // media, so a newer caption claim cannot lend its key to
     // older media folded in from an earlier claim.
-    let standing: Option<(
-        Option<String>,
-        String,
-        Option<String>,
-        Option<i64>,
-        Option<String>,
-        Option<String>,
-        i64,
-        i64,
-        i64,
-        Option<String>,
-        Option<String>,
-    )> = tx
+    let standing: Option<StandingClaimRow> = tx
         .query_row(
             "SELECT body, kind, media_json, edit_payload_ts, body_edit_id, \
                     body_payload_hash, body_ts, media_from_edit, media_legacy, \
@@ -3652,15 +3666,7 @@ fn merge_lid_thread(
             }
         }
         for (target, group) in groups {
-            let row: Option<(
-                String,
-                i64,
-                i64,
-                String,
-                i64,
-                Option<String>,
-                Option<String>,
-            )> = tx
+            let row: Option<MergeClaimRow> = tx
                 .query_row(
                     "SELECT sender_jid, is_from_me, edit_ts, kind, edit_author_unproven, \
                             body, body_edit_id \
@@ -5702,7 +5708,7 @@ impl Store {
                 )?;
                 Ok(())
             };
-            let unproven_row: Option<(String, i64, i64, Option<String>, Option<String>)> = tx
+            let unproven_row: Option<ClaimTargetRow> = tx
                 .query_row(
                     "SELECT sender_jid, is_from_me, edit_ts, body, body_edit_id FROM messages \
                      WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
@@ -5796,7 +5802,7 @@ impl Store {
                     )?;
                 }
             } else if !claims.is_empty() {
-                let proven_row: Option<(String, i64, i64, Option<String>, Option<String>)> = tx
+                let proven_row: Option<ClaimTargetRow> = tx
                     .query_row(
                         "SELECT sender_jid, is_from_me, edit_ts, body, body_edit_id FROM messages \
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
@@ -6446,22 +6452,21 @@ impl Store {
                     chat_jid.as_str(),
                     &candidates,
                     &author,
-                )? {
-                    if msg.body.is_some() || media_json.is_some() {
-                        retain_unproven_claim(
-                            &tx,
-                            session.as_str(),
-                            chat_jid.as_str(),
-                            target_id,
-                            &author,
-                            edit_id.map(|id| id.0.as_str()),
-                            msg.body.as_deref(),
-                            msg.media.as_ref().map(|_| kind_str(msg.kind)),
-                            media_json.as_deref(),
-                            msg.edit_order_key(),
-                        )?;
-                        tx.commit()?;
-                    }
+                )? && (msg.body.is_some() || media_json.is_some())
+                {
+                    retain_unproven_claim(
+                        &tx,
+                        session.as_str(),
+                        chat_jid.as_str(),
+                        target_id,
+                        &author,
+                        edit_id.map(|id| id.0.as_str()),
+                        msg.body.as_deref(),
+                        msg.media.as_ref().map(|_| kind_str(msg.kind)),
+                        media_json.as_deref(),
+                        msg.edit_order_key(),
+                    )?;
+                    tx.commit()?;
                 }
                 return Ok((false, None, 0));
             }
