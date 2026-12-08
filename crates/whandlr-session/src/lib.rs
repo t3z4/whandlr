@@ -1108,12 +1108,50 @@ fn write_retained_purge_record(
 ) -> Result<(PathBuf, bool), SessionError> {
     let record = retained_purge_record_path(data_dir, id);
     if let Some(parent) = record.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| {
+        // Inspect the raw path before anything can follow a
+        // link: the purge records must live in a real directory
+        // inside the data directory, never through a planted
+        // symlink to somewhere else.
+        let parent_error = |err: std::io::Error| {
             SessionError::Validation(format!(
                 "retained purge record directory {}: {err}",
                 parent.display()
             ))
-        })?;
+        };
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(SessionError::Validation(format!(
+                    "retained purge record directory {} is not a real directory; refusing to write through it",
+                    parent.display()
+                )))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(parent) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        match std::fs::symlink_metadata(parent) {
+                            Ok(meta) if meta.is_dir() => {}
+                            Ok(_) => {
+                                return Err(SessionError::Validation(format!(
+                                    "retained purge record directory {} is not a real directory; refusing to write through it",
+                                    parent.display()
+                                )))
+                            }
+                            Err(err) => return Err(parent_error(err)),
+                        }
+                    }
+                    Err(err) => return Err(parent_error(err)),
+                }
+            }
+            Err(err) => return Err(parent_error(err)),
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
