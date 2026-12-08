@@ -15859,6 +15859,102 @@ mod tests {
     }
 
     #[test]
+    fn discarded_text_caption_claim_ignores_unrelated_media() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut confirmed = msg("m1", &chat, &sender, 200, Some("caption b"), false);
+        confirmed.edit_timestamp_ms = Some(200_000);
+        store.upsert_edited_message_snapshot(&session, &confirmed, None).unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO superseded_edits (session, chat_jid, msg_id, edit_ts, body_hash, media_form) \
+                 VALUES (?1, ?2, 'm1', 200000, ?3, 0)",
+                params![session.as_str(), chat.as_str(), hash_token("caption a")],
+            )
+            .unwrap();
+        }
+        let mut media = msg("m1", &chat, &lid, 300, None, false);
+        media.kind = MessageKind::Image;
+        media.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        media.edit_timestamp_ms = Some(300_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &media,
+                Some(&MessageId("edit-media".to_owned())),
+            )
+            .unwrap();
+        let mut claim = msg("m1", &chat, &lid, 200, Some("caption a"), false);
+        claim.edit_timestamp_ms = Some(200_000);
+        store.upsert_edited_message_snapshot(&session, &claim, None).unwrap();
+        let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/png")
+        );
+    }
+
+    #[test]
+    fn discarded_caption_delivery_media_is_rejected() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut confirmed = msg("m1", &chat, &sender, 200, Some("caption b"), false);
+        confirmed.kind = MessageKind::Image;
+        confirmed.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        confirmed.edit_timestamp_ms = Some(200_000);
+        store.upsert_edited_message_snapshot(&session, &confirmed, None).unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO superseded_edits (session, chat_jid, msg_id, edit_ts, body_hash, media_form) \
+                 VALUES (?1, ?2, 'm1', 200000, ?3, 1)",
+                params![session.as_str(), chat.as_str(), hash_token("caption a")],
+            )
+            .unwrap();
+        }
+        let mut claim = msg("m1", &chat, &lid, 200, Some("caption a"), false);
+        claim.kind = MessageKind::Image;
+        claim.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/gif".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        claim.edit_timestamp_ms = Some(200_000);
+        store.upsert_edited_message_snapshot(&session, &claim, None).unwrap();
+        let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(fetched.body.as_deref(), Some("caption b"));
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/jpeg")
+        );
+    }
+
+    #[test]
     fn merge_confirmation_restores_a_captionless_fallback_caption() {
         let (store, session, _group, _sender) = fixtures().expect("fixtures");
         let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
