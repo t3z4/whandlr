@@ -14287,6 +14287,15 @@ mod tests {
             conn.query_row("SELECT edit_payload_ts FROM messages WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'", params![session.as_str(), pn.as_str()], |row| row.get(0)).unwrap()
         };
         assert_eq!(payload_ts, Some(100_000));
+        let payload_hash: Option<String> = {
+            let conn = store.lock();
+            conn.query_row("SELECT edit_payload_hash FROM messages WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'", params![session.as_str(), pn.as_str()], |row| row.get(0)).unwrap()
+        };
+        let media_json = serde_json::to_string(&fetched.media).unwrap();
+        assert_eq!(
+            payload_hash.as_deref(),
+            Some(edit_payload_hash(Some("media caption"), "image", Some(&media_json)).as_str())
+        );
         let via_alias = store
             .get_message(&session, &pn, &MessageId("edit-1".to_owned()))
             .unwrap()
