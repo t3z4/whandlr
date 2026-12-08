@@ -1025,8 +1025,8 @@ async fn api_remove_session_keep_dir_keeps_the_directory() {
 #[tokio::test]
 async fn api_retained_dir_delete_after_keep_dir_deletes_the_directory() {
     // The retained directory left by ?keep_dir=true has a full
-    // deletion path through the same endpoint, but only when
-    // asked for explicitly: ?retained_dir=true with the same
+    // deletion path through its own route, but only when asked
+    // for explicitly: DELETE .../retained-dir with the same
     // admin token and typed confirmation removes the directory
     // itself, while a plain DELETE of the gone id stays not
     // found and leaves the directory alone.
@@ -1075,23 +1075,7 @@ async fn api_retained_dir_delete_after_keep_dir_deletes_the_directory() {
     let (status, body) = call_confirm(
         app,
         Method::DELETE,
-        "/v1/sessions/alpha?keep_dir=true&retained_dir=true",
-        Some(&token),
-        None,
-        Some("alpha"),
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::BAD_REQUEST,
-        "keep_dir and retained_dir cannot combine: {body}"
-    );
-    assert!(dir.is_dir(), "a refused combination deletes nothing");
-    let app = router(Arc::clone(&daemon));
-    let (status, body) = call_confirm(
-        app,
-        Method::DELETE,
-        "/v1/sessions/alpha?retained_dir=true",
+        "/v1/sessions/alpha/retained-dir",
         Some(&token),
         None,
         Some("alpha"),
@@ -1100,11 +1084,11 @@ async fn api_retained_dir_delete_after_keep_dir_deletes_the_directory() {
     assert_eq!(
         status,
         StatusCode::OK,
-        "retained_dir delete of the retained directory: {body}"
+        "retained-dir delete of the retained directory: {body}"
     );
     assert!(
         !dir.exists(),
-        "the retained_dir delete must remove the retained directory"
+        "the retained-dir delete must remove the retained directory"
     );
 }
 

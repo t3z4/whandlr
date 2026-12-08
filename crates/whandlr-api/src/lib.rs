@@ -360,6 +360,10 @@ pub fn router(daemon: Arc<Daemon>) -> Router {
             "/v1/sessions/{id}",
             get(session_status).delete(remove_session),
         )
+        .route(
+            "/v1/sessions/{id}/retained-dir",
+            delete(remove_retained_session_dir),
+        )
         .route("/v1/sessions/{id}/start", post(start_session))
         .route("/v1/sessions/{id}/stop", post(stop_session))
         .route("/v1/sessions/{id}/logout", post(logout_session))
@@ -674,7 +678,10 @@ async fn openapi(State(state): State<ApiState>, req: axum::extract::Request) -> 
             },
             "/v1/sessions/{id}": {
                 "get": { "summary": "session status" },
-                "delete": { "summary": "remove a session and its stored data (keep_dir=true keeps the session directory; retained_dir=true deletes a retained directory whose session is already gone)" }
+                "delete": { "summary": "remove a session and its stored data (keep_dir=true keeps the session directory)" }
+            },
+            "/v1/sessions/{id}/retained-dir": {
+                "delete": { "summary": "delete a retained session directory whose session is already gone (admin, typed confirmation; refuses while the session still exists)" }
             },
             "/v1/sessions/{id}/start": { "post": { "summary": "start a session" } },
             "/v1/sessions/{id}/stop": { "post": { "summary": "stop a session" } },
@@ -790,12 +797,11 @@ async fn openapi(State(state): State<ApiState>, req: axum::extract::Request) -> 
             "BearerAuth": { "type": "http", "scheme": "bearer" }
         },
         "parameters": {
-            "RetainedDir": { "name": "retained_dir", "in": "query", "schema": { "type": "boolean" }, "description": "on session removal, delete a retained session directory whose registry row is already gone; refuses while the session still exists, and cannot be combined with keep_dir" },
             "Limit": { "name": "limit", "in": "query", "schema": { "type": "integer" }, "description": "page size; missing, 0, or negative uses the surface default, above 500 is clamped" },
             "Cursor": { "name": "cursor", "in": "query", "schema": { "type": "string" }, "description": "the next_cursor value from the previous page" },
             "Query": { "name": "query", "in": "query", "schema": { "type": "string" }, "description": "name or JID substring filter" },
             "OnlyUnread": { "name": "only_unread", "in": "query", "schema": { "type": "boolean" } },
-            "KeepDir": { "name": "keep_dir", "in": "query", "schema": { "type": "boolean" }, "description": "on session removal, drop the registry row but leave the session directory on disk, with a .whandlr-retained record left in it when the directory accepts one, naming the removed session; delete the retained directory later with DELETE ?retained_dir=true" },
+            "KeepDir": { "name": "keep_dir", "in": "query", "schema": { "type": "boolean" }, "description": "on session removal, drop the registry row but leave the session directory on disk, with a .whandlr-retained record left in it when the directory accepts one, naming the removed session; delete the retained directory later with DELETE /v1/sessions/{id}/retained-dir" },
             "Chat": { "name": "chat", "in": "query", "schema": { "type": "string" }, "description": "chat JID" },
             "ChatRequired": { "name": "chat", "in": "query", "required": true, "schema": { "type": "string" }, "description": "chat JID" },
             "TimeoutSecs": { "name": "timeout_secs", "in": "query", "schema": { "type": "integer" }, "description": "max seconds to wait for a new message" },
@@ -919,7 +925,7 @@ fn path_template_params(path: &str) -> Vec<Value> {
 fn operation_query_params(path: &str, method: &str) -> &'static [&'static str] {
     match (path, method) {
         ("/v1/sessions", "get") => &["Limit", "Cursor"],
-        ("/v1/sessions/{id}", "delete") => &["KeepDir", "RetainedDir"],
+        ("/v1/sessions/{id}", "delete") => &["KeepDir"],
         ("/v1/sessions/{id}/chats", "get") => &["Limit", "Cursor", "OnlyUnread", "Query"],
         ("/v1/sessions/{id}/messages", "get") => &["ChatRequired", "Limit", "Cursor", "Before"],
         ("/v1/sessions/{id}/messages/unread", "get") => &["Limit", "PerChatLimit"],
@@ -1073,19 +1079,7 @@ async fn remove_session(
 ) -> ApiResult<Response> {
     let caller = authenticate(&state, &headers)?;
     let id = parse_session(&id)?;
-    let keep_dir = query.keep_dir.unwrap_or(false);
-    let retained_dir = query.retained_dir.unwrap_or(false);
-    if keep_dir && retained_dir {
-        return Err(ApiError::validation(
-            "keep_dir and retained_dir cannot be combined",
-        ));
-    }
-    if retained_dir {
-        state
-            .daemon
-            .remove_retained_session_dir(&caller, &id, typed_confirmation(&headers))
-            .await?;
-    } else if keep_dir {
+    if query.keep_dir.unwrap_or(false) {
         state
             .daemon
             .remove_session_keep_dir(&caller, &id, typed_confirmation(&headers))
@@ -1107,15 +1101,33 @@ async fn remove_session(
 /// add over a directory that pre-existed the run cleans up with
 /// this, so the directory, which may hold another session's
 /// credentials, survives. Without it removal deletes the
-/// directory too. `?retained_dir=true` is the explicit full
-/// deletion for a retained directory whose registry row an
-/// earlier keep-dir removal already dropped; a plain removal of
-/// a gone id stays not found and never deletes a retained
-/// directory as a side effect.
+/// directory too. The explicit full deletion for a retained
+/// directory whose registry row an earlier keep-dir removal
+/// already dropped is `DELETE /v1/sessions/{id}/retained-dir`, a
+/// route an older daemon does not have, so it rejects the
+/// request instead of carrying it out as a plain removal. A
+/// plain removal of a gone id stays not found and never deletes
+/// a retained directory as a side effect.
 #[derive(Debug, Deserialize)]
 struct RemoveQuery {
     keep_dir: Option<bool>,
-    retained_dir: Option<bool>,
+}
+
+/// Delete a retained session directory whose registry row is
+/// already gone. Same admin caller and typed confirmation as
+/// session removal; refuses while the session still exists.
+async fn remove_retained_session_dir(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> ApiResult<Response> {
+    let caller = authenticate(&state, &headers)?;
+    let id = parse_session(&id)?;
+    state
+        .daemon
+        .remove_retained_session_dir(&caller, &id, typed_confirmation(&headers))
+        .await?;
+    ok(json!({ "removed": id.as_str() }))
 }
 
 #[derive(Debug, Deserialize)]
