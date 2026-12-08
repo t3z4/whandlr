@@ -54,6 +54,14 @@ pub struct DaemonConfig {
     pub max_sessions: usize,
     pub adapter_mode: AdapterMode,
     pub owner: OwnerConfig,
+    /// A session that must exist for the start to proceed, checked
+    /// after the daemon lock is acquired and before any
+    /// initialization. `session owner-set` sets this to its target:
+    /// the pre-check runs before the lock is held, so without the
+    /// recheck a display probe holding the lock at pre-check time
+    /// would let a missing target start the daemon first, backfill
+    /// other sessions, and only then fail on the missing target.
+    pub require_session: Option<SessionId>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -544,11 +552,62 @@ pub(crate) fn open_lock_file_guarded(path: &Path) -> std::io::Result<std::fs::Fi
 
 #[cfg(not(unix))]
 pub(crate) fn open_lock_file_guarded(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
+    // The same discipline as the Unix open above: refuse a link
+    // or other reparse point before opening, and verify the opened
+    // handle is a regular file before the caller may lock it. The
+    // link count is not exposed by std on Windows, so it is not
+    // checked here.
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the path is a link or not a regular file",
+            ));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            // FILE_ATTRIBUTE_REPARSE_POINT: junctions and other
+            // reparse points are links too.
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "the path is a reparse point",
+                ));
+            }
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open the entry itself, not
+        // its target, so a link swapped in after the check above
+        // cannot redirect the lock to another file.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(path)?;
+    let handle_meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT: the opened entry is a link
+        // or junction, not the daemon's lock file.
+        if handle_meta.file_attributes() & 0x400 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the opened file is a link or not a regular file",
+            ));
+        }
+    }
+    if !handle_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the opened file is not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 /// Probe data dir writability for the doctor check without ever
@@ -779,6 +838,210 @@ pub struct Daemon {
     started_unix: i64,
 }
 
+/// Check a required session in a throwaway recovered copy of the
+/// store, without touching the original: the copy is opened
+/// read-write, so a hot journal or a WAL without its index is
+/// recovered there, and the original keeps its journal when the
+/// session turns out absent. The -shm index is process-shared
+/// memory and is never copied; the copy rebuilds it from the WAL
+/// on open. The copy lives in a fresh owner-only directory under
+/// the system temp dir, created exclusively with an unpredictable
+/// name, and is removed when the check returns; a snapshot left
+/// behind by a killed process is swept by the next check, which
+/// only removes directories whose owner pid is dead. It briefly
+/// holds the same rows the data directory holds, for the same
+/// local user only.
+/// Returns `None` when the copy cannot be built or opened, so the
+/// caller keeps refusing the start.
+fn required_session_in_recovered_copy(data_dir: &Path, required: &SessionId) -> Option<bool> {
+    let dir = create_recovery_dir()?;
+    let db_path = data_dir.join("whandlr.db");
+    if !is_regular_file_nonblocking(&db_path) {
+        return None;
+    }
+    let copy_db = dir.0.join("whandlr.db");
+    std::fs::copy(&db_path, &copy_db).ok()?;
+    for suffix in ["db-journal", "db-wal"] {
+        let sidecar = db_path.with_extension(suffix);
+        if sidecar.exists() {
+            if !is_regular_file_nonblocking(&sidecar) {
+                return None;
+            }
+            if std::fs::copy(&sidecar, copy_db.with_extension(suffix)).is_err() {
+                return None;
+            }
+        }
+    }
+    Store::open(&copy_db)
+        .ok()
+        .and_then(|store| store.session(required).ok())
+        .map(|row| row.is_some())
+}
+
+/// A throwaway recovery directory, removed when it drops, so a
+/// panic or an early return cannot leave the copied store behind.
+struct RecoveryDir(std::path::PathBuf);
+
+impl Drop for RecoveryDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Create a fresh recovery directory under the system temp dir:
+/// an exclusive, owner-only directory with an unpredictable name.
+/// A pre-existing path is never adopted or removed: creation
+/// fails when the name is taken, and the caller tries another
+/// name. The mode is set at creation and tightened right after,
+/// so no umask can leave the directory readable by another
+/// local user before the copy lands in it.
+fn create_recovery_dir() -> Option<RecoveryDir> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    #[cfg(unix)]
+    sweep_stale_recovery_dirs();
+    for _ in 0..16 {
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "whandlr-required-session-{}-{n}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        #[cfg(unix)]
+        let created = {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)
+        };
+        #[cfg(not(unix))]
+        let created = std::fs::create_dir(&dir);
+        match created {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                        .is_err()
+                    {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return None;
+                    }
+                }
+                return Some(RecoveryDir(dir));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Remove recovery directories left behind by processes that are
+/// no longer running: an abrupt kill cannot run the Drop cleanup,
+/// so the next check sweeps snapshots whose owner pid is dead.
+/// Only entries that parse as a recovery directory of a dead pid
+/// and are real directories go: a live pid, an unparsable name,
+/// or a symlink is always left alone.
+#[cfg(unix)]
+fn sweep_stale_recovery_dirs() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("whandlr-required-session-") else {
+            continue;
+        };
+        let Some(pid_str) = rest.split('-').next() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<libc::pid_t>() else {
+            continue;
+        };
+        if pid <= 0 {
+            continue;
+        }
+        // A process that exists, or one owned by another user
+        // (EPERM), reads as alive: only a confirmed dead pid is
+        // swept, so a live check never loses its directory.
+        let dead = unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM);
+        if !dead {
+            continue;
+        }
+        let path = entry.path();
+        if !matches!(std::fs::symlink_metadata(&path), Ok(meta) if meta.is_dir()) {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(&path);
+    }
+}
+
+/// Whether `path` is a regular file, checked without blocking:
+/// opening a FIFO for reading would block forever, so the open
+/// uses O_NONBLOCK and the opened handle is verified regular,
+/// the same guard the read-only probe in whandlr-store uses.
+/// Anything else (missing, a symlink to a FIFO, a device, a
+/// directory) reads as not regular, so the caller refuses
+/// instead of hanging in a copy.
+#[cfg(unix)]
+fn is_regular_file_nonblocking(path: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    file.metadata().map(|meta| meta.is_file()).unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_regular_file_nonblocking(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file())
+        .unwrap_or(false)
+}
+
+/// Record a keep-dir retention in the kept directory itself:
+/// the session id, the reason, and the time, so a later full
+/// deletion can find the orphaned directory and know which
+/// removed session it belonged to. A directory that was swapped
+/// for a symlink is never written through: the marker goes only
+/// into a real directory. The marker itself is created
+/// exclusively: a pre-planted entry at its path, including a
+/// symlink, is never opened or followed, and when one already
+/// exists the record stands as-is. Best effort throughout: a
+/// directory that cannot take the record still has its row
+/// dropped, so the marker is promised only when the directory
+/// accepts it.
+fn leave_retained_marker(dir: &Path, id: &SessionId) {
+    let is_real_dir = matches!(std::fs::symlink_metadata(dir), Ok(meta) if meta.is_dir());
+    if !is_real_dir {
+        return;
+    }
+    let retained_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let content = format!(
+        "session: {}\nretained_by: session_remove_keep_dir\nretained_unix: {retained_unix}\n",
+        id.as_str()
+    );
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    if let Ok(mut file) = options.open(dir.join(".whandlr-retained")) {
+        let _ = std::io::Write::write_all(&mut file, content.as_bytes());
+    }
+}
+
 impl Daemon {
     pub async fn new_fake(data_dir: &Path) -> Result<Arc<Self>, SessionError> {
         Self::start(DaemonConfig {
@@ -787,6 +1050,7 @@ impl Daemon {
             max_sessions: whandlr_core::DEFAULT_MAX_SESSIONS,
             adapter_mode: AdapterMode::Fake,
             owner: OwnerConfig::NotConfigured,
+            require_session: None,
         })
         .await
     }
@@ -814,10 +1078,61 @@ impl Daemon {
             use std::os::unix::fs::PermissionsExt;
             let _ = lock_file.set_permissions(std::fs::Permissions::from_mode(0o600));
         }
-        lock_file
-            .try_lock_exclusive()
-            .map_err(|_| SessionError::Locked("daemon".to_owned()))?;
+        // Display probes such as `session owner` briefly take this
+        // lock to tell a running daemon from a stopped one, so one
+        // attempt can fail on transient contention even though no
+        // daemon owns the directory. Retry briefly: a genuinely
+        // running daemon still holds the lock when the attempts run
+        // out, and the start is refused as before.
+        let mut acquired = false;
+        for _ in 0..20 {
+            if lock_file.try_lock_exclusive().is_ok() {
+                acquired = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        if !acquired {
+            return Err(SessionError::Locked("daemon".to_owned()));
+        }
+        // A rejected owner-set must not reach the store's
+        // initialization: a read-only existence check runs first,
+        // and only a conclusive absence refuses here. When the
+        // check cannot tell, a rollback-mode database with a hot
+        // journal or an unreadable WAL, the session is checked in
+        // a throwaway recovered copy instead: a confirmed target
+        // stays usable, while an absent target is still refused
+        // without the original store ever being opened. A corrupt
+        // file, which no copy can open either, is refused as
+        // before. A normal start, with no required session, still
+        // recovers the store.
+        if let Some(required) = &cfg.require_session {
+            match Store::session_exists_read_only(&cfg.data_dir.join("whandlr.db"), required) {
+                Some(false) => return Err(SessionError::NotFound),
+                Some(true) => {}
+                None => match required_session_in_recovered_copy(&cfg.data_dir, required) {
+                    Some(true) => {}
+                    Some(false) => return Err(SessionError::NotFound),
+                    None => {
+                        return Err(SessionError::Store(StoreError::InvalidPath(
+                            "the store could not be read before the required-session check"
+                                .to_owned(),
+                        )));
+                    }
+                },
+            }
+        }
         let store = Arc::new(Store::open(&cfg.data_dir.join("whandlr.db"))?);
+        // A required session is rechecked here, after the lock is
+        // held: the read-only probe above is the check that runs
+        // before any initialization, and this recheck confirms it
+        // after the open, so a missing target still fails before
+        // reconciliation, owner backfill, or autostart.
+        if let Some(required) = &cfg.require_session {
+            if store.session(required)?.is_none() {
+                return Err(SessionError::NotFound);
+            }
+        }
         let audit_key = load_or_create_audit_key(&cfg.data_dir)?;
         // No actor can be running yet at daemon start: the daemon
         // lock above guarantees a single daemon, and actors are only
@@ -1556,18 +1871,43 @@ impl Daemon {
         confirmation: Confirmation,
     ) -> Result<(), SessionError> {
         let _guard = self.lifecycle.lock().await;
-        self.remove_session_locked(caller, id, confirmation).await
+        self.remove_session_locked(caller, id, confirmation, false)
+            .await
+    }
+
+    /// Remove a session but leave its directory on disk. This is
+    /// the failed-add cleanup for a session directory that
+    /// pre-existed the run: only the registry row and in-memory
+    /// state go, so a directory that may hold another session's
+    /// credentials survives. A `.whandlr-retained` record is left
+    /// in the kept directory when the directory accepts it, naming
+    /// the removed session, so the leftover credentials can be
+    /// found again for a full deletion retry. A caller that
+    /// created the directory itself must use `remove_session`
+    /// instead.
+    pub async fn remove_session_keep_dir(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        confirmation: Confirmation,
+    ) -> Result<(), SessionError> {
+        let _guard = self.lifecycle.lock().await;
+        self.remove_session_locked(caller, id, confirmation, true)
+            .await
     }
 
     /// Body of `remove_session`; the caller must hold the lifecycle
     /// lock for the whole stop, directory deletion, and store
     /// deletion sequence, so no start or pair can respawn the actor
-    /// (or recreate the session directory) in between.
+    /// (or recreate the session directory) in between. With
+    /// `keep_dir` the directory deletion is skipped and only the
+    /// registry row and in-memory state are removed.
     async fn remove_session_locked(
         &self,
         caller: &Caller,
         id: &SessionId,
         confirmation: Confirmation,
+        keep_dir: bool,
     ) -> Result<(), SessionError> {
         if !matches!(caller, Caller::Admin | Caller::Local) {
             return Err(self.forbidden(caller, id, "session_remove", ""));
@@ -1597,21 +1937,35 @@ impl Daemon {
         // itself, never followed: remove_dir_all would leave the
         // link target's contents in place either way, and stating
         // the rule keeps removal from ever recursing through a link.
-        let session_dir = self.session_dir(id);
-        let removal = match std::fs::symlink_metadata(&session_dir) {
-            Ok(meta) if meta.file_type().is_symlink() => std::fs::remove_file(&session_dir),
-            _ => std::fs::remove_dir_all(&session_dir),
-        };
-        match removal {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(SessionError::Validation(format!(
-                    "session dir removal: {err}"
-                )))
+        // A keep-dir removal skips this whole segment: the
+        // directory pre-existed the caller and stays on disk.
+        if !keep_dir {
+            let session_dir = self.session_dir(id);
+            let removal = match std::fs::symlink_metadata(&session_dir) {
+                Ok(meta) if meta.file_type().is_symlink() => std::fs::remove_file(&session_dir),
+                _ => std::fs::remove_dir_all(&session_dir),
+            };
+            match removal {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(SessionError::Validation(format!(
+                        "session dir removal: {err}"
+                    )))
+                }
             }
         }
         self.store.remove_session(id)?;
+        // A keep-dir removal leaves the directory on disk with no
+        // registry row behind: record the retention in the
+        // directory itself, so the leftover credentials can be
+        // found again for a full deletion retry instead of sitting
+        // orphaned with no trace of which session they belonged
+        // to. Best effort: an unwritable directory must not fail
+        // a removal that already dropped the row.
+        if keep_dir {
+            leave_retained_marker(&self.session_dir(id), id);
+        }
         lock(&self.pairing_attempts).remove(id);
         lock(&self.policies).remove(id);
         lock(&self.hub).remove(id);
@@ -5511,6 +5865,7 @@ mod tests {
             max_sessions: 20,
             adapter_mode: AdapterMode::Fake,
             owner: OwnerConfig::NotConfigured,
+            require_session: None,
         }
     }
 
@@ -5738,6 +6093,464 @@ mod tests {
         );
         let mode = std::fs::metadata(&victim).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o644, "the victim mode must not change");
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_start_retries_a_transiently_held_lock() {
+        let cfg = test_cfg("lock-transient");
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(cfg.data_dir.join("daemon.lock"))
+            .unwrap();
+        lock_file.try_lock_exclusive().unwrap();
+        // Let go of the lock shortly after the start begins: without
+        // the retry the first attempt fails at once, with it the
+        // start lands once the holder lets go. The release is
+        // anchored to the startup worker itself, not to the test's
+        // own clock: the worker signals when it starts, the release
+        // thread then waits 50 ms, which covers runtime setup (a few
+        // milliseconds) while staying inside the retry window (20
+        // attempts 5 ms apart), so the first attempt certainly
+        // meets the held lock and a later attempt lands after the
+        // release. A fixed delay from the test start would do
+        // neither: a slow runtime setup could let the first attempt
+        // succeed with no contention at all, and a late release
+        // could let the attempts run out first.
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let release = std::thread::spawn(move || {
+            let _ = started_rx.recv();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(lock_file);
+        });
+        let data_dir = cfg.data_dir.clone();
+        let outcome = run_bounded(move || {
+            let _ = started_tx.send(());
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let daemon = Daemon::start(cfg.clone()).await;
+                if let Ok(daemon) = &daemon {
+                    daemon.shutdown().await;
+                }
+                daemon.map(|_| ())
+            })
+        });
+        let _ = release.join();
+        assert!(
+            matches!(outcome, Some(Ok(()))),
+            "a daemon start must survive a lock held only briefly"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// Build a rollback-mode database with a hot journal left by
+    /// an exited writer subprocess, and return the daemon config
+    /// for its data directory, the journal path, and the committed
+    /// session id. A copy of the fixture is opened writable first,
+    /// to prove the fixture is a recoverable hot journal and not a
+    /// corrupt database: the committed row reads back there. The
+    /// hot journal is made by a writer subprocess, this test binary
+    /// re-run with the database path in its environment, that writes
+    /// enough to spill its page cache and then exits without closing
+    /// the connection: a small write would stay in cache and leave
+    /// the database file clean, and a writer that is still alive
+    /// would leave the probe failing on its lock instead of on the
+    /// journal.
+    #[cfg(unix)]
+    fn hot_journal_cfg(
+        tag: &str,
+    ) -> Result<(DaemonConfig, PathBuf, SessionId), Box<dyn std::error::Error>> {
+        let cfg = test_cfg(tag);
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let data_dir = cfg.data_dir.clone();
+        let db_path = data_dir.join("whandlr.db");
+        let sid = SessionId::new("require-hot-journal")?;
+        {
+            let conn = rusqlite::Connection::open(&db_path)?;
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, own_jid TEXT, \
+                 state TEXT NOT NULL DEFAULT 'created', autostart INTEGER NOT NULL DEFAULT 0, \
+                 writes_enabled INTEGER NOT NULL DEFAULT 0, created_unix INTEGER NOT NULL DEFAULT 0); \
+                 INSERT INTO sessions (id) VALUES ('require-hot-journal');",
+            )?;
+        }
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "tests::hot_journal_writer"])
+            .env("WHANDLR_HOT_JOURNAL_DB", &db_path)
+            .output()?;
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "the writer must die uncommitted"
+        );
+        let journal_path = db_path.with_extension("db-journal");
+        assert!(journal_path.exists(), "the writer must leave a hot journal");
+        let copy_dir = data_dir.join("copy");
+        std::fs::create_dir_all(&copy_dir)?;
+        let copy_db = copy_dir.join("whandlr.db");
+        std::fs::copy(&db_path, &copy_db)?;
+        std::fs::copy(&journal_path, copy_db.with_extension("db-journal"))?;
+        {
+            let store = Store::open(&copy_db)?;
+            assert!(
+                store.session(&sid)?.is_some(),
+                "a writable open must recover the journal and read the committed row"
+            );
+        }
+        assert_eq!(
+            Store::session_exists_read_only(&db_path, &sid),
+            None,
+            "a hot journal must leave the probe undecided"
+        );
+        Ok((cfg, journal_path, sid))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_start_with_a_recoverable_required_store_starts() -> TestResult {
+        // A rollback-mode database with a hot journal cannot be
+        // read through a read-only connection, so the probe cannot
+        // tell whether the required session is there. The session
+        // is checked in a throwaway recovered copy instead: the
+        // committed row reads back there, so the start proceeds
+        // and the original store is recovered by the real open.
+        // The journal file being gone afterwards proves the
+        // recovery ran on the original once the session was
+        // confirmed present.
+        let (mut cfg, journal_path, sid) = hot_journal_cfg("require-hot-journal")?;
+        let data_dir = cfg.data_dir.clone();
+        cfg.require_session = Some(sid.clone());
+        let daemon = start_daemon_bounded(cfg)
+            .ok_or("a recoverable required store must start: no outcome")?
+            .map_err(|e| format!("a recoverable required store must start: {e}"))?;
+        assert!(
+            daemon.store().session(&sid)?.is_some(),
+            "the required session must read back after the start"
+        );
+        assert!(
+            !journal_path.exists(),
+            "the start must recover the original journal once the session is confirmed"
+        );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&data_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_start_with_a_missing_required_session_in_a_hot_journal_refuses_without_recovery(
+    ) -> TestResult {
+        // The same undecidable store, but the required session is
+        // not the committed row: the recovered copy says absent,
+        // so the start refuses with NotFound and the original
+        // journal is left untouched, the same refusal a missing
+        // target gets on a readable store.
+        let (mut cfg, journal_path, _) = hot_journal_cfg("require-hot-journal-missing")?;
+        let data_dir = cfg.data_dir.clone();
+        cfg.require_session = Some(SessionId::new("require-missing-typo")?);
+        let outcome = start_daemon_bounded(cfg);
+        assert!(
+            matches!(outcome, Some(Err(SessionError::NotFound))),
+            "an absent session in an undecidable store must refuse as not found"
+        );
+        assert!(
+            journal_path.exists(),
+            "the refused start must not roll back the journal"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+        Ok(())
+    }
+
+    /// Helper for the hot-journal test above, run only as a
+    /// subprocess: when `WHANDLR_HOT_JOURNAL_DB` is set, it opens
+    /// that database, spills its page cache inside a transaction,
+    /// and exits without closing the connection, leaving a hot
+    /// journal behind. Without the variable it does nothing, so
+    /// the ordinary test run passes it by.
+    #[cfg(unix)]
+    #[test]
+    fn hot_journal_writer() {
+        let Ok(db) = std::env::var("WHANDLR_HOT_JOURNAL_DB") else {
+            return;
+        };
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA cache_size=1; BEGIN IMMEDIATE;")
+            .unwrap();
+        for i in 0..2000 {
+            let id = format!("beta-{i:04}{}", "x".repeat(200));
+            conn.execute(
+                "INSERT INTO sessions (id) VALUES (?1)",
+                rusqlite::params![id],
+            )
+            .unwrap();
+        }
+        std::process::exit(1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_start_with_a_missing_required_session_creates_no_store() -> TestResult {
+        // A rejected owner-set must not reach the store at all:
+        // refusing a target that was never stored must leave no
+        // database behind, not even a freshly migrated one.
+        let mut cfg = test_cfg("require-missing-no-store");
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let data_dir = cfg.data_dir.clone();
+        cfg.require_session = Some(SessionId::new("require-missing-typo")?);
+        let outcome = start_daemon_bounded(cfg);
+        assert!(
+            matches!(outcome, Some(Err(SessionError::NotFound))),
+            "a missing required session must fail the start"
+        );
+        assert!(
+            !data_dir.join("whandlr.db").exists(),
+            "the refused start must not create the store"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_start_with_a_missing_required_session_fails_before_side_effects() -> TestResult {
+        // The owner-set pre-check runs before the daemon lock is
+        // held, so it defers when a display probe holds the lock.
+        // The start must recheck its required target after
+        // acquiring the lock and before any initialization, or a
+        // mistyped target would backfill other sessions first and
+        // only then fail.
+        let mut cfg = test_cfg("require-missing");
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let data_dir = cfg.data_dir.clone();
+        let other = SessionId::new("require-missing-other")?;
+        let own_pn = Jid::parse("15550100007@s.whatsapp.net")?;
+        let own_lid = Jid::parse("27170734866655@lid")?;
+        {
+            let store = Store::open(&cfg.data_dir.join("whandlr.db"))?;
+            store.register_session(&other, false)?;
+            store.set_session_state(&other, "created", Some(&own_pn))?;
+            store.record_lid_pn_pair(&other, &own_lid, &own_pn)?;
+            assert_eq!(
+                store.owner_jid(&other)?,
+                None,
+                "the other session must start with no owner bound"
+            );
+        }
+        cfg.require_session = Some(SessionId::new("require-missing-typo")?);
+        let outcome = start_daemon_bounded(cfg);
+        assert!(
+            matches!(outcome, Some(Err(SessionError::NotFound))),
+            "a missing required session must fail the start"
+        );
+        let store = Store::open(&data_dir.join("whandlr.db"))?;
+        assert_eq!(
+            store.owner_jid(&other)?,
+            None,
+            "the failed start must not bind the other session's owner"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_start_with_an_existing_required_session_starts() -> TestResult {
+        let mut cfg = test_cfg("require-existing");
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let data_dir = cfg.data_dir.clone();
+        let other = SessionId::new("require-existing-other")?;
+        {
+            let store = Store::open(&cfg.data_dir.join("whandlr.db"))?;
+            store.register_session(&other, false)?;
+        }
+        cfg.require_session = Some(other);
+        let outcome = run_bounded(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let daemon = Daemon::start(cfg).await;
+                if let Ok(daemon) = &daemon {
+                    daemon.shutdown().await;
+                }
+                daemon.map(|_| ())
+            })
+        });
+        assert!(
+            matches!(outcome, Some(Ok(()))),
+            "an existing required session must not block the start"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+        Ok(())
+    }
+
+    /// Squatted recovery paths must not be adopted: pre-create the
+    /// predictable temp names this check used to use, directories
+    /// holding a sentinel and symlinks to a victim directory, and
+    /// the check must still find the session while leaving every
+    /// squatted path untouched. The old code removed the squatted
+    /// path and recreated it, so the sentinel vanished and the
+    /// copy landed in a directory another local user could have
+    /// pre-created. One test holds both squats so the two cannot
+    /// race each other through the shared per-process temp names.
+    #[cfg(unix)]
+    #[test]
+    fn recovered_copy_ignores_squatted_temp_paths() {
+        let cfg = test_cfg("require-squat");
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let data_dir = cfg.data_dir.clone();
+        let id = SessionId::new("require-squat-session").unwrap();
+        {
+            let store = Store::open(&data_dir.join("whandlr.db")).unwrap();
+            store.register_session(&id, false).unwrap();
+        }
+        let pid = std::process::id();
+        let mut squatted_dirs = Vec::new();
+        for n in 0..64u64 {
+            let dir = std::env::temp_dir().join(format!("whandlr-required-session-{pid}-{n}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("sentinel.txt"), "squatted").unwrap();
+            squatted_dirs.push(dir);
+        }
+        let victim = std::env::temp_dir().join(format!(
+            "whandlr-squat-victim-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("sentinel.txt"), "victim").unwrap();
+        let mut squatted_links = Vec::new();
+        for n in 64..80u64 {
+            let link = std::env::temp_dir().join(format!("whandlr-required-session-{pid}-{n}"));
+            let _ = std::fs::remove_file(&link);
+            let _ = std::fs::remove_dir_all(&link);
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            squatted_links.push(link);
+        }
+        let found = required_session_in_recovered_copy(&data_dir, &id);
+        assert_eq!(
+            found,
+            Some(true),
+            "the check must still find the session despite the squat"
+        );
+        for dir in &squatted_dirs {
+            assert!(
+                dir.join("sentinel.txt").exists(),
+                "a squatted recovery path must be left alone: {}",
+                dir.display()
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        for link in &squatted_links {
+            assert!(
+                link.is_symlink(),
+                "a squatted recovery symlink must be left alone: {}",
+                link.display()
+            );
+            let _ = std::fs::remove_file(link);
+        }
+        assert!(
+            victim.join("sentinel.txt").exists(),
+            "the squat target must be untouched"
+        );
+        assert!(
+            !victim.join("whandlr.db").exists(),
+            "nothing may be copied through the squatted link"
+        );
+        let _ = std::fs::remove_dir_all(&victim);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// A recovery directory left behind by a dead process is swept
+    /// when the next check creates its own: the stale snapshot
+    /// must be gone afterwards, and the check must still find the
+    /// session.
+    #[cfg(unix)]
+    #[test]
+    fn recovered_copy_sweeps_a_stale_snapshot_from_a_dead_process() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+        let stale = std::env::temp_dir().join(format!(
+            "whandlr-required-session-{dead_pid}-0-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("whandlr.db"), "stale").unwrap();
+        let cfg = test_cfg("require-sweep");
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let data_dir = cfg.data_dir.clone();
+        let id = SessionId::new("require-sweep-session").unwrap();
+        {
+            let store = Store::open(&data_dir.join("whandlr.db")).unwrap();
+            store.register_session(&id, false).unwrap();
+        }
+        let found = required_session_in_recovered_copy(&data_dir, &id);
+        assert_eq!(found, Some(true), "the check must still find the session");
+        assert!(
+            !stale.exists(),
+            "a stale snapshot from a dead process must be swept"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// A FIFO at the store path must be refused without blocking:
+    /// copying it would open the FIFO for reading and hang forever.
+    #[cfg(unix)]
+    #[test]
+    fn recovered_copy_refuses_a_fifo_store_without_blocking() {
+        let cfg = test_cfg("require-fifo");
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let data_dir = cfg.data_dir.clone();
+        let db_path = data_dir.join("whandlr.db");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&db_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo must succeed");
+        let id = SessionId::new("require-fifo-missing").unwrap();
+        let outcome = run_bounded(move || required_session_in_recovered_copy(&data_dir, &id));
+        assert_eq!(
+            outcome,
+            Some(None),
+            "a FIFO store must be refused without blocking"
+        );
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    /// The same refusal for a FIFO sidecar: the journal and WAL
+    /// copies hang the same way the main copy does.
+    #[cfg(unix)]
+    #[test]
+    fn recovered_copy_refuses_a_fifo_sidecar_without_blocking() {
+        let cfg = test_cfg("require-fifo-wal");
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let data_dir = cfg.data_dir.clone();
+        let id = SessionId::new("require-fifo-wal-session").unwrap();
+        {
+            let store = Store::open(&data_dir.join("whandlr.db")).unwrap();
+            store.register_session(&id, false).unwrap();
+        }
+        let wal_path = data_dir.join("whandlr.db-wal");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&wal_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo must succeed");
+        let outcome = run_bounded(move || required_session_in_recovered_copy(&data_dir, &id));
+        assert_eq!(
+            outcome,
+            Some(None),
+            "a FIFO sidecar must be refused without blocking"
+        );
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
     }
 
@@ -10203,6 +11016,107 @@ mod tests {
             !dir.exists(),
             "session dir must be deleted with the session: {}",
             dir.display()
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_remove_keep_dir_keeps_a_pre_existing_directory() -> TestResult {
+        // A failed add over a directory that pre-existed the run
+        // must drop the registry row but leave the directory and
+        // its contents on disk: the directory may hold another
+        // session's credentials, and the cleanup must not delete
+        // what it did not create.
+        let (daemon, cfg, id) = daemon_with_session("remove-keep-dir").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        assert!(dir.is_dir(), "session dir exists while the session lives");
+        std::fs::write(dir.join("keep.txt"), "pre-existing")?;
+        daemon
+            .remove_session_keep_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        assert!(
+            dir.join("keep.txt").exists(),
+            "a keep-dir removal must leave the directory and its contents"
+        );
+        assert!(
+            daemon.store().session(&id)?.is_none(),
+            "a keep-dir removal must still drop the registry row"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_remove_keep_dir_leaves_a_retry_record() -> TestResult {
+        // Dropping the registry row while keeping the directory
+        // must leave a record in the kept directory: without one
+        // the retained credentials are orphaned, with no way to
+        // find them again for a full deletion retry.
+        let (daemon, cfg, id) = daemon_with_session("remove-keep-dir-record").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        std::fs::write(dir.join("keep.txt"), "pre-existing")?;
+        daemon
+            .remove_session_keep_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        let marker = dir.join(".whandlr-retained");
+        assert!(
+            marker.exists(),
+            "a keep-dir removal must leave a record in the kept directory"
+        );
+        let text = std::fs::read_to_string(&marker)?;
+        assert!(
+            text.contains(id.as_str()),
+            "the record must name the removed session"
+        );
+        assert!(
+            dir.join("keep.txt").exists(),
+            "the record must not disturb the kept contents"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_remove_keep_dir_never_writes_through_a_linked_marker() -> TestResult {
+        // A pre-planted symlink at the marker path must survive a
+        // keep-dir removal untouched: writing through it would
+        // clobber whatever it points at.
+        let (daemon, cfg, id) = daemon_with_session("remove-keep-dir-link").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "victim")?;
+        std::os::unix::fs::symlink(&victim, dir.join(".whandlr-retained"))?;
+        daemon
+            .remove_session_keep_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        assert_eq!(
+            std::fs::read_to_string(&victim)?,
+            "victim",
+            "the removal must not write through a linked marker"
+        );
+        assert!(
+            dir.join(".whandlr-retained").is_symlink(),
+            "the linked marker must be left alone"
         );
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);

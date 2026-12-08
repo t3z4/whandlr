@@ -3268,6 +3268,7 @@ dependencies = [
  "chrono-tz",
  "fs2",
  "libc",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",

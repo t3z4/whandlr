@@ -94,7 +94,7 @@ fn critic_a4_overflow_merge_result_is_never_published_by_a_later_redelivery() {
     // A later normal redelivery of the same PNG is the only live chance
     // to surface the merged GIF. If it publishes nothing, the GIF was
     // committed silently and is unrecoverable through the live path.
-    let (stored2, enriched) = store.upsert_message_snapshot(&session, &delivery).unwrap();
+    let (stored2, enriched, _seq) = store.upsert_message_snapshot(&session, &delivery).unwrap();
     assert!(!stored2);
     assert!(
         enriched.is_some(),
@@ -142,7 +142,7 @@ fn critic_a1_metadata_fill_must_not_cross_outer_kinds() {
     let mut redelivery = msg("m1", &chat, &sender, 100, Some("caption b"), false);
     redelivery.kind = MessageKind::Document;
     redelivery.media = Some(conflicting);
-    let (_stored, _enriched) = store
+    let (_stored, _enriched, _seq) = store
         .upsert_message_snapshot(&session, &redelivery)
         .unwrap();
     let held = store
@@ -195,7 +195,7 @@ fn critic_a3_fallback_caption_discarded_by_merge_must_not_replay_over_winner() {
     fallback.kind = MessageKind::Image;
     fallback.edit_of = Some(MessageId("m1".to_owned()));
     fallback.edit_timestamp_ms = Some(0);
-    let (fallback_stored, _) = store
+    let (fallback_stored, _, _seq) = store
         .upsert_edited_message_snapshot(&session, &fallback, Some(&MessageId("e-d".to_owned())))
         .unwrap();
     assert!(fallback_stored, "the fallback edit D at key 0 must land");
@@ -245,7 +245,7 @@ fn critic_a3_fallback_caption_discarded_by_merge_must_not_replay_over_winner() {
     replay.media = Some(media_meta("image/png", 200));
     replay.edit_of = Some(MessageId("m1".to_owned()));
     replay.edit_timestamp_ms = Some(0);
-    let (replay_stored, _) = store
+    let (replay_stored, _, _seq) = store
         .upsert_edited_message_snapshot(&session, &replay, None)
         .unwrap();
     assert!(
@@ -381,7 +381,7 @@ fn b42_edit_redelivery_publishes_a_merge_marked_survivor() {
     // The readable edit redelivers under the LID thread; the alias
     // moved with the merge, so it is a Duplicate. The marked
     // survivor must publish with it, not stay silent.
-    let (outcome, snapshot) = store
+    let (outcome, snapshot, seq) = store
         .apply_edit_delivery_snapshot(
             &session,
             &lid,
@@ -409,9 +409,10 @@ fn b42_edit_redelivery_publishes_a_merge_marked_survivor() {
             Some("edited wording"),
             MessageKind::Text,
             None,
+            seq,
         )
         .unwrap();
-    let (outcome, snapshot) = store
+    let (outcome, snapshot, _seq) = store
         .apply_edit_delivery_snapshot(
             &session,
             &lid,
@@ -447,7 +448,7 @@ fn b46_edit_redelivery_publishes_after_an_interrupted_publish() {
             &msg("m1", &chat, &sender, 100, Some("original"), false),
         )
         .unwrap();
-    let (outcome, snapshot) = store
+    let (outcome, snapshot, _seq) = store
         .apply_edit_delivery_snapshot(
             &session,
             &chat,
@@ -467,7 +468,7 @@ fn b46_edit_redelivery_publishes_after_an_interrupted_publish() {
     // No clear_pending_publish call: the publish never reached the
     // hub, exactly as an interruption between the commit and the
     // send leaves it.
-    let (outcome, snapshot) = store
+    let (outcome, snapshot, seq) = store
         .apply_edit_delivery_snapshot(
             &session,
             &chat,
@@ -493,9 +494,10 @@ fn b46_edit_redelivery_publishes_after_an_interrupted_publish() {
             Some("edited wording"),
             MessageKind::Text,
             None,
+            seq,
         )
         .unwrap();
-    let (outcome, snapshot) = store
+    let (outcome, snapshot, _seq) = store
         .apply_edit_delivery_snapshot(
             &session,
             &chat,
@@ -526,7 +528,7 @@ fn b46_fallback_edit_redelivery_publishes_after_an_interrupted_publish() {
     let sender = chat.clone();
     let mut fallback = msg("m1", &chat, &sender, 200, Some("edited wording"), false);
     fallback.edit_timestamp_ms = Some(200_000);
-    let (stored, snapshot) = store
+    let (stored, snapshot, _seq) = store
         .upsert_edited_message_snapshot(&session, &fallback, Some(&MessageId("edit-1".to_owned())))
         .unwrap();
     assert!(stored, "the fallback edit must land");
@@ -535,7 +537,7 @@ fn b46_fallback_edit_redelivery_publishes_after_an_interrupted_publish() {
         Some("edited wording")
     );
     // No clear_pending_publish call: the publish never reached the hub.
-    let (outcome, snapshot) = store
+    let (outcome, snapshot, seq) = store
         .apply_edit_delivery_snapshot(
             &session,
             &chat,
@@ -561,9 +563,10 @@ fn b46_fallback_edit_redelivery_publishes_after_an_interrupted_publish() {
             Some("edited wording"),
             MessageKind::Text,
             None,
+            seq,
         )
         .unwrap();
-    let (outcome, snapshot) = store
+    let (outcome, snapshot, _seq) = store
         .apply_edit_delivery_snapshot(
             &session,
             &chat,

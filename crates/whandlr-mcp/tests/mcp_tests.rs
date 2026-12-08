@@ -47,6 +47,7 @@ async fn fake_daemon_with_owner(name: &str, owner: OwnerConfig) -> Arc<Daemon> {
         max_sessions: 20,
         adapter_mode: AdapterMode::Fake,
         owner,
+        require_session: None,
     })
     .await
     {

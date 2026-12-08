@@ -55,6 +55,16 @@ const PAIR_TIMEOUT_SECS: u64 = 120;
 struct CliError {
     code: i32,
     message: String,
+    // Whether the top-level error report must use a bounded
+    // stderr write: only the owner-set cancellation rejection
+    // needs it, because a stalled stderr must not block the
+    // command's exit after the denial audit. Other errors
+    // keep the synchronous write, so a validation failure
+    // still explains itself before exiting. Unix-only: the
+    // reader and the tests that use it are Unix-only, and a
+    // field no Windows path reads would be dead code there.
+    #[cfg(unix)]
+    bounded: bool,
 }
 
 impl CliError {
@@ -62,6 +72,8 @@ impl CliError {
         Self {
             code,
             message: message.into(),
+            #[cfg(unix)]
+            bounded: false,
         }
     }
     fn general(message: impl Into<String>) -> Self {
@@ -75,6 +87,26 @@ impl CliError {
     }
     fn rejected(message: impl Into<String>) -> Self {
         Self::new(EXIT_REJECTED, message)
+    }
+    /// A rejection whose top-level report uses a bounded
+    /// stderr write: the owner-set cancellation, where a
+    /// stalled stderr must not block the exit after the audit.
+    fn rejected_bounded(message: impl Into<String>) -> Self {
+        Self {
+            code: EXIT_REJECTED,
+            message: message.into(),
+            #[cfg(unix)]
+            bounded: true,
+        }
+    }
+    /// Mark an existing rejection as bounded: used when a
+    /// Ctrl-C is recorded after the rejection was created
+    /// but before the guard is dropped, so the top-level
+    /// report still uses a bounded write.
+    #[cfg(unix)]
+    fn bounded(mut self) -> Self {
+        self.bounded = true;
+        self
     }
 }
 
@@ -1122,35 +1154,35 @@ fn state_name(value: &Value) -> Option<String> {
 
 #[derive(Clone)]
 struct Rest {
-    http: reqwest::Client,
+    http: std::sync::Arc<std::sync::OnceLock<reqwest::Client>>,
     base: String,
     token: Option<String>,
+    api_url: String,
+    data_dir: PathBuf,
 }
 
 /// Build the HTTP client for the configured API URL. For an `https://`
 /// URL the daemon self-signed certificate from the data dir is added as
 /// the only extra trust root; when that file is missing the client
 /// refuses with guidance instead of silently trusting any certificate.
-fn build_http_client(cli: &Cli) -> CliResult<reqwest::Client> {
+fn build_http_client_for(api_url: &str, dir: &Path) -> CliResult<reqwest::Client> {
     let mut builder = reqwest::Client::builder();
-    if configured_api_url(cli).starts_with("https://") {
-        let dir = data_dir(cli);
-        match tls::load_cert_pem(&dir) {
+    if api_url.starts_with("https://") {
+        match tls::load_cert_pem(dir) {
             Some(pem) => {
                 let cert = reqwest::Certificate::from_pem(pem.as_bytes()).map_err(|e| {
                     CliError::general(format!(
                         "parsing the daemon TLS certificate at {} failed: {e}",
-                        tls::cert_path(&dir).display()
+                        tls::cert_path(dir).display()
                     ))
                 })?;
                 builder = builder.add_root_certificate(cert);
             }
             None => {
                 return Err(CliError::general(format!(
-                    "the API URL {} uses HTTPS but no daemon certificate was found at {}; \
+                    "the API URL {api_url} uses HTTPS but no daemon certificate was found at {}; \
                      start the daemon in LAN mode first so it creates one, or check --data-dir",
-                    configured_api_url(cli),
-                    tls::cert_path(&dir).display()
+                    tls::cert_path(dir).display()
                 )));
             }
         }
@@ -1161,12 +1193,35 @@ fn build_http_client(cli: &Cli) -> CliResult<reqwest::Client> {
 }
 
 impl Rest {
+    /// Build a REST handle. Construction never touches the network or
+    /// the TLS material: the HTTP client is built lazily on the first
+    /// REST use (see `client`), so a local-only command dispatches
+    /// without it and a REST command still gets the exact build
+    /// refusal at its first use. The `CliResult` return is kept so
+    /// existing call sites do not change; it always succeeds.
     fn new(cli: &Cli) -> CliResult<Self> {
         Ok(Self {
-            http: build_http_client(cli)?,
+            http: std::sync::Arc::new(std::sync::OnceLock::new()),
             base: configured_api_url(cli).trim_end_matches('/').to_owned(),
             token: cli_token(cli),
+            api_url: configured_api_url(cli).to_owned(),
+            data_dir: data_dir(cli),
         })
+    }
+
+    /// The HTTP client, built on first use. A successful build is
+    /// cached; a failed build is not, so the next use retries it:
+    /// the daemon can create its certificate after the first
+    /// attempt (the menu autostart waits on exactly that), and a
+    /// command must see the fresh outcome instead of a stale refusal.
+    fn client(&self) -> CliResult<&reqwest::Client> {
+        if let Some(client) = self.http.get() {
+            return Ok(client);
+        }
+        match build_http_client_for(&self.api_url, &self.data_dir) {
+            Ok(client) => Ok(self.http.get_or_init(|| client)),
+            Err(err) => Err(err),
+        }
     }
 
     async fn health_ok(&self) -> bool {
@@ -1175,7 +1230,37 @@ impl Rest {
             .is_ok()
     }
 
+    /// Probe daemon reachability, reporting a down daemon distinctly
+    /// from an unknown one: callers that fall back to the local
+    /// registry need to know whether the daemon is known to be down
+    /// or its state is unknown, and the outcome is computed once so
+    /// the fallback warning reports the error that selected the
+    /// fallback instead of retrying the build. Only a refused
+    /// connection means down; any other failure (a client that
+    /// could not be built, a TLS handshake against a running
+    /// daemon, a non-success status) leaves the state unknown.
+    async fn health(&self) -> RestHealth {
+        let client = match self.client() {
+            Ok(client) => client,
+            Err(err) => return RestHealth::Unknown(err.message),
+        };
+        let url = format!("{}/v1/health", self.base);
+        match client.get(&url).send().await {
+            Ok(response) if response.status().is_success() => RestHealth::Up,
+            Ok(response) => RestHealth::Unknown(format!("daemon returned {}", response.status())),
+            Err(err) if connection_refused(&err) => RestHealth::Down,
+            Err(err) => {
+                RestHealth::Unknown(format!("cannot reach the daemon at {}: {err}", self.base))
+            }
+        }
+    }
+
     async fn require_daemon(&self) -> CliResult<()> {
+        // Surface a client build failure (for example a missing
+        // daemon certificate for an HTTPS URL) with its own error,
+        // instead of reporting the daemon as down: the daemon may be
+        // up, only the client cannot be built.
+        self.client()?;
         if self.health_ok().await {
             Ok(())
         } else {
@@ -1211,7 +1296,7 @@ impl Rest {
         confirm_value: Option<&str>,
     ) -> CliResult<Value> {
         let url = format!("{}{path}", self.base);
-        let mut builder = self.http.request(method, &url);
+        let mut builder = self.client()?.request(method, &url);
         if let Some(token) = &self.token {
             builder = builder.header("authorization", format!("Bearer {token}"));
         }
@@ -1262,6 +1347,19 @@ impl Rest {
         }
     }
 
+    /// Whether the daemon honours `?keep_dir=true` on session
+    /// removal, from the feature flags in its public health
+    /// response. A daemon that predates the flag, or one whose
+    /// health response cannot be read, reads as not supporting
+    /// it, so the caller refuses rather than risking a full
+    /// deletion.
+    async fn daemon_supports_keep_dir(&self) -> bool {
+        match self.get("/v1/health").await {
+            Ok(health) => health_supports_keep_dir(&health),
+            Err(_) => false,
+        }
+    }
+
     async fn get(&self, path: &str) -> CliResult<Value> {
         self.request(reqwest::Method::GET, path, None, false).await
     }
@@ -1290,6 +1388,25 @@ impl Rest {
         self.request_with_confirm_value(reqwest::Method::DELETE, path, None, Some(confirm_value))
             .await
     }
+}
+
+/// Whether a `GET /v1/health` body advertises keep-dir session
+/// removal: the `data.features` array must contain the flag.
+/// Anything else, a missing array, a missing data object, or a
+/// non-string entry, reads as unsupported, so a daemon older
+/// than the flag is never sent a preservation request it would
+/// carry out as a full deletion.
+fn health_supports_keep_dir(health: &Value) -> bool {
+    health
+        .get("data")
+        .and_then(|data| data.get("features"))
+        .and_then(Value::as_array)
+        .map(|features| {
+            features.iter().any(|feature| {
+                feature.as_str() == Some(whandlr_core::SESSION_REMOVE_KEEP_DIR_FEATURE)
+            })
+        })
+        .unwrap_or(false)
 }
 
 fn print_value(cli: &Cli, value: &Value, render: fn(&Value) -> String) {
@@ -1570,6 +1687,7 @@ fn daemon_config(cli: &Cli, adapter: Adapter) -> DaemonConfig {
         owner: whandlr_core::OwnerConfig::from_env_value(
             std::env::var("WHANDLR_OWNER_JID").ok().as_deref(),
         ),
+        require_session: None,
     }
 }
 
@@ -1721,8 +1839,11 @@ async fn cmd_daemon_serve(
 /// The pid file survives daemon crashes, and pids are recycled, so the
 /// pid alone never authorizes a signal: a pid may only be signalled
 /// when the daemon lock for the same data dir is held, which proves a
-/// local daemon is actually running. This decision is the unit the
-/// regression tests exercise; no test ever signals a real process.
+/// local daemon is actually running, and the pid holds that lock,
+/// which proves the recorded pid is the running daemon rather than a
+/// stale record left behind while a replacement is still starting.
+/// This decision is the unit the regression tests exercise; no test
+/// ever signals a real process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DaemonStopDecision {
     /// The lock is held and the pid file names a plausible pid: signal it.
@@ -1738,6 +1859,23 @@ enum DaemonStopDecision {
     /// The lock is held but the pid file is missing or unparseable:
     /// report the situation and signal nothing.
     LockHeldWithoutUsablePid,
+    /// The lock is held but the pid could not be verified as the
+    /// daemon or not, or the lock itself could not be judged:
+    /// signal nothing and keep the pid file, so a later stop can
+    /// retry once process visibility is restored. An unverified
+    /// pid is not proof that the daemon is gone.
+    CannotVerify,
+    /// The pid file named a different pid by the time stop went to
+    /// remove it: a daemon may have started since, so the record
+    /// is kept and nothing is reported as not running. The menu
+    /// reports this as a refusal, with the retry instructions,
+    /// rather than exiting as if the daemon were stopped.
+    PidFileReplaced,
+    /// The lock is held but the recorded pid does not hold it: a stale
+    /// pid file from a previous daemon, or a replacement that has not
+    /// published its pid yet. The recorded pid may have been recycled
+    /// to an unrelated process, so signal nothing.
+    PidNotLockHolder,
 }
 
 /// Decide what `daemon stop` may do from the raw pid file contents and
@@ -1771,18 +1909,352 @@ fn daemon_stop_decision(pid_raw: Option<&str>, lock_held: bool) -> DaemonStopDec
     }
 }
 
+/// Whether `pid` holds the daemon lock for `dir` open, judged
+/// strictly: `Some(true)` when a descriptor of the pid names the
+/// lock file, `Some(false)` when the pid is readable and none of
+/// its descriptors does, and `None` when the check cannot be told
+/// (no lock file, no `/proc`, an unreadable descriptor, or a
+/// non-Linux target). Only `Some(false)` is a refusal: `None`
+/// falls back to the command-line identity check, which is how a
+/// pid that cannot be verified is refused without mistaking an
+/// unreadable `/proc` for proof the daemon is gone.
+///
+/// On Linux this inspects `/proc/<pid>/fd` for an entry naming the
+/// lock file. Other Unix systems have no `/proc`, so they cannot
+/// tell and always yield `None`.
+#[cfg(target_os = "linux")]
+fn pid_holds_daemon_lock_strict(dir: &std::path::Path, pid: i32) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let lock_meta = match std::fs::metadata(dir.join("daemon.lock")) {
+        Ok(meta) => meta,
+        Err(_) => return None,
+    };
+    let fds = match std::fs::read_dir(format!("/proc/{pid}/fd")) {
+        Ok(fds) => fds,
+        Err(_) => return None,
+    };
+    for entry in fds.flatten() {
+        match std::fs::metadata(entry.path()) {
+            Ok(meta) => {
+                if meta.dev() == lock_meta.dev() && meta.ino() == lock_meta.ino() {
+                    return Some(true);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // The descriptor closed while we were scanning; it
+                // cannot be the lock, so skip it.
+            }
+            Err(_) => {
+                // An unreadable descriptor must not make a live
+                // daemon look unlocked: the check cannot tell.
+                return None;
+            }
+        }
+    }
+    Some(false)
+}
+
+/// The same strict holder check on targets without `/proc`: it
+/// cannot be told there, so the caller falls back to the
+/// command-line identity check.
+#[cfg(not(target_os = "linux"))]
+fn pid_holds_daemon_lock_strict(_dir: &std::path::Path, _pid: i32) -> Option<bool> {
+    None
+}
+
+/// Hold the daemon lock for `dir` without blocking, so stale-record
+/// cleanup serializes with daemon startup: while stop holds the lock,
+/// a successor cannot take it and publish its pid. Returns the open
+/// file while the lock is held; dropping it releases the lock. A
+/// missing lock file is created by the open, exactly as the guarded
+/// daemon open creates it.
+///
+/// The open follows the same guarded discipline the CLI writer and
+/// the session crate's `open_lock_file_guarded` use: an existing
+/// plant that is a symlink, a non-regular file, or a hardlink is
+/// refused from the path metadata before any open, the open itself
+/// carries O_NOFOLLOW plus O_NONBLOCK so a FIFO swapped in after
+/// the check fails instead of blocking the opener forever, and the
+/// opened handle is verified regular with exactly one link before
+/// the caller may flock it. The file is created with mode 0600 at
+/// open time, and an existing file is tightened to 0600 as well:
+/// on Linux an exclusive flock can be taken on a read-only
+/// descriptor, and a later chmod does not revoke that descriptor,
+/// so a lock file left behind with default permissions in a
+/// traversable data directory could let another local account hold
+/// the daemon's lock and refuse its startup.
+#[cfg(unix)]
+fn hold_daemon_lock(dir: &std::path::Path) -> Option<std::fs::File> {
+    use fs2::FileExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let lock_path = dir.join("daemon.lock");
+    if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.nlink() > 1 {
+            return None;
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    options.mode(0o600);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options.open(&lock_path).ok()?;
+    let handle_meta = file.metadata().ok()?;
+    if !handle_meta.is_file() || handle_meta.nlink() > 1 {
+        return None;
+    }
+    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    file.try_lock_exclusive().ok().map(|()| file)
+}
+
+#[cfg(not(unix))]
+fn hold_daemon_lock(dir: &std::path::Path) -> Option<std::fs::File> {
+    use fs2::FileExt;
+    let lock_path = dir.join("daemon.lock");
+    // The same discipline as the Unix open above: refuse a
+    // link or other reparse point before opening, and verify
+    // the opened handle is a regular file before locking it,
+    // or a link in the data directory would redirect the lock
+    // to another file. The link count is not exposed by std
+    // on Windows, so it is not checked here.
+    if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            // FILE_ATTRIBUTE_REPARSE_POINT: junctions and
+            // other reparse points are links too.
+            if meta.file_attributes() & 0x400 != 0 {
+                return None;
+            }
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open the entry itself,
+        // so a link swapped in after the check above cannot be
+        // followed to its target.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(lock_path).ok()?;
+    let handle_meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(_) => return None,
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT: the opened entry is a
+        // link or junction, not the daemon's lock file.
+        if handle_meta.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+    }
+    if handle_meta.is_file() && file.try_lock_exclusive().is_ok() {
+        Some(file)
+    } else {
+        None
+    }
+}
+
 /// Read the local daemon state for `dir` and apply the side effect the
 /// decision calls for before any signal: a stale pid file is removed.
-/// Returns the decision; the caller only signals on
+/// The removal holds the daemon lock across it, so a successor that
+/// takes the lock and publishes its pid in between cannot lose its
+/// record to this pathname removal; when the lock cannot be held, the
+/// state is re-read instead of deleting a record that may be the
+/// successor's. Returns the decision; the caller only signals on
 /// [`DaemonStopDecision::Signal`].
 fn daemon_stop_plan(dir: &std::path::Path) -> DaemonStopDecision {
+    daemon_stop_plan_with(dir, daemon_lock_state, |pid| daemon_pid_identity(dir, pid))
+}
+
+/// The stop plan with its two local observations injected, so tests
+/// can script them: the daemon lock state, and what a pid
+/// identifies as. A signal needs both: a lock that is still held a
+/// short delay later, which is how a display probe holding the lock
+/// for a moment is told apart from a daemon holding it for its
+/// lifetime, and a pid that identifies as the daemon, which is how
+/// a stale pid file naming a recycled pid, or a daemon for another
+/// dir, is told apart from the daemon itself. A pid that identifies
+/// as not the daemon retires the pid file; a pid that cannot be
+/// verified keeps it, so refusing an unverified signal and
+/// retiring the record stay separate decisions. A lock that cannot
+/// be judged never proves the lock is free, so it refuses too.
+///
+/// Where the lock hold can be told, the recorded pid holding the
+/// lock is checked first: a replacement daemon holds the lock
+/// while the pid file still names the previous daemon, so a pid
+/// that verifiably does not hold it is refused as
+/// [`DaemonStopDecision::PidNotLockHolder`] and the record is
+/// kept, instead of the identity check retiring it as stale. A pid
+/// that verifiably holds the lock is the daemon, so it signals
+/// without the command-line check. When the hold cannot be told
+/// (no lock file, an unreadable `/proc`, a non-Linux target), the
+/// identity check decides, as before.
+fn daemon_stop_plan_with(
+    dir: &std::path::Path,
+    lock_state: impl for<'a> Fn(&'a std::path::Path) -> DaemonLockState,
+    pid_identity: impl Fn(i32) -> DaemonIdentity,
+) -> DaemonStopDecision {
     let pid_path = dir.join("daemon.pid");
     let raw = read_file_guarded(&pid_path).ok();
-    let decision = daemon_stop_decision(raw.as_deref(), daemon_lock_held(dir));
+    let state = match lock_state(dir) {
+        DaemonLockState::Held => {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            lock_state(dir)
+        }
+        other => other,
+    };
+    let mut decision = match state {
+        DaemonLockState::Indeterminate => DaemonStopDecision::CannotVerify,
+        DaemonLockState::Held => daemon_stop_decision(raw.as_deref(), true),
+        DaemonLockState::Free => daemon_stop_decision(raw.as_deref(), false),
+    };
+    if let DaemonStopDecision::Signal(pid) = decision {
+        match pid_holds_daemon_lock_strict(dir, pid) {
+            Some(true) => {}
+            Some(false) => decision = DaemonStopDecision::PidNotLockHolder,
+            None => {
+                decision = match pid_identity(pid) {
+                    DaemonIdentity::IsDaemon => DaemonStopDecision::Signal(pid),
+                    DaemonIdentity::NotDaemon => DaemonStopDecision::StalePidFile,
+                    DaemonIdentity::Unknown => DaemonStopDecision::CannotVerify,
+                };
+            }
+        }
+    }
     if decision == DaemonStopDecision::StalePidFile {
-        let _ = std::fs::remove_file(&pid_path);
+        if let Some(raw) = raw.as_deref() {
+            // The removal is decided by the same read that gates
+            // it: if the record changed since the plan read it, a
+            // daemon may have started since, so the plan refuses
+            // rather than reporting that no daemon is running.
+            // A record that is already gone needs no removal.
+            match remove_pid_file_if_unchanged(dir, raw) {
+                PidFileRemoval::Removed | PidFileRemoval::Missing => {}
+                PidFileRemoval::Replaced => {
+                    decision = DaemonStopDecision::PidFileReplaced;
+                }
+            }
+        }
     }
     decision
+}
+
+/// What removing the pid file did: it held `expected` and was
+/// removed, it was already gone, or it named a different pid by
+/// then, or the removal could not be carried out, and was kept.
+/// Only a confirmed absence reads as missing: any other read
+/// failure keeps the record, so a pid file replaced by a
+/// directory, or unreadable for another reason, is never
+/// reported as a removed stale record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PidFileRemoval {
+    Removed,
+    Missing,
+    Replaced,
+}
+
+/// Remove the pid file only if it still holds `expected`: a new
+/// daemon may have published its own pid there since the plan read
+/// it, and unlinking then would orphan the new daemon's record.
+/// The reread and the unlink run under the daemon lock, so a
+/// daemon starting between them cannot publish a record that the
+/// unlink then destroys: it blocks on the lock until the removal
+/// is done, and its start retries briefly. If the lock cannot be
+/// held, the record is left in place. Returns what happened, so
+/// the caller can tell a retired record from one that was kept.
+fn remove_pid_file_if_unchanged(dir: &std::path::Path, expected: &str) -> PidFileRemoval {
+    let pid_path = dir.join("daemon.pid");
+    // The lock is the guarded daemon-lock acquisition, not a plain
+    // open: a lock path replaced by a symlink between the plan's
+    // probe and this cleanup must not lend another file's lock as
+    // authority to retire the record. A refused lock keeps it.
+    let Some(lock_file) = hold_daemon_lock(dir) else {
+        return PidFileRemoval::Replaced;
+    };
+    let outcome = match read_file_guarded(&pid_path) {
+        Ok(current) if current.trim() == expected.trim() => {
+            if std::fs::remove_file(&pid_path).is_ok() {
+                PidFileRemoval::Removed
+            } else {
+                PidFileRemoval::Replaced
+            }
+        }
+        Ok(_) => PidFileRemoval::Replaced,
+        Err(_) => match std::fs::symlink_metadata(&pid_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => PidFileRemoval::Missing,
+            _ => PidFileRemoval::Replaced,
+        },
+    };
+    drop(lock_file);
+    outcome
+}
+
+/// What a failed signal to the daemon established: the process
+/// is gone, the process is alive but the caller may not signal
+/// it, or the signal failed for another reason. Only absence
+/// proves the pid file is stale; any other failure keeps it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(unix)]
+enum SignalFailure {
+    Absent,
+    Denied,
+    Other(i32),
+}
+
+/// Whether a `kill` errno proves the target is gone, proves it is
+/// alive but unsignallable, or says neither: `ESRCH` is absence,
+/// `EPERM` is a live process the caller may not signal.
+#[cfg(unix)]
+fn signal_failure_for_errno(errno: i32) -> SignalFailure {
+    if errno == libc::ESRCH {
+        SignalFailure::Absent
+    } else if errno == libc::EPERM {
+        SignalFailure::Denied
+    } else {
+        SignalFailure::Other(errno)
+    }
+}
+
+/// Deliver `SIGTERM` to the daemon, classifying a failure by its
+/// errno: a process the caller cannot signal is still running.
+#[cfg(unix)]
+fn daemon_send_sigterm(pid: i32) -> Result<(), SignalFailure> {
+    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+    if rc == 0 {
+        return Ok(());
+    }
+    Err(signal_failure_for_errno(
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+    ))
+}
+
+/// The error for a signal that proved the recorded daemon is
+/// gone, from what removing its pid file did: a record replaced
+/// since the plan read it means a daemon may have started since,
+/// so the stop is refused with retry guidance instead of
+/// reporting that no daemon is running. The menu maps only the
+/// confirmed-absence error to a zero exit. Unix only: the signal
+/// path that calls it does not exist on other platforms.
+#[cfg(unix)]
+fn daemon_stop_absent_error(pid: i32, removal: PidFileRemoval) -> CliError {
+    match removal {
+        PidFileRemoval::Replaced => CliError::general(
+            "the pid file changed while stop was checking it, so it was kept; a daemon may have started since, retry `whandlr daemon stop`",
+        ),
+        PidFileRemoval::Removed => CliError::no_daemon(format!(
+            "daemon process {pid} is not running (removed the stale pid file)"
+        )),
+        PidFileRemoval::Missing => {
+            CliError::no_daemon(format!("daemon process {pid} is not running"))
+        }
+    }
 }
 
 fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
@@ -1792,18 +2264,22 @@ fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
         DaemonStopDecision::Signal(pid) => {
             #[cfg(unix)]
             {
-                let status = std::process::Command::new("kill")
-                    .arg(pid.to_string())
-                    .status()
-                    .map_err(|e| CliError::general(format!("running kill failed: {e}")))?;
-                if status.success() {
-                    println!("sent SIGTERM to the whandlr daemon (pid {pid})");
-                    return Ok(());
+                match daemon_send_sigterm(pid) {
+                    Ok(()) => {
+                        println!("sent SIGTERM to the whandlr daemon (pid {pid})");
+                        Ok(())
+                    }
+                    Err(SignalFailure::Absent) => {
+                        let removal = remove_pid_file_if_unchanged(&dir, &pid.to_string());
+                        Err(daemon_stop_absent_error(pid, removal))
+                    }
+                    Err(SignalFailure::Denied) => Err(CliError::general(format!(
+                        "cannot signal the daemon (pid {pid}): permission denied; it is still running, stop it with Ctrl-C in its terminal"
+                    ))),
+                    Err(SignalFailure::Other(errno)) => Err(CliError::general(format!(
+                        "could not signal the daemon (pid {pid}): kill failed ({errno}); the pid file was kept"
+                    ))),
                 }
-                let _ = std::fs::remove_file(&pid_path);
-                Err(CliError::no_daemon(format!(
-                    "daemon process {pid} is not running (removed the stale pid file)"
-                )))
             }
             #[cfg(not(unix))]
             {
@@ -1814,7 +2290,7 @@ fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
             }
         }
         DaemonStopDecision::StalePidFile => Err(CliError::no_daemon(
-            "daemon is not running (removed the stale pid file)",
+            "daemon is not running (the pid file was stale)",
         )),
         DaemonStopDecision::NotRunning => Err(CliError::no_daemon(
             "daemon is not running (no pid file found; it may have been started outside `whandlr daemon serve`)",
@@ -1826,10 +2302,23 @@ fn cmd_daemon_stop(cli: &Cli) -> CliResult<()> {
         DaemonStopDecision::LockHeldWithoutUsablePid => Err(CliError::general(
             "a daemon appears to be running (its lock is held) but the pid file is missing or corrupt, so no process was signalled; stop the daemon with Ctrl-C in its terminal",
         )),
+        DaemonStopDecision::CannotVerify => Err(CliError::general(
+            "a daemon appears to be running (its lock is held) but its process could not be verified, so no process was signalled and the pid file was kept; stop the daemon with Ctrl-C in its terminal",
+        )),
+        DaemonStopDecision::PidFileReplaced => Err(CliError::general(
+            "the pid file changed while stop was checking it, so it was kept; a daemon may have started since, retry `whandlr daemon stop`",
+        )),
+        DaemonStopDecision::PidNotLockHolder => Err(CliError::general(
+            "a daemon appears to be running (its lock is held) but the recorded pid does not hold the lock, so no process was signalled; try again once the daemon has finished starting, or stop it with Ctrl-C in its terminal",
+        )),
     }
 }
 
 async fn cmd_daemon_status(cli: &Cli, rest: &Rest) -> CliResult<()> {
+    // Keep the client build refusal: `daemon status` reports on the
+    // daemon over REST, so a missing daemon certificate is its error,
+    // not a "daemon is not running" line.
+    rest.client()?;
     match rest.get("/v1/health").await {
         Ok(value) => {
             if cli.json {
@@ -2109,17 +2598,442 @@ fn daemon_pid_alive(dir: &std::path::Path) -> bool {
     };
     #[cfg(unix)]
     {
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
+        // A direct signal check, not a subprocess: the caller may
+        // hold the daemon lock while asking, and a spawned `kill`
+        // waits without a timeout, so a stalled spawn could eat
+        // the startup retry budget. Only a delivered signal (0)
+        // counts as alive, matching the old `kill -0` exit status.
+        unsafe { libc::kill(pid, 0) == 0 }
     }
     #[cfg(not(unix))]
     {
         let _ = pid;
         false
     }
+}
+
+/// Whether a process command line identifies a whandlr daemon
+/// serve invocation: after skipping the global options the CLI
+/// accepts before its subcommand, the next two arguments are
+/// `daemon` and `serve` (or its `start` alias). The menu starts
+/// the daemon with global options first, and the global options
+/// may also sit between `daemon` and `serve`, because clap
+/// accepts them at any level, so both positions are skipped with
+/// the same rules. The option list here must match the global
+/// options on [`Cli`]: `--json` takes no value, while
+/// `--data-dir`, `--api-url`, and `--token` take one, either
+/// separate or as an `=value` form.
+fn daemon_args_are_daemon_serve(args: &[String]) -> bool {
+    let mut args = args.iter();
+    // The binary itself.
+    if args.next().is_none() {
+        return false;
+    }
+    let mut args = args.peekable();
+    skip_global_options(&mut args);
+    if !matches!(args.next().map(String::as_str), Some("daemon")) {
+        return false;
+    }
+    skip_global_options(&mut args);
+    matches!(
+        args.next().map(String::as_str),
+        Some("serve") | Some("start")
+    )
+}
+
+/// Skip the leading global options of [`Cli`] in an argument
+/// list: `--json` takes no value, `--data-dir`, `--api-url`, and
+/// `--token` take one, either separate or as an `=value` form.
+/// Stops at the first argument that is not a global option, or
+/// when the list runs out, including when a value-taking option
+/// has no value after it.
+fn skip_global_options(args: &mut std::iter::Peekable<std::slice::Iter<'_, String>>) {
+    loop {
+        match args.peek().map(|arg| arg.as_str()) {
+            Some("--json") => {
+                args.next();
+            }
+            Some("--data-dir") | Some("--api-url") | Some("--token") => {
+                args.next();
+                if args.next().is_none() {
+                    return;
+                }
+            }
+            Some(arg)
+                if arg.starts_with("--data-dir=")
+                    || arg.starts_with("--api-url=")
+                    || arg.starts_with("--token=") =>
+            {
+                args.next();
+            }
+            _ => break,
+        }
+    }
+}
+
+/// Parse a KERN_PROCARGS2 buffer into argument strings: a native
+/// endian int argc, then the saved executable path and its NUL
+/// padding, then that many NUL terminated argument strings. The
+/// environment block follows the arguments and is ignored. The
+/// path and padding are skipped exactly as Apple's `ps` does in
+/// `getproclline`: without that step the path and the padding
+/// read as arguments and a live daemon is not recognised. Only
+/// macOS fills such a buffer, but the parser stays ungated so its
+/// tests run on every platform.
+#[cfg(any(target_os = "macos", test))]
+fn daemon_parse_procargs2(buffer: &[u8]) -> Option<Vec<String>> {
+    let first = buffer.get(..4)?;
+    let argc = i32::from_ne_bytes(first.try_into().ok()?);
+    if argc <= 0 {
+        return None;
+    }
+    let mut rest = buffer.get(4..)?;
+    // Skip the saved executable path, up to and past its NUL.
+    let path_end = rest.iter().position(|byte| *byte == 0)?;
+    rest = rest.get(path_end + 1..)?;
+    // Skip the NUL padding between the path and argv.
+    let first_arg = rest.iter().position(|byte| *byte != 0)?;
+    rest = rest.get(first_arg..)?;
+    let mut args = Vec::with_capacity(argc as usize);
+    for _ in 0..argc {
+        let end = rest.iter().position(|byte| *byte == 0)?;
+        args.push(String::from_utf8_lossy(rest.get(..end)?).into_owned());
+        rest = rest.get(end + 1..)?;
+    }
+    Some(args)
+}
+
+/// The command line of `pid` on macOS, from KERN_PROCARGS2 via
+/// sysctl: the only native source that keeps argument boundaries,
+/// which `ps` output cannot, so a data dir with a space in it
+/// still reads as one value. Returns `None` when the process
+/// cannot be read.
+#[cfg(target_os = "macos")]
+fn daemon_cmdline_args_macos(pid: i32) -> Option<Vec<String>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+    let mib_len = mib.len() as libc::c_uint;
+    let mut size: libc::size_t = 0;
+    // First call with no buffer learns the size needed.
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib_len,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    let mut buffer = vec![0u8; size];
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib_len,
+            buffer.as_mut_ptr().cast::<libc::c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    buffer.truncate(size);
+    daemon_parse_procargs2(&buffer)
+}
+
+/// Split a Linux /proc/<pid>/cmdline buffer into argument
+/// strings: the kernel NUL-terminates every argument including
+/// the last, so only that trailing terminator is dropped and
+/// interior empty arguments keep their positions. An explicit
+/// empty option value such as `--token ""` must still read as a
+/// value, or the daemon serve after it is not recognised.
+#[cfg(target_os = "linux")]
+fn daemon_parse_cmdline(cmdline: &[u8]) -> Vec<String> {
+    let bytes: &[u8] = cmdline.strip_suffix(&[0]).unwrap_or(cmdline);
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    bytes
+        .split(|byte| *byte == 0)
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect()
+}
+
+/// The command line of `pid`, as argument strings. On Linux it
+/// comes from /proc, where arguments are NUL separated and exact;
+/// on macOS it comes from KERN_PROCARGS2, which also keeps
+/// argument boundaries; elsewhere on Unix it comes from `ps`,
+/// which joins arguments with spaces, so a value with a space in
+/// it cannot be recovered there. Returns `None` when the process
+/// cannot be read.
+#[cfg(unix)]
+fn daemon_cmdline_args(pid: i32) -> Option<Vec<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        Some(daemon_parse_cmdline(&cmdline))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        daemon_cmdline_args_macos(pid)
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    {
+        let output = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "args="])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let args = text.lines().next()?;
+        Some(args.split_whitespace().map(str::to_owned).collect())
+    }
+}
+
+/// What the lock-holder inspection establishes for `pid` on
+/// Linux: the pid holds the exclusive flock on the daemon lock
+/// file for `dir` (IsDaemon), it holds no flock at all
+/// (NotDaemon), or the inspection could not tell (Unknown). The
+/// exact match compares device and inode from /proc/locks
+/// (device numbers there are hex, the inode decimal). When no
+/// entry matches yet the pid holds a flock write elsewhere, the
+/// device mapping itself may be off, Btrfs subvolumes report a
+/// different device from stat than the lock table does, so the
+/// holder's open descriptors are checked as well. Neither fact
+/// alone binds the holder: a stale pid naming another daemon can
+/// hold the target file open without locking it, while a
+/// different process holds the target flock. Only a flock entry
+/// naming this file's inode, on a descriptor that names this
+/// file, identifies the daemon; a flock elsewhere with no such
+/// descriptor is not the daemon, and anything else stays unknown.
+#[cfg(target_os = "linux")]
+fn daemon_pid_lock_identity(dir: &std::path::Path, pid: i32) -> DaemonIdentity {
+    use std::os::unix::fs::MetadataExt;
+    let meta = match std::fs::metadata(dir.join("daemon.lock")) {
+        Ok(meta) => meta,
+        Err(_) => return DaemonIdentity::Unknown,
+    };
+    let locks = match std::fs::read_to_string("/proc/locks") {
+        Ok(locks) => locks,
+        Err(_) => return DaemonIdentity::Unknown,
+    };
+    let want_major = u64::from(libc::major(meta.dev()));
+    let want_minor = u64::from(libc::minor(meta.dev()));
+    let want_ino = meta.ino();
+    if daemon_locks_hold_pid(&locks, pid, want_major, want_minor, want_ino) {
+        DaemonIdentity::IsDaemon
+    } else if daemon_locks_pid_holds_flock(&locks, pid) {
+        let flock_on_target = daemon_locks_pid_flock_ino(&locks, pid, want_ino);
+        match (
+            flock_on_target,
+            daemon_pid_has_fd_for(pid, &dir.join("daemon.lock")),
+        ) {
+            (true, Some(true)) => DaemonIdentity::IsDaemon,
+            (_, Some(false)) => DaemonIdentity::NotDaemon,
+            _ => DaemonIdentity::Unknown,
+        }
+    } else {
+        DaemonIdentity::NotDaemon
+    }
+}
+
+/// Whether any open descriptor of `pid` names the file at
+/// `path`, by the descriptor's own target path. Returns `None`
+/// when the descriptor list cannot be read, or when a descriptor
+/// names the file with a deleted marker, so a file unlinked
+/// since the descriptor was opened never counts as a match.
+#[cfg(target_os = "linux")]
+fn daemon_pid_has_fd_for(pid: i32, path: &std::path::Path) -> Option<bool> {
+    let target = std::fs::canonicalize(path).ok()?;
+    let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    let mut found = false;
+    for fd in fds.flatten() {
+        let link = match std::fs::read_link(fd.path()) {
+            Ok(link) => link,
+            Err(_) => continue,
+        };
+        let link = link.to_string_lossy();
+        if let Some(base) = link.strip_suffix(" (deleted)") {
+            if base == target.to_string_lossy() {
+                return None;
+            }
+        } else if link == target.to_string_lossy() {
+            found = true;
+        }
+    }
+    Some(found)
+}
+
+/// Whether the lock table holds any FLOCK WRITE entry for `pid`,
+/// whatever file it is on. Pure, so the fallback is testable
+/// without a live lock holder.
+#[cfg(target_os = "linux")]
+fn daemon_locks_pid_holds_flock(locks: &str, pid: i32) -> bool {
+    locks.lines().any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.get(1) != Some(&"FLOCK") || fields.get(3) != Some(&"WRITE") {
+            return false;
+        }
+        matches!(
+            fields.get(4).and_then(|pid| pid.parse::<i32>().ok()),
+            Some(lock_pid) if lock_pid == pid
+        )
+    })
+}
+
+/// Whether the lock table holds a FLOCK WRITE entry for `pid`
+/// whose inode is `want_ino`, whatever device it reports. Pure,
+/// so the inode binding is testable without a live lock holder.
+/// The inode alone never identifies a file across devices, so
+/// callers pair it with the descriptor check.
+#[cfg(target_os = "linux")]
+fn daemon_locks_pid_flock_ino(locks: &str, pid: i32, want_ino: u64) -> bool {
+    locks.lines().any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.get(1) != Some(&"FLOCK") || fields.get(3) != Some(&"WRITE") {
+            return false;
+        }
+        let lock_pid = match fields.get(4).and_then(|pid| pid.parse::<i32>().ok()) {
+            Some(lock_pid) => lock_pid,
+            None => return false,
+        };
+        if lock_pid != pid {
+            return false;
+        }
+        let ino = fields
+            .get(5)
+            .and_then(|ids| ids.rsplit(':').next())
+            .and_then(|ino| ino.parse::<u64>().ok());
+        matches!(ino, Some(ino) if ino == want_ino)
+    })
+}
+
+/// Whether the lock table holds a FLOCK WRITE entry for `pid` on
+/// the file with this device and inode: a lock entry matches when
+/// its type is a FLOCK WRITE, its pid is `pid`, and its device and
+/// inode are the lock file's (device numbers in /proc/locks are
+/// hex, the inode decimal). Pure, so the matching is testable
+/// without a live lock holder.
+#[cfg(target_os = "linux")]
+fn daemon_locks_hold_pid(
+    locks: &str,
+    pid: i32,
+    want_major: u64,
+    want_minor: u64,
+    want_ino: u64,
+) -> bool {
+    locks.lines().any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.get(1) != Some(&"FLOCK") || fields.get(3) != Some(&"WRITE") {
+            return false;
+        }
+        let lock_pid = match fields.get(4).and_then(|pid| pid.parse::<i32>().ok()) {
+            Some(lock_pid) => lock_pid,
+            None => return false,
+        };
+        if lock_pid != pid {
+            return false;
+        }
+        let mut ids = match fields.get(5) {
+            Some(ids) => ids.split(':'),
+            None => return false,
+        };
+        let major = ids.next().and_then(|id| u64::from_str_radix(id, 16).ok());
+        let minor = ids.next().and_then(|id| u64::from_str_radix(id, 16).ok());
+        let ino = ids.next().and_then(|id| id.parse::<u64>().ok());
+        matches!((major, minor, ino), (Some(major), Some(minor), Some(ino))
+            if major == want_major && minor == want_minor && ino == want_ino)
+    })
+}
+
+/// What the identity check of a pid establishes: the pid is the
+/// daemon for the data dir, it is not that daemon, or it could not
+/// be verified at all. Only the first authorizes a signal, only
+/// the second retires the pid file, and the third keeps it: an
+/// unverified pid is not proof that the daemon is gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DaemonIdentity {
+    IsDaemon,
+    NotDaemon,
+    Unknown,
+}
+
+/// What a command line that does not start a daemon serve
+/// establishes: on targets with exact argument boundaries it is
+/// a refusal, but where the command line is a lossy rendering,
+/// the `ps` fallback on Unix without /proc or KERN_PROCARGS2,
+/// it may be a daemon whose option value held a space, so it is
+/// unknown, not proof the pid file is stale. Unix only: the
+/// identity check that calls it does not exist on other
+/// platforms.
+#[cfg(unix)]
+fn daemon_identity_for_unmatched_args(lossy_cmdline: bool) -> DaemonIdentity {
+    if lossy_cmdline {
+        DaemonIdentity::Unknown
+    } else {
+        DaemonIdentity::NotDaemon
+    }
+}
+
+/// Whether the process named by `pid` is the daemon for `dir`:
+/// its command line starts a daemon serve, and on Linux it also
+/// holds the lock for this data dir. A command line that cannot
+/// be read is unknown, not a refusal: the process may have died
+/// between the lock check and the read, or the reader may lack
+/// permission, and neither proves the pid file is stale. A lock
+/// inspection that cannot be read is unknown for the same reason,
+/// and so is a pid that holds a flock write on another file: the
+/// device mapping may disagree, as on Btrfs subvolumes, so a
+/// failed match there is not a refusal either. Lock
+/// contention alone never proves identity, and a stale pid file
+/// can name any process the pid was recycled to, so the stop path
+/// only signals a pid that passes this check. On Unix without
+/// /proc the command line comes from KERN_PROCARGS2 on macOS,
+/// which keeps argument boundaries, and from `ps` elsewhere,
+/// which does not, so the check is the command line alone there.
+/// That leaves a narrow residual on non-Linux Unix: a stale pid
+/// naming a daemon serve for another data dir, paired with a
+/// display probe stalled while holding the lock, could still be
+/// signaled. Refusing to signal there would disable `daemon
+/// stop` on macOS entirely, and the only robust native holder
+/// check, enumerating the pid's open files, cannot be verified
+/// without a macOS runner, so the command-line check plus the
+/// persistent-lock re-check stand as the check on those targets.
+/// On other platforms there is no process to verify, and the stop
+/// command refuses to signal there anyway, so the check passes
+/// the pid through unchanged.
+#[cfg(unix)]
+fn daemon_pid_identity(dir: &std::path::Path, pid: i32) -> DaemonIdentity {
+    let args = match daemon_cmdline_args(pid) {
+        Some(args) => args,
+        None => return DaemonIdentity::Unknown,
+    };
+    if !daemon_args_are_daemon_serve(&args) {
+        return daemon_identity_for_unmatched_args(cfg!(all(
+            unix,
+            not(any(target_os = "linux", target_os = "macos"))
+        )));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        daemon_pid_lock_identity(dir, pid)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        DaemonIdentity::IsDaemon
+    }
+}
+
+#[cfg(not(unix))]
+fn daemon_pid_identity(_dir: &std::path::Path, _pid: i32) -> DaemonIdentity {
+    DaemonIdentity::IsDaemon
 }
 
 /// Whether a daemon for this machine's data dir is running, judged
@@ -2465,20 +3379,49 @@ impl PairBackend {
         }
     }
 
-    async fn remove(&self, sid: &SessionId) {
+    async fn remove(&self, sid: &SessionId, keep_dir: bool) {
         match self {
             Self::Rest(rest) => {
-                let _ = rest
-                    .delete_with_confirm_value(
-                        &format!("/v1/sessions/{}", sid.as_str()),
+                // A failed add over a pre-existing directory cleans
+                // up with keep_dir, so the remote removal drops
+                // only the registry row: the directory may be the
+                // same one this machine keeps, and must survive.
+                // A daemon older than the preservation option
+                // ignores the flag and deletes the whole directory,
+                // so the request goes out only when the daemon
+                // advertises the capability in its health response.
+                // Refusing leaves the registry row in place: the
+                // operator upgrades the daemon or removes the
+                // session locally instead of losing the directory.
+                if keep_dir && !rest.daemon_supports_keep_dir().await {
+                    eprintln!(
+                        "refusing to remove session {} with directory preservation: the daemon at {} predates keep_dir support, so it would delete the whole session directory instead of preserving it; upgrade the daemon or remove the session locally",
                         sid.as_str(),
-                    )
-                    .await;
+                        rest.base
+                    );
+                    return;
+                }
+                let path = if keep_dir {
+                    format!("/v1/sessions/{}?keep_dir=true", sid.as_str())
+                } else {
+                    format!("/v1/sessions/{}", sid.as_str())
+                };
+                let _ = rest.delete_with_confirm_value(&path, sid.as_str()).await;
             }
             Self::Local(daemon) => {
-                let _ = daemon
-                    .remove_session(&Caller::Local, sid, Confirmation::InteractiveLocal)
-                    .await;
+                if keep_dir {
+                    let _ = daemon
+                        .remove_session_keep_dir(
+                            &Caller::Local,
+                            sid,
+                            Confirmation::InteractiveLocal,
+                        )
+                        .await;
+                } else {
+                    let _ = daemon
+                        .remove_session(&Caller::Local, sid, Confirmation::InteractiveLocal)
+                        .await;
+                }
             }
         }
     }
@@ -2756,6 +3699,13 @@ struct WizardCleanup {
     backend: PairBackend,
     sid: SessionId,
     session_dir: PathBuf,
+    /// Whether the local session directory already existed before
+    /// this wizard run created the session: only a directory the
+    /// wizard itself made may be removed on cleanup. A REST
+    /// backend creates the session on the remote daemon, so a
+    /// local directory it finds is pre-existing, and deleting it
+    /// would destroy a local session the wizard never owned.
+    session_dir_preexisted: bool,
 }
 
 type WizardCleanupState = std::sync::Arc<std::sync::Mutex<Option<WizardCleanup>>>;
@@ -2790,8 +3740,17 @@ fn take_wizard_cleanup(state: &WizardCleanupState) -> Option<WizardCleanup> {
 
 async fn run_wizard_cleanup(cleanup: WizardCleanup) {
     cleanup.backend.stop(&cleanup.sid).await;
-    cleanup.backend.remove(&cleanup.sid).await;
-    let _ = std::fs::remove_dir_all(&cleanup.session_dir);
+    // A pre-existing directory survives the cleanup: only the
+    // registry row the run created goes, through keep_dir on
+    // both backends, and the explicit removal below is skipped
+    // for it as well.
+    cleanup
+        .backend
+        .remove(&cleanup.sid, cleanup.session_dir_preexisted)
+        .await;
+    if !cleanup.session_dir_preexisted {
+        let _ = std::fs::remove_dir_all(&cleanup.session_dir);
+    }
 }
 
 /// Spawn the wizard Ctrl-C handler. On Ctrl-C it runs the registered
@@ -2854,7 +3813,16 @@ async fn pairing_wizard_inner(
             Some(trimmed)
         }
     };
+    // Whether the local session directory pre-existed this run:
+    // set below when adding, read by the error path, so cleanup
+    // only removes a directory the wizard itself made.
+    let mut session_dir_preexisted = false;
     if is_add {
+        // Whether the local session directory already exists is
+        // judged before the backend creates the session: a REST
+        // backend creates it remotely, so a local directory found
+        // here is pre-existing and must survive cleanup.
+        session_dir_preexisted = session_dir_path(cli, sid).exists();
         backend.create_strict(sid, autostart).await?;
         // From here on a Ctrl-C must not leave the created session
         // behind: register it with the Ctrl-C handler, and clear the
@@ -2865,6 +3833,7 @@ async fn pairing_wizard_inner(
                 backend: backend.clone(),
                 sid: sid.clone(),
                 session_dir: session_dir_path(cli, sid),
+                session_dir_preexisted,
             },
         );
     }
@@ -2878,8 +3847,14 @@ async fn pairing_wizard_inner(
     if result.is_err() {
         backend.stop(sid).await;
         if is_add {
-            backend.remove(sid).await;
-            let _ = std::fs::remove_dir_all(session_dir_path(cli, sid));
+            // The cleanup removes only what the run created: a
+            // pre-existing directory survives, through keep_dir
+            // on both backends, and the explicit removal below
+            // is skipped for it as well.
+            backend.remove(sid, session_dir_preexisted).await;
+            if !session_dir_preexisted {
+                let _ = std::fs::remove_dir_all(session_dir_path(cli, sid));
+            }
             clear_wizard_cleanup(cleanup_state);
         }
     } else {
@@ -2902,7 +3877,28 @@ async fn cmd_pairing_wizard(cli: &Cli, id: &str, autostart: bool, is_add: bool) 
     // check is local only (daemon lock and pid file for this data
     // dir): an unrelated service answering on the API URL must not
     // switch the wizard onto the REST path.
-    let backend = if local_daemon_running(&data_dir(cli)) {
+    // An offline owner read holds daemon.lock briefly while it
+    // decides whether to mask the owner; that transient hold must
+    // not make the wizard choose the REST backend for whatever
+    // answers at the configured API URL. A live pid in this
+    // directory's pid file is a daemon for this directory, so REST
+    // is selected at once. A lock held with no live pid may be a
+    // display probe holding it briefly, or a daemon that has not
+    // published its pid yet: wait for it to free, up to half a
+    // second, and only then trust the lock. A probe releases it
+    // at once; a real daemon holds it. The health check runs once,
+    // in require_daemon below: a daemon that answered it must not
+    // have to answer again before pairing starts.
+    let mut daemon_running = local_daemon_running(&data_dir(cli));
+    if daemon_running && !daemon_pid_alive(&data_dir(cli)) {
+        let mut waited = 0;
+        while daemon_lock_held(&data_dir(cli)) && waited < 50 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            waited += 1;
+        }
+        daemon_running = local_daemon_running(&data_dir(cli));
+    }
+    let backend = if daemon_running {
         let rest = Rest::new(cli)?;
         rest.require_daemon().await?;
         PairBackend::Rest(rest)
@@ -3107,12 +4103,744 @@ async fn cmd_session_owner_set(cli: &Cli, id: &str, phone: &str) -> CliResult<()
         .map_err(|e| CliError::validation(format!("invalid owner number: {e}")))?;
     println!("Session: {sid}");
     println!("New trusted owner: +{digits}");
-    let line = prompt_line("Type the new owner number to confirm: ")?;
-    confirm_owner_set(&data_dir(cli), &sid, &new_owner, &digits, &line)?;
+    // The SIGINT guard covers the prompt and the audit that
+    // follows it: a second Ctrl-C during the denial write must
+    // not kill the process before the row is written. The guard
+    // is dropped before the owner change itself, so SIGINT
+    // during the change keeps its default behaviour.
+    #[cfg(unix)]
+    let guard = OwnerPromptSigintGuard::install();
+    #[cfg(unix)]
+    let prompt_result = prompt_owner_confirmation("Type the new owner number to confirm: ", &guard);
+    #[cfg(not(unix))]
+    let prompt_result = prompt_owner_confirmation("Type the new owner number to confirm: ");
+    #[cfg(unix)]
+    let outcome = dispatch_owner_set_prompt(
+        &data_dir(cli),
+        &sid,
+        &new_owner,
+        &digits,
+        prompt_result,
+        guard,
+    );
+    #[cfg(not(unix))]
+    let outcome =
+        dispatch_owner_set_prompt(&data_dir(cli), &sid, &new_owner, &digits, prompt_result);
+    outcome?;
     ensure_owner_set_session_exists(&data_dir(cli), &sid)?;
     set_owner_without_daemon(&data_dir(cli), &sid, &new_owner)?;
     println!("trusted owner for {sid} is now +{digits}");
     Ok(())
+}
+
+/// Dispatch the owner-set prompt result to its outcome: an
+/// interrupted prompt cancels with the interruption rejection,
+/// a typed line goes through the mismatch check, and a prompt
+/// error still lets a late Ctrl-C reach the audit. The guard
+/// is taken by value and dropped once the audit (if any) has
+/// returned, so SIGINT stays covered through it.
+#[cfg(unix)]
+fn dispatch_owner_set_prompt(
+    dir: &Path,
+    sid: &SessionId,
+    new_owner: &Jid,
+    digits: &str,
+    prompt_result: CliResult<Option<String>>,
+    guard: OwnerPromptSigintGuard,
+) -> CliResult<()> {
+    let line = match prompt_result {
+        Ok(Some(line)) => line,
+        Ok(None) => {
+            let result = owner_set_interrupted(dir, sid, new_owner);
+            #[cfg(unix)]
+            drop(guard);
+            return result;
+        }
+        Err(e) => {
+            // Check after dropping the guard: a signal recorded
+            // while the guard is being dropped must still reach
+            // the audit instead of the output error. When the
+            // flag is already set, the audit runs under SIGINT
+            // coverage first; the drop waits for in-flight
+            // handlers, so a second read catches a Ctrl-C that
+            // arrived between the first read and the drop.
+            #[cfg(unix)]
+            {
+                if OwnerPromptSigintGuard::interrupted() {
+                    let result = owner_set_interrupted(dir, sid, new_owner);
+                    drop(guard);
+                    return result;
+                }
+                drop(guard);
+                if OwnerPromptSigintGuard::interrupted() {
+                    // A Ctrl-C recorded while the guard was being
+                    // dropped still reaches the audit, under a
+                    // fresh guard so a further Ctrl-C cannot kill
+                    // the process before the row is written.
+                    let late_guard = OwnerPromptSigintGuard::install();
+                    let result = owner_set_interrupted(dir, sid, new_owner);
+                    drop(late_guard);
+                    return result;
+                }
+            }
+            return Err(e);
+        }
+    };
+    let outcome = confirm_owner_set(dir, sid, new_owner, digits, &line);
+    // A Ctrl-C recorded after the prompt's last flag check must
+    // cancel the change instead of letting a matching answer
+    // proceed: route it to the denial audit before the owner
+    // changes or the daemon starts. A mismatched answer already
+    // wrote its own denial row, so it keeps its outcome and the
+    // attempt still writes at most one row.
+    {
+        if outcome.is_ok() && OwnerPromptSigintGuard::interrupted() {
+            let result = owner_set_interrupted(dir, sid, new_owner);
+            drop(guard);
+            return result;
+        }
+        drop(guard);
+        if outcome.is_ok() && OwnerPromptSigintGuard::interrupted() {
+            // As above: a late signal still reaches the audit,
+            // under a fresh guard.
+            let late_guard = OwnerPromptSigintGuard::install();
+            let result = owner_set_interrupted(dir, sid, new_owner);
+            drop(late_guard);
+            return result;
+        }
+        // A Ctrl-C recorded after mismatch_rejection()
+        // sampled the flag but before the guard was dropped:
+        // the rejection was created synchronous, so mark it
+        // bounded here. The denial row is already written,
+        // so no second denial is appended.
+        match outcome {
+            Err(err) if OwnerPromptSigintGuard::interrupted() => Err(err.bounded()),
+            other => other,
+        }
+    }
+}
+/// The same dispatch without a SIGINT guard: no prompt
+/// interruption is covered on this platform, so an
+/// interrupted prompt and a typed line take the same two
+/// branches as above, minus the late-Ctrl-C handling.
+#[cfg(not(unix))]
+fn dispatch_owner_set_prompt(
+    dir: &Path,
+    sid: &SessionId,
+    new_owner: &Jid,
+    digits: &str,
+    prompt_result: CliResult<Option<String>>,
+) -> CliResult<()> {
+    let line = match prompt_result {
+        Ok(Some(line)) => line,
+        Ok(None) => return owner_set_interrupted(dir, sid, new_owner),
+        Err(e) => return Err(e),
+    };
+    confirm_owner_set(dir, sid, new_owner, digits, &line)
+}
+
+/// The Ctrl-C path of `session owner-set`: the operator interrupted
+/// the confirmation prompt instead of typing the number. The change
+/// is cancelled exactly like a typed mismatch, so the denial audit
+/// row is written before the rejection returns.
+fn owner_set_interrupted(dir: &Path, sid: &SessionId, new_owner: &Jid) -> CliResult<()> {
+    audit_owner_set_cancelled(dir, sid, new_owner);
+    Err(CliError::rejected_bounded(
+        "owner change cancelled: interrupted",
+    ))
+}
+
+/// Read the owner-set confirmation line with SIGINT covered: a
+/// Ctrl-C during the prompt cancels the change and audits the
+/// denial, instead of killing the process before any audit row is
+/// written. Returns `Ok(None)` when the prompt was interrupted.
+///
+/// On Unix the prompt installs a SIGINT handler that only records
+/// the interruption and wakes the reader through a self-pipe, and
+/// reads stdin directly: a signal arriving while the reader waits
+/// in `poll` either fails the wait with EINTR or leaves a byte in
+/// the pipe, so the wait ends at once instead of blocking until
+/// more input arrives, whichever thread handled the signal. The
+/// handler is installed just for the prompt and the audit that
+/// follows it, and the previous handler is restored once the
+/// audit has returned, so SIGINT anywhere else in the CLI keeps
+/// its default behaviour. A SIGINT recorded while the handler
+/// was installed is checked once more after the handler is
+/// restored, so Ctrl-C always wins over a line typed at the
+/// same moment. The caller installs the guard and passes it in,
+/// so the guard stays alive through the audit: a second Ctrl-C
+/// during the denial write is recorded instead of killing the
+/// process before the row is written. When the inherited SIGINT
+/// disposition is SIG_IGN, no handler is installed at all, so a
+/// launcher that deliberately ignores SIGINT keeps that policy.
+/// EOF and an empty line still return a line, so they take the
+/// existing mismatch path in `confirm_owner_set`.
+/// Other confirmation prompts keep using `prompt_line`: they do
+/// not audit a cancellation, so a handler there would have nothing
+/// to record.
+/// Write the prompt and flush stdout on a helper thread and
+/// wait for it, or for a recorded SIGINT: a stalled stdout must
+/// not stop the prompt answering a cancellation. The write and
+/// the flush run in the worker holding stdout's lock across
+/// both, so no prompt bytes can stay buffered on the main
+/// thread: at process exit, stdio cleanup skips the flush when
+/// the worker holds the lock, and has nothing to flush when it
+/// never started. Returns `None` when interrupted (the worker
+/// is abandoned; the command exits right after the prompt),
+/// otherwise the write-and-flush result. When no thread can be
+/// started, write and flush directly instead.
+#[cfg(unix)]
+fn flush_prompt_output(
+    guard: &OwnerPromptSigintGuard,
+    prompt: &str,
+) -> Option<std::io::Result<()>> {
+    let prompt = prompt.to_string();
+    let worker_prompt = prompt.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .spawn(move || {
+            use std::io::Write as _;
+            // A worker delayed past the cancellation must not
+            // publish a prompt nobody reads: once an
+            // interruption is recorded, confirmation is
+            // abandoned, so there is nothing to write.
+            let result = if OwnerPromptSigintGuard::interrupted() {
+                Ok(())
+            } else {
+                // Attempt the write directly, without waiting
+                // for stdout to report writability first: a
+                // pipe can accept a short write into the free
+                // space of its only buffer slot while poll
+                // reports no POLLOUT, and waiting for it would
+                // hang when the launcher waits for the prompt
+                // before draining the pipe. A genuinely blocked
+                // write stays in the worker, and the caller can
+                // abandon it on Ctrl-C; a broken pipe returns
+                // EPIPE from the write itself, as the merge base
+                // did.
+                let mut locked = std::io::stdout().lock();
+                locked
+                    .write_all(worker_prompt.as_bytes())
+                    .and_then(|_| locked.flush())
+            };
+            let _ = tx.send(result);
+        })
+        .is_ok();
+    if !spawned {
+        if OwnerPromptSigintGuard::interrupted() {
+            return None;
+        }
+        // No synchronous write here: a stalled stdout would block
+        // the command under the SIGINT guard with no wake pipe
+        // being polled, so the denial could not be audited until
+        // stdout drains. Report the failure instead; the caller
+        // still gives a recorded interruption precedence over it.
+        return Some(Err(std::io::Error::other(
+            "could not start the prompt output worker",
+        )));
+    }
+    loop {
+        if OwnerPromptSigintGuard::interrupted() {
+            return None;
+        }
+        if let Ok(result) = rx.try_recv() {
+            return Some(result);
+        }
+        let mut wake = libc::pollfd {
+            fd: guard.wake_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if guard.wake_fd() < 0 {
+            wake.fd = -1;
+            wake.events = 0;
+        }
+        let ready = unsafe { libc::poll(&mut wake, 1, 100) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            continue;
+        }
+        if ready > 0 && wake.revents & libc::POLLIN != 0 {
+            return None;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn prompt_owner_confirmation(
+    prompt: &str,
+    guard: &OwnerPromptSigintGuard,
+) -> CliResult<Option<String>> {
+    match flush_prompt_output(guard, prompt) {
+        // The flush thread is abandoned: it stays blocked in
+        // the write while holding stdout's lock, but the
+        // command exits right after the prompt, so nothing
+        // else can wait on it.
+        None => return Ok(None),
+        Some(Err(e)) => {
+            return Err(CliError::general(format!("writing the prompt failed: {e}")));
+        }
+        Some(Ok(())) => {}
+    };
+    // The prompt reads through the cancellable blocking reader
+    // on inherited stdin: a blocking read applies the terminal
+    // mode in effect when the read begins, while a nonblocking
+    // read can complete a line below a threshold set between
+    // the last mode check and the read (digits after Ctrl-D,
+    // then a lone newline once the terminal switches to
+    // VMIN=7, for example). A further mode check would only
+    // narrow that gap, not close it. The reader never changes
+    // the inherited descriptor's flags, and a signal recorded
+    // while it waits still cancels through the wake pipe. The
+    // reader is the only prompt reader now: the direct
+    // fixtures drive it on a noncanonical terminal.
+    let outcome = guard.read_line_blocking(libc::STDIN_FILENO, Vec::new());
+    // The caller owns the guard and keeps SIGINT covered
+    // through the audit that follows the prompt, so a second
+    // Ctrl-C cannot kill the process before the denial row is
+    // written. A recorded interruption still wins over a typed
+    // line or a read error here.
+    if OwnerPromptSigintGuard::interrupted() {
+        return Ok(None);
+    }
+    outcome
+}
+
+#[cfg(not(unix))]
+fn prompt_owner_confirmation(prompt: &str) -> CliResult<Option<String>> {
+    prompt_line(prompt).map(Some)
+}
+
+#[cfg(unix)]
+static OWNER_PROMPT_INTERRUPTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Write end of the prompt guard's self-pipe, or -1 when no guard
+/// is installed. The signal handler writes one byte here so the
+/// reader waiting in `poll` wakes at once.
+#[cfg(unix)]
+static OWNER_PROMPT_WAKE_WRITE: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+
+/// Handlers currently running: the handler increments this before
+/// touching the wake descriptor and decrements it when done, so the
+/// guard's teardown can wait until no handler holds the descriptor
+/// before closing it. Without the wait, a handler preempted between
+/// loading the descriptor and writing could write its byte into a
+/// descriptor the prompt already closed and another file reopened.
+#[cfg(unix)]
+static OWNER_PROMPT_HANDLER_IN_FLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(unix)]
+extern "C" fn owner_prompt_sigint_handler(_signal: libc::c_int) {
+    OWNER_PROMPT_HANDLER_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    OWNER_PROMPT_INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let fd = OWNER_PROMPT_WAKE_WRITE.load(std::sync::atomic::Ordering::SeqCst);
+    if fd >= 0 {
+        let byte = [1u8; 1];
+        unsafe {
+            libc::write(fd, byte.as_ptr().cast(), byte.len());
+        }
+    }
+    OWNER_PROMPT_HANDLER_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Create the guard's self-pipe: `pipe2` where libc declares it,
+/// plain `pipe` with the flags set by hand on Apple targets, where
+/// the locked libc does not declare `pipe2` and the release matrix
+/// still builds the CLI. Returns `None` when the pipe cannot be
+/// created, and the prompt falls back to the flag alone.
+#[cfg(unix)]
+fn create_wake_pipe() -> Option<(libc::c_int, libc::c_int)> {
+    let mut fds = [-1; 2];
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return None;
+        }
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        for fd in &fds {
+            if !set_wake_pipe_flags(*fd) {
+                for fd in &fds {
+                    unsafe {
+                        libc::close(*fd);
+                    }
+                }
+                return None;
+            }
+        }
+    }
+    let [read, write] = fds;
+    Some((read, write))
+}
+
+/// Set O_NONBLOCK and FD_CLOEXEC on one wake pipe descriptor.
+/// Apple-only: the other platforms get both atomically from
+/// `pipe2`.
+#[cfg(target_vendor = "apple")]
+fn set_wake_pipe_flags(fd: libc::c_int) -> bool {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return false;
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return false;
+    }
+    let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if fd_flags < 0 {
+        return false;
+    }
+    (unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) }) >= 0
+}
+
+/// RAII guard for the owner-set prompt window: installs the
+/// recording SIGINT handler on creation and restores the previous
+/// handler on drop, so the handler never outlives the prompt. It
+/// also owns the self-pipe the handler writes to: the read end is
+/// what the prompt read polls on, so a signal recorded on any
+/// thread wakes the reader.
+#[cfg(unix)]
+struct OwnerPromptSigintGuard {
+    previous: libc::sigaction,
+    wake_read: libc::c_int,
+    wake_write: libc::c_int,
+    installed: bool,
+    // Whether the blocking reader helper is currently blocked
+    // in its read: the helper sets this immediately before each
+    // read and clears it when the read returns, so a caller can
+    // tell the reader is in the read it intends to cancel
+    // before delivering a signal.
+    reader_blocked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    // Whether the blocking reader helper's read has returned
+    // data at least once: the helper sets this when a read
+    // returns bytes, so a test can wait until a first batch of
+    // input was consumed before sending the next batch.
+    // `reader_blocked` is set before the read, so it does not
+    // establish that a read started or completed.
+    #[cfg(test)]
+    reader_read_once: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(unix)]
+impl OwnerPromptSigintGuard {
+    fn install() -> Self {
+        OWNER_PROMPT_INTERRUPTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut wake_read = -1;
+        let mut wake_write = -1;
+        if let Some((read, write)) = create_wake_pipe() {
+            wake_read = read;
+            wake_write = write;
+            OWNER_PROMPT_WAKE_WRITE.store(wake_write, std::sync::atomic::Ordering::SeqCst);
+        }
+        let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut current);
+        }
+        if current.sa_sigaction == libc::SIG_IGN {
+            // A launcher that deliberately ignores SIGINT keeps
+            // that policy during the prompt: installing a handler
+            // would turn an ignored signal into a cancellation
+            // the launcher never requested.
+            return Self {
+                previous: current,
+                wake_read,
+                wake_write,
+                installed: false,
+                reader_blocked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                #[cfg(test)]
+                reader_read_once: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            };
+        }
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = owner_prompt_sigint_handler as *const () as libc::sighandler_t;
+        // No SA_RESTART: a SIGINT arriving while the prompt read
+        // waits must fail the wait with EINTR, so the interruption
+        // is noticed instead of the wait resuming.
+        action.sa_flags = 0;
+        unsafe {
+            libc::sigemptyset(&mut action.sa_mask);
+        }
+        let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigaction(libc::SIGINT, &action, &mut previous);
+        }
+        Self {
+            previous,
+            wake_read,
+            wake_write,
+            installed: true,
+            reader_blocked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            reader_read_once: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    /// Whether the blocking reader helper is currently blocked
+    /// in its read. Only the tests need to observe this, to
+    /// wait until the reader is in the read they cancel.
+    #[cfg(test)]
+    fn reader_is_blocked(&self) -> bool {
+        self.reader_blocked
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether the blocking reader helper's read has returned
+    /// data at least once. Only the tests need to observe this,
+    /// to wait until a first batch of input was consumed before
+    /// sending the next batch.
+    #[cfg(test)]
+    fn reader_read_once(&self) -> bool {
+        self.reader_read_once
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn interrupted() -> bool {
+        OWNER_PROMPT_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The read end of the self-pipe, or -1 when no pipe was
+    /// created: a wait that must wake on a recorded SIGINT
+    /// polls this descriptor.
+    fn wake_fd(&self) -> libc::c_int {
+        self.wake_read
+    }
+
+    /// Read one line from `fd` without changing its flags, in a
+    /// helper thread, so a SIGINT recorded while the read waits
+    /// still cancels the prompt: the waiter polls the wake pipe
+    /// and stops the blocked reader instead of waiting for the
+    /// next keypress. The reader is signalled and joined before
+    /// the waiter returns, so a line typed while the command
+    /// audits the denial is not consumed and discarded by a
+    /// reader nobody waits for. The command exits right after
+    /// the prompt, so the reader never outlives the process.
+    fn read_line_blocking(
+        &self,
+        fd: std::os::unix::io::RawFd,
+        initial: Vec<u8>,
+    ) -> CliResult<Option<String>> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
+        // The helper records its thread id here so the waiter
+        // can signal it out of a blocked read on cancellation.
+        let helper_thread = Arc::new(AtomicUsize::new(0));
+        let helper_thread_in = Arc::clone(&helper_thread);
+        let reader_blocked = std::sync::Arc::clone(&self.reader_blocked);
+        #[cfg(test)]
+        let reader_read_once = std::sync::Arc::clone(&self.reader_read_once);
+        let spawned = std::thread::Builder::new().spawn(move || {
+            helper_thread_in.store(unsafe { libc::pthread_self() } as usize, Ordering::Release);
+            // Bytes already read by the caller are carried
+            // in, so a partial line is returned as the timed
+            // EOF instead of waiting for more input.
+            let mut line: Vec<u8> = initial;
+            // Read in the same 8 KiB chunks as Rust's buffered
+            // stdin read: a smaller chunk can strand a completed
+            // line below a high VMIN threshold.
+            let mut chunk = [0u8; 8192];
+            loop {
+                // Do not start a read after an interruption was
+                // recorded: a signal that arrived before this
+                // read would otherwise block until input arrives.
+                if Self::interrupted() {
+                    return;
+                }
+                reader_blocked.store(true, std::sync::atomic::Ordering::Release);
+                let read = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+                reader_blocked.store(false, std::sync::atomic::Ordering::Release);
+                if read < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        // A signal other than the recorded
+                        // interruption only retries the read;
+                        // once the interruption is recorded, the
+                        // reader stops instead of reading on.
+                        if Self::interrupted() {
+                            return;
+                        }
+                        continue;
+                    }
+                    if err.raw_os_error() == Some(libc::EBADF) {
+                        // An unreadable descriptor reads as EOF,
+                        // as Rust's stdin reader does: the empty
+                        // line then reaches the mismatch path and
+                        // its denial audit instead of failing the
+                        // command with no audit row.
+                        let _ = tx.send(Ok(line));
+                        return;
+                    }
+                    let _ = tx.send(Err(format!("reading input failed: {err}")));
+                    return;
+                }
+                if read == 0 {
+                    let _ = tx.send(Ok(line));
+                    return;
+                }
+                // A read that returned bytes consumed a batch
+                // of input: record it so a test can wait until
+                // the first batch was consumed before sending
+                // the next one, instead of relying on a sleep.
+                #[cfg(test)]
+                reader_read_once.store(true, std::sync::atomic::Ordering::Release);
+                let Some(bytes) = chunk.get(..read as usize) else {
+                    let _ = tx.send(Err(
+                        "reading input failed: the prompt read returned an unexpected byte count"
+                            .to_string(),
+                    ));
+                    return;
+                };
+                let mut complete = false;
+                for byte in bytes {
+                    line.push(*byte);
+                    if *byte == b'\n' {
+                        complete = true;
+                        break;
+                    }
+                }
+                if complete {
+                    let _ = tx.send(Ok(line));
+                    return;
+                }
+            }
+        });
+        // A failed spawn must be a normal error, not a panic:
+        // the merge-base prompt read the same terminal directly,
+        // so the command must report the failure instead of
+        // crashing after the prompt is printed.
+        let mut helper = match spawned {
+            Ok(helper) => Some(helper),
+            Err(e) => {
+                return Err(CliError::general(format!(
+                    "reading input failed: could not start the prompt reader thread ({e})"
+                )));
+            }
+        };
+        loop {
+            if Self::interrupted() {
+                if let Some(helper) = helper.take() {
+                    Self::stop_blocking_reader(helper, &helper_thread);
+                }
+                return Ok(None);
+            }
+            if let Ok(result) = rx.try_recv() {
+                return match result {
+                    Ok(line) => Self::finish_line(line),
+                    Err(message) => Err(CliError::general(message)),
+                };
+            }
+            let mut wake = libc::pollfd {
+                fd: self.wake_read,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if self.wake_read < 0 {
+                wake.fd = -1;
+                wake.events = 0;
+            }
+            let ready = unsafe { libc::poll(&mut wake, 1, 100) };
+            if ready < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                continue;
+            }
+            if ready > 0 && wake.revents & libc::POLLIN != 0 {
+                if let Some(helper) = helper.take() {
+                    Self::stop_blocking_reader(helper, &helper_thread);
+                }
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Stop a blocking prompt reader after cancellation: signal
+    /// its thread so the blocked read ends, then wait until the
+    /// reader is confirmed finished, so a line typed while the
+    /// command audits the denial is not consumed and discarded.
+    /// The signal is retried until shutdown is confirmed: a
+    /// single signal can land in the interval between the
+    /// helper's interruption check and its read, and be
+    /// consumed before the read starts, leaving the helper
+    /// blocked. Retrying guarantees a signal lands while the
+    /// helper is in the read, where it ends the read with
+    /// EINTR. There is no deadline: returning before the reader
+    /// is confirmed finished would reopen the same window for a
+    /// helper delayed past it. The signal is the same SIGINT
+    /// the guard records, delivered to the helper thread alone,
+    /// so no other thread is disturbed.
+    fn stop_blocking_reader(
+        helper: std::thread::JoinHandle<()>,
+        thread: &std::sync::atomic::AtomicUsize,
+    ) {
+        use std::sync::atomic::Ordering;
+        while !helper.is_finished() {
+            // The helper records its thread id as its first
+            // action; until it appears, there is nothing to
+            // signal yet.
+            let id = thread.load(Ordering::Acquire);
+            if id != 0 {
+                let _ = unsafe { libc::pthread_kill(id as libc::pthread_t, libc::SIGINT) };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Confirm shutdown: join the helper once it finished.
+        let _ = helper.join();
+    }
+
+    /// A completed read becomes a line only when no interruption
+    /// was recorded, so Ctrl-C always wins over a line typed at
+    /// the same moment.
+    fn finish_line(line: Vec<u8>) -> CliResult<Option<String>> {
+        if Self::interrupted() {
+            return Ok(None);
+        }
+        match String::from_utf8(line) {
+            Ok(text) => Ok(Some(text)),
+            Err(_) => Err(CliError::general(
+                "reading input failed: stream did not contain valid UTF-8",
+            )),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OwnerPromptSigintGuard {
+    fn drop(&mut self) {
+        if self.installed {
+            unsafe {
+                libc::sigaction(libc::SIGINT, &self.previous, std::ptr::null_mut());
+            }
+        }
+        OWNER_PROMPT_WAKE_WRITE.store(-1, std::sync::atomic::Ordering::SeqCst);
+        // Wait until no handler holds the wake descriptor: a
+        // handler preempted between loading it and writing must
+        // finish its write into the still-open pipe before the
+        // descriptor can be closed and its number reused.
+        while OWNER_PROMPT_HANDLER_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            std::hint::spin_loop();
+        }
+        if self.wake_read >= 0 {
+            unsafe {
+                libc::close(self.wake_read);
+            }
+        }
+        if self.wake_write >= 0 {
+            unsafe {
+                libc::close(self.wake_write);
+            }
+        }
+    }
 }
 
 /// Change a session's trusted owner straight against the local
@@ -3157,9 +4885,81 @@ fn confirm_owner_set(
         return Ok(());
     }
     audit_owner_set_cancelled(dir, sid, new_owner);
-    Err(CliError::rejected(
-        "owner change cancelled: the typed number did not match",
-    ))
+    Err(mismatch_rejection())
+}
+
+/// The rejection for a typed mismatch: bounded when a SIGINT
+/// was recorded while the denial audit ran, so a stalled
+/// stderr cannot block the exit after the audit finished;
+/// synchronous otherwise, so the mismatch still explains
+/// itself before exiting. The audit already wrote the denial
+/// row, so no second denial is appended.
+fn mismatch_rejection() -> CliError {
+    #[cfg(unix)]
+    {
+        if OwnerPromptSigintGuard::interrupted() {
+            return CliError::rejected_bounded(
+                "owner change cancelled: the typed number did not match",
+            );
+        }
+    }
+    CliError::rejected("owner change cancelled: the typed number did not match")
+}
+
+/// Write a warning to stderr without blocking the command's
+/// exit: when stderr is a stalled pipe, the write is skipped
+/// instead of waiting for it to drain. The warning is best
+/// effort; losing it never changes the cancellation outcome.
+/// A Ctrl-C recorded while the prompt handler is installed must
+/// not leave the command stuck behind a warning it cannot
+/// deliver.
+/// Write a message to stderr without blocking the command's
+/// exit: stderr can be a pipe a launcher stopped draining,
+/// and a synchronous write would wait indefinitely even after
+/// the work (and the audit) returned. Write on a helper thread
+/// and wait only briefly; the message is lost if stderr is
+/// stalled, but the exit code still reaches the launcher.
+#[cfg(unix)]
+fn write_stderr_bounded(text: &str) {
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.push(b'\n');
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .spawn(move || {
+            let _ = unsafe { libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len()) };
+            let _ = tx.send(());
+        })
+        .is_ok();
+    if spawned {
+        let _ = rx.recv_timeout(std::time::Duration::from_millis(100));
+    }
+}
+
+#[cfg(unix)]
+fn warn_best_effort(message: &str) {
+    let mut pfd = libc::pollfd {
+        fd: libc::STDERR_FILENO,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if ready <= 0 || pfd.revents & libc::POLLOUT == 0 {
+        return;
+    }
+    // Write on a helper thread and wait only briefly: stderr
+    // can be a pipe a reader left nearly full, and another
+    // writer can consume the space the readiness check just
+    // saw, so a direct blocking write would wait under the
+    // recording handler (a second Ctrl-C is recorded, not
+    // terminating) even after the store returned. The warning
+    // is best effort, so a stalled write is abandoned and the
+    // command exits instead of waiting on it.
+    write_stderr_bounded(message);
+}
+
+#[cfg(not(unix))]
+fn warn_best_effort(message: &str) {
+    eprintln!("{message}");
 }
 
 /// Write the denial audit row for a cancelled `session owner-set`
@@ -3209,9 +5009,11 @@ fn audit_owner_set_cancelled(dir: &Path, sid: &SessionId, new_owner: &Jid) {
                 // this command path never initializes a tracing
                 // subscriber (only daemon serve does), so a tracing
                 // warning here would never reach the operator.
-                eprintln!(
+                // Best effort: a stalled stderr must not block
+                // the command's exit behind this warning.
+                warn_best_effort(
                     "warning: reading the bound owner for the cancelled owner change \
-                     audit entry failed; the entry records the proposed owner alone"
+                     audit entry failed; the entry records the proposed owner alone",
                 );
                 Ok(())
             }
@@ -3220,7 +5022,9 @@ fn audit_owner_set_cancelled(dir: &Path, sid: &SessionId, new_owner: &Jid) {
         }
     });
     if let Err(err) = written {
-        eprintln!("warning: writing the cancelled owner change audit entry failed: {err}");
+        warn_best_effort(&format!(
+            "warning: writing the cancelled owner change audit entry failed: {err}"
+        ));
     }
 }
 
@@ -3261,16 +5065,71 @@ fn ensure_owner_set_session_exists(dir: &Path, sid: &SessionId) -> CliResult<()>
         DaemonLockState::Held | DaemonLockState::Indeterminate => return Ok(()),
         DaemonLockState::Free => {}
     }
-    let store = match Store::open(&dir.join("whandlr.db")) {
-        Ok(store) => store,
-        Err(_) => return Ok(()),
-    };
-    match store.session(sid) {
-        Ok(Some(_)) => Ok(()),
-        Ok(None) => Err(CliError::general(
+    // A missing store holds no session: refuse without opening
+    // it, or the check itself would create the database it is
+    // refusing to use. An unjudgeable store defers, so the daemon
+    // start reports the path error instead.
+    match Store::session_exists_read_only(&dir.join("whandlr.db"), sid) {
+        Some(false) => Err(CliError::general(
             "changing the trusted owner failed: session not found",
         )),
-        Err(_) => Ok(()),
+        _ => Ok(()),
+    }
+}
+
+/// Outcome of a daemon reachability probe: the daemon answered,
+/// nothing is listening (so the daemon is down), or the daemon
+/// state is unknown (the REST client could not be built, the
+/// request failed another way, or the daemon answered with a
+/// non-success status) with the reason why.
+enum RestHealth {
+    Up,
+    Down,
+    Unknown(String),
+}
+
+/// True when a request failed because nothing is listening on the
+/// other end: the daemon is down, not merely unreachable. Any
+/// other failure (a TLS handshake against a running daemon, a
+/// timeout) leaves the daemon state unknown.
+fn connection_refused(err: &reqwest::Error) -> bool {
+    use std::error::Error as _;
+    let mut source = err.source();
+    while let Some(cause) = source {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if io.kind() == std::io::ErrorKind::ConnectionRefused {
+                return true;
+            }
+        }
+        source = cause.source();
+    }
+    false
+}
+
+/// Warn when a session command falls back to the local registry
+/// because the daemon state could not be established: no health
+/// answer was received, so the daemon may still be running and
+/// the local answer is a fallback, not the daemon's. The caller
+/// passes the outcome of the probe that selected the fallback; the
+/// build is not retried here.
+fn warn_local_fallback(health: &RestHealth) {
+    if let RestHealth::Unknown(message) = health {
+        eprintln!(
+            "warning: the daemon could not be checked over REST ({message}); showing the local registry instead"
+        );
+    }
+}
+
+/// The owner number shown by the `session owner` local fallback:
+/// the full number only when the daemon is known to be stopped;
+/// masked when the daemon state is unknown (the REST client could
+/// not be built), so a live daemon's owner is never disclosed
+/// through the fallback.
+fn fallback_owner_display(owner: &Jid, daemon_known_stopped: bool) -> String {
+    if daemon_known_stopped {
+        owner.as_str().to_owned()
+    } else {
+        owner.masked()
     }
 }
 
@@ -3282,7 +5141,8 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
         SessionCommand::Connect { id } => cmd_session_connect(cli, rest, id).await,
         SessionCommand::Pair { id } => cmd_pairing_wizard(cli, id, false, false).await,
         SessionCommand::List { limit, cursor } => {
-            if rest.health_ok().await {
+            let health = rest.health().await;
+            if matches!(&health, RestHealth::Up) {
                 let mut path = format!("/v1/sessions?limit={limit}");
                 if let Some(cursor) = cursor {
                     path.push_str(&format!("&cursor={}", url_encode(cursor)));
@@ -3291,6 +5151,7 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 print_value(cli, &value, render_sessions);
                 Ok(())
             } else {
+                warn_local_fallback(&health);
                 let store = open_store(cli)?;
                 let records = store
                     .list_sessions()
@@ -3309,6 +5170,7 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 );
                 let value = json!({
                     "ok": true,
+                    "source": "local",
                     "data": { "items": page.items, "next_cursor": page.next_cursor },
                 });
                 print_value(cli, &value, render_sessions);
@@ -3317,22 +5179,38 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
         }
         SessionCommand::Status { id } => {
             let sid = parse_session(id)?;
-            if rest.health_ok().await {
+            let health = rest.health().await;
+            if matches!(&health, RestHealth::Up) {
                 let value = rest.get(&format!("/v1/sessions/{}", sid.as_str())).await?;
                 print_value(cli, &value, render_sessions);
                 Ok(())
             } else {
+                warn_local_fallback(&health);
                 let store = open_store(cli)?;
                 let record = store
                     .session(&sid)
                     .map_err(|e| CliError::general(format!("reading session failed: {e}")))?;
                 match record {
                     Some(record) => {
-                        let value = json!({ "ok": true, "data": session_record_json(&record) });
+                        let value = json!({
+                            "ok": true,
+                            "source": "local",
+                            "data": session_record_json(&record)
+                        });
                         print_value(cli, &value, render_sessions);
                         Ok(())
                     }
-                    None => Err(CliError::general(format!("session {sid} not found"))),
+                    None => {
+                        // With no local record and an unverified
+                        // daemon, the lookup cannot say "not found":
+                        // the daemon may hold the session. Report
+                        // the error that left the daemon unverified
+                        // instead.
+                        if let RestHealth::Unknown(message) = &health {
+                            return Err(CliError::general(message.clone()));
+                        }
+                        Err(CliError::general(format!("session {sid} not found")))
+                    }
                 }
             }
         }
@@ -3347,7 +5225,8 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
         }
         SessionCommand::Owner { id } => {
             let sid = parse_session(id)?;
-            if rest.health_ok().await {
+            let health = rest.health().await;
+            if matches!(&health, RestHealth::Up) {
                 let value = rest.get(&format!("/v1/sessions/{}", sid.as_str())).await?;
                 let data = data_of(&value);
                 let owner = field_str(&data, &["owner_jid"]);
@@ -3367,17 +5246,53 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 }
                 Ok(())
             } else {
+                warn_local_fallback(&health);
+                // The full owner number is shown only when the
+                // daemon is known to be stopped; when the client
+                // could not be built, the daemon state is unknown
+                // and the owner stays masked.
+                let daemon_known_stopped = matches!(&health, RestHealth::Down);
                 let store = open_store(cli)?;
-                // An id with no session row is not a session waiting
-                // to be bound: error not-found, the same as offline
-                // `session status` and the online path, instead of
-                // reporting "not bound yet" for a session that was
-                // never registered.
-                if store
+                // The owner is read before the daemon lock is
+                // taken: the lock is held only for the final
+                // stopped check, never across the database reads.
+                // A daemon starting in that window retries the
+                // lock for only about a hundred milliseconds, so a
+                // slow read under the lock could exhaust its
+                // retries and fail a start that should succeed.
+                // The full owner stays masked until that final
+                // check, under the guard, confirms the daemon for
+                // this data directory is stopped: a held lock, or
+                // a live pid, means it may be running. The lock is
+                // released before printing, so a slow stdout can
+                // never delay a concurrent start.
+                // A missing local session means different things
+                // depending on the daemon state: when the client
+                // could not be built (Unknown), report the probe
+                // error instead of a "not bound yet" answer, the
+                // way `session status` does for a local miss,
+                // because the daemon may hold the session and its
+                // owner; when the daemon is known stopped (Down),
+                // the id is simply not a registered session, so
+                // error not-found, the same as offline
+                // `session status` and the online path. A bound
+                // owner counts as registered too: the owner lives
+                // in session metadata, not the session row, so a
+                // session with an owner bound but no row yet still
+                // shows its owner instead of erroring. An
+                // existing session without an owner keeps the
+                // unbound result below.
+                let record = store
                     .session(&sid)
-                    .map_err(|e| CliError::general(format!("reading session failed: {e}")))?
-                    .is_none()
-                {
+                    .map_err(|e| CliError::general(format!("reading session failed: {e}")))?;
+                let owner_bound = store
+                    .owner_jid(&sid)
+                    .map_err(|e| CliError::general(format!("reading the owner failed: {e}")))?
+                    .is_some();
+                if record.is_none() && !owner_bound {
+                    if let RestHealth::Unknown(message) = &health {
+                        return Err(CliError::general(message.clone()));
+                    }
                     return Err(CliError::general(format!("session {sid} not found")));
                 }
                 let owner = store
@@ -3386,20 +5301,36 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                 let lid = store
                     .owner_lid(&sid)
                     .map_err(|e| CliError::general(format!("reading the owner lid failed: {e}")))?;
+                let dir = data_dir(cli);
+                let lock_guard = hold_daemon_lock(&dir);
+                let may_be_running = lock_guard.is_none() || daemon_pid_alive(&dir);
+                drop(lock_guard);
+                let owner = owner.as_ref().map(|j| {
+                    // The full number shows only when both
+                    // checks agree the daemon is stopped: the
+                    // lock and pid probe above, and the REST
+                    // probe that selected this fallback. Either
+                    // check alone can be fooled by a daemon on
+                    // a custom port that the REST probe never
+                    // reaches.
+                    fallback_owner_display(j, daemon_known_stopped && !may_be_running)
+                });
                 if cli.json {
                     // This branch reads the store directly with the
-                    // daemon stopped, so it is genuinely local-only
-                    // and may show the full owner number to the
-                    // operator. The LID is masked even here, the
-                    // same way audit targets are, because the local
-                    // owner view has no use for it in full. When the
-                    // daemon is running, the branch above goes through
-                    // REST and the owner arrives already masked.
+                    // daemon unreachable. The LID is masked even
+                    // here, the same way audit targets are, because
+                    // the local owner view has no use for it in
+                    // full. When the daemon is running, the branch
+                    // above goes through REST and the owner arrives
+                    // already masked. The JSON carries the source so
+                    // automation can tell the local answer apart
+                    // from the daemon's.
                     let value = json!({
                         "ok": true,
+                        "source": "local",
                         "data": {
                             "session": sid.as_str(),
-                            "owner_jid": owner.as_ref().map(|j| j.as_str()),
+                            "owner_jid": owner,
                             "owner_lid": lid.as_ref().map(|j| j.masked()),
                         },
                     });
@@ -3455,6 +5386,10 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
         SessionCommand::Remove { id, yes } => {
             let sid = parse_session(id)?;
             require_type_name_confirmation(*yes, sid.as_str(), "session remove")?;
+            // Surface a client build failure (for example a missing
+            // daemon certificate) unchanged: the rewrite below must
+            // only cover a daemon that is actually down.
+            rest.client()?;
             rest.require_daemon().await.map_err(|_| {
                 CliError::no_daemon(
                     "session remove requires the running daemon; the in-process fallback \
@@ -4080,22 +6015,36 @@ async fn cmd_doctor(cli: &Cli, rest: &Rest) -> CliResult<()> {
             lines.push(("ok".to_owned(), "daemon lock is not held".to_owned()));
         }
     }
-    if rest.health_ok().await {
-        lines.push((
-            "ok".to_owned(),
-            format!(
-                "daemon answers health checks at {}",
-                configured_api_url(cli)
-            ),
-        ));
-    } else {
-        lines.push((
-            "warn".to_owned(),
-            format!(
-                "daemon is not running (no answer at {})",
-                configured_api_url(cli)
-            ),
-        ));
+    // A failed client build (for example a missing daemon
+    // certificate) means no health request was sent at all, so it
+    // must not be reported as a down daemon: the daemon may be
+    // serving with TLS material this invocation cannot read.
+    match rest.client() {
+        Ok(_) => {
+            if rest.health_ok().await {
+                lines.push((
+                    "ok".to_owned(),
+                    format!(
+                        "daemon answers health checks at {}",
+                        configured_api_url(cli)
+                    ),
+                ));
+            } else {
+                lines.push((
+                    "warn".to_owned(),
+                    format!(
+                        "daemon is not running (no answer at {})",
+                        configured_api_url(cli)
+                    ),
+                ));
+            }
+        }
+        Err(err) => {
+            lines.push((
+                "warn".to_owned(),
+                format!("daemon REST status unverified: {err}"),
+            ));
+        }
     }
     let db_path = dir.join("whandlr.db");
     // symlink_metadata, not exists(): a dangling symlink at the db
@@ -4412,9 +6361,18 @@ impl menu::MenuActions for CliMenuActions {
         }
     }
 
-    fn stop_daemon(&self) {
+    fn stop_daemon(&self) -> i32 {
         let cli = self.cli_like();
-        let _ = cmd_daemon_stop(&cli);
+        match cmd_daemon_stop(&cli) {
+            Ok(()) => 0,
+            // No daemon is running, so the operator's ask is met
+            // even though the stop itself reports nothing to stop.
+            Err(e) if e.code == EXIT_NO_DAEMON => 0,
+            Err(e) => {
+                eprintln!("error: {}", e.message);
+                e.code
+            }
+        }
     }
 }
 
@@ -4695,8 +6653,67 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    /// Serializes the tests that install a process-wide SIGINT
+    /// handler: one test restoring the default handler while
+    /// another is blocked in the guarded read would let a SIGINT
+    /// kill the test process.
+    #[cfg(unix)]
+    static SIGNAL_GUARD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn bx<E: std::fmt::Display>(e: E) -> Box<dyn std::error::Error> {
         e.to_string().into()
+    }
+
+    /// Wait up to `secs` seconds for `pid` to stop with signal
+    /// `sig`, returning true when it did. Only syscalls, so it
+    /// is safe to call from a forked child. A wait that is
+    /// interrupted by a signal (for example SIGCHLD when the
+    /// child stops) is retried, not treated as a failure.
+    #[cfg(unix)]
+    /// Whether the reader stopped with the expected signal,
+    /// exited before it could stop, or was still running when
+    /// the wait timed out. An exited reader is already reaped
+    /// by the wait, so its PID must never be signalled (the OS
+    /// may have reused it); only a still-running reader gets
+    /// SIGKILL.
+    enum StopOutcome {
+        Stopped,
+        Reaped,
+        Timeout,
+    }
+
+    fn wait_for_stop(pid: libc::pid_t, sig: libc::c_int, secs: u64) -> StopOutcome {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        loop {
+            let mut status = 0;
+            let waited =
+                unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG | libc::WUNTRACED) };
+            if waited == pid {
+                if libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == sig {
+                    return StopOutcome::Stopped;
+                }
+                if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                    return StopOutcome::Reaped;
+                }
+                // Stopped by a different signal: the child is
+                // still owned, so the caller may kill it.
+                return StopOutcome::Timeout;
+            }
+            if waited < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                if err.raw_os_error() == Some(libc::ECHILD) {
+                    return StopOutcome::Reaped;
+                }
+                return StopOutcome::Timeout;
+            }
+            if std::time::Instant::now() >= deadline {
+                return StopOutcome::Timeout;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     #[test]
@@ -4867,6 +6884,9 @@ mod tests {
     struct FakeRest {
         creates: AtomicUsize,
         pair_calls: AtomicUsize,
+        delete_calls: AtomicUsize,
+        last_delete_uri: Mutex<Option<String>>,
+        health_features: Mutex<Option<Vec<String>>>,
         session_gets: AtomicUsize,
         strict_seen: AtomicBool,
         existing_id: Option<String>,
@@ -4884,6 +6904,9 @@ mod tests {
             Self {
                 creates: AtomicUsize::new(0),
                 pair_calls: AtomicUsize::new(0),
+                delete_calls: AtomicUsize::new(0),
+                last_delete_uri: Mutex::new(None),
+                health_features: Mutex::new(None),
                 session_gets: AtomicUsize::new(0),
                 strict_seen: AtomicBool::new(false),
                 existing_id: existing_id.map(ToOwned::to_owned),
@@ -4914,6 +6937,16 @@ mod tests {
             }
         }
 
+        /// Advertise these feature flags from the health endpoint,
+        /// as a daemon new enough to support them. With none set
+        /// the fake models a merge-base daemon, which advertises
+        /// no features.
+        fn serve_health_features(&self, features: &[&str]) {
+            if let Ok(mut slot) = self.health_features.lock() {
+                *slot = Some(features.iter().map(|f| (*f).to_owned()).collect());
+            }
+        }
+
         /// Report this `owner_jid` value in session GET responses,
         /// as a session whose trusted owner is already bound. The
         /// real daemon reports the bound owner masked, so tests pass
@@ -4933,8 +6966,29 @@ mod tests {
         }
     }
 
-    async fn fake_health() -> axum::Json<Value> {
-        axum::Json(json!({ "ok": true, "data": { "status": "ok" } }))
+    async fn fake_health(
+        axum::extract::State(fake): axum::extract::State<Arc<FakeRest>>,
+    ) -> axum::Json<Value> {
+        let mut data = json!({ "status": "ok" });
+        if let Ok(features) = fake.health_features.lock() {
+            if let Some(features) = features.as_ref() {
+                if let Some(map) = data.as_object_mut() {
+                    map.insert("features".to_owned(), json!(features));
+                }
+            }
+        }
+        axum::Json(json!({ "ok": true, "data": data }))
+    }
+
+    async fn fake_delete_session(
+        axum::extract::State(fake): axum::extract::State<Arc<FakeRest>>,
+        uri: axum::http::Uri,
+    ) -> axum::Json<Value> {
+        fake.delete_calls.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut last) = fake.last_delete_uri.lock() {
+            *last = Some(uri.to_string());
+        }
+        axum::Json(json!({ "ok": true, "data": { "removed": "main" } }))
     }
 
     async fn fake_create_session(
@@ -5060,6 +7114,10 @@ mod tests {
             .route("/v1/sessions", axum::routing::post(fake_create_session))
             .route("/v1/sessions/{id}", axum::routing::get(fake_get_session))
             .route(
+                "/v1/sessions/{id}",
+                axum::routing::delete(fake_delete_session),
+            )
+            .route(
                 "/v1/sessions/{id}/identity",
                 axum::routing::get(fake_identity),
             )
@@ -5078,9 +7136,11 @@ mod tests {
 
     fn rest_at(base: String) -> Rest {
         Rest {
-            http: reqwest::Client::new(),
-            base,
+            http: std::sync::Arc::new(std::sync::OnceLock::from(reqwest::Client::new())),
+            base: base.clone(),
             token: None,
+            api_url: base,
+            data_dir: PathBuf::new(),
         }
     }
 
@@ -5990,11 +8050,13 @@ mod tests {
 
     #[test]
     fn owner_set_pre_check_defers_on_a_session_read_error() -> TestResult {
-        // A store that opens but whose session read fails (here a
-        // sessions table whose stored schema names a column the
-        // session query does not select) is not the missing session
-        // case either: nightly surfaced the failure inside
-        // Daemon::start, so the pre-check must defer.
+        // A store that opens but whose session read fails is not
+        // the missing session case either: nightly surfaced the
+        // failure inside Daemon::start, so the pre-check must
+        // defer. The fixture breaks the probe's id query as well
+        // as the full session read, so the deferral really comes
+        // from the probe's None path, not from a healthy probe
+        // that happens to find the session.
         let dir = guard_temp_dir("owner-set-read-error");
         let db = dir.join("whandlr.db");
         let sid = SessionId::new("owner-set-read-error").map_err(bx)?;
@@ -6020,6 +8082,28 @@ mod tests {
                 slot.copy_from_slice(b"own_jix");
             }
         }
+        // Rename the sessions id column too, so the probe's id
+        // query fails as well: the probe must reach its None path.
+        // The schema text appears twice in the file, the live row
+        // and a stale copy on a freelist page, so every occurrence
+        // is renamed, the way the own_jid rename above does it.
+        let id_needle = b"sessions (\n    id TEXT PRIMARY KEY";
+        let id_positions: Vec<usize> = bytes
+            .windows(id_needle.len())
+            .enumerate()
+            .filter(|(_, window)| *window == id_needle)
+            .map(|(at, _)| at)
+            .collect();
+        assert!(
+            !id_positions.is_empty(),
+            "the schema text must name the sessions id column"
+        );
+        for at in id_positions {
+            let col = at + id_needle.len() - "id TEXT PRIMARY KEY".len();
+            if let Some(slot) = bytes.get_mut(col..col + 2) {
+                slot.copy_from_slice(b"ix");
+            }
+        }
         std::fs::write(&db, &bytes)?;
         let _ = std::fs::remove_file(dir.join("whandlr.db-wal"));
         let _ = std::fs::remove_file(dir.join("whandlr.db-shm"));
@@ -6032,6 +8116,11 @@ mod tests {
             "the patched schema must make the session read fail"
         );
         drop(store);
+        assert_eq!(
+            Store::session_exists_read_only(&db, &sid),
+            None,
+            "the probe must not decide when its id query fails"
+        );
         let checked = ensure_owner_set_session_exists(&dir, &sid);
         assert!(
             checked.is_ok(),
@@ -6450,6 +8539,1750 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    #[cfg(unix)]
+    fn only_the_owner_set_cancellation_uses_a_bounded_stderr_write() -> TestResult {
+        // The bounded top-level stderr write exists only so a
+        // stalled stderr cannot block the owner-set cancellation
+        // exit after the denial audit. Every other error keeps
+        // the synchronous write, so a validation failure still
+        // explains itself before exiting even if the worker
+        // thread is slow to run.
+        let cancelled = CliError::rejected_bounded("owner change cancelled: interrupted");
+        assert_eq!(cancelled.code, EXIT_REJECTED);
+        assert!(cancelled.bounded);
+        let rejected = CliError::rejected("owner change cancelled: the typed number did not match");
+        assert_eq!(rejected.code, EXIT_REJECTED);
+        assert!(!rejected.bounded);
+        let validation = CliError::validation("bad number");
+        assert_eq!(validation.code, EXIT_VALIDATION);
+        assert!(!validation.bounded);
+        let general = CliError::general("something failed");
+        assert_eq!(general.code, EXIT_GENERAL);
+        assert!(!general.bounded);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn mismatch_rejection_is_bounded_when_sigint_arrives_during_the_audit() -> TestResult {
+        // A mistyped number whose denial audit is interrupted
+        // by Ctrl-C must still report through a bounded write:
+        // the audit already wrote the denial row, and a stalled
+        // stderr must not block the exit after it finished.
+        // Without the signal, the same mismatch keeps the
+        // synchronous write, so it still explains itself.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let dir = guard_temp_dir("owner-set-mismatch-sigint");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-set-mismatch-sigint").map_err(bx)?;
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+        }
+        // Without a signal, the mismatch rejection is
+        // synchronous. The guard is installed before the
+        // first mismatch so its install clears any
+        // interruption recorded by an earlier test; the
+        // same guard stays installed for the second
+        // mismatch, so both outcomes are independent of
+        // test order.
+        let guard = OwnerPromptSigintGuard::install();
+        let plain = confirm_owner_set(&dir, &sid, &new_owner, "15550100009", "15550100008");
+        let err = match plain {
+            Ok(()) => return Err("a mismatched typed number must cancel the change".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert_eq!(
+            err.message,
+            "owner change cancelled: the typed number did not match"
+        );
+        assert!(
+            !err.bounded,
+            "a mismatch without SIGINT keeps the synchronous write"
+        );
+        // With Ctrl-C recorded during the audit, the same
+        // mismatch rejection is bounded, and no second denial
+        // row is written.
+        assert_eq!(
+            unsafe { libc::raise(libc::SIGINT) },
+            0,
+            "raising SIGINT for the test failed"
+        );
+        let interrupted = confirm_owner_set(&dir, &sid, &new_owner, "15550100009", "15550100008");
+        let err = match interrupted {
+            Ok(()) => return Err("a mismatched typed number must cancel the change".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert_eq!(
+            err.message,
+            "owner change cancelled: the typed number did not match"
+        );
+        assert!(
+            err.bounded,
+            "a mismatch interrupted during the audit must use a bounded write"
+        );
+        drop(guard);
+        let store = Store::open(&db).map_err(bx)?;
+        let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
+        let denies = rows
+            .iter()
+            .filter(|row| row.action == "owner_change" && row.decision == "deny")
+            .count();
+        assert_eq!(
+            denies, 2,
+            "the two mismatches write one denial row each, and no second row for the signal"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_interruption_is_audited_and_changes_nothing() -> TestResult {
+        // The Ctrl-C path of the confirmation prompt must cancel
+        // exactly like a typed mismatch: the change does not happen,
+        // and the cancelled attempt still lands in the audit log as
+        // a denial.
+        let dir = guard_temp_dir("owner-set-interrupt");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-set-interrupt").map_err(bx)?;
+        let old = Jid::parse("15550100001@s.whatsapp.net").map_err(bx)?;
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+            store.set_owner(&sid, &old, None).map_err(bx)?;
+        }
+        let interrupted = owner_set_interrupted(&dir, &sid, &new_owner);
+        let err = match interrupted {
+            Ok(()) => return Err("an interrupted owner change must cancel the change".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert_eq!(err.message, "owner change cancelled: interrupted");
+        let store = Store::open(&db).map_err(bx)?;
+        assert_eq!(
+            store.owner_jid(&sid).map_err(bx)?,
+            Some(old.clone()),
+            "an interrupted owner change must not move the owner"
+        );
+        let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
+        let row = rows
+            .iter()
+            .find(|row| row.action == "owner_change" && row.decision == "deny")
+            .ok_or("the interrupted owner change must write a deny audit row")?;
+        assert_eq!(row.caller, "local");
+        assert_eq!(row.session, sid.as_str());
+        assert_eq!(
+            row.target,
+            format!("{} -> {}", old.masked(), new_owner.masked()),
+            "the denial row must name the bound owner and the proposed owner, each masked"
+        );
+        assert_eq!(row.result, "CONFIRMATION_REQUIRED");
+        assert!(row.content_hash.is_empty());
+        assert!(row.operation_id.is_none());
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_set_prompt_dispatch_distinguishes_interruption_from_a_mismatch() -> TestResult {
+        // The prompt-result dispatch must send an interrupted
+        // prompt to the interruption rejection and an empty
+        // answer to the mismatch rejection: both exit 4, leave
+        // the owner unchanged, and write one denial, so the
+        // end-to-end assertions alone cannot tell them apart.
+        // This checks the dispatch itself, deterministically,
+        // on the returned rejection, not on best-effort stderr.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let dir = guard_temp_dir("owner-set-dispatch");
+        let db = dir.join("whandlr.db");
+        let sid = SessionId::new("owner-set-dispatch").map_err(bx)?;
+        let old = Jid::parse("15550100001@s.whatsapp.net").map_err(bx)?;
+        let new_owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        let digits = "15550100009";
+        {
+            let store = Store::open(&db).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+            store.set_owner(&sid, &old, None).map_err(bx)?;
+        }
+        let deny_count = |db: &std::path::Path| -> Result<usize, Box<dyn std::error::Error>> {
+            let store = Store::open(db).map_err(bx)?;
+            let rows = store.list_audit(Some(&sid), 100).map_err(bx)?;
+            Ok(rows
+                .iter()
+                .filter(|row| row.action == "owner_change" && row.decision == "deny")
+                .count())
+        };
+        // An interrupted prompt cancels with the interruption
+        // rejection, not the mismatch message.
+        let guard = OwnerPromptSigintGuard::install();
+        let err = match dispatch_owner_set_prompt(&dir, &sid, &new_owner, digits, Ok(None), guard) {
+            Ok(()) => return Err("an interrupted prompt must cancel the change".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert_eq!(err.message, "owner change cancelled: interrupted");
+        assert_eq!(
+            deny_count(&db)?,
+            1,
+            "an interrupted prompt must write one denial"
+        );
+        // An empty answer is a typed mismatch, not an
+        // interruption: same exit and denial count, but the
+        // mismatch message.
+        let guard = OwnerPromptSigintGuard::install();
+        let err = match dispatch_owner_set_prompt(
+            &dir,
+            &sid,
+            &new_owner,
+            digits,
+            Ok(Some(String::new())),
+            guard,
+        ) {
+            Ok(()) => return Err("an empty answer must be a mismatch".into()),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, EXIT_REJECTED);
+        assert_eq!(
+            err.message,
+            "owner change cancelled: the typed number did not match"
+        );
+        assert_eq!(
+            deny_count(&db)?,
+            2,
+            "an empty answer must write a second denial"
+        );
+        // A matching answer confirms and writes no denial.
+        let guard = OwnerPromptSigintGuard::install();
+        dispatch_owner_set_prompt(
+            &dir,
+            &sid,
+            &new_owner,
+            digits,
+            Ok(Some(digits.to_string())),
+            guard,
+        )
+        .map_err(bx)?;
+        assert_eq!(
+            deny_count(&db)?,
+            2,
+            "a matching answer must write no denial"
+        );
+        let store = Store::open(&db).map_err(bx)?;
+        assert_eq!(
+            store.owner_jid(&sid).map_err(bx)?,
+            Some(old),
+            "neither a cancellation nor a mismatch must move the owner"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+    /// Install the default SIGINT disposition for a handler test:
+    /// the test binary may be launched with SIGINT ignored (a
+    /// backgrounded shell ignores it), and the guard only installs
+    /// its handler when SIGINT is not ignored, so a test that
+    /// delivers SIGINT must establish the default first.
+    #[cfg(unix)]
+    fn reset_sigint_to_default() {
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = libc::SIG_DFL;
+        unsafe {
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+        }
+    }
+
+    /// Reset the job-control signals to their default
+    /// dispositions and unblock them: the test harness may
+    /// leave them ignored or blocked, which would keep a
+    /// forked child from stopping on SIGTSTP or SIGTTIN.
+    /// Only syscalls, so it is safe to call from a forked
+    /// child.
+    #[cfg(unix)]
+    fn reset_job_control_signals() {
+        for sig in [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU, libc::SIGCONT] {
+            unsafe {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+        }
+        let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut set);
+            for sig in [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU, libc::SIGCONT] {
+                libc::sigaddset(&mut set, sig);
+            }
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_sigint_guard_records_the_signal_and_restores_the_handler() {
+        // The guard only records the interruption: the handler does
+        // no I/O, and dropping the guard puts the previous handler
+        // back, so SIGINT outside the prompt window is untouched.
+        // The prior action is a distinct handler with a non-empty
+        // mask and a non-default flag, so a teardown that always
+        // restored the default disposition would fail this test.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Restore the test process's original action on exit,
+        // even on failure, so no later test inherits the distinct
+        // prior action.
+        let mut original: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut original);
+        }
+        struct RestoreOriginalSigint(libc::sigaction);
+        impl Drop for RestoreOriginalSigint {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::sigaction(libc::SIGINT, &self.0, std::ptr::null_mut());
+                }
+            }
+        }
+        let _restore = RestoreOriginalSigint(original);
+        extern "C" fn prior_sigint_handler(_signal: libc::c_int) {}
+        let mut prior: libc::sigaction = unsafe { std::mem::zeroed() };
+        prior.sa_sigaction = prior_sigint_handler as *const () as libc::sighandler_t;
+        prior.sa_flags = libc::SA_RESTART;
+        unsafe {
+            libc::sigemptyset(&mut prior.sa_mask);
+            assert_eq!(
+                libc::sigaddset(&mut prior.sa_mask, libc::SIGUSR1),
+                0,
+                "adding SIGUSR1 to the prior mask failed"
+            );
+            assert_eq!(
+                libc::sigaction(libc::SIGINT, &prior, std::ptr::null_mut()),
+                0,
+                "installing the prior handler failed"
+            );
+        }
+        {
+            let guard = OwnerPromptSigintGuard::install();
+            assert!(
+                !OwnerPromptSigintGuard::interrupted(),
+                "installing the guard must clear a stale interruption"
+            );
+            unsafe {
+                libc::raise(libc::SIGINT);
+            }
+            assert!(
+                OwnerPromptSigintGuard::interrupted(),
+                "a SIGINT during the prompt window must be recorded"
+            );
+            drop(guard);
+        }
+        let mut after: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut after);
+        }
+        assert_eq!(
+            prior.sa_sigaction, after.sa_sigaction,
+            "dropping the guard must restore the previous SIGINT handler"
+        );
+        assert_eq!(
+            unsafe { libc::sigismember(&after.sa_mask, libc::SIGUSR1) },
+            1,
+            "dropping the guard must restore the previous SIGINT mask"
+        );
+        assert_eq!(
+            unsafe { libc::sigismember(&after.sa_mask, libc::SIGUSR2) },
+            0,
+            "dropping the guard must not restore a different SIGINT mask"
+        );
+        // glibc adds the kernel-supplied SA_RESTORER bit when a
+        // handler is installed, so the flags word can differ even
+        // when the restore is correct; compare with that bit
+        // masked out. The libc crate does not expose it on Linux,
+        // so it is named here (0x04000000, asm-generic signal.h,
+        // the same value on every Linux architecture).
+        const SA_RESTORER_BIT: libc::c_int = 0x04000000;
+        assert_eq!(
+            prior.sa_flags & !SA_RESTORER_BIT,
+            after.sa_flags & !SA_RESTORER_BIT,
+            "dropping the guard must restore the previous SIGINT flags"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_sigint_guard_keeps_an_ignored_sigint_ignored() {
+        // A launcher that deliberately ignores SIGINT keeps that
+        // policy during the prompt: installing a handler would
+        // turn an ignored signal into a cancellation the
+        // launcher never requested.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Restore the default disposition when the test ends,
+        // even on failure, so no later test inherits SIG_IGN.
+        struct RestoreSigint;
+        impl Drop for RestoreSigint {
+            fn drop(&mut self) {
+                let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+                action.sa_sigaction = libc::SIG_DFL;
+                unsafe {
+                    libc::sigemptyset(&mut action.sa_mask);
+                    libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+                }
+            }
+        }
+        let _restore = RestoreSigint;
+        let mut ignore: libc::sigaction = unsafe { std::mem::zeroed() };
+        ignore.sa_sigaction = libc::SIG_IGN;
+        unsafe {
+            libc::sigemptyset(&mut ignore.sa_mask);
+            assert_eq!(
+                libc::sigaction(libc::SIGINT, &ignore, std::ptr::null_mut()),
+                0,
+                "ignoring SIGINT for the test failed"
+            );
+        }
+        {
+            let guard = OwnerPromptSigintGuard::install();
+            let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+            unsafe {
+                libc::sigaction(libc::SIGINT, std::ptr::null(), &mut current);
+            }
+            assert_eq!(
+                current.sa_sigaction,
+                libc::SIG_IGN,
+                "installing the guard must not replace an ignored SIGINT"
+            );
+            drop(guard);
+        }
+        let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut current);
+        }
+        assert_eq!(
+            current.sa_sigaction,
+            libc::SIG_IGN,
+            "dropping the guard must leave an ignored SIGINT ignored"
+        );
+    }
+
+    /// A spawned prompt reader and the pty pair feeding it,
+    /// cleaned up on drop: closing the master unblocks a reader
+    /// still waiting for input (its read fails), and the reader
+    /// is joined, so a test that returns early (a timeout, or
+    /// an assertion before the join) cannot leave a reader
+    /// owning the process-wide SIGINT guard after the test
+    /// mutex unlocks. A later test would then install its guard
+    /// and have the first reader restore a different
+    /// disposition during that test.
+    struct ReaderFixture {
+        reader: Option<std::thread::JoinHandle<()>>,
+        master: libc::c_int,
+        slave: libc::c_int,
+    }
+
+    impl ReaderFixture {
+        fn new(
+            reader: std::thread::JoinHandle<()>,
+            master: libc::c_int,
+            slave: libc::c_int,
+        ) -> Self {
+            Self {
+                reader: Some(reader),
+                master,
+                slave,
+            }
+        }
+
+        fn master(&self) -> libc::c_int {
+            self.master
+        }
+
+        fn slave(&self) -> libc::c_int {
+            self.slave
+        }
+
+        fn join(&mut self) {
+            if let Some(reader) = self.reader.take() {
+                let _ = reader.join();
+            }
+        }
+    }
+
+    impl Drop for ReaderFixture {
+        fn drop(&mut self) {
+            if self.master >= 0 {
+                unsafe {
+                    libc::close(self.master);
+                }
+                self.master = -1;
+            }
+            self.join();
+            if self.slave >= 0 {
+                unsafe {
+                    libc::close(self.slave);
+                }
+                self.slave = -1;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_blocking_read_returns_none_on_sigint() -> TestResult {
+        // A terminal that cannot be reopened is read blocking,
+        // with no flags changed: the read runs in a helper thread
+        // and the waiter watches the wake pipe, so a SIGINT
+        // recorded while the read waits still cancels the prompt
+        // instead of leaving it blocked until the next keypress.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        use std::sync::mpsc::channel;
+        let mut fds = [0; 2];
+        assert_eq!(
+            unsafe { libc::pipe(fds.as_mut_ptr()) },
+            0,
+            "creating the test pipe failed"
+        );
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        let (ready_tx, ready_rx) = channel::<()>();
+        let (outcome_tx, outcome_rx) = channel();
+        let reader = std::thread::spawn(move || {
+            let guard = OwnerPromptSigintGuard::install();
+            let outcome = if ready_tx.send(()).is_err() {
+                Err(CliError::general("sending the reader ready signal failed"))
+            } else {
+                guard.read_line_blocking(read_fd, Vec::new())
+            };
+            let _ = outcome_tx.send(outcome);
+        });
+        ready_rx.recv().map_err(bx)?;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        unsafe {
+            libc::raise(libc::SIGINT);
+        }
+        let outcome = match outcome_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                // Release the reader before reporting: closing
+                // the writer lets its read reach EOF and exit,
+                // and the lock must stay held until the reader
+                // has dropped the handler it owns. The read end
+                // stays open, as on the success path: the
+                // detached helper may still hold it, and closing
+                // it could hand its number to another test's
+                // descriptor while the helper still reads.
+                unsafe {
+                    libc::close(write_fd);
+                }
+                let _ = reader.join();
+                return Err(
+                    "the blocking prompt reader did not return within 5 seconds of SIGINT".into(),
+                );
+            }
+        };
+        let _ = reader.join();
+        let line = outcome.map_err(bx)?;
+        assert!(
+            line.is_none(),
+            "a SIGINT during a blocking prompt read must still cancel the prompt, got {line:?}"
+        );
+        // Closing the write end lets the abandoned helper
+        // thread's read reach EOF and exit. The read end is
+        // left open on purpose: the helper may still hold it,
+        // and closing it could hand its number to another
+        // test's descriptor while the helper still reads.
+        unsafe {
+            libc::close(write_fd);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_blocking_read_returns_a_timed_eof() -> TestResult {
+        // A noncanonical terminal with a timed read (VMIN=0,
+        // VTIME=20) returns an empty line after two seconds of
+        // silence, and the prompt must preserve that timed EOF:
+        // a nonblocking read on it returns EAGAIN on Linux, so
+        // the EOF would never arrive, and zero on Darwin, so it
+        // would arrive after only 100 ms. The prompt input must
+        // therefore fall back to the inherited descriptor, read
+        // blocking in the cancellable worker, instead of opening
+        // a nonblocking handle for it.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag &= !libc::ICANON;
+        termios.c_cc[libc::VMIN] = 0;
+        termios.c_cc[libc::VTIME] = 20;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        // The blocking worker on such a terminal returns the
+        // timed EOF: an empty line after the VTIME elapses with
+        // no input, with no extra input sent and the master
+        // kept open, so the EOF comes from the timer, not from
+        // a closed writer.
+        use std::sync::mpsc::channel;
+        let (outcome_tx, outcome_rx) = channel();
+        let started = std::time::Instant::now();
+        let reader = std::thread::spawn(move || {
+            let guard = OwnerPromptSigintGuard::install();
+            let outcome = guard.read_line_blocking(slave, Vec::new());
+            let _ = outcome_tx.send(outcome);
+        });
+        let mut fixture = ReaderFixture::new(reader, master, slave);
+        let outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the blocking read did not return a timed EOF within 5 seconds")?;
+        fixture.join();
+        let line = outcome.map_err(bx)?;
+        assert_eq!(
+            line.as_deref(),
+            Some(""),
+            "a silent timed terminal must return an empty line after its VTIME elapses"
+        );
+        // The EOF must come from the VTIME timer (2 s), not
+        // from a premature read: a regression returning EOF
+        // after 100 ms would pass the value check alone. The
+        // 1 s lower bound leaves generous scheduling tolerance.
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(1),
+            "the timed EOF arrived after {:?}, before the VTIME could elapse",
+            started.elapsed()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_blocking_read_returns_an_immediate_eof_on_a_vmin_zero_terminal() -> TestResult {
+        // A noncanonical terminal with VMIN=0 and VTIME=0
+        // returns an empty line immediately when its queue is
+        // empty, and the prompt must preserve that immediate
+        // EOF: an idle nonblocking read returns EAGAIN, so the
+        // poll path would wait forever instead of denying.
+        // Like a timed terminal, it must fall back to the
+        // inherited descriptor, read blocking.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag &= !libc::ICANON;
+        termios.c_cc[libc::VMIN] = 0;
+        termios.c_cc[libc::VTIME] = 0;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        // The blocking worker returns the immediate EOF at
+        // once, with no input sent and the master kept open,
+        // so the EOF comes from the empty queue, not from a
+        // closed writer.
+        use std::sync::mpsc::channel;
+        let (outcome_tx, outcome_rx) = channel();
+        let started = std::time::Instant::now();
+        let reader = std::thread::spawn(move || {
+            let guard = OwnerPromptSigintGuard::install();
+            let outcome = guard.read_line_blocking(slave, Vec::new());
+            let _ = outcome_tx.send(outcome);
+        });
+        let mut fixture = ReaderFixture::new(reader, master, slave);
+        let outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the blocking read did not return an immediate EOF within 5 seconds")?;
+        fixture.join();
+        let line = outcome.map_err(bx)?;
+        assert_eq!(
+            line.as_deref(),
+            Some(""),
+            "an empty VMIN=0 terminal must return an empty line at once"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "the immediate EOF took {:?}, longer than an empty-queue read",
+            started.elapsed()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_blocking_read_stops_consuming_input_after_cancellation() -> TestResult {
+        // After Ctrl-C cancels a blocking prompt read, the
+        // helper must stop consuming input: a line typed while
+        // the command writes the denial audit must still be
+        // there for the shell, not swallowed by a reader the
+        // waiter already abandoned.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        use std::sync::mpsc::channel;
+        use std::sync::Arc;
+        // The guard is installed here, in the test thread, and
+        // shared with the reader, so SIGINT is already handled
+        // when the test raises it: raising it before the reader
+        // installs the guard would run it with SIG_DFL and
+        // terminate the test binary. The reader reports when
+        // its helper is blocked in the read, and the test waits
+        // for that before raising, so the cancellation is of a
+        // blocked read, not of a reader that never started.
+        let guard = Arc::new(OwnerPromptSigintGuard::install());
+        let guard_in = Arc::clone(&guard);
+        let (outcome_tx, outcome_rx) = channel();
+        let reader = std::thread::spawn(move || {
+            let outcome = guard_in.read_line_blocking(slave, Vec::new());
+            let _ = outcome_tx.send(outcome);
+        });
+        let mut fixture = ReaderFixture::new(reader, master, slave);
+        let blocked_since = std::time::Instant::now();
+        while !guard.reader_is_blocked() {
+            assert!(
+                blocked_since.elapsed() <= std::time::Duration::from_secs(5),
+                "the blocking reader did not block in its read within 5 seconds"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(
+            unsafe { libc::raise(libc::SIGINT) },
+            0,
+            "raising SIGINT failed"
+        );
+        let outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the prompt read did not return after SIGINT within 5 seconds")?;
+        fixture.join();
+        let line = outcome.map_err(bx)?;
+        assert_eq!(line, None, "SIGINT must cancel the blocking read");
+        // A line typed after the cancellation must still be
+        // queued: the helper must have stopped, not consumed it
+        // while the command writes its denial audit. The pause
+        // gives a still-running helper time to consume it, so
+        // the check is not a race with the test's own read.
+        let typed = "12345\n";
+        assert_eq!(
+            unsafe { libc::write(fixture.master(), typed.as_ptr().cast(), typed.len()) },
+            typed.len() as isize,
+            "writing the typed line to the pty failed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let mut pfd = libc::pollfd {
+            fd: fixture.slave(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 500) };
+        assert!(
+            ready > 0 && pfd.revents & libc::POLLIN != 0,
+            "a line typed after cancellation must still be queued for the shell"
+        );
+        let mut buf = [0u8; 16];
+        let read = unsafe { libc::read(fixture.slave(), buf.as_mut_ptr().cast(), buf.len()) };
+        assert_eq!(
+            read as usize,
+            typed.len(),
+            "the queued line must be complete"
+        );
+        assert_eq!(buf.get(..typed.len()), Some(typed.as_bytes()));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_blocking_read_keeps_a_vmin_positive_terminal_on_the_blocking_read() -> TestResult
+    {
+        // A noncanonical terminal with VMIN>0 and no timer
+        // also preserves its read threshold: a blocking read
+        // waits for a full threshold, while the reopened
+        // nonblocking path can accept a line early. After the
+        // first read returns a full threshold of digits, the
+        // timeout read would return a lone newline below the
+        // threshold and complete the line, although the
+        // inherited read would keep waiting for more bytes. It
+        // must fall back to the inherited descriptor, read
+        // blocking in the cancellable worker.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag &= !libc::ICANON;
+        termios.c_cc[libc::VMIN] = 7;
+        termios.c_cc[libc::VTIME] = 0;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_read_cancels_after_foregrounding_a_backgrounded_job() -> TestResult {
+        // The background branch must stay cancellable: once
+        // the job is foregrounded again, its blocking read
+        // waits for input, and a Ctrl-C recorded then must
+        // cancel the prompt without waiting for a typed line.
+        // A direct blocking read on the waiting thread would
+        // not notice the wake pipe, so the denial audit would
+        // wait for another input event. The setup mirrors the
+        // SIGTTIN test: the reader joins its own process group
+        // so the group is not orphaned, and the session leader
+        // moves it to the background while it runs.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        reset_job_control_signals();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut ready = [0 as libc::c_int; 2];
+        assert_eq!(
+            unsafe { libc::pipe(ready.as_mut_ptr()) },
+            0,
+            "creating the readiness pipe failed"
+        );
+        let first = unsafe { libc::fork() };
+        assert!(first >= 0, "forking the session leader failed");
+        if first == 0 {
+            unsafe {
+                libc::setsid();
+                libc::ioctl(slave, libc::TIOCSCTTY, 0);
+            }
+            reset_job_control_signals();
+            unsafe {
+                libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+            }
+            let second = unsafe { libc::fork() };
+            assert!(second >= 0, "forking the reader failed");
+            if second == 0 {
+                unsafe {
+                    libc::setpgid(0, 0);
+                    libc::close(ready[0]);
+                    libc::close(master);
+                }
+                reset_job_control_signals();
+                unsafe {
+                    libc::dup2(slave, libc::STDIN_FILENO);
+                }
+                let guard = OwnerPromptSigintGuard::install();
+                unsafe {
+                    let byte = [1u8];
+                    libc::write(ready[1], byte.as_ptr().cast(), 1);
+                    libc::close(ready[1]);
+                }
+                // The shipped prompt path: the cancellable
+                // blocking reader on inherited stdin, so a
+                // regression in its job-control stop or
+                // cancellation fails this test, not just the
+                // poll-path fixtures.
+                let outcome = guard.read_line_blocking(libc::STDIN_FILENO, Vec::new());
+                let code = match outcome {
+                    Ok(Some(line)) => {
+                        if line == "15550100009\n" {
+                            0
+                        } else {
+                            3
+                        }
+                    }
+                    Ok(None) => 5,
+                    Err(_) => 4,
+                };
+                unsafe {
+                    libc::_exit(code as libc::c_int);
+                }
+            }
+            unsafe {
+                libc::setpgid(second, second);
+                libc::tcsetpgrp(slave, second);
+                libc::close(ready[1]);
+            }
+            let mut byte = [0u8; 1];
+            let read = unsafe { libc::read(ready[0], byte.as_mut_ptr().cast(), 1) };
+            unsafe {
+                libc::close(ready[0]);
+            }
+            if read != 1 {
+                unsafe {
+                    libc::kill(second, libc::SIGKILL);
+                    libc::waitpid(second, std::ptr::null_mut(), 0);
+                    libc::_exit(1);
+                }
+            }
+            unsafe {
+                libc::tcsetpgrp(slave, libc::getpgrp());
+            }
+            match wait_for_stop(second, libc::SIGTTIN, 5) {
+                StopOutcome::Stopped => {}
+                StopOutcome::Reaped => {
+                    // The reader exited before the stop: it is
+                    // already reaped, so its PID must not be
+                    // signalled. Report the unexpected exit.
+                    unsafe {
+                        libc::_exit(1);
+                    }
+                }
+                StopOutcome::Timeout => unsafe {
+                    libc::kill(second, libc::SIGKILL);
+                    libc::waitpid(second, std::ptr::null_mut(), 0);
+                    libc::_exit(1);
+                },
+            }
+            // Foreground the reader again and resume it, then
+            // cancel it: the blocked read must notice the
+            // recorded SIGINT and return None without input.
+            unsafe {
+                libc::tcsetpgrp(slave, second);
+                libc::kill(second, libc::SIGCONT);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            unsafe {
+                libc::kill(second, libc::SIGINT);
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut status = 0;
+            // Track reaping separately from the exit code: a
+            // reader that exited with the wrong status is
+            // already reaped, and its PID must not be signalled
+            // (the OS may have reused it). Only a reader still
+            // running at the deadline gets SIGKILL.
+            let mut reaped = false;
+            let cancelled = loop {
+                let waited = unsafe { libc::waitpid(second, &mut status, libc::WNOHANG) };
+                if waited == second {
+                    reaped = true;
+                    break libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 5;
+                }
+                if waited < 0 || std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            unsafe {
+                if !reaped {
+                    libc::kill(second, libc::SIGKILL);
+                    libc::waitpid(second, std::ptr::null_mut(), 0);
+                }
+                libc::_exit(if cancelled { 0 } else { 2 });
+            }
+        }
+        unsafe {
+            libc::close(ready[0]);
+            libc::close(ready[1]);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let status = loop {
+            let mut status = 0;
+            let waited = unsafe { libc::waitpid(first, &mut status, libc::WNOHANG) };
+            if waited == first {
+                break status;
+            }
+            if waited < 0 || std::time::Instant::now() >= deadline {
+                unsafe {
+                    libc::kill(first, libc::SIGKILL);
+                    libc::waitpid(first, std::ptr::null_mut(), 0);
+                    libc::close(master);
+                    libc::close(slave);
+                }
+                return Err("the background-cancel check did not return within 10 seconds".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "a foregrounded backgrounded prompt must cancel on SIGINT without input"
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_blocking_read_waits_for_a_full_threshold_after_a_partial_line() -> TestResult {
+        // A noncanonical terminal with VMIN=7 keeps its read
+        // threshold across reads: after the first read returns
+        // the seven digits, a newline typed later is one byte,
+        // below the threshold, so the blocking read keeps
+        // waiting for more bytes instead of completing the
+        // line. Send the digits and the newline in separate
+        // batches, with a pause between them so the first read
+        // has already returned the digits; then assert the
+        // newline alone does not complete the read within a
+        // bounded wait, and cancel it with SIGINT.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag &= !libc::ICANON;
+        termios.c_cc[libc::VMIN] = 7;
+        termios.c_cc[libc::VTIME] = 0;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        use std::sync::mpsc::channel;
+        use std::sync::Arc;
+        let guard = Arc::new(OwnerPromptSigintGuard::install());
+        let guard_in = Arc::clone(&guard);
+        let (outcome_tx, outcome_rx) = channel();
+        let reader = std::thread::spawn(move || {
+            let outcome = guard_in.read_line_blocking(slave, Vec::new());
+            let _ = outcome_tx.send(outcome);
+        });
+        let mut fixture = ReaderFixture::new(reader, master, slave);
+        let blocked_since = std::time::Instant::now();
+        while !guard.reader_is_blocked() {
+            assert!(
+                blocked_since.elapsed() <= std::time::Duration::from_secs(5),
+                "the blocking reader did not block in its read within 5 seconds"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let digits = "1555010";
+        assert_eq!(
+            unsafe { libc::write(fixture.master(), digits.as_ptr().cast(), digits.len()) },
+            digits.len() as isize,
+            "writing the digits to the pty failed"
+        );
+        // Wait until the helper's first read has consumed the
+        // digits, so the newline arrives while the helper is
+        // already in its second read, not queued behind the
+        // digits: a sleep alone cannot prove that, and a loaded
+        // runner could let both writes reach the pty before
+        // the first read, which would correctly return all
+        // eight bytes and fail the test.
+        let read_since = std::time::Instant::now();
+        while !guard.reader_read_once() {
+            assert!(
+                read_since.elapsed() <= std::time::Duration::from_secs(5),
+                "the blocking reader did not consume the digits within 5 seconds"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let newline = "\n";
+        assert_eq!(
+            unsafe { libc::write(fixture.master(), newline.as_ptr().cast(), newline.len()) },
+            newline.len() as isize,
+            "writing the newline to the pty failed"
+        );
+        // The newline alone is below the threshold, so the
+        // read must not complete: a bounded wait that returns
+        // an outcome means the line was accepted early.
+        assert!(
+            matches!(
+                outcome_rx.recv_timeout(std::time::Duration::from_millis(500)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "a lone newline below the threshold must not complete the read"
+        );
+        assert_eq!(
+            unsafe { libc::raise(libc::SIGINT) },
+            0,
+            "raising SIGINT failed"
+        );
+        let outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the prompt read did not return after SIGINT within 5 seconds")?;
+        fixture.join();
+        let line = outcome.map_err(bx)?;
+        assert_eq!(line, None, "SIGINT must cancel the blocking read");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_blocking_read_keeps_an_interbyte_timer_terminal() -> TestResult {
+        // A noncanonical terminal with both VMIN and VTIME
+        // nonzero waits for a full threshold or for the
+        // inter-byte timer to expire, and the prompt must
+        // preserve that: reopening it nonblocking would report
+        // readiness after one byte and accept a line before the
+        // timer expires. It must fall back to the inherited
+        // descriptor, read blocking in the cancellable worker.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag &= !libc::ICANON;
+        termios.c_cc[libc::VMIN] = 70;
+        termios.c_cc[libc::VTIME] = 20;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        // The blocking worker returns the typed line after the
+        // inter-byte timer expires, not at once: the line is
+        // complete, but the terminal has not delivered a full
+        // threshold.
+        let typed = "15550100009\n";
+        assert_eq!(
+            unsafe { libc::write(master, typed.as_ptr().cast(), typed.len()) },
+            typed.len() as isize,
+            "writing the typed line to the pty failed"
+        );
+        use std::sync::mpsc::channel;
+        let (outcome_tx, outcome_rx) = channel();
+        let started = std::time::Instant::now();
+        let reader = std::thread::spawn(move || {
+            let guard = OwnerPromptSigintGuard::install();
+            let outcome = guard.read_line_blocking(slave, Vec::new());
+            let _ = outcome_tx.send(outcome);
+        });
+        let mut fixture = ReaderFixture::new(reader, master, slave);
+        let outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the blocking read did not return the line within 5 seconds")?;
+        fixture.join();
+        let line = outcome.map_err(bx)?;
+        assert_eq!(
+            line.as_deref(),
+            Some(typed),
+            "the blocking worker must return the line after the inter-byte timer"
+        );
+        // The line must come from the inter-byte timer (2 s),
+        // not from an early nonblocking read: a return after
+        // 100 ms would pass the value check alone. The 1 s
+        // lower bound leaves generous scheduling tolerance.
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(1),
+            "the line arrived after {:?}, before the inter-byte timer could elapse",
+            started.elapsed()
+        );
+        Ok(())
+    }
+
+    // Linux and Android only: the selector checks EXTPROC
+    // only there, and on macOS tcsetattr preserves the
+    // existing EXTPROC bit, so the fixture would not enable
+    // it and the test would not exercise EXTPROC.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn owner_prompt_blocking_read_keeps_an_extproc_terminal() -> TestResult {
+        // A canonical terminal with EXTPROC set is processed
+        // externally: the line discipline does not buffer
+        // lines, so VMIN applies and a blocking read returns
+        // data as it arrives, while the reopened nonblocking
+        // path would apply the VMIN threshold and strand a
+        // short line. It must fall back to the inherited
+        // descriptor, read blocking in the cancellable worker,
+        // like a noncanonical terminal.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag |= libc::ICANON | libc::EXTPROC;
+        termios.c_cc[libc::VMIN] = 70;
+        termios.c_cc[libc::VTIME] = 0;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    // Linux and Android only, as the selector test above.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn owner_prompt_blocking_read_returns_a_line_on_an_extproc_terminal() -> TestResult {
+        // With EXTPROC set, a blocking read returns a short
+        // line as it arrives, without waiting for the VMIN
+        // threshold: the typed answer must reach confirmation,
+        // not strand below the threshold.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave, &mut termios) },
+            0,
+            "reading the pty termios failed"
+        );
+        termios.c_lflag |= libc::ICANON | libc::EXTPROC;
+        termios.c_cc[libc::VMIN] = 70;
+        termios.c_cc[libc::VTIME] = 0;
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave, libc::TCSANOW, &termios) },
+            0,
+            "setting the pty termios failed"
+        );
+        let typed = "15550100009\n";
+        assert_eq!(
+            unsafe { libc::write(master, typed.as_ptr().cast(), typed.len()) },
+            typed.len() as isize,
+            "writing the typed line to the pty failed"
+        );
+        use std::sync::mpsc::channel;
+        let (outcome_tx, outcome_rx) = channel();
+        let reader = std::thread::spawn(move || {
+            let guard = OwnerPromptSigintGuard::install();
+            let outcome = guard.read_line_blocking(slave, Vec::new());
+            let _ = outcome_tx.send(outcome);
+        });
+        let mut fixture = ReaderFixture::new(reader, master, slave);
+        let outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| "the blocking read did not return the line within 5 seconds")?;
+        fixture.join();
+        let line = outcome.map_err(bx)?;
+        assert_eq!(
+            line.as_deref(),
+            Some(typed),
+            "the blocking worker must return a short line on an EXTPROC terminal"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_read_stops_the_job_when_it_moves_to_the_background() -> TestResult {
+        // A job that starts in the foreground, then moves to
+        // the background (Ctrl-Z, then `bg`), must still stop
+        // on the terminal: the shipped prompt reader does a
+        // blocking read on inherited stdin, so the read
+        // triggers the normal terminal-input stop; when the
+        // job is foregrounded again the read restarts and
+        // the typed line still reaches confirmation. The
+        // test moves the job to the background while it is
+        // running, which is the `bg` half of the sequence.
+        // Fork twice: the first child becomes a session
+        // leader and takes the pty as its controlling
+        // terminal; the second child joins its own process
+        // group and reads in the foreground, is moved to
+        // the background while running, and must stop with
+        // SIGTTIN. The reader needs its own group: a group
+        // whose only parent is in the same group is
+        // orphaned, and an orphaned background group gets
+        // EIO on a terminal read instead of the SIGTTIN
+        // stop. The children only call syscalls and exit,
+        // so no locks or allocator state from the test
+        // process can be observed after the fork.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        reset_job_control_signals();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        // A readiness pipe: the reader writes one byte just
+        // before entering the poll loop, so the session
+        // leader knows it is ready before moving it to the
+        // background.
+        let mut ready = [0 as libc::c_int; 2];
+        assert_eq!(
+            unsafe { libc::pipe(ready.as_mut_ptr()) },
+            0,
+            "creating the readiness pipe failed"
+        );
+        let first = unsafe { libc::fork() };
+        assert!(first >= 0, "forking the session leader failed");
+        if first == 0 {
+            // First child: a new session, with the pty as its
+            // controlling terminal. Its process group becomes
+            // the pty's foreground group.
+            unsafe {
+                libc::setsid();
+                libc::ioctl(slave, libc::TIOCSCTTY, 0);
+            }
+            reset_job_control_signals();
+            // Ignore SIGTTOU so restoring the foreground
+            // group later, while this group is in the
+            // background, does not stop this child.
+            unsafe {
+                libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+            }
+            let second = unsafe { libc::fork() };
+            assert!(second >= 0, "forking the reader failed");
+            if second == 0 {
+                // Second child: the reader, in its own
+                // process group so the group is not orphaned.
+                // The job-control signals must stop it: reset
+                // them here too, so the child does not inherit
+                // an ignored or blocked disposition from the
+                // test harness.
+                unsafe {
+                    libc::setpgid(0, 0);
+                    libc::close(ready[0]);
+                    libc::close(master);
+                }
+                reset_job_control_signals();
+                // Read stdin from the terminal itself (dup the
+                // slave onto fd 0) and drive the shipped
+                // blocking reader on it, so a regression in
+                // its job-control stop fails this test, not
+                // just the poll-path fixtures.
+                unsafe {
+                    libc::dup2(slave, libc::STDIN_FILENO);
+                }
+                let guard = OwnerPromptSigintGuard::install();
+                // Signal readiness, then enter the blocking read.
+                unsafe {
+                    let byte = [1u8];
+                    libc::write(ready[1], byte.as_ptr().cast(), 1);
+                    libc::close(ready[1]);
+                }
+                let outcome = guard.read_line_blocking(libc::STDIN_FILENO, Vec::new());
+                let code = match outcome {
+                    Ok(Some(line)) => {
+                        if line == "15550100009\n" {
+                            0
+                        } else {
+                            3
+                        }
+                    }
+                    Ok(None) => 5,
+                    Err(_) => 4,
+                };
+                unsafe {
+                    libc::_exit(code as libc::c_int);
+                }
+            }
+            // First child: put the reader in its own group
+            // and foreground it, wait until it is about to
+            // read, then move the terminal's foreground group
+            // back to this group, so the reader is in the
+            // background while running. It must stop with
+            // SIGTTIN, instead of polling until input arrives.
+            unsafe {
+                libc::setpgid(second, second);
+                libc::tcsetpgrp(slave, second);
+                libc::close(ready[1]);
+            }
+            let mut byte = [0u8; 1];
+            let read = unsafe { libc::read(ready[0], byte.as_mut_ptr().cast(), 1) };
+            unsafe {
+                libc::close(ready[0]);
+            }
+            if read != 1 {
+                unsafe {
+                    libc::kill(second, libc::SIGKILL);
+                    libc::waitpid(second, std::ptr::null_mut(), 0);
+                    libc::_exit(1);
+                }
+            }
+            unsafe {
+                libc::tcsetpgrp(slave, libc::getpgrp());
+            }
+            match wait_for_stop(second, libc::SIGTTIN, 5) {
+                StopOutcome::Stopped => {}
+                StopOutcome::Reaped => {
+                    // The reader exited before the stop: it is
+                    // already reaped, so its PID must not be
+                    // signalled. Report the unexpected exit.
+                    unsafe {
+                        libc::_exit(1);
+                    }
+                }
+                StopOutcome::Timeout => unsafe {
+                    // The reader kept polling instead of
+                    // stopping: the foreground recheck is
+                    // missing. Clean up and fail.
+                    libc::kill(second, libc::SIGKILL);
+                    libc::waitpid(second, std::ptr::null_mut(), 0);
+                    libc::_exit(1);
+                },
+            }
+            // Foreground the reader again and resume it: the
+            // blocked read restarts, and the typed line must
+            // still reach confirmation.
+            let typed = "15550100009\n";
+            unsafe {
+                libc::tcsetpgrp(slave, second);
+                libc::kill(second, libc::SIGCONT);
+                libc::write(master, typed.as_ptr().cast(), typed.len());
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut status = 0;
+            // Track reaping separately from the exit code: a
+            // reader that exited with the wrong status is
+            // already reaped, and its PID must not be signalled
+            // (the OS may have reused it). Only a reader still
+            // running at the deadline gets SIGKILL.
+            let mut reaped = false;
+            let exited = loop {
+                let waited = unsafe { libc::waitpid(second, &mut status, libc::WNOHANG) };
+                if waited == second {
+                    reaped = true;
+                    break libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
+                }
+                if waited < 0 || std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            unsafe {
+                if !reaped {
+                    libc::kill(second, libc::SIGKILL);
+                    libc::waitpid(second, std::ptr::null_mut(), 0);
+                }
+                libc::_exit(if exited { 0 } else { 2 });
+            }
+        }
+        // The test process does not use the readiness pipe.
+        unsafe {
+            libc::close(ready[0]);
+            libc::close(ready[1]);
+        }
+        // Bound the wait: a child that never returns must fail
+        // the test instead of hanging the suite.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let status = loop {
+            let mut status = 0;
+            let waited = unsafe { libc::waitpid(first, &mut status, libc::WNOHANG) };
+            if waited == first {
+                break status;
+            }
+            if waited < 0 || std::time::Instant::now() >= deadline {
+                unsafe {
+                    libc::kill(first, libc::SIGKILL);
+                    libc::waitpid(first, std::ptr::null_mut(), 0);
+                    libc::close(master);
+                    libc::close(slave);
+                }
+                return Err("the background-resume check did not return within 10 seconds".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "a prompt resumed in the background must stop with SIGTTIN and still read the line once foregrounded (first child exit status {})",
+            if libc::WIFEXITED(status) {
+                libc::WEXITSTATUS(status)
+            } else if libc::WIFSIGNALED(status) {
+                -libc::WTERMSIG(status)
+            } else {
+                -99
+            }
+        );
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_blocking_read_keeps_a_nonblocking_stdin() -> TestResult {
+        // A stdin the launcher already opened with O_NONBLOCK
+        // must stay on the inherited-descriptor path: reopening
+        // it would turn the merge-base immediate read error into
+        // a wait for input. The blocking worker returns the
+        // WouldBlock as a read error, as the merge base did, and
+        // a complete line already queued still reaches
+        // confirmation through the same read.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let flags = unsafe { libc::fcntl(slave, libc::F_GETFL) };
+        assert!(flags >= 0, "reading the pty flags failed");
+        assert_eq!(
+            unsafe { libc::fcntl(slave, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            0,
+            "setting O_NONBLOCK on the pty failed"
+        );
+        // The worker returns the idle read as an error, not a
+        // wait and not a line.
+        let guard = OwnerPromptSigintGuard::install();
+        let outcome = guard.read_line_blocking(slave, Vec::new());
+        assert!(
+            outcome.is_err(),
+            "an idle nonblocking stdin must fail the prompt read"
+        );
+        drop(guard);
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_prompt_read_treats_an_unreadable_stdin_as_eof() -> TestResult {
+        // A write-only terminal stdin cannot be read: the raw
+        // read fails with EBADF. Rust's stdin reader treats
+        // EBADF as EOF, so the prompt must return the empty line
+        // and let the mismatch path audit the denial, instead
+        // of failing the command with no audit row.
+        let _signal_lock = SIGNAL_GUARD_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_sigint_to_default();
+        let mut master = 0;
+        let mut slave = 0;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0,
+            "creating the test pty failed"
+        );
+        let mut name = [0 as libc::c_char; 1024];
+        assert_eq!(
+            unsafe { libc::ttyname_r(slave, name.as_mut_ptr(), name.len()) },
+            0,
+            "reading the pty slave name failed"
+        );
+        let write_only = unsafe { libc::open(name.as_ptr(), libc::O_WRONLY) };
+        assert!(write_only >= 0, "opening the pty slave write-only failed");
+        let guard = OwnerPromptSigintGuard::install();
+        let line = guard
+            .read_line_blocking(write_only, Vec::new())
+            .map_err(bx)?;
+        assert_eq!(
+            line,
+            Some(String::new()),
+            "an unreadable stdin must read as an empty line, got {line:?}"
+        );
+        drop(guard);
+        unsafe {
+            libc::close(master);
+            libc::close(slave);
+            libc::close(write_only);
+        }
+        Ok(())
+    }
+
     fn guard_temp_dir(tag: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("whandlr-cli-guard-{}-{tag}", std::process::id()));
@@ -6587,6 +10420,267 @@ mod tests {
     }
 
     #[test]
+    fn daemon_stop_plan_keeps_a_pid_file_replaced_while_the_plan_ran() -> TestResult {
+        // The plan reads pid 4242, then a new daemon publishes its
+        // own pid before the plan unlinks the path: the unlink must
+        // not orphan the new daemon's record. The lock observation
+        // runs after the plan's read and before its removal, so the
+        // scripted closure stands in for the new daemon publishing.
+        let dir = guard_temp_dir("stop-replaced-pid");
+        std::fs::write(dir.join("daemon.pid"), "4242")?;
+        let decision = daemon_stop_plan_with(
+            &dir,
+            |d| {
+                let _ = std::fs::write(d.join("daemon.pid"), "9999");
+                DaemonLockState::Free
+            },
+            |_| DaemonIdentity::NotDaemon,
+        );
+        assert_eq!(
+            decision,
+            DaemonStopDecision::PidFileReplaced,
+            "a pid file replaced while the plan ran must not be reported as not running"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("daemon.pid"))?,
+            "9999",
+            "a pid file replaced while the plan ran must be kept"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_set_precheck_refuses_a_missing_session_without_opening_the_store() -> TestResult {
+        // A mistyped session on a fresh data directory must fail
+        // before the store opens: the pre-check refusing the target
+        // must not leave a new database with schema behind.
+        let dir = guard_temp_dir("owner-set-precheck-missing");
+        let sid = SessionId::new("no-such-session")?;
+        let err = match ensure_owner_set_session_exists(&dir, &sid) {
+            Ok(()) => return Err("the pre-check must refuse a missing session".into()),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("session not found"),
+            "the failure must say the session was not found: {err}"
+        );
+        assert!(
+            !dir.join("whandlr.db").exists(),
+            "refusing a missing session must not create the store"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_stop_absent_error_refuses_a_replaced_record() {
+        let replaced = daemon_stop_absent_error(4242, PidFileRemoval::Replaced);
+        assert_eq!(
+            replaced.code, EXIT_GENERAL,
+            "a replaced record must not report that no daemon is running"
+        );
+        let removed = daemon_stop_absent_error(4242, PidFileRemoval::Removed);
+        assert_eq!(
+            removed.code, EXIT_NO_DAEMON,
+            "a removed stale record is a confirmed absence"
+        );
+        let missing = daemon_stop_absent_error(4242, PidFileRemoval::Missing);
+        assert_eq!(
+            missing.code, EXIT_NO_DAEMON,
+            "an already missing record is a confirmed absence"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_pid_file_if_unchanged_keeps_the_record_when_the_lock_is_a_link() -> TestResult {
+        // A daemon.lock replaced by a symlink must not lend its
+        // target's lock as authority to retire the pid record:
+        // the lock the cleanup holds must be the daemon's own.
+        let dir = guard_temp_dir("remove-pid-lock-link");
+        std::fs::write(dir.join("daemon.pid"), "4242")?;
+        let target = dir.join("target.lock");
+        std::fs::write(&target, "")?;
+        std::os::unix::fs::symlink(&target, dir.join("daemon.lock"))?;
+        assert_eq!(
+            remove_pid_file_if_unchanged(&dir, "4242"),
+            PidFileRemoval::Replaced
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("daemon.pid"))?,
+            "4242",
+            "a linked lock path must keep the pid file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn remove_pid_file_if_unchanged_keeps_the_record_when_the_lock_is_held() -> TestResult {
+        use fs2::FileExt;
+        // A live daemon holds daemon.lock: the reread and the
+        // unlink must not run against a record a daemon may be
+        // publishing, so a held lock keeps the file.
+        let dir = guard_temp_dir("remove-pid-lock-held");
+        std::fs::write(dir.join("daemon.pid"), "4242")?;
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("daemon.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        assert_eq!(
+            remove_pid_file_if_unchanged(&dir, "4242"),
+            PidFileRemoval::Replaced
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("daemon.pid"))?,
+            "4242",
+            "a held lock must keep the pid file"
+        );
+        let _ = lock_file.unlock();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn remove_pid_file_if_unchanged_only_removes_a_matching_record() -> TestResult {
+        let dir = guard_temp_dir("remove-pid-unchanged");
+        std::fs::write(dir.join("daemon.pid"), "4242")?;
+        assert_eq!(
+            remove_pid_file_if_unchanged(&dir, "4242"),
+            PidFileRemoval::Removed
+        );
+        assert!(
+            !dir.join("daemon.pid").exists(),
+            "a matching pid file must be removed"
+        );
+        std::fs::write(dir.join("daemon.pid"), "4242")?;
+        assert_eq!(
+            remove_pid_file_if_unchanged(&dir, "9999"),
+            PidFileRemoval::Replaced
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("daemon.pid"))?,
+            "4242",
+            "a pid file naming another pid must be kept"
+        );
+        let _ = std::fs::remove_file(dir.join("daemon.pid"));
+        std::fs::create_dir(dir.join("daemon.pid"))?;
+        assert_eq!(
+            remove_pid_file_if_unchanged(&dir, "4242"),
+            PidFileRemoval::Replaced,
+            "a pid path replaced by a directory is not a missing record"
+        );
+        assert!(
+            dir.join("daemon.pid").is_dir(),
+            "an unreadable pid record must be kept"
+        );
+        let _ = std::fs::remove_dir(dir.join("daemon.pid"));
+        assert_eq!(
+            remove_pid_file_if_unchanged(&dir, "4242"),
+            PidFileRemoval::Missing
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_failure_for_errno_names_absence_and_denial() {
+        assert_eq!(
+            signal_failure_for_errno(libc::ESRCH),
+            SignalFailure::Absent,
+            "ESRCH is the only errno that proves the process is gone"
+        );
+        assert_eq!(
+            signal_failure_for_errno(libc::EPERM),
+            SignalFailure::Denied,
+            "EPERM is a live process the caller may not signal"
+        );
+        assert_eq!(
+            signal_failure_for_errno(libc::EINVAL),
+            SignalFailure::Other(libc::EINVAL),
+            "other errnos keep the pid file without claiming absence"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_send_sigterm_delivers_and_reports_a_gone_pid() -> TestResult {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = std::process::Command::new("sleep").arg("30").spawn()?;
+        let pid = i32::try_from(child.id())?;
+        assert!(
+            daemon_send_sigterm(pid).is_ok(),
+            "the signal must reach the live sleep child"
+        );
+        // A bounded wait, so a regression that merely checks
+        // liveness cannot pass by the child exiting on its own
+        // after 30 seconds: the exit status must report SIGTERM,
+        // and a child that never exits is killed and reaped.
+        let mut status = None;
+        for _ in 0..50 {
+            if let Some(exited) = child.try_wait()? {
+                status = Some(exited);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let status = match status {
+            Some(status) => status,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("the child did not exit after SIGTERM".into());
+            }
+        };
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGTERM),
+            "the child must die by SIGTERM, not exit on its own"
+        );
+        assert_eq!(
+            daemon_send_sigterm(pid),
+            Err(SignalFailure::Absent),
+            "a dead pid must report absence, not a general failure"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_stop_plan_refuses_when_the_lock_probe_fails() -> TestResult {
+        // A lock path the probe cannot open for writing, here a
+        // directory, does not prove the lock is free: a daemon
+        // whose lock file turned read-only, or whose lock path is
+        // no longer a file at all, still holds its lock while a
+        // stop process fails to open it. The plan must refuse and
+        // keep the pid file, not retire it as stale. A directory
+        // is used instead of a read-only file so the outcome does
+        // not depend on the test user's privileges: root can open
+        // a 0444 file for writing, but no user can open a
+        // directory for writing.
+        let dir = guard_temp_dir("stop-lock-unreadable");
+        std::fs::create_dir(dir.join("daemon.lock"))?;
+        std::fs::write(dir.join("daemon.pid"), "4242")?;
+        let decision = daemon_stop_plan(&dir);
+        assert_eq!(
+            decision,
+            DaemonStopDecision::CannotVerify,
+            "a failed lock probe must not retire the pid file"
+        );
+        assert!(
+            dir.join("daemon.pid").exists(),
+            "the pid file must be kept when the lock cannot be probed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn daemon_stop_plan_refuses_a_non_positive_pid_without_cleaning_up() -> TestResult {
         let dir = guard_temp_dir("stop-corrupt");
         std::fs::write(dir.join("daemon.pid"), "-3")?;
@@ -6596,6 +10690,736 @@ mod tests {
             dir.join("daemon.pid").exists(),
             "a corrupt pid file is reported, not silently removed"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_stop_plan_ignores_a_lock_held_only_briefly() -> TestResult {
+        let dir = guard_temp_dir("stop-brief-lock");
+        std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
+        // The lock reads as held once, then free: a display probe
+        // holding it for a moment, not a daemon. The observations
+        // are scripted, so no thread timing is involved. The probe
+        // closure is passed inline so its signature stays generic
+        // over the path lifetime.
+        let decision = daemon_stop_plan_with(
+            &dir,
+            {
+                let first = AtomicBool::new(true);
+                move |_| {
+                    if first.swap(false, Ordering::SeqCst) {
+                        DaemonLockState::Held
+                    } else {
+                        DaemonLockState::Free
+                    }
+                }
+            },
+            |_| DaemonIdentity::IsDaemon,
+        );
+        assert_eq!(
+            decision,
+            DaemonStopDecision::StalePidFile,
+            "a lock held only briefly must not authorize a signal"
+        );
+        assert!(
+            !dir.join("daemon.pid").exists(),
+            "the stale pid file must be removed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pid_holds_daemon_lock_strict_matches_only_the_lock_holder() -> TestResult {
+        // This process holds the lock, so its own pid matches; an
+        // unrelated live process never does, even while the lock is
+        // held.
+        use fs2::FileExt;
+        let dir = guard_temp_dir("stop-lock-holder");
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("daemon.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        assert_eq!(
+            pid_holds_daemon_lock_strict(&dir, std::process::id() as i32),
+            Some(true),
+            "the process holding the lock must be recognised as its holder"
+        );
+        let mut other = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .map_err(bx)?;
+        let other_pid = other.id() as i32;
+        assert_eq!(
+            pid_holds_daemon_lock_strict(&dir, other_pid),
+            Some(false),
+            "an unrelated live process must not count as the lock holder"
+        );
+        let _ = other.kill();
+        let _ = other.wait();
+        drop(lock_file);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn menu_stop_daemon_reports_a_refused_stop() -> TestResult {
+        // The B41 stop refusal through the menu's own stop action: a
+        // replacement daemon holds the lock but has not published
+        // its pid yet, so the recorded pid does not hold the lock
+        // and nothing is signalled. The menu action must report the
+        // refusal (exit code 1) instead of discarding it.
+        use fs2::FileExt;
+        use menu::MenuActions;
+        let dir = guard_temp_dir("menu-stop-refused");
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("daemon.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        let mut other = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .map_err(bx)?;
+        std::fs::write(dir.join("daemon.pid"), other.id().to_string())?;
+        let actions = CliMenuActions {
+            data_dir: dir.clone(),
+            api_url: DEFAULT_API_URL.to_owned(),
+            token: None,
+        };
+        assert_eq!(actions.stop_daemon(), EXIT_GENERAL);
+        let _ = other.kill();
+        let _ = other.wait();
+        drop(lock_file);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn daemon_stop_plan_refuses_a_recorded_pid_that_does_not_hold_the_lock() -> TestResult {
+        // A replacement daemon holds the lock but has not published
+        // its pid yet, while the pid file still names the previous
+        // daemon's pid, now recycled to an unrelated process: stop
+        // must signal nothing and must not remove the pid file.
+        use fs2::FileExt;
+        let dir = guard_temp_dir("stop-not-holder");
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join("daemon.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        let mut other = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .map_err(bx)?;
+        let other_pid = other.id() as i32;
+        std::fs::write(dir.join("daemon.pid"), other_pid.to_string())?;
+        let decision = daemon_stop_plan(&dir);
+        assert_eq!(decision, DaemonStopDecision::PidNotLockHolder);
+        assert!(
+            dir.join("daemon.pid").exists(),
+            "the pid file must stay while a daemon is running"
+        );
+        // The same plan signals the pid that does hold the lock.
+        std::fs::write(
+            dir.join("daemon.pid"),
+            (std::process::id() as i32).to_string(),
+        )?;
+        assert_eq!(
+            daemon_stop_plan(&dir),
+            DaemonStopDecision::Signal(std::process::id() as i32)
+        );
+        let _ = other.kill();
+        let _ = other.wait();
+        drop(lock_file);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_stop_plan_removes_a_stale_pid_file_with_an_unlocked_lock() -> TestResult {
+        let dir = guard_temp_dir("stop-stale-unlocked");
+        std::fs::write(dir.join("daemon.lock"), b"")?;
+        std::fs::write(dir.join("daemon.pid"), "999999")?;
+        let decision = daemon_stop_plan(&dir);
+        assert_eq!(decision, DaemonStopDecision::StalePidFile);
+        assert!(
+            !dir.join("daemon.pid").exists(),
+            "the stale pid file must be removed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_stop_plan_still_signals_a_persistently_held_lock() -> TestResult {
+        let dir = guard_temp_dir("stop-held-lock");
+        std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
+        let decision = daemon_stop_plan_with(
+            &dir,
+            |_| DaemonLockState::Held,
+            |_| DaemonIdentity::IsDaemon,
+        );
+        assert!(
+            matches!(decision, DaemonStopDecision::Signal(_)),
+            "a lock held for the whole check still authorizes the signal, got {decision:?}"
+        );
+        assert!(
+            dir.join("daemon.pid").exists(),
+            "a signalled pid file is kept"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn daemon_stop_plan_creates_the_lock_file_with_private_permissions() -> TestResult {
+        // The stale cleanup may create a missing daemon.lock; it must
+        // arrive with mode 0600, so another local account cannot open
+        // it in a traversable data directory and hold the daemon's
+        // lock before startup hardens it.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = guard_temp_dir("stop-lock-perms");
+        std::fs::write(dir.join("daemon.pid"), "999999")?;
+        let decision = daemon_stop_plan(&dir);
+        assert_eq!(decision, DaemonStopDecision::StalePidFile);
+        let meta = std::fs::metadata(dir.join("daemon.lock"))?;
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o600,
+            "a lock file created by stop must be private"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn daemon_stop_plan_keeps_the_pid_file_when_the_lock_file_is_a_link() -> TestResult {
+        // A linked lock file is refused by the guarded daemon open,
+        // so stop cannot judge the lock or serialize its cleanup
+        // against startup through it: the plan refuses as
+        // CannotVerify instead of reporting the daemon as not
+        // running, because the link's target was never the daemon's
+        // lock file and its unlocked state proves nothing about a
+        // daemon that may have started through the target. The pid
+        // file stays either way.
+        let dir = guard_temp_dir("stop-lock-link");
+        let target = dir.join("daemon.lock.target");
+        std::fs::write(&target, b"")?;
+        std::os::unix::fs::symlink(&target, dir.join("daemon.lock"))?;
+        std::fs::write(dir.join("daemon.pid"), "999999")?;
+        let decision = daemon_stop_plan(&dir);
+        assert_eq!(decision, DaemonStopDecision::CannotVerify);
+        assert!(
+            dir.join("daemon.pid").exists(),
+            "without a hold on the lock, the pid file must stay"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_identity_for_unmatched_args_keeps_a_lossy_parse_unknown() {
+        assert_eq!(
+            daemon_identity_for_unmatched_args(false),
+            DaemonIdentity::NotDaemon,
+            "exact boundaries make a non-match a refusal"
+        );
+        assert_eq!(
+            daemon_identity_for_unmatched_args(true),
+            DaemonIdentity::Unknown,
+            "a lossy rendering may hide a daemon behind a split option value"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_pid_identity_refuses_a_non_daemon_process() {
+        let dir = guard_temp_dir("is-daemon-refuse");
+        // On the lossy `ps` fallback a non-matching command line
+        // is unknown, not a refusal, so the expectation follows
+        // the platform: Linux and macOS keep exact boundaries.
+        let expected = if cfg!(all(
+            unix,
+            not(any(target_os = "linux", target_os = "macos"))
+        )) {
+            DaemonIdentity::Unknown
+        } else {
+            DaemonIdentity::NotDaemon
+        };
+        assert_eq!(
+            daemon_pid_identity(&dir, std::process::id() as i32),
+            expected,
+            "the test process must not read as the daemon"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_stop_plan_keeps_the_pid_file_when_the_pid_cannot_be_verified() -> TestResult {
+        // The lock is held for the whole check but the pid cannot
+        // be read: that is not proof the daemon is gone, so the
+        // plan refuses to signal and keeps the pid file for a
+        // later stop to retry.
+        let dir = guard_temp_dir("stop-cannot-verify");
+        std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
+        let decision =
+            daemon_stop_plan_with(&dir, |_| DaemonLockState::Held, |_| DaemonIdentity::Unknown);
+        assert_eq!(
+            decision,
+            DaemonStopDecision::CannotVerify,
+            "an unverified pid must not retire the pid file"
+        );
+        assert!(
+            dir.join("daemon.pid").exists(),
+            "the pid file must be kept when the pid cannot be verified"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_args_are_daemon_serve_accepts_the_forms_a_daemon_runs_with() {
+        let plain = ["whandlr", "daemon", "serve"];
+        assert!(daemon_args_are_daemon_serve(&plain.map(str::to_owned)));
+        let alias = ["whandlr", "daemon", "start"];
+        assert!(daemon_args_are_daemon_serve(&alias.map(str::to_owned)));
+        // The menu starts the daemon with global options first.
+        let menu = [
+            "whandlr",
+            "--data-dir",
+            "/tmp/whandlr",
+            "--api-url",
+            "http://127.0.0.1:19876",
+            "daemon",
+            "serve",
+            "--bind",
+            "127.0.0.1:19876",
+        ];
+        assert!(daemon_args_are_daemon_serve(&menu.map(str::to_owned)));
+        let equals = ["whandlr", "--data-dir=/tmp/whandlr", "daemon", "serve"];
+        assert!(daemon_args_are_daemon_serve(&equals.map(str::to_owned)));
+        let json = ["whandlr", "--json", "daemon", "serve"];
+        assert!(daemon_args_are_daemon_serve(&json.map(str::to_owned)));
+        // An explicit empty option value keeps its position, so
+        // the daemon after it is still recognised.
+        let empty_value = ["whandlr", "--token", "", "daemon", "serve"];
+        assert!(daemon_args_are_daemon_serve(
+            &empty_value.map(str::to_owned)
+        ));
+        // Global options are also accepted between daemon and serve.
+        let mid = ["whandlr", "daemon", "--data-dir", "/tmp/whandlr", "serve"];
+        assert!(daemon_args_are_daemon_serve(&mid.map(str::to_owned)));
+        let mid_alias = [
+            "whandlr",
+            "--json",
+            "daemon",
+            "--api-url",
+            "http://127.0.0.1:19876",
+            "start",
+        ];
+        assert!(daemon_args_are_daemon_serve(&mid_alias.map(str::to_owned)));
+    }
+
+    #[test]
+    fn daemon_args_are_daemon_serve_rejects_other_invocations() {
+        let other = ["whandlr", "session", "owner", "main"];
+        assert!(!daemon_args_are_daemon_serve(&other.map(str::to_owned)));
+        let stop = ["whandlr", "daemon", "stop"];
+        assert!(!daemon_args_are_daemon_serve(&stop.map(str::to_owned)));
+        let bare = ["whandlr", "daemon"];
+        assert!(!daemon_args_are_daemon_serve(&bare.map(str::to_owned)));
+        let none: [&str; 0] = [];
+        assert!(!daemon_args_are_daemon_serve(&none.map(str::to_owned)));
+        let only_binary = ["whandlr"];
+        assert!(!daemon_args_are_daemon_serve(
+            &only_binary.map(str::to_owned)
+        ));
+        // A serve-only option between daemon and serve is not a
+        // global option, so it does not count as a daemon serve.
+        let serve_opt = ["whandlr", "daemon", "--bind", "127.0.0.1:19876", "serve"];
+        assert!(!daemon_args_are_daemon_serve(&serve_opt.map(str::to_owned)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_pid_has_fd_for_names_an_open_lock_file() -> TestResult {
+        use fs2::FileExt;
+        let dir = guard_temp_dir("fd-for-lock");
+        let lock_path = dir.join("daemon.lock");
+        let other_path = dir.join("other.lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)?;
+        lock_file.try_lock_exclusive()?;
+        let pid = std::process::id();
+        assert_eq!(
+            daemon_pid_has_fd_for(i32::try_from(pid)?, &lock_path),
+            Some(true),
+            "the test process holds the lock file open"
+        );
+        // The other file must exist for the descriptor check to
+        // answer at all: a missing target has no canonical path.
+        std::fs::write(&other_path, "")?;
+        assert_eq!(
+            daemon_pid_has_fd_for(i32::try_from(pid)?, &other_path),
+            Some(false),
+            "the test process has no descriptor for the other file"
+        );
+        assert_eq!(
+            daemon_pid_has_fd_for(999_999, &lock_path),
+            None,
+            "a missing process has no readable descriptor list"
+        );
+        let _ = lock_file.unlock();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn hold_daemon_lock_blocks_a_second_holder_until_released() -> TestResult {
+        use fs2::FileExt;
+        let dir = guard_temp_dir("hold-daemon-lock");
+        let guard = hold_daemon_lock(&dir);
+        assert!(guard.is_some(), "the lock must be held on a free dir");
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("daemon.lock"))?;
+        assert!(
+            probe.try_lock_exclusive().is_err(),
+            "a second holder must not take the lock while it is held"
+        );
+        drop(guard);
+        assert!(
+            probe.try_lock_exclusive().is_ok(),
+            "releasing the guard must free the lock"
+        );
+        let _ = probe.unlock();
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_pid_lock_identity_tracks_the_holder() -> TestResult {
+        use fs2::FileExt;
+        let dir = guard_temp_dir("lock-identity");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("daemon.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        assert_eq!(
+            daemon_pid_lock_identity(&dir, std::process::id() as i32),
+            DaemonIdentity::IsDaemon,
+            "the lock holder must read as the daemon"
+        );
+        let _ = lock_file.unlock();
+        // The lock file handle is dropped here: the test process
+        // must not keep the target file open, or the descriptor
+        // check below would read its own stale handle as the
+        // holder. A live process that holds no flock at all is not
+        // the daemon: a sleep child holds nothing, so locks held
+        // by other tests in this process cannot skew it.
+        drop(lock_file);
+        let mut sleeper = std::process::Command::new("sleep").arg("30").spawn()?;
+        let sleeper_pid = sleeper.id() as i32;
+        assert_eq!(
+            daemon_pid_lock_identity(&dir, sleeper_pid),
+            DaemonIdentity::NotDaemon,
+            "once released, no process holds the lock"
+        );
+        assert_eq!(
+            daemon_pid_lock_identity(&dir, 999999),
+            DaemonIdentity::NotDaemon,
+            "a pid that never held the lock must not read as holding it"
+        );
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+        // A pid that holds a flock write on another file is not
+        // the daemon: the daemon holds its flock through a
+        // descriptor for the lock file, and this pid has none.
+        // The descriptor check is what tells the two apart, so a
+        // flock elsewhere is a refusal, not an unknown.
+        let other = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("other.lock"))?;
+        other.try_lock_exclusive()?;
+        assert_eq!(
+            daemon_pid_lock_identity(&dir, std::process::id() as i32),
+            DaemonIdentity::NotDaemon,
+            "a pid holding a flock elsewhere must not read as the daemon"
+        );
+        // A flock elsewhere plus an unlocked descriptor for the
+        // target file proves neither: the descriptor may belong to
+        // another daemon for a different directory, while a third
+        // process holds the target flock. Only a flock entry naming
+        // this file's inode, on that descriptor, identifies the
+        // daemon, so this stays unknown.
+        let unlocked = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.join("daemon.lock"))?;
+        assert_eq!(
+            daemon_pid_lock_identity(&dir, std::process::id() as i32),
+            DaemonIdentity::Unknown,
+            "an unlocked descriptor plus a flock elsewhere must not read as the daemon"
+        );
+        drop(unlocked);
+        let _ = other.unlock();
+        let missing = guard_temp_dir("lock-identity-missing");
+        assert_eq!(
+            daemon_pid_lock_identity(&missing, std::process::id() as i32),
+            DaemonIdentity::Unknown,
+            "an unreadable lock file must not read as a mismatch"
+        );
+        let _ = std::fs::remove_dir_all(&missing);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_locks_pid_flock_ino_matches_the_inode_not_the_device() {
+        let locks = "1: POSIX ADVISORY READ 111 00:01:2 0 EOF\n\
+                     38: FLOCK ADVISORY WRITE 4242 103:01:224166356 0 EOF\n\
+                     39: FLOCK ADVISORY WRITE 4242 99:99:777 0 EOF\n";
+        assert!(daemon_locks_pid_flock_ino(locks, 4242, 224166356));
+        assert!(daemon_locks_pid_flock_ino(locks, 4242, 777));
+        assert!(!daemon_locks_pid_flock_ino(locks, 4242, 123));
+        assert!(!daemon_locks_pid_flock_ino(locks, 111, 224166356));
+        // A shared flock for the requested pid and inode must not
+        // count either: the negative must come from a FLOCK READ
+        // entry, not only from a POSIX entry for another pid.
+        let read_only = "1: FLOCK ADVISORY READ 4242 103:01:224166356 0 EOF\n";
+        assert!(
+            !daemon_locks_pid_flock_ino(read_only, 4242, 224166356),
+            "a shared flock is not an exclusive holder"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_locks_pid_holds_flock_matches_any_write_entry() {
+        let locks = "1: POSIX ADVISORY READ 111 00:01:2 0 EOF\n\
+                     38: FLOCK ADVISORY WRITE 4242 103:01:224166356 0 EOF\n\
+                     39: FLOCK ADVISORY READ 4242 103:01:224166356 0 EOF\n";
+        assert!(daemon_locks_pid_holds_flock(locks, 4242));
+        assert!(
+            !daemon_locks_pid_holds_flock(locks, 4243),
+            "another pid holding a flock is not this pid"
+        );
+        assert!(
+            !daemon_locks_pid_holds_flock(locks, 111),
+            "a read lock is not a write lock"
+        );
+        // A shared flock for the requested pid must not count
+        // either: the negative must come from a FLOCK READ entry,
+        // not only from a POSIX entry for another pid.
+        let read_only = "1: FLOCK ADVISORY READ 4242 103:01:224166356 0 EOF\n";
+        assert!(
+            !daemon_locks_pid_holds_flock(read_only, 4242),
+            "a shared flock is not an exclusive holder"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_locks_hold_pid_matches_only_a_flock_write_entry() {
+        let locks = "1: POSIX ADVISORY READ 111 00:01:2 0 EOF\n\
+                     38: FLOCK ADVISORY WRITE 4242 103:01:224166356 0 EOF\n\
+                     39: FLOCK ADVISORY READ 4242 103:01:224166356 0 EOF\n";
+        assert!(daemon_locks_hold_pid(locks, 4242, 0x103, 0x01, 224166356));
+        assert!(
+            !daemon_locks_hold_pid(locks, 4243, 0x103, 0x01, 224166356),
+            "another pid holding the same file is not this pid"
+        );
+        assert!(
+            !daemon_locks_hold_pid(locks, 4242, 0x103, 0x01, 999),
+            "the same pid on another file is not this lock"
+        );
+        assert!(
+            !daemon_locks_hold_pid(locks, 111, 0x103, 0x01, 224166356),
+            "a POSIX lock is not a flock holder"
+        );
+        // A shared flock for the requested pid and file must not
+        // count either: the negative must come from a FLOCK READ
+        // entry, not only from a POSIX entry for another pid.
+        let read_only = "1: FLOCK ADVISORY READ 4242 103:01:224166356 0 EOF\n";
+        assert!(
+            !daemon_locks_hold_pid(read_only, 4242, 0x103, 0x01, 224166356),
+            "a shared flock is not an exclusive holder"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_cmdline_args_keeps_interior_empty_arguments() -> TestResult {
+        // /proc/<pid>/cmdline NUL-terminates every argument, so an
+        // explicit empty value is a real argument: dropping it
+        // shifts the list and the daemon after it is not
+        // recognised. Spawn a shell that sleeps with an empty
+        // argument among its ignored operands, and read its command
+        // line back through the production path. A plain `sleep`
+        // with an empty operand exits at once, which would race
+        // the read against a zombie's empty command line, and a
+        // shell whose only command is the sleep may replace itself
+        // with it, losing its own arguments: `; wait` keeps the
+        // shell itself alive while its arguments are inspected.
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "sleep 5; wait", "sh", "", "extra"])
+            .spawn()?;
+        // Spawn returns before the child has exec'd, and its
+        // command line reads empty until it has, so poll briefly
+        // for the command line to appear before asserting on it.
+        let mut args = Vec::new();
+        for _ in 0..50 {
+            args = daemon_cmdline_args(child.id() as i32).unwrap_or_default();
+            if !args.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(
+            args,
+            ["sh", "-c", "sleep 5; wait", "sh", "", "extra"]
+                .map(str::to_owned)
+                .to_vec(),
+            "an interior empty argument must keep its position"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daemon_parse_cmdline_drops_only_the_trailing_terminator() {
+        assert_eq!(
+            daemon_parse_cmdline(b"whandlr\0--token\0\0daemon\0serve\0"),
+            ["whandlr", "--token", "", "daemon", "serve"]
+                .map(str::to_owned)
+                .to_vec()
+        );
+        assert_eq!(
+            daemon_parse_cmdline(b"whandlr\0"),
+            ["whandlr"].map(str::to_owned).to_vec()
+        );
+        assert!(daemon_parse_cmdline(b"").is_empty());
+        assert!(daemon_parse_cmdline(b"\0").is_empty());
+    }
+
+    #[test]
+    fn daemon_parse_procargs2_keeps_spaced_arguments_whole() {
+        let args = [
+            "whandlr",
+            "--data-dir",
+            "/tmp/owner data",
+            "daemon",
+            "serve",
+        ];
+        let mut buffer = (args.len() as i32).to_ne_bytes().to_vec();
+        // The native layout has the saved executable path and NUL
+        // padding before argv, as Apple's ps skips them.
+        buffer.extend_from_slice(b"/usr/local/bin/whandlr\0");
+        buffer.extend_from_slice(b"\0\0\0");
+        for arg in args {
+            buffer.extend_from_slice(arg.as_bytes());
+            buffer.push(0);
+        }
+        buffer.extend_from_slice(b"HOME=/tmp\0");
+        assert_eq!(
+            daemon_parse_procargs2(&buffer),
+            Some(args.map(str::to_owned).to_vec())
+        );
+        // The parsed form is recognised as a daemon serve, with
+        // the spaced path kept as one option value.
+        assert!(
+            daemon_parse_procargs2(&buffer)
+                .is_some_and(|parsed| daemon_args_are_daemon_serve(&parsed)),
+            "a daemon started in a spaced data dir must still be recognised"
+        );
+    }
+
+    #[test]
+    fn daemon_parse_procargs2_rejects_a_truncated_buffer() {
+        let mut buffer = 3i32.to_ne_bytes().to_vec();
+        buffer.extend_from_slice(b"whandlr\0--data-dir\0");
+        assert!(daemon_parse_procargs2(&buffer).is_none());
+        assert!(daemon_parse_procargs2(&[]).is_none());
+        assert!(daemon_parse_procargs2(&0i32.to_ne_bytes()).is_none());
+        // An unterminated executable path is not a buffer.
+        let mut no_path_end = 1i32.to_ne_bytes().to_vec();
+        no_path_end.extend_from_slice(b"/usr/local/bin/whandlr");
+        assert!(daemon_parse_procargs2(&no_path_end).is_none());
+    }
+
+    #[test]
+    fn daemon_stop_plan_refuses_a_pid_that_is_not_the_daemon() -> TestResult {
+        // The pid file names a live process that is not a daemon:
+        // a held lock alone must never authorize a signal to it.
+        // The lock state is scripted held, so the plan reaches the
+        // identity check, and the identity is scripted too: on the
+        // lossy `ps` fallback it cannot tell, so the plan refuses
+        // with CannotVerify and keeps the pid file instead of
+        // retiring it as stale. The pid file removal runs under
+        // the real daemon lock, which nothing holds here, so a
+        // stale record is retired as before.
+        let dir = guard_temp_dir("stop-not-daemon");
+        std::fs::write(dir.join("daemon.pid"), std::process::id().to_string())?;
+        let identity = if cfg!(all(
+            unix,
+            not(any(target_os = "linux", target_os = "macos"))
+        )) {
+            DaemonIdentity::Unknown
+        } else {
+            DaemonIdentity::NotDaemon
+        };
+        let decision = daemon_stop_plan_with(&dir, |_| DaemonLockState::Held, |_| identity);
+        if cfg!(all(
+            unix,
+            not(any(target_os = "linux", target_os = "macos"))
+        )) {
+            assert_eq!(
+                decision,
+                DaemonStopDecision::CannotVerify,
+                "a pid that cannot be verified must not be signalled"
+            );
+            assert!(
+                dir.join("daemon.pid").exists(),
+                "the pid file must be kept when the pid cannot be verified"
+            );
+        } else {
+            assert_eq!(
+                decision,
+                DaemonStopDecision::StalePidFile,
+                "a pid that is not the daemon must never be signalled"
+            );
+            assert!(
+                !dir.join("daemon.pid").exists(),
+                "the stale pid file must be removed"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -6623,6 +11447,81 @@ mod tests {
         assert_eq!(
             last.as_ref().and_then(|body| body.get("method")),
             Some(&json!("qr"))
+        );
+        Ok(())
+    }
+
+    /// A daemon whose health response advertises no keep-dir
+    /// capability is a merge-base daemon: it ignores the
+    /// parameter and deletes the whole directory, so the CLI
+    /// must send no deletion at all instead of a request the
+    /// daemon would carry out as a full deletion.
+    #[tokio::test]
+    async fn rest_remove_keep_dir_refuses_a_daemon_without_the_capability() -> TestResult {
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        backend.remove(&sid, true).await;
+        assert_eq!(
+            fake.delete_calls.load(Ordering::SeqCst),
+            0,
+            "no deletion may be sent to a daemon that cannot preserve the directory"
+        );
+        Ok(())
+    }
+
+    /// A daemon advertising the keep-dir capability gets the
+    /// preservation request, with the parameter on the query.
+    #[tokio::test]
+    async fn rest_remove_keep_dir_uses_keep_dir_on_a_capable_daemon() -> TestResult {
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        fake.serve_health_features(&["session_remove_keep_dir"]);
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        backend.remove(&sid, true).await;
+        assert_eq!(
+            fake.delete_calls.load(Ordering::SeqCst),
+            1,
+            "a capable daemon must receive the preservation deletion"
+        );
+        let last = match fake.last_delete_uri.lock() {
+            Ok(last) => last.clone(),
+            Err(_) => None,
+        };
+        assert!(
+            last.as_deref()
+                .map(|uri| uri.contains("keep_dir=true"))
+                .unwrap_or(false),
+            "the deletion must carry keep_dir=true, got {last:?}"
+        );
+        Ok(())
+    }
+
+    /// A plain removal needs no capability: it goes out as a
+    /// bare delete even to a daemon that advertises nothing.
+    #[tokio::test]
+    async fn rest_remove_without_keep_dir_issues_a_plain_delete() -> TestResult {
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        let base = spawn_fake_rest(&fake).await?;
+        let backend = PairBackend::Rest(rest_at(base));
+        let sid = SessionId::new("main").map_err(bx)?;
+        backend.remove(&sid, false).await;
+        assert_eq!(
+            fake.delete_calls.load(Ordering::SeqCst),
+            1,
+            "a plain removal must still be sent"
+        );
+        let last = match fake.last_delete_uri.lock() {
+            Ok(last) => last.clone(),
+            Err(_) => None,
+        };
+        assert!(
+            last.as_deref()
+                .map(|uri| !uri.contains("keep_dir"))
+                .unwrap_or(false),
+            "a plain removal must not carry keep_dir, got {last:?}"
         );
         Ok(())
     }
@@ -7553,8 +12452,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn rest_client_refuses_https_without_a_daemon_certificate() -> TestResult {
+    #[tokio::test]
+    async fn rest_client_refuses_https_without_a_daemon_certificate() -> TestResult {
         let dir = guard_temp_dir("https-cert");
         let cli_for = |api_url: &str| Cli {
             json: false,
@@ -7563,7 +12462,11 @@ mod tests {
             token: None,
             command: None,
         };
-        let err = match Rest::new(&cli_for("https://127.0.0.1:9741")) {
+        // Construction is lazy now: building the Rest value must not
+        // refuse, so a local-only command can dispatch first. The
+        // refusal moves to the first REST use, with the same error.
+        let rest = Rest::new(&cli_for("https://127.0.0.1:9741")).map_err(bx)?;
+        let err = match rest.client() {
             Ok(_) => {
                 return Err("an HTTPS client was built without a daemon certificate".into());
             }
@@ -7574,12 +12477,367 @@ mod tests {
             "the refusal must name the missing certificate: {}",
             err.message
         );
-        // Plain HTTP loopback never needs a certificate.
-        let _ = Rest::new(&cli_for("http://127.0.0.1:9741")).map_err(bx)?;
+        // Plain HTTP loopback never needs a certificate: the first
+        // REST use reaches a test-owned fake daemon and answers.
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        let base = spawn_fake_rest(&fake).await?;
+        let http = Rest::new(&cli_for(&base)).map_err(bx)?;
+        http.require_daemon().await.map_err(bx)?;
         // Once the daemon certificate exists, the HTTPS client builds
         // and pins it as its trust root.
         let _ = tls::ensure_tls_material(&dir, "127.0.0.1:9741").map_err(bx)?;
-        let _ = Rest::new(&cli_for("https://127.0.0.1:9741")).map_err(bx)?;
+        let rest = Rest::new(&cli_for("https://127.0.0.1:9741")).map_err(bx)?;
+        let _ = rest.client().map_err(bx)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_client_retries_a_failed_build_after_the_certificate_appears() -> TestResult {
+        // A failed client build must not stick to the handle: the
+        // menu autostart waits for a daemon that creates its
+        // certificate after the first probe, so the next use has to
+        // see the fresh outcome.
+        let dir = guard_temp_dir("b41-retry-cert");
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: None,
+        };
+        let rest = Rest::new(&cli).map_err(bx)?;
+        assert!(
+            rest.client().is_err(),
+            "no certificate exists yet, so the first build must refuse"
+        );
+        let _ = tls::ensure_tls_material(&dir, "127.0.0.1:9741").map_err(bx)?;
+        let _ = rest.client().map_err(bx)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_remove_keeps_the_certificate_error() -> TestResult {
+        // `session remove` rewrites a down daemon into its own
+        // message, but a client build failure (a missing daemon
+        // certificate) must reach the operator unchanged, with the
+        // general exit code rather than the no-daemon one.
+        let dir = guard_temp_dir("b41-remove-cert");
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: Some(Command::Session {
+                action: SessionCommand::Remove {
+                    id: "main".to_owned(),
+                    yes: true,
+                },
+            }),
+        };
+        let result = run(&cli).await;
+        let err = match result {
+            Ok(()) => {
+                return Err("session remove must fail without a daemon certificate".into());
+            }
+            Err(err) => err,
+        };
+        assert!(
+            err.message.contains("no daemon certificate was found"),
+            "session remove must keep the certificate refusal: {}",
+            err.message
+        );
+        assert_eq!(
+            err.code, EXIT_GENERAL,
+            "the certificate refusal keeps the general exit code: {}",
+            err.message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_health_reports_a_failed_build_distinctly_from_a_down_daemon() -> TestResult {
+        // The probe behind the local fallback must tell a client
+        // build failure apart from a down daemon: only the first
+        // leaves the daemon state unknown.
+        let dir = guard_temp_dir("b41-health");
+        let cli_for = |api_url: &str| Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some(api_url.to_owned()),
+            token: None,
+            command: None,
+        };
+        let rest = Rest::new(&cli_for("https://127.0.0.1:9741")).map_err(bx)?;
+        assert!(
+            matches!(rest.health().await, RestHealth::Unknown(_)),
+            "an HTTPS client without a certificate must report an unknown daemon, not a down one"
+        );
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        let base = spawn_fake_rest(&fake).await?;
+        let http = Rest::new(&cli_for(&base)).map_err(bx)?;
+        assert!(
+            matches!(http.health().await, RestHealth::Up),
+            "a fake daemon answering health must report up"
+        );
+        // Only a refused connection means down: a port nothing
+        // listens on reports Down.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        drop(listener);
+        let closed = Rest::new(&cli_for(&format!("http://127.0.0.1:{port}"))).map_err(bx)?;
+        assert!(
+            matches!(closed.health().await, RestHealth::Down),
+            "a refused connection must report a down daemon"
+        );
+        // A TLS handshake that fails against a running plain-HTTP
+        // server leaves the daemon state unknown, not down.
+        let _ = tls::ensure_tls_material(&dir, "127.0.0.1:9741").map_err(bx)?;
+        let https_base = base.replacen("http://", "https://", 1);
+        let tls = Rest::new(&cli_for(&https_base)).map_err(bx)?;
+        assert!(
+            matches!(tls.health().await, RestHealth::Unknown(_)),
+            "a failed TLS handshake against a running server must report an unknown daemon, not a down one"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_owner_display_masks_only_when_the_daemon_state_is_unknown() -> TestResult {
+        let owner = Jid::parse("15550100009@s.whatsapp.net").map_err(bx)?;
+        assert_eq!(
+            fallback_owner_display(&owner, true),
+            "15550100009@s.whatsapp.net",
+            "a daemon known to be stopped keeps the full local owner view"
+        );
+        let masked = fallback_owner_display(&owner, false);
+        assert_eq!(masked, owner.masked());
+        assert!(
+            !masked.contains("15550100009"),
+            "an unknown daemon state must mask the owner number: {masked}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_status_reports_the_build_error_when_the_local_registry_misses() -> TestResult {
+        // With an HTTPS API URL and no daemon certificate, a status
+        // lookup for a session the local registry does not hold must
+        // report the client build error, not a "not found": the
+        // daemon may hold the session.
+        let dir = guard_temp_dir("b41-status-miss");
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: Some(Command::Session {
+                action: SessionCommand::Status {
+                    id: "main".to_owned(),
+                },
+            }),
+        };
+        let result = run(&cli).await;
+        let err = match result {
+            Ok(()) => {
+                return Err("session status must fail without a daemon certificate".into());
+            }
+            Err(err) => err,
+        };
+        assert!(
+            err.message.contains("no daemon certificate was found"),
+            "session status must keep the certificate refusal instead of a local not-found: {}",
+            err.message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_owner_absent_session_reports_the_probe_error() -> TestResult {
+        // With an HTTPS API URL and no daemon certificate, an owner
+        // lookup for a session the local registry does not hold must
+        // report the client build error, not a "not bound yet": the
+        // daemon may hold the session and its owner.
+        let dir = guard_temp_dir("b41-owner-miss");
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: Some(Command::Session {
+                action: SessionCommand::Owner {
+                    id: "main".to_owned(),
+                },
+            }),
+        };
+        let result = run(&cli).await;
+        let err = match result {
+            Ok(()) => {
+                return Err("session owner must fail without a daemon certificate".into());
+            }
+            Err(err) => err,
+        };
+        assert!(
+            err.message.contains("no daemon certificate was found"),
+            "session owner must keep the certificate refusal instead of a local not-bound answer: {}",
+            err.message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_owner_existing_unbound_session_keeps_its_result() -> TestResult {
+        // The probe error is only for a missing local session: a
+        // session the registry holds, without an owner, keeps the
+        // unbound result even when the daemon state is unverified.
+        let dir = guard_temp_dir("b41-owner-unbound");
+        let sid = SessionId::new("main").map_err(bx)?;
+        {
+            let store = Store::open(&dir.join("whandlr.db")).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+        }
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: Some(Command::Session {
+                action: SessionCommand::Owner {
+                    id: "main".to_owned(),
+                },
+            }),
+        };
+        run(&cli).await.map_err(bx)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_only_token_create_skips_the_rest_client_build() -> TestResult {
+        // B41: with an HTTPS API URL and no daemon certificate in the
+        // data dir, building the REST client refuses. A local-only
+        // command must never build it, so token creation completes.
+        let dir = guard_temp_dir("b41-token-create");
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: Some(Command::Token {
+                action: TokenCommand::Create {
+                    scope: TokenScope::Admin,
+                    session: None,
+                    save_cli: false,
+                },
+            }),
+        };
+        run(&cli).await.map_err(bx)?;
+        assert!(
+            dir.join("whandlr.db").exists(),
+            "token creation must reach the local store"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_set_reaches_its_own_gates_without_a_daemon_certificate() -> TestResult {
+        // B41, the reported shape: `session owner-set` is local-only,
+        // so with an HTTPS API URL and no daemon certificate it must
+        // reach its own gates instead of failing while building the
+        // REST client before dispatch. The JSON gate is the first of
+        // its own gates, so the test uses it: it runs before the
+        // interactive-terminal check, which keeps the test
+        // independent of the test process stdin (a terminal run would
+        // otherwise reach the confirmation prompt and hang).
+        let dir = guard_temp_dir("b41-owner-set");
+        let cli = Cli {
+            json: true,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: Some(Command::Session {
+                action: SessionCommand::OwnerSet {
+                    id: "main".to_owned(),
+                    phone: "15550100009".to_owned(),
+                },
+            }),
+        };
+        let err = match run(&cli).await {
+            Ok(()) => {
+                return Err("owner-set must fail in JSON mode".into());
+            }
+            Err(err) => err,
+        };
+        assert!(
+            !err.message.contains("no daemon certificate was found"),
+            "owner-set must not fail building the REST client: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("does not support --json"),
+            "owner-set must reach its JSON gate: {}",
+            err.message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rest_commands_still_refuse_https_without_a_daemon_certificate() -> TestResult {
+        // Control for B41: a command that needs the daemon must keep
+        // the exact certificate refusal, at its first REST use.
+        let dir = guard_temp_dir("b41-rest-control");
+        let cli_for = |command: Command| Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: Some("https://127.0.0.1:9741".to_owned()),
+            token: None,
+            command: Some(command),
+        };
+        let result = run(&cli_for(Command::Session {
+            action: SessionCommand::Start {
+                id: "main".to_owned(),
+            },
+        }))
+        .await;
+        let err = match result {
+            Ok(()) => {
+                return Err("session start must fail without a daemon certificate".into());
+            }
+            Err(err) => err,
+        };
+        assert!(
+            err.message.contains("no daemon certificate was found"),
+            "session start must keep the certificate refusal: {}",
+            err.message
+        );
+        let result = run(&cli_for(Command::Chats {
+            action: ChatsCommand::List {
+                session: "main".to_owned(),
+                only_unread: false,
+                query: None,
+                limit: 100,
+                cursor: None,
+            },
+        }))
+        .await;
+        let err = match result {
+            Ok(()) => {
+                return Err("chats list must fail without a daemon certificate".into());
+            }
+            Err(err) => err,
+        };
+        assert!(
+            err.message.contains("no daemon certificate was found"),
+            "chats list must keep the certificate refusal: {}",
+            err.message
+        );
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -7612,6 +12870,24 @@ async fn main() -> anyhow::Result<()> {
                     })
                 );
             } else {
+                // A bounded write, only for the owner-set
+                // cancellation rejection: stderr can be a pipe a
+                // launcher stopped draining, and a synchronous
+                // write would wait indefinitely even after the
+                // work (and the audit) returned. The message is
+                // lost if stderr is stalled, but the exit code
+                // still reaches the launcher. Other errors keep
+                // the synchronous write, so they still explain
+                // themselves before exiting.
+                #[cfg(unix)]
+                {
+                    if err.bounded {
+                        write_stderr_bounded(&format!("error: {}", err.message));
+                    } else {
+                        eprintln!("error: {}", err.message);
+                    }
+                }
+                #[cfg(not(unix))]
                 eprintln!("error: {}", err.message);
             }
             std::process::exit(err.code);

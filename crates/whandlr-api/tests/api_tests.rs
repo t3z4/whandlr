@@ -53,6 +53,7 @@ async fn fake_daemon_with_owner(name: &str, owner: OwnerConfig) -> Arc<Daemon> {
         max_sessions: 20,
         adapter_mode: AdapterMode::Fake,
         owner,
+        require_session: None,
     })
     .await;
     match daemon {
@@ -142,6 +143,10 @@ async fn api_health_without_auth() {
     assert_eq!(body["ok"], json!(true));
     assert_eq!(body["data"]["status"], json!("ok"));
     assert_eq!(body["data"]["version"], json!(whandlr_core::VERSION));
+    assert_eq!(
+        body["data"]["features"],
+        json!([whandlr_core::SESSION_REMOVE_KEEP_DIR_FEATURE])
+    );
 }
 
 #[tokio::test]
@@ -971,6 +976,47 @@ async fn api_l4_remove_session_requires_exact_id_and_admin() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "admin remove with exact id: {body}");
+}
+
+#[tokio::test]
+async fn api_remove_session_keep_dir_keeps_the_directory() {
+    // A failed add over a pre-existing directory cleans up through
+    // ?keep_dir=true: the registry row goes, the directory stays.
+    let daemon = fake_daemon("keep-dir-remove").await;
+    started_session(&daemon, "alpha").await;
+    let dir = std::env::temp_dir()
+        .join(format!(
+            "whandlr-api-test-{}-keep-dir-remove",
+            std::process::id()
+        ))
+        .join("sessions")
+        .join("alpha");
+    assert!(dir.is_dir(), "session dir exists while the session lives");
+    let token = admin_token(&daemon).await;
+    let app = router(Arc::clone(&daemon));
+    let (status, body) = call_confirm(
+        app,
+        Method::DELETE,
+        "/v1/sessions/alpha?keep_dir=true",
+        Some(&token),
+        None,
+        Some("alpha"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "admin remove with keep_dir: {body}");
+    assert!(
+        dir.is_dir(),
+        "a keep-dir removal must leave the session directory"
+    );
+    let session = SessionId::new("alpha").expect("session id");
+    assert!(
+        daemon
+            .store()
+            .session(&session)
+            .expect("session read")
+            .is_none(),
+        "a keep-dir removal must still drop the registry row"
+    );
 }
 
 #[tokio::test]
