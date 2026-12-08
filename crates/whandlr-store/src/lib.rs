@@ -802,10 +802,12 @@ CREATE TABLE IF NOT EXISTS unproven_edit_claims (
     sender_alt TEXT,
     is_from_me INTEGER NOT NULL DEFAULT 0,
     edit_id TEXT,
-    body TEXT NOT NULL,
+    body TEXT,
     kind TEXT,
     media_json TEXT,
     order_key INTEGER NOT NULL DEFAULT 0,
+    media_order_key INTEGER NOT NULL DEFAULT 0,
+    media_edit_id TEXT,
     PRIMARY KEY (session, chat_jid, target_id, author_key)
 );
 CREATE TABLE IF NOT EXISTS superseded_edits (
@@ -1223,16 +1225,19 @@ type LosingProvisionalCopy = (
     Option<String>,
 );
 
+#[derive(Clone)]
 struct UnprovenEditClaim {
     target_id: String,
     sender_jid: String,
     sender_alt: Option<String>,
     is_from_me: bool,
     edit_id: Option<String>,
-    body: String,
+    body: Option<String>,
     kind: Option<String>,
     media_json: Option<String>,
     order_key: i64,
+    media_order_key: i64,
+    media_edit_id: Option<String>,
 }
 
 /// Retain an edit that conflicts only with unproven fallback
@@ -1250,10 +1255,48 @@ fn retain_unproven_claim(
     target: &str,
     author: &EditAuthor,
     edit_id: Option<&str>,
-    body: &str,
+    body: Option<&str>,
     kind: Option<&str>,
     media_json: Option<&str>,
     order_key: i64,
+) -> Result<(), StoreError> {
+    retain_unproven_claim_full(
+        conn,
+        session,
+        chat,
+        target,
+        author,
+        edit_id,
+        body,
+        kind,
+        media_json,
+        order_key,
+        if media_json.is_some() { order_key } else { 0 },
+        if media_json.is_some() { edit_id } else { None },
+    )
+}
+
+/// `retain_unproven_claim` with the retained media's own order
+/// key and edit identity kept apart from the caption's: a
+/// newer caption claim must not lend its key to older media,
+/// and an older caption claim carrying newer media must not
+/// lose that media to a newer caption already retained. The
+/// caption fields follow the newest claim; the media fields
+/// follow the newest media-bearing claim.
+#[allow(clippy::too_many_arguments)]
+fn retain_unproven_claim_full(
+    conn: &Connection,
+    session: &str,
+    chat: &str,
+    target: &str,
+    author: &EditAuthor,
+    edit_id: Option<&str>,
+    body: Option<&str>,
+    kind: Option<&str>,
+    media_json: Option<&str>,
+    order_key: i64,
+    media_order_key: i64,
+    media_edit_id: Option<&str>,
 ) -> Result<(), StoreError> {
     let author_key = format!(
         "{}:{}",
@@ -1263,15 +1306,35 @@ fn retain_unproven_claim(
     conn.execute(
         "INSERT INTO unproven_edit_claims \
          (session, chat_jid, target_id, author_key, sender_jid, sender_alt, \
-          is_from_me, edit_id, body, kind, media_json, order_key) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+          is_from_me, edit_id, body, kind, media_json, order_key, \
+          media_order_key, media_edit_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
          ON CONFLICT (session, chat_jid, target_id, author_key) DO UPDATE SET \
-          sender_jid = excluded.sender_jid, sender_alt = excluded.sender_alt, \
-          edit_id = excluded.edit_id, body = excluded.body, \
-          kind = COALESCE(excluded.kind, unproven_edit_claims.kind), \
-          media_json = COALESCE(excluded.media_json, unproven_edit_claims.media_json), \
-          order_key = excluded.order_key \
-         WHERE excluded.order_key >= unproven_edit_claims.order_key",
+          sender_jid = CASE WHEN excluded.order_key >= unproven_edit_claims.order_key \
+              THEN excluded.sender_jid ELSE unproven_edit_claims.sender_jid END, \
+          sender_alt = CASE WHEN excluded.order_key >= unproven_edit_claims.order_key \
+              THEN excluded.sender_alt ELSE unproven_edit_claims.sender_alt END, \
+          edit_id = CASE WHEN excluded.order_key >= unproven_edit_claims.order_key \
+              THEN excluded.edit_id ELSE unproven_edit_claims.edit_id END, \
+          body = CASE WHEN excluded.order_key >= unproven_edit_claims.order_key \
+              THEN excluded.body ELSE unproven_edit_claims.body END, \
+          order_key = MAX(excluded.order_key, unproven_edit_claims.order_key), \
+          kind = CASE WHEN excluded.media_json IS NOT NULL \
+              AND (unproven_edit_claims.media_json IS NULL \
+                   OR excluded.media_order_key >= unproven_edit_claims.media_order_key) \
+              THEN excluded.kind ELSE unproven_edit_claims.kind END, \
+          media_json = CASE WHEN excluded.media_json IS NOT NULL \
+              AND (unproven_edit_claims.media_json IS NULL \
+                   OR excluded.media_order_key >= unproven_edit_claims.media_order_key) \
+              THEN excluded.media_json ELSE unproven_edit_claims.media_json END, \
+          media_order_key = CASE WHEN excluded.media_json IS NOT NULL \
+              AND (unproven_edit_claims.media_json IS NULL \
+                   OR excluded.media_order_key >= unproven_edit_claims.media_order_key) \
+              THEN excluded.media_order_key ELSE unproven_edit_claims.media_order_key END, \
+          media_edit_id = CASE WHEN excluded.media_json IS NOT NULL \
+              AND (unproven_edit_claims.media_json IS NULL \
+                   OR excluded.media_order_key >= unproven_edit_claims.media_order_key) \
+              THEN excluded.media_edit_id ELSE unproven_edit_claims.media_edit_id END",
         params![
             session,
             chat,
@@ -1285,6 +1348,8 @@ fn retain_unproven_claim(
             kind,
             media_json,
             order_key,
+            media_order_key,
+            media_edit_id,
         ],
     )?;
     Ok(())
@@ -1299,7 +1364,7 @@ fn load_unproven_claims(
 ) -> Result<Vec<UnprovenEditClaim>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT target_id, sender_jid, sender_alt, is_from_me, edit_id, body, \
-                kind, media_json, order_key \
+                kind, media_json, order_key, media_order_key, media_edit_id \
          FROM unproven_edit_claims \
          WHERE session = ?1 AND chat_jid = ?2 \
            AND (?3 IS NULL OR target_id = ?3)",
@@ -1315,6 +1380,8 @@ fn load_unproven_claims(
             kind: row.get(6)?,
             media_json: row.get(7)?,
             order_key: row.get(8)?,
+            media_order_key: row.get(9)?,
+            media_edit_id: row.get(10)?,
         })
     })?;
     let mut claims = Vec::new();
@@ -1346,6 +1413,61 @@ fn claim_matches_author(
     edit_author_matches(conn, session, stored_sender, stored_from_me, &author)
 }
 
+/// Whether a retained claim may apply over a standing row at
+/// its edit watermark: a newer key always may; an equal key
+/// may when the claim is a distinct edit from the one that
+/// wrote the standing body, matching the normal edit path,
+/// while an exact retry of the standing edit stays a no-op.
+fn claim_eligible(
+    claim: &UnprovenEditClaim,
+    watermark: i64,
+    standing_body: Option<&str>,
+    standing_edit_id: Option<&str>,
+) -> bool {
+    if claim.order_key > watermark {
+        return true;
+    }
+    if claim.order_key < watermark {
+        return false;
+    }
+    match claim.edit_id.as_deref() {
+        Some(edit_id) => Some(edit_id) != standing_edit_id,
+        None => claim.body.as_deref() != standing_body,
+    }
+}
+
+/// Select the claim arbitration applies from the author's
+/// matching claims: the newest eligible caption claim, with
+/// the newest retained media folded in when the caption claim
+/// carries none or older media, so identity forms of one
+/// author splitting caption and media across claims still
+/// combine into the author's latest edit.
+fn select_claim(
+    candidates: Vec<UnprovenEditClaim>,
+    watermark: i64,
+    standing_body: Option<&str>,
+    standing_edit_id: Option<&str>,
+) -> Option<UnprovenEditClaim> {
+    let mut chosen = candidates
+        .iter()
+        .filter(|claim| claim_eligible(claim, watermark, standing_body, standing_edit_id))
+        .max_by_key(|claim| claim.order_key)?
+        .clone();
+    if let Some(donor) = candidates
+        .iter()
+        .filter(|claim| claim.media_json.is_some())
+        .max_by_key(|claim| claim.media_order_key)
+    {
+        if chosen.media_json.is_none() || donor.media_order_key > chosen.media_order_key {
+            chosen.kind = donor.kind.clone();
+            chosen.media_json = donor.media_json.clone();
+            chosen.media_order_key = donor.media_order_key;
+            chosen.media_edit_id = donor.media_edit_id.clone();
+        }
+    }
+    Some(chosen)
+}
+
 /// Apply a retained claim arbitration decided for, over its
 /// proven original row, in the caller's transaction: body,
 /// kind and media, writer identity, publication mark, search
@@ -1359,26 +1481,151 @@ fn apply_deferred_claim(
     claim: &UnprovenEditClaim,
     fallback_kind: &str,
 ) -> Result<(), StoreError> {
-    let claim_payload_hash = claim.media_json.as_ref().map(|media| {
-        edit_payload_hash(
-            Some(&claim.body),
-            claim.kind.as_deref().unwrap_or(fallback_kind),
-            Some(media.as_str()),
+    use rusqlite::OptionalExtension;
+    // The standing row decides what the claim may replace: a
+    // captionless claim keeps the standing caption, and
+    // retained media replaces the standing media only when
+    // its own order key beats the key that supplied that
+    // media, so a newer caption claim cannot lend its key to
+    // older media folded in from an earlier claim.
+    let standing: Option<(
+        Option<String>,
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        i64,
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+    )> = tx
+        .query_row(
+            "SELECT body, kind, media_json, edit_payload_ts, body_edit_id, \
+                    body_payload_hash, body_ts, media_from_edit, media_legacy, \
+                    body_text_edit_id, body_text_address \
+             FROM messages WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
+            params![session, chat, claim.target_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                    row.get(10)?,
+                ))
+            },
+        )
+        .optional()?;
+    let (
+        standing_body,
+        standing_kind,
+        standing_media,
+        standing_payload_ts,
+        standing_edit_id,
+        standing_body_hash,
+        standing_body_ts,
+        standing_media_from_edit,
+        standing_media_legacy,
+        standing_text_edit_id,
+        standing_text_address,
+    ) = standing.unwrap_or_else(|| {
+        (
+            None,
+            fallback_kind.to_owned(),
+            None,
+            None,
+            None,
+            None,
+            0,
+            0,
+            0,
+            None,
+            None,
         )
     });
+    let media_eligible = claim.media_json.is_some()
+        && match standing_payload_ts {
+            None => true,
+            Some(payload_ts) => {
+                claim.media_order_key > payload_ts
+                    || (claim.media_order_key == payload_ts
+                        && claim.media_edit_id.as_deref() != standing_edit_id.as_deref())
+            }
+        };
+    let effective_body = claim.body.clone().or_else(|| standing_body.clone());
+    let (effective_kind, effective_media) = if media_eligible {
+        (
+            claim
+                .kind
+                .clone()
+                .unwrap_or_else(|| standing_kind.clone()),
+            claim.media_json.clone(),
+        )
+    } else {
+        (standing_kind.clone(), standing_media.clone())
+    };
+    let claim_payload_hash = if media_eligible {
+        effective_media.as_ref().map(|media| {
+            edit_payload_hash(
+                effective_body.as_deref(),
+                &effective_kind,
+                Some(media.as_str()),
+            )
+        })
+    } else {
+        None
+    };
+    let body_supplied = claim.body.is_some();
+    let body_ts = if body_supplied {
+        claim.order_key
+    } else {
+        standing_body_ts
+    };
+    let body_edit_id = if body_supplied {
+        claim.edit_id.clone()
+    } else {
+        standing_edit_id.clone()
+    };
+    let body_payload_hash = if !body_supplied {
+        standing_body_hash.clone()
+    } else if media_eligible {
+        claim_payload_hash.clone()
+    } else {
+        None
+    };
+    let (text_landed, text_edit_id, text_address) = if !body_supplied {
+        (
+            i64::from(standing_text_edit_id.is_some()),
+            standing_text_edit_id.clone(),
+            standing_text_address.clone(),
+        )
+    } else if media_eligible {
+        (0, None, None)
+    } else {
+        (
+            1,
+            claim.edit_id.clone(),
+            Some(claim.target_id.clone()),
+        )
+    };
     tx.execute(
         "UPDATE messages SET body = ?4, edited = 1, \
-         edit_ts = MAX(edit_ts, ?5), body_ts = ?5, \
-         kind = COALESCE(?6, kind), \
-         media_json = COALESCE(?7, media_json), \
-         media_from_edit = CASE WHEN ?7 IS NOT NULL THEN 1 ELSE media_from_edit END, \
-         edit_payload_hash = ?8, \
-         edit_payload_ts = CASE WHEN ?7 IS NOT NULL THEN ?5 ELSE edit_payload_ts END, \
-         body_address = ?3, body_edit_id = ?9, \
-         body_payload_hash = ?8, \
-         body_text_landed = CASE WHEN ?7 IS NULL THEN 1 ELSE 0 END, \
-         body_text_edit_id = CASE WHEN ?7 IS NULL THEN ?9 ELSE NULL END, \
-         body_text_address = CASE WHEN ?7 IS NULL THEN ?3 ELSE NULL END, \
+         edit_ts = MAX(edit_ts, ?5), body_ts = ?6, \
+         kind = ?7, media_json = ?8, \
+         media_from_edit = ?9, media_legacy = ?10, \
+         edit_payload_hash = ?11, edit_payload_ts = ?12, \
+         body_address = ?3, body_edit_id = ?13, \
+         body_payload_hash = ?14, \
+         body_text_landed = ?15, body_text_edit_id = ?16, \
+         body_text_address = ?17, \
          pending_publish = 1, \
          pending_publish_seq = pending_publish_seq \
              + CASE WHEN pending_publish = 0 THEN 1 ELSE 0 END \
@@ -1387,17 +1634,39 @@ fn apply_deferred_claim(
             session,
             chat,
             claim.target_id,
-            claim.body,
-            claim.order_key,
-            claim.kind,
-            claim.media_json,
+            effective_body,
+            claim.order_key.max(claim.media_order_key),
+            body_ts,
+            effective_kind,
+            effective_media,
+            if media_eligible {
+                1
+            } else {
+                standing_media_from_edit
+            },
+            if media_eligible {
+                0
+            } else {
+                standing_media_legacy
+            },
             claim_payload_hash,
-            claim.edit_id,
+            if media_eligible {
+                Some(claim.media_order_key)
+            } else if body_supplied {
+                None
+            } else {
+                standing_payload_ts
+            },
+            body_edit_id,
+            body_payload_hash,
+            text_landed,
+            text_edit_id,
+            text_address,
         ],
     )?;
-    if let Some(edit_id) = claim
-        .edit_id
-        .as_deref()
+    for edit_id in [claim.edit_id.as_deref(), claim.media_edit_id.as_deref()]
+        .into_iter()
+        .flatten()
         .filter(|edit_id| *edit_id != claim.target_id.as_str())
     {
         tx.execute(
@@ -1418,11 +1687,11 @@ fn apply_deferred_claim(
          WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3",
         params![session, chat, claim.target_id],
     )?;
-    if !claim.body.is_empty() {
+    if let Some(body) = effective_body.as_deref().filter(|body| !body.is_empty()) {
         tx.execute(
             "INSERT INTO messages_fts (session, chat_jid, msg_id, body) \
              VALUES (?1, ?2, ?3, ?4)",
-            params![session, chat, claim.target_id, claim.body],
+            params![session, chat, claim.target_id, body],
         )?;
     }
     Ok(())
@@ -1485,7 +1754,30 @@ fn delete_confirmed_envelope_row(
     session: &str,
     chat: &str,
     edit_id: &str,
+    author: Option<&EditAuthor>,
 ) -> Result<(), StoreError> {
+    // An author bound delivery may only remove an envelope
+    // row its own author stored: target only recovery
+    // authorizes the alias target, not whatever legacy row
+    // another member left at the literal address. Trusted
+    // local entry points pass no author and keep the cleanup.
+    if let Some(author) = author {
+        use rusqlite::OptionalExtension;
+        let envelope: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT sender_jid, is_from_me FROM messages \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
+                   AND body IS NULL AND media_json IS NULL AND edited = -1",
+                params![session, chat, edit_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match envelope {
+            Some((sender, from_me))
+                if edit_author_matches(tx, session, &sender, from_me != 0, author) => {}
+            _ => return Ok(()),
+        }
+    }
     let removed = tx.execute(
         "DELETE FROM messages \
          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
@@ -1550,7 +1842,7 @@ fn merge_lid_thread(
                    AND m.edit_author_unproven = 1 \
                    AND dup.edit_author_unproven = 1 \
                    AND dup.is_from_me != m.is_from_me \
-                   AND m.body IS NOT NULL",
+                   AND (m.body IS NOT NULL OR m.media_from_edit = 1)",
             )?;
             let rows = stmt.query_map(params![session, lid, pn], |row| {
                 Ok((
@@ -1594,7 +1886,7 @@ fn merge_lid_thread(
                 &id,
                 &author,
                 edit_id.as_deref(),
-                body.as_deref().unwrap_or_default(),
+                body.as_deref(),
                 kind,
                 media_json,
                 edit_ts,
@@ -3303,23 +3595,38 @@ fn merge_lid_thread(
     )?;
     // Retained claims against unproven rows are keyed by chat
     // too, and arbitration looks them up under the canonical
-    // chat only, so they follow the thread the same way: on a
-    // claimant collision the newer claim stands.
-    tx.execute(
-        "INSERT INTO unproven_edit_claims \
-         (session, chat_jid, target_id, author_key, sender_jid, sender_alt, \
-          is_from_me, edit_id, body, kind, media_json, order_key) \
-         SELECT session, ?3, target_id, author_key, sender_jid, sender_alt, \
-                is_from_me, edit_id, body, kind, media_json, order_key \
-         FROM unproven_edit_claims WHERE session = ?1 AND chat_jid = ?2 \
-         ON CONFLICT (session, chat_jid, target_id, author_key) DO UPDATE SET \
-          sender_jid = excluded.sender_jid, sender_alt = excluded.sender_alt, \
-          edit_id = excluded.edit_id, body = excluded.body, \
-          kind = excluded.kind, media_json = excluded.media_json, \
-          order_key = excluded.order_key \
-         WHERE excluded.order_key >= unproven_edit_claims.order_key",
-        params![session, lid, pn],
-    )?;
+    // chat only, so they follow the thread the same way. Each
+    // claim is retained through the same merge rule a fresh
+    // claim uses, so a newer caption on either side cannot
+    // erase retained media from the other side, and the
+    // media keeps its own order key and edit identity.
+    for claim in load_unproven_claims(tx, session, lid, None)? {
+        let Ok(sender_jid) = Jid::parse(&claim.sender_jid) else {
+            continue;
+        };
+        let author = EditAuthor {
+            sender_jid,
+            sender_alt: claim
+                .sender_alt
+                .as_deref()
+                .and_then(|alt| Jid::parse(alt).ok()),
+            is_from_me: claim.is_from_me,
+        };
+        retain_unproven_claim_full(
+            tx,
+            session,
+            pn,
+            &claim.target_id,
+            &author,
+            claim.edit_id.as_deref(),
+            claim.body.as_deref(),
+            claim.kind.as_deref(),
+            claim.media_json.as_deref(),
+            claim.order_key,
+            claim.media_order_key,
+            claim.media_edit_id.as_deref(),
+        )?;
+    }
     tx.execute(
         "DELETE FROM unproven_edit_claims WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid],
@@ -3335,26 +3642,27 @@ fn merge_lid_thread(
     {
         use rusqlite::OptionalExtension;
         let claims = load_unproven_claims(tx, session, pn, None)?;
-        let mut groups: Vec<(String, Vec<&UnprovenEditClaim>)> = Vec::new();
+        let mut groups: Vec<(String, Vec<UnprovenEditClaim>)> = Vec::new();
         let mut group_index: std::collections::HashMap<&str, usize> =
             std::collections::HashMap::new();
         for claim in &claims {
             match group_index.get(claim.target_id.as_str()) {
                 Some(&index) => {
                     if let Some(group) = groups.get_mut(index) {
-                        group.1.push(claim);
+                        group.1.push(claim.clone());
                     }
                 }
                 None => {
                     group_index.insert(claim.target_id.as_str(), groups.len());
-                    groups.push((claim.target_id.clone(), vec![claim]));
+                    groups.push((claim.target_id.clone(), vec![claim.clone()]));
                 }
             }
         }
         for (target, group) in groups {
-            let row: Option<(String, i64, i64, String, i64)> = tx
+            let row: Option<(String, i64, i64, String, i64, Option<String>, Option<String>)> = tx
                 .query_row(
-                    "SELECT sender_jid, is_from_me, edit_ts, kind, edit_author_unproven \
+                    "SELECT sender_jid, is_from_me, edit_ts, kind, edit_author_unproven, \
+                            body, body_edit_id \
                      FROM messages \
                      WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                     params![session, pn, target],
@@ -3365,28 +3673,37 @@ fn merge_lid_thread(
                             row.get(2)?,
                             row.get(3)?,
                             row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
                         ))
                     },
                 )
                 .optional()?;
-            let Some((sender, from_me, edit_ts, kind, unproven)) = row else {
+            let Some((sender, from_me, edit_ts, kind, unproven, standing_body, standing_edit_id)) =
+                row
+            else {
                 continue;
             };
             if unproven != 0 {
                 continue;
             }
-            let chosen = group
+            let matching: Vec<UnprovenEditClaim> = group
                 .into_iter()
-                .filter(|claim| claim.order_key > edit_ts)
                 .filter(|claim| claim_matches_author(tx, session, &sender, from_me != 0, claim))
-                .max_by_key(|claim| claim.order_key);
+                .collect();
+            let chosen = select_claim(
+                matching,
+                edit_ts,
+                standing_body.as_deref(),
+                standing_edit_id.as_deref(),
+            );
             tx.execute(
                 "DELETE FROM unproven_edit_claims \
                  WHERE session = ?1 AND chat_jid = ?2 AND target_id = ?3",
                 params![session, pn, target],
             )?;
             if let Some(claim) = chosen {
-                apply_deferred_claim(tx, session, pn, claim, &kind)?;
+                apply_deferred_claim(tx, session, pn, &claim, &kind)?;
             }
         }
     }
@@ -4015,6 +4332,73 @@ impl Store {
             [],
         );
         conn.prepare("SELECT edit_author_unproven FROM messages LIMIT 0")?;
+        // Same for the retained claim media identity: media
+        // folded into a claim keeps its own order key and edit
+        // id, apart from the caption claim that carries it.
+        let _ = conn.execute(
+            "ALTER TABLE unproven_edit_claims ADD COLUMN media_order_key INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE unproven_edit_claims ADD COLUMN media_edit_id TEXT",
+            [],
+        );
+        conn.prepare(
+            "SELECT media_order_key, media_edit_id FROM unproven_edit_claims LIMIT 0",
+        )?;
+        // A captionless media claim stores no body, distinct
+        // from an explicit empty caption, so the claim body
+        // column is nullable. Claim tables created by the
+        // earlier shape of this change declared it NOT NULL;
+        // SQLite cannot drop that constraint in place, so the
+        // table is rebuilt once, preserving every claim.
+        let claim_body_not_null = {
+            let mut stmt = conn.prepare("PRAGMA table_info(unproven_edit_claims)")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(1)?, row.get::<_, i64>(3)?))
+            })?;
+            let mut not_null = false;
+            for row in rows {
+                let (name, flag) = row?;
+                if name == "body" {
+                    not_null = flag != 0;
+                }
+            }
+            not_null
+        };
+        if claim_body_not_null {
+            let migration = conn.unchecked_transaction()?;
+            migration.execute_batch(
+                "CREATE TABLE unproven_edit_claims_new (\
+                    session TEXT NOT NULL,\
+                    chat_jid TEXT NOT NULL,\
+                    target_id TEXT NOT NULL,\
+                    author_key TEXT NOT NULL,\
+                    sender_jid TEXT NOT NULL,\
+                    sender_alt TEXT,\
+                    is_from_me INTEGER NOT NULL DEFAULT 0,\
+                    edit_id TEXT,\
+                    body TEXT,\
+                    kind TEXT,\
+                    media_json TEXT,\
+                    order_key INTEGER NOT NULL DEFAULT 0,\
+                    media_order_key INTEGER NOT NULL DEFAULT 0,\
+                    media_edit_id TEXT,\
+                    PRIMARY KEY (session, chat_jid, target_id, author_key)\
+                 );\
+                 INSERT INTO unproven_edit_claims_new \
+                    (session, chat_jid, target_id, author_key, sender_jid, sender_alt,\
+                     is_from_me, edit_id, body, kind, media_json, order_key,\
+                     media_order_key, media_edit_id)\
+                 SELECT session, chat_jid, target_id, author_key, sender_jid, sender_alt,\
+                        is_from_me, edit_id, body, kind, media_json, order_key,\
+                        media_order_key, media_edit_id\
+                 FROM unproven_edit_claims;\
+                 DROP TABLE unproven_edit_claims;\
+                 ALTER TABLE unproven_edit_claims_new RENAME TO unproven_edit_claims;",
+            )?;
+            migration.commit()?;
+        }
         // Same for the media form flag on the discarded body
         // ledger: records that already exist were all written
         // before the payload ledger existed, so every one of
@@ -5297,7 +5681,7 @@ impl Store {
                 chat_jid.as_str(),
                 Some(msg.id.0.as_str()),
             )?;
-            let matching_claim = |claims: Vec<UnprovenEditClaim>| {
+            let matching_claims = |claims: Vec<UnprovenEditClaim>| {
                 claims
                     .into_iter()
                     .filter(|claim| {
@@ -5309,7 +5693,7 @@ impl Store {
                             claim,
                         )
                     })
-                    .max_by_key(|claim| claim.order_key)
+                    .collect::<Vec<_>>()
             };
             let delete_claims = |tx: &rusqlite::Transaction| -> Result<(), StoreError> {
                 tx.execute(
@@ -5319,16 +5703,31 @@ impl Store {
                 )?;
                 Ok(())
             };
-            let unproven_row: Option<(String, i64, i64)> = tx
+            let unproven_row: Option<(String, i64, i64, Option<String>, Option<String>)> = tx
                 .query_row(
-                    "SELECT sender_jid, is_from_me, edit_ts FROM messages \
+                    "SELECT sender_jid, is_from_me, edit_ts, body, body_edit_id FROM messages \
                      WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
                        AND edit_author_unproven = 1",
                     params![session.as_str(), chat_jid.as_str(), msg.id.0],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
                 )
                 .optional()?;
-            if let Some((stored_sender, stored_from_me, fallback_edit_ts)) = unproven_row {
+            if let Some((
+                stored_sender,
+                stored_from_me,
+                fallback_edit_ts,
+                fallback_body,
+                fallback_edit_id,
+            )) = unproven_row
+            {
                 let author = EditAuthor::from_message(msg);
                 if edit_author_matches(
                     &tx,
@@ -5350,11 +5749,16 @@ impl Store {
                     // form the store did not know yet) applies
                     // over the confirmed body below instead of
                     // being discarded with the other claims.
-                    deferred_claim =
-                        matching_claim(claims).filter(|claim| claim.order_key > fallback_edit_ts);
+                    deferred_claim = select_claim(
+                        matching_claims(claims),
+                        fallback_edit_ts,
+                        fallback_body.as_deref(),
+                        fallback_edit_id.as_deref(),
+                    );
                     delete_claims(&tx)?;
                 } else {
-                    deferred_claim = matching_claim(claims);
+                    deferred_claim =
+                        select_claim(matching_claims(claims), i64::MIN, None, None);
                     delete_claims(&tx)?;
                     tx.execute(
                         "DELETE FROM message_aliases \
@@ -5394,17 +5798,25 @@ impl Store {
                     )?;
                 }
             } else if !claims.is_empty() {
-                let proven_row: Option<(String, i64, i64)> = tx
+                let proven_row: Option<(String, i64, i64, Option<String>, Option<String>)> = tx
                     .query_row(
-                        "SELECT sender_jid, is_from_me, edit_ts FROM messages \
+                        "SELECT sender_jid, is_from_me, edit_ts, body, body_edit_id FROM messages \
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                         params![session.as_str(), chat_jid.as_str(), msg.id.0],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                            ))
+                        },
                     )
                     .optional()?;
                 let author = EditAuthor::from_message(msg);
                 let arbitrates = match &proven_row {
-                    Some((stored_sender, stored_from_me, _)) => edit_author_matches(
+                    Some((stored_sender, stored_from_me, _, _, _)) => edit_author_matches(
                         &tx,
                         session.as_str(),
                         stored_sender,
@@ -5414,9 +5826,16 @@ impl Store {
                     None => true,
                 };
                 if arbitrates {
-                    let watermark = proven_row.map(|(_, _, edit_ts)| edit_ts).unwrap_or(0);
-                    deferred_claim =
-                        matching_claim(claims).filter(|claim| claim.order_key > watermark);
+                    let (watermark, standing_body, standing_edit_id) = match proven_row {
+                        Some((_, _, edit_ts, body, edit_id)) => (edit_ts, body, edit_id),
+                        None => (0, None, None),
+                    };
+                    deferred_claim = select_claim(
+                        matching_claims(claims),
+                        watermark,
+                        standing_body.as_deref(),
+                        standing_edit_id.as_deref(),
+                    );
                     delete_claims(&tx)?;
                 }
             }
@@ -6030,7 +6449,7 @@ impl Store {
                     &candidates,
                     &author,
                 )? {
-                    if let Some(body) = msg.body.as_deref() {
+                    if msg.body.is_some() || media_json.is_some() {
                         retain_unproven_claim(
                             &tx,
                             session.as_str(),
@@ -6038,7 +6457,7 @@ impl Store {
                             target_id,
                             &author,
                             edit_id.map(|id| id.0.as_str()),
-                            body,
+                            msg.body.as_deref(),
                             msg.media.as_ref().map(|_| kind_str(msg.kind)),
                             media_json.as_deref(),
                             msg.edit_order_key(),
@@ -7017,6 +7436,7 @@ impl Store {
                     session.as_str(),
                     chat_jid.as_str(),
                     &edit_id.0,
+                    Some(&author),
                 )?;
             }
         }
@@ -7466,7 +7886,7 @@ impl Store {
                         claim_target,
                         author,
                         edit_id.map(|id| id.0.as_str()),
-                        new_body,
+                        Some(new_body),
                         media_update
                             .as_ref()
                             .and_then(|(kind, media)| media.as_ref().map(|_| kind_str(*kind))),
@@ -7558,6 +7978,7 @@ impl Store {
                             session.as_str(),
                             chat.as_str(),
                             &original_id.0,
+                                author,
                         )?;
                         let (recovery, seq) =
                             duplicate_recovery(&tx, session, chat, original_id, want_snapshot)?;
@@ -7934,6 +8355,7 @@ impl Store {
                                 session.as_str(),
                                 chat.as_str(),
                                 &addressed.0,
+                                author,
                             )?;
                         }
                         let (recovery, seq) =
@@ -8078,6 +8500,7 @@ impl Store {
                                 session.as_str(),
                                 chat.as_str(),
                                 &addressed.0,
+                                author,
                             )?;
                         }
                         let (recovery, seq) =
@@ -8126,6 +8549,7 @@ impl Store {
                                 session.as_str(),
                                 chat.as_str(),
                                 &addressed.0,
+                                author,
                             )?;
                         }
                         let (recovery, seq) =
@@ -8212,6 +8636,7 @@ impl Store {
                             session.as_str(),
                             chat.as_str(),
                             &addressed.0,
+                                author,
                         )?;
                     }
                     let (recovery, seq) =
@@ -8298,6 +8723,7 @@ impl Store {
                                     session.as_str(),
                                     chat.as_str(),
                                     &addressed.0,
+                                author,
                                 )?;
                             }
                             let (recovery, seq) =
@@ -8351,6 +8777,7 @@ impl Store {
                             session.as_str(),
                             chat.as_str(),
                             &edit_id.0,
+                                author,
                         )?;
                     }
                 }
@@ -8363,6 +8790,7 @@ impl Store {
                         session.as_str(),
                         chat.as_str(),
                         &addressed.0,
+                                author,
                     )?;
                 }
                 tx.commit()?;
@@ -8674,14 +9102,14 @@ impl Store {
                 // delete_confirmed_envelope_row). The cleanup
                 // is not part of the adjudication above, so it
                 // also runs for an address-only edit id.
-                delete_confirmed_envelope_row(&tx, session.as_str(), chat.as_str(), &edit_id.0)?;
+                delete_confirmed_envelope_row(&tx, session.as_str(), chat.as_str(), &edit_id.0, author)?;
             }
         }
         // An address-only edit records no alias, but the
         // address it came through can still shadow one:
         // reconcile that envelope too.
         if let Some(addressed) = addressed_id {
-            delete_confirmed_envelope_row(&tx, session.as_str(), chat.as_str(), &addressed.0)?;
+            delete_confirmed_envelope_row(&tx, session.as_str(), chat.as_str(), &addressed.0, author)?;
         }
         // Refresh the chat row from the newest stored message, the
         // same source upsert_message maintains, so a preview that
