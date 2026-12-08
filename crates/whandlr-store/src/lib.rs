@@ -5641,6 +5641,59 @@ impl Store {
         Ok(())
     }
 
+    /// Set `writes_enabled` and record the change in the audit log
+    /// in the same transaction. The setting and its
+    /// `set_writes_enabled` row commit together or not at all:
+    /// when the audit write fails, the change rolls back, so
+    /// writes never turn on or off with no audit row. An error
+    /// from this call always means the change did not commit: the
+    /// retention prune after the commit is best-effort, so a prune
+    /// failure never reports a committed change as failed.
+    pub fn set_writes_enabled_audited(
+        &self,
+        id: &SessionId,
+        enabled: bool,
+        entry: &AuditEntry,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.lock();
+        // Immediate, as in `save_token_audited`: the write lock is
+        // held from the start, so no other connection can commit
+        // between the setting write and the audit insert.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE sessions SET writes_enabled = ?2 WHERE id = ?1",
+            params![id.as_str(), i64::from(enabled)],
+        )?;
+        tx.execute(
+            "INSERT INTO audit \
+             (ts_unix, caller, session, action, target, content_hash, decision, result, operation_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                entry.ts_unix,
+                entry.caller,
+                entry.session,
+                entry.action,
+                entry.target,
+                entry.content_hash,
+                entry.decision,
+                entry.result,
+                entry.operation_id,
+            ],
+        )?;
+        tx.commit()?;
+        // Retention runs after the commit, but best-effort here,
+        // unlike `append_audit`: a prune failure must not report a
+        // committed change as failed, so an error from the audited
+        // change always means it rolled back. The prune is
+        // re-attempted by the next audit append.
+        let _ = conn.execute(
+            "DELETE FROM audit WHERE session = ?1 AND id NOT IN \
+             (SELECT id FROM audit WHERE session = ?1 ORDER BY id DESC LIMIT 10000)",
+            params![entry.session],
+        );
+        Ok(())
+    }
+
     pub fn remove_session(&self, id: &SessionId) -> Result<(), StoreError> {
         let conn = self.lock();
         // One transaction for the whole removal: a failure midway
@@ -10916,6 +10969,60 @@ impl Store {
              ON CONFLICT (session, key) DO UPDATE SET value = excluded.value",
             params![session.as_str(), key, value],
         )?;
+        Ok(())
+    }
+
+    /// Store the session allowlist and record the change in the
+    /// audit log in the same transaction. The allowlist and its
+    /// `set_allowlist` row commit together or not at all: when
+    /// the audit write fails, the change rolls back, so the
+    /// allowlist never changes with no audit row. An error from
+    /// this call always means the change did not commit: the
+    /// retention prune after the commit is best-effort, so a prune
+    /// failure never reports a committed change as failed.
+    pub fn set_allowlist_audited(
+        &self,
+        session: &SessionId,
+        stored: &str,
+        entry: &AuditEntry,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.lock();
+        // Immediate, as in `save_token_audited`: the write lock is
+        // held from the start, so no other connection can commit
+        // between the allowlist write and the audit insert.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO session_meta (session, key, value) VALUES (?1, 'allowlist', ?2) \
+             ON CONFLICT (session, key) DO UPDATE SET value = excluded.value",
+            params![session.as_str(), stored],
+        )?;
+        tx.execute(
+            "INSERT INTO audit \
+             (ts_unix, caller, session, action, target, content_hash, decision, result, operation_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                entry.ts_unix,
+                entry.caller,
+                entry.session,
+                entry.action,
+                entry.target,
+                entry.content_hash,
+                entry.decision,
+                entry.result,
+                entry.operation_id,
+            ],
+        )?;
+        tx.commit()?;
+        // Retention runs after the commit, but best-effort here,
+        // unlike `append_audit`: a prune failure must not report a
+        // committed change as failed, so an error from the audited
+        // change always means it rolled back. The prune is
+        // re-attempted by the next audit append.
+        let _ = conn.execute(
+            "DELETE FROM audit WHERE session = ?1 AND id NOT IN \
+             (SELECT id FROM audit WHERE session = ?1 ORDER BY id DESC LIMIT 10000)",
+            params![entry.session],
+        );
         Ok(())
     }
 
