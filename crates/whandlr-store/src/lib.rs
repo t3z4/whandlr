@@ -1660,6 +1660,36 @@ fn suppress_applied_caption(
             claim.edit_id = None;
         }
     }
+    let caption_discarded = claim.body.as_deref().is_some_and(|body| {
+        (claim.edit_id.is_none()
+            || claim.edit_id.as_deref() == Some(claim.target_id.as_str())
+            || alias_exists(conn, session, chat, claim.edit_id.as_deref(), &claim.target_id))
+            && conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM superseded_edits \
+                     WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
+                       AND edit_ts = ?4 AND body_hash = ?5 \
+                       AND (?6 = 0 OR media_form = 1))",
+                    params![
+                        session,
+                        chat,
+                        claim.target_id,
+                        claim.caption_order_key,
+                        hash_token(body),
+                        i64::from(claim.media_json.is_some())
+                    ],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(|found| found != 0)
+                .unwrap_or(false)
+    });
+    if caption_discarded {
+        claim.body = None;
+        claim.caption_order_key = 0;
+        if claim.edit_id != claim.media_edit_id {
+            claim.edit_id = claim.media_edit_id.clone();
+        }
+    }
     let media_superseded = (claim.media_edit_id.is_none()
         || claim.media_edit_id.as_deref() == Some(claim.target_id.as_str())
         || alias_exists(
@@ -1759,25 +1789,26 @@ fn select_claim(
                 }
             }
     };
-    let mut chosen = candidates
+    let caption_winner = candidates
         .iter()
-        .filter(|claim| {
-            claim_eligible(claim, watermark, standing_body, standing_edit_id)
-                || media_eligible(claim)
-        })
-        .max_by_key(|claim| claim.order_key)?
-        .clone();
-    if let Some(donor) = candidates
+        .filter(|claim| claim_eligible(claim, watermark, standing_body, standing_edit_id))
+        .max_by_key(|claim| claim.caption_order_key);
+    let media_winner = candidates
         .iter()
-        .filter(|claim| claim.media_json.is_some())
-        .max_by_key(|claim| claim.media_order_key)
-    {
-        if chosen.media_json.is_none()
-            || donor.media_order_key > chosen.media_order_key
-            || (donor.media_order_key == chosen.media_order_key
-                && media_eligible(donor)
-                && !media_eligible(&chosen))
-        {
+        .filter(|claim| media_eligible(claim))
+        .max_by_key(|claim| claim.media_order_key);
+    let mut chosen = match (caption_winner, media_winner) {
+        (Some(caption), _) => caption.clone(),
+        (None, Some(media)) => media.clone(),
+        (None, None) => return None,
+    };
+    if caption_winner.is_none() {
+        chosen.body = None;
+        chosen.caption_order_key = 0;
+        chosen.edit_id = chosen.media_edit_id.clone();
+    }
+    match media_winner {
+        Some(donor) => {
             chosen.kind = donor.kind.clone();
             chosen.media_json = donor.media_json.clone();
             chosen.media_order_key = donor.media_order_key;
@@ -1785,14 +1816,14 @@ fn select_claim(
             chosen.media_body = donor.media_body.clone();
             chosen.media_payload_hash = donor.media_payload_hash.clone();
         }
-    }
-    if !claim_eligible(&chosen, watermark, standing_body, standing_edit_id) {
-        // Only the media arbitrates: the retained caption is
-        // older than the standing caption and must not
-        // replace it under the media update's key.
-        chosen.body = None;
-        chosen.caption_order_key = 0;
-        chosen.edit_id = chosen.media_edit_id.clone();
+        None => {
+            chosen.kind = None;
+            chosen.media_json = None;
+            chosen.media_order_key = 0;
+            chosen.media_edit_id = None;
+            chosen.media_body = None;
+            chosen.media_payload_hash = None;
+        }
     }
     Some(chosen)
 }
@@ -8185,6 +8216,17 @@ impl Store {
                     params![session.as_str(), chat_jid.as_str(), ts, newest_preview],
                 )?;
             }
+        } else if surviving_unproven != 0 {
+            tx.execute(
+                "INSERT INTO chats (session, jid, kind, name, last_ts, last_preview) \
+                 VALUES (?1, ?2, ?3, NULL, NULL, NULL) \
+                 ON CONFLICT (session, jid) DO UPDATE SET kind = excluded.kind",
+                params![
+                    session.as_str(),
+                    chat_jid.as_str(),
+                    chat_kind_str(chat_kind_of(&chat_jid)),
+                ],
+            )?;
         } else {
             tx.execute(
                 "INSERT INTO chats (session, jid, kind, name, last_ts, last_preview) \
