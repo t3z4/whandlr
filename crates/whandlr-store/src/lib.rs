@@ -15413,6 +15413,60 @@ mod tests {
     }
 
     #[test]
+    fn carried_alias_claim_does_not_restore_superseded_payload() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        for mime in ["image/png", "image/gif"] {
+            let mut edit = msg("m1", &chat, &sender, 200, Some("caption"), false);
+            edit.kind = MessageKind::Image;
+            edit.media = Some(MediaMeta {
+                kind: MessageKind::Image,
+                mime: Some(mime.to_owned()),
+                size_bytes: Some(2),
+                file_name: None,
+            });
+            edit.edit_timestamp_ms = Some(200_000);
+            store.upsert_edited_message_snapshot(&session, &edit, None).unwrap();
+        }
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id, applied) \
+                 VALUES (?1, ?2, 'edit-carried', 'm1', 0)",
+                params![session.as_str(), chat.as_str()],
+            )
+            .unwrap();
+        }
+        let mut retry = msg("m1", &chat, &lid, 200, Some("caption"), false);
+        retry.kind = MessageKind::Image;
+        retry.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(2),
+            file_name: None,
+        });
+        retry.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &retry,
+                Some(&MessageId("edit-carried".to_owned())),
+            )
+            .unwrap();
+        let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("stored");
+        assert_eq!(
+            fetched.media.as_ref().and_then(|m| m.mime.as_deref()),
+            Some("image/gif")
+        );
+    }
+
+    #[test]
     fn merge_confirmation_restores_a_captionless_fallback_caption() {
         let (store, session, _group, _sender) = fixtures().expect("fixtures");
         let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
