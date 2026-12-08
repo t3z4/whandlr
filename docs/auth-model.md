@@ -158,7 +158,10 @@ and the result:
   token instead of leaving a usable credential with no row. The raw
   token and its hash never enter the log.
 - `set_allowlist` and `set_writes_enabled`: a successful change to
-  either policy switch (result `done`).
+  either policy switch (result `done`). The change and its audit
+  row commit in one transaction, so a failed audit write rolls
+  the change back and reports an error instead of leaving a
+  policy switch changed with no row.
 
 Successful reads are not recorded. Pairing payloads and phone
 numbers used for code pairing are never written to the log.

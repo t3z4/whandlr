@@ -2823,6 +2823,33 @@ impl Daemon {
         self.audit_target(caller, id, action, &chat.masked(), hash, result, op);
     }
 
+    /// The allow audit row `audit_target` writes, built without
+    /// writing it, for callers that commit the row in the same
+    /// transaction as the change it records.
+    #[allow(clippy::too_many_arguments)]
+    fn allow_audit_entry(
+        caller: &Caller,
+        id: &SessionId,
+        action: &str,
+        target: &str,
+        hash: &str,
+        result: &str,
+        op: Option<&OperationId>,
+    ) -> AuditEntry {
+        AuditEntry {
+            id: 0,
+            ts_unix: now_unix(),
+            caller: caller.label(),
+            session: id.as_str().to_owned(),
+            action: action.to_owned(),
+            target: target.to_owned(),
+            content_hash: hash.to_owned(),
+            decision: "allow".to_owned(),
+            result: result.to_owned(),
+            operation_id: op.map(|o| o.0.clone()),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn audit_target(
         &self,
@@ -2834,18 +2861,7 @@ impl Daemon {
         result: &str,
         op: Option<&OperationId>,
     ) {
-        let entry = AuditEntry {
-            id: 0,
-            ts_unix: now_unix(),
-            caller: caller.label(),
-            session: id.as_str().to_owned(),
-            action: action.to_owned(),
-            target: target.to_owned(),
-            content_hash: hash.to_owned(),
-            decision: "allow".to_owned(),
-            result: result.to_owned(),
-            operation_id: op.map(|o| o.0.clone()),
-        };
+        let entry = Self::allow_audit_entry(caller, id, action, target, hash, result, op);
         let _ = self.store.append_audit(&entry);
     }
 
@@ -3744,14 +3760,21 @@ impl Daemon {
         // while writes stayed enabled, refusing every send.
         let stored = serde_json::to_string(&validated)
             .map_err(|e| SessionError::Validation(format!("storing the allowlist: {e}")))?;
-        self.store.set_meta(id, "allowlist", &stored)?;
-        {
-            let mut policies = lock(&self.policies);
-            let policy = policies.entry(id.clone()).or_default();
-            policy.set_allowlist(id, validated);
-        }
+        // The persisted allowlist and its audit row commit in one
+        // transaction, so a failed audit write rolls the change
+        // back and surfaces an error instead of leaving a changed
+        // allowlist with no row. The policies lock is held across
+        // the commit and the in-memory update (the same lock order
+        // the write gate uses when it audits a denial), so no
+        // write check can pass against the prior list after the
+        // row is durable, and the live policy never diverges from
+        // the store on failure.
         let hash = content_hash(&self.audit_key, "set_allowlist");
-        self.audit_target(caller, id, "set_allowlist", "", &hash, "done", None);
+        let entry = Self::allow_audit_entry(caller, id, "set_allowlist", "", &hash, "done", None);
+        let mut policies = lock(&self.policies);
+        self.store.set_allowlist_audited(id, &stored, &entry)?;
+        let policy = policies.entry(id.clone()).or_default();
+        policy.set_allowlist(id, validated);
         Ok(())
     }
 
@@ -3773,7 +3796,10 @@ impl Daemon {
             return Err(self.forbidden(caller, id, "set_writes_enabled", ""));
         }
         self.session_record(id)?;
-        self.store.set_writes_enabled(id, enabled)?;
+        // The setting and its audit row commit in one transaction,
+        // so a failed audit write rolls the change back and
+        // surfaces an error instead of leaving writes toggled with
+        // no row.
         let hash = content_hash(
             &self.audit_key,
             if enabled {
@@ -3782,7 +3808,9 @@ impl Daemon {
                 "set_writes_enabled:false"
             },
         );
-        self.audit_target(caller, id, "set_writes_enabled", "", &hash, "done", None);
+        let entry =
+            Self::allow_audit_entry(caller, id, "set_writes_enabled", "", &hash, "done", None);
+        self.store.set_writes_enabled_audited(id, enabled, &entry)?;
         Ok(())
     }
 
@@ -7684,6 +7712,109 @@ mod tests {
         assert_eq!(session_row.result, "done");
         assert!(!session_row.content_hash.is_empty());
         assert!(session_row.operation_id.is_none());
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_allowlist_rolls_back_when_the_audit_insert_fails() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("allowlist-audit-failure").await?;
+        let db_path = cfg.data_dir.join("whandlr.db");
+        set_audit_insert_failure(&db_path, true)?;
+        // The audit insert fails, so the allowlist change must roll
+        // back with it and surface an error: a changed allowlist
+        // with no audit row must not persist.
+        let result = daemon.set_allowlist(&Caller::Local, &id, vec![DM_JID.to_owned()]);
+        assert!(
+            result.is_err(),
+            "a failed audit write must surface as an error: {result:?}"
+        );
+        assert!(
+            daemon.allowlist(&id).is_empty(),
+            "a failed allowlist change must not update the in-memory policy"
+        );
+        assert_eq!(
+            daemon.store.get_meta(&id, "allowlist")?,
+            None,
+            "a failed allowlist change must not persist"
+        );
+        assert!(
+            daemon
+                .audit_list(&Caller::Local, Some(&id), 100)?
+                .iter()
+                .all(|row| row.action != "set_allowlist"),
+            "a failed allowlist change must leave no audit row"
+        );
+        set_audit_insert_failure(&db_path, false)?;
+        daemon.set_allowlist(&Caller::Local, &id, vec![DM_JID.to_owned()])?;
+        assert_eq!(daemon.allowlist(&id), vec![DM_JID.to_owned()]);
+        let rows = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        let allow_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.action == "set_allowlist" && row.decision == "allow")
+            .collect();
+        assert_eq!(allow_rows.len(), 1, "the retry must write one allow row");
+        assert_eq!(allow_rows[0].session, id.as_str());
+        assert_eq!(allow_rows[0].caller, "local");
+        assert_eq!(allow_rows[0].target, "");
+        assert_eq!(allow_rows[0].result, "done");
+        assert!(!allow_rows[0].content_hash.is_empty());
+        assert!(allow_rows[0].operation_id.is_none());
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_writes_enabled_rolls_back_when_the_audit_insert_fails() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("writes-enabled-audit-failure").await?;
+        let db_path = cfg.data_dir.join("whandlr.db");
+        set_audit_insert_failure(&db_path, true)?;
+        // The audit insert fails, so enabling writes must roll back
+        // with it and surface an error: writes must not turn on
+        // with no audit row.
+        let result = daemon.set_writes_enabled(&Caller::Local, &id, true);
+        assert!(
+            result.is_err(),
+            "a failed audit write must surface as an error: {result:?}"
+        );
+        assert!(
+            !daemon
+                .store
+                .session(&id)?
+                .ok_or("the session must exist")?
+                .writes_enabled,
+            "a failed writes_enabled change must not persist"
+        );
+        assert!(
+            daemon
+                .audit_list(&Caller::Local, Some(&id), 100)?
+                .iter()
+                .all(|row| row.action != "set_writes_enabled"),
+            "a failed writes_enabled change must leave no audit row"
+        );
+        set_audit_insert_failure(&db_path, false)?;
+        daemon.set_writes_enabled(&Caller::Local, &id, true)?;
+        assert!(
+            daemon
+                .store
+                .session(&id)?
+                .ok_or("the session must exist")?
+                .writes_enabled
+        );
+        let rows = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        let allow_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.action == "set_writes_enabled" && row.decision == "allow")
+            .collect();
+        assert_eq!(allow_rows.len(), 1, "the retry must write one allow row");
+        assert_eq!(allow_rows[0].session, id.as_str());
+        assert_eq!(allow_rows[0].caller, "local");
+        assert_eq!(allow_rows[0].target, "");
+        assert_eq!(allow_rows[0].result, "done");
+        assert!(!allow_rows[0].content_hash.is_empty());
+        assert!(allow_rows[0].operation_id.is_none());
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
