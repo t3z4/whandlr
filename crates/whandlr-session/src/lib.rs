@@ -1257,7 +1257,10 @@ fn write_retained_purge_record(
                 });
             if let Err(err) = written {
                 drop(file);
-                let _ = std::fs::remove_file(&record);
+                // Release durably, like a finished purge: an
+                // unlink lost to power loss would resurrect the
+                // record over an untouched directory.
+                let _ = clear_retained_purge_record(&record);
                 return Err(SessionError::Validation(format!(
                     "retained purge record {}: {err}",
                     record.display()
