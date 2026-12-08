@@ -10013,9 +10013,8 @@ mod tests {
 
     #[test]
     fn apply_edit_delivery_from_refuses_a_non_author_edit() {
-        let Some((store, session, chat, sender)) = fixtures() else {
-            return;
-        };
+        let (store, session, chat, sender) =
+            fixtures().expect(\"edit authorization fixtures\");
         let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
         let mut original = msg("m1", &chat, &sender, 100, Some("old caption"), false);
         original.kind = MessageKind::Image;
@@ -10095,9 +10094,8 @@ mod tests {
 
     #[test]
     fn apply_edit_delivery_from_binds_own_messages_to_the_account() {
-        let Some((store, session, chat, sender)) = fixtures() else {
-            return;
-        };
+        let (store, session, chat, sender) =
+            fixtures().expect(\"edit authorization fixtures\");
         // A message the account sent in the group.
         store
             .upsert_message(
@@ -10179,9 +10177,8 @@ mod tests {
 
     #[test]
     fn upsert_edited_message_refuses_a_non_author_fallback() {
-        let Some((store, session, chat, sender)) = fixtures() else {
-            return;
-        };
+        let (store, session, chat, sender) =
+            fixtures().expect(\"edit authorization fixtures\");
         let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
         store
             .upsert_message(
@@ -10226,6 +10223,167 @@ mod tests {
             .unwrap()
             .expect("the target must be stored");
         assert_eq!(fetched.body.as_deref(), Some("author wording"));
+    }
+
+    #[test]
+    fn apply_edit_delivery_from_matches_the_author_across_devices() {
+        let (store, session, chat, _sender) =
+            fixtures().expect("edit authorization fixtures");
+        let device_two = Jid::parse("6281234567890:2@s.whatsapp.net").unwrap();
+        let device_five = Jid::parse("6281234567890:5@s.whatsapp.net").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &chat, &device_two, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        // The same account editing from another linked device:
+        // the device component is not part of the author
+        // identity.
+        let author = EditAuthor {
+            sender_jid: device_five,
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "edited from another device",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("edited from another device"));
+    }
+
+    #[test]
+    fn apply_edit_delivery_from_recovers_a_retry_after_its_address_became_an_alias() {
+        let (store, session, chat, sender) =
+            fixtures().expect("edit authorization fixtures");
+        let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &chat, &sender, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m2", &chat, &other, 100, Some("other wording"), false),
+            )
+            .unwrap();
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let (outcome, _snapshot, _seq) = store
+            .apply_edit_delivery_snapshot_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "edited wording",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        // The edited message's address later became an alias
+        // for another member's row. The author's exact retry
+        // recovers only its own literal row and its pending
+        // announcement; it must not be refused for the alias
+        // target it never writes.
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
+                 VALUES (?1, ?2, 'm1', 'm2')",
+                params![session.as_str(), chat.as_str()],
+            )
+            .unwrap();
+        }
+        let (outcome, snapshot, _seq) = store
+            .apply_edit_delivery_snapshot_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "edited wording",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        assert_eq!(
+            snapshot.as_ref().and_then(|snap| snap.body.as_deref()),
+            Some("edited wording"),
+            "the retry must recover its own pending announcement"
+        );
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m2".to_owned()))
+            .unwrap()
+            .expect("the other row must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("other wording"));
+    }
+
+    #[test]
+    fn apply_edit_delivery_from_propagates_an_unreadable_author() {
+        let (store, session, chat, sender) =
+            fixtures().expect("edit authorization fixtures");
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &chat, &sender, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        // Corrupt the stored author metadata so it cannot
+        // decode: the edit must fail rather than skip the
+        // author check and write the row.
+        {
+            let conn = store.lock();
+            conn.execute(
+                "UPDATE messages SET sender_jid = X'FF' \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'",
+                params![session.as_str(), chat.as_str()],
+            )
+            .unwrap();
+        }
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let result = store.apply_edit_delivery_from(
+            &session,
+            &chat,
+            &MessageId("m1".to_owned()),
+            "edited wording",
+            Some(&MessageId("edit-1".to_owned())),
+            Some(200_000),
+            MessageKind::Text,
+            None,
+            &author,
+        );
+        assert!(
+            result.is_err(),
+            "an unreadable stored author must propagate, not skip the check"
+        );
     }
 
     #[test]
