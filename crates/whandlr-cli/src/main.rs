@@ -7752,16 +7752,77 @@ mod tests {
         Ok(())
     }
 
-    fn offline_cli(dir: &Path) -> Cli {
-        Cli {
-            json: false,
-            data_dir: Some(dir.to_path_buf()),
-            // A closed loopback port: no daemon answers, so the
-            // session commands take their offline store path.
-            api_url: Some("http://127.0.0.1:9".to_owned()),
-            token: None,
-            command: None,
+    /// Reserve an ephemeral loopback port without listening on
+    /// it. Connections are refused, so no daemon answers and the
+    /// session commands take their offline store path, while the
+    /// held socket keeps a parallel test from binding the same
+    /// port and answering. A hard-coded port could have a real
+    /// service behind it on some hosts. The caller keeps the
+    /// returned guard alive for the whole command.
+    #[cfg(unix)]
+    fn reserve_closed_port() -> Result<(u16, std::os::fd::OwnedFd), Box<dyn std::error::Error>> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: plain libc socket calls on a fresh descriptor;
+        // the descriptor is owned by the returned OwnedFd on
+        // success and closed on every failure path.
+        unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let mut addr: libc::sockaddr_in = std::mem::zeroed();
+            addr.sin_family = libc::AF_INET as libc::sa_family_t;
+            addr.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+            addr.sin_port = 0;
+            if libc::bind(
+                fd,
+                (&raw const addr).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            ) != 0
+            {
+                let err = std::io::Error::last_os_error();
+                libc::close(fd);
+                return Err(err.into());
+            }
+            let mut bound: libc::sockaddr_in = std::mem::zeroed();
+            let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            if libc::getsockname(fd, (&raw mut bound).cast::<libc::sockaddr>(), &raw mut len) != 0 {
+                let err = std::io::Error::last_os_error();
+                libc::close(fd);
+                return Err(err.into());
+            }
+            Ok((
+                u16::from_be(bound.sin_port),
+                std::os::fd::OwnedFd::from_raw_fd(fd),
+            ))
         }
+    }
+
+    #[cfg(not(unix))]
+    fn reserve_closed_port() -> Result<(u16, ()), Box<dyn std::error::Error>> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        drop(listener);
+        Ok((port, ()))
+    }
+
+    #[cfg(unix)]
+    type ClosedPortGuard = std::os::fd::OwnedFd;
+    #[cfg(not(unix))]
+    type ClosedPortGuard = ();
+
+    fn offline_cli(dir: &Path) -> Result<(Cli, ClosedPortGuard), Box<dyn std::error::Error>> {
+        let (port, guard) = reserve_closed_port()?;
+        Ok((
+            Cli {
+                json: false,
+                data_dir: Some(dir.to_path_buf()),
+                api_url: Some(format!("http://127.0.0.1:{port}")),
+                token: None,
+                command: None,
+            },
+            guard,
+        ))
     }
 
     #[tokio::test]
@@ -7771,7 +7832,7 @@ mod tests {
         // same as offline `session status` and the online path,
         // instead of reporting "not bound yet" with exit 0.
         let dir = guard_temp_dir("owner-unregistered");
-        let cli = offline_cli(&dir);
+        let (cli, _reserved) = offline_cli(&dir)?;
         let rest = Rest::new(&cli).map_err(bx)?;
         assert!(
             !rest.health_ok().await,
@@ -7815,7 +7876,7 @@ mod tests {
             let store = Store::open(&db).map_err(bx)?;
             store.register_session(&sid, false).map_err(bx)?;
         }
-        let cli = offline_cli(&dir);
+        let (cli, _reserved) = offline_cli(&dir)?;
         let rest = Rest::new(&cli).map_err(bx)?;
         cmd_session(
             &cli,
