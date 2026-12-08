@@ -20784,10 +20784,13 @@ mod tests {
         assert_eq!(row_seq, 1, "the mark must carry a nonzero sequence");
     }
 
-    // The same rule for a fallback edit stored through its
-    // snapshot entry point.
+    // A fallback edit stored through its snapshot entry point
+    // carries unproven authorship until the original arbitrates,
+    // so issuing its snapshot marks nothing: the row is held
+    // unpublished. The confirming original marks it for the
+    // announcement then, with a nonzero sequence for its ack.
     #[test]
-    fn edited_message_snapshot_issue_marks_the_row_for_its_ack() {
+    fn edited_message_snapshot_issue_holds_an_unproven_row_unmarked() {
         let Some((store, session, chat, sender)) = fixtures() else {
             return;
         };
@@ -20799,11 +20802,11 @@ mod tests {
             .upsert_edited_message_snapshot(&session, &fallback, None)
             .unwrap();
         assert!(stored, "the fallback edit is stored");
-        assert!(snapshot.is_some(), "a stored fallback edit returns its row");
-        assert_eq!(
-            seq, 1,
-            "issuing the fallback snapshot must advance the mark sequence"
+        assert!(
+            snapshot.expect("a stored fallback edit returns its row").author_unproven,
+            "the fallback row carries unproven authorship"
         );
+        assert_eq!(seq, 0, "an unproven row issues no publish mark");
         let (pending, row_seq): (i64, i64) = {
             let conn = store.lock();
             conn.query_row(
@@ -20814,10 +20817,26 @@ mod tests {
             )
             .unwrap()
         };
-        assert_eq!(
-            pending, 1,
-            "issuing the fallback snapshot must mark the row"
-        );
+        assert_eq!(pending, 0, "an unproven row must not be marked");
+        assert_eq!(row_seq, 0, "an unproven row carries no mark sequence");
+        // The author's original confirms the row and marks it.
+        store
+            .upsert_message(
+                &session,
+                &msg("m2", &chat, &sender, 100, Some("caption"), false),
+            )
+            .unwrap();
+        let (pending, row_seq): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = 'alpha' AND chat_jid = ?1 AND id = 'm2'",
+                rusqlite::params![chat.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(pending, 1, "the confirming original must mark the row");
         assert_eq!(row_seq, 1, "the mark must carry a nonzero sequence");
     }
 
