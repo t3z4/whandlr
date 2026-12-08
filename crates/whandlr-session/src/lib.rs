@@ -1082,6 +1082,38 @@ fn retained_purge_record_path(data_dir: &Path, id: &SessionId) -> PathBuf {
     data_dir.join("retained-purges").join(id.as_str())
 }
 
+/// Open an existing lock file read-only with the same guarded
+/// discipline as `open_lock_file_guarded`, for a retained
+/// directory that denies write opens. The exclusive lock can
+/// still be taken on the read handle.
+fn open_lock_file_readonly_guarded(path: &Path) -> std::io::Result<std::fs::File> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the path is a link or not a regular file",
+            ))
+        }
+        Err(err) => return Err(err),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the opened file is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Sync a directory entry to stable storage, so a purge record
 /// or a directory removal survives power loss in the order the
 /// purge flow establishes. A no-op off Unix.
@@ -2345,12 +2377,28 @@ impl Daemon {
         // attempt instead of recreating the directory after the
         // purge reports success.
         let _dir_lock = {
-            let file = open_lock_file_guarded(&lock_path).map_err(|err| {
-                SessionError::Validation(format!(
-                    "retained session directory lock {}: {err}",
-                    lock_path.display()
-                ))
-            })?;
+            // A retained directory can be non-writable, which
+            // denies the write open of an existing lock file:
+            // fall back to a guarded read-only open, which can
+            // still take the exclusive lock. A missing lock
+            // keeps the create path above.
+            let file = match open_lock_file_guarded(&lock_path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    open_lock_file_readonly_guarded(&lock_path).map_err(|err| {
+                        SessionError::Validation(format!(
+                            "retained session directory lock {}: {err}",
+                            lock_path.display()
+                        ))
+                    })?
+                }
+                Err(err) => {
+                    return Err(SessionError::Validation(format!(
+                        "retained session directory lock {}: {err}",
+                        lock_path.display()
+                    )))
+                }
+            };
             file.try_lock_exclusive().map_err(|_| {
                 SessionError::Validation(format!(
                     "retained session directory {} is still locked by its previous actor; retry once it has stopped",

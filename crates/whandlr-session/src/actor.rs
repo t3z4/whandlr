@@ -1535,7 +1535,11 @@ impl SessionActor {
                 return;
             }
         }
-        let _ = std::fs::create_dir_all(&self.session_dir);
+        // No directory creation here: the spawn path already
+        // ensured the directory, and an actor stalled in startup
+        // must not recreate it after a retained purge deleted it
+        // and cleared its record. A missing directory fails the
+        // guarded lock open below instead.
         if let Ok(meta) = std::fs::symlink_metadata(&self.session_dir) {
             if meta.file_type().is_symlink() {
                 return;
