@@ -300,6 +300,7 @@ type LiteralRow = (
     Option<i64>,
     Option<String>,
     i64,
+    Option<String>,
 );
 
 /// Whether the literal row a no-id delivery addresses still holds
@@ -361,7 +362,7 @@ fn literal_row_matches_delivery(
     use rusqlite::OptionalExtension;
     let literal: Option<LiteralRow> = tx
         .query_row(
-            "SELECT body, kind, media_json, body_ts, edited, body_edit_id, edit_keyed, body_address, edit_payload_hash, edit_payload_ts, body_payload_hash, body_text_landed FROM messages \
+            "SELECT body, kind, media_json, body_ts, edited, body_edit_id, edit_keyed, body_address, edit_payload_hash, edit_payload_ts, body_payload_hash, body_text_landed, body_text_edit_id FROM messages \
              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
             params![session.as_str(), chat.as_str(), original_id.0],
             |row| {
@@ -378,6 +379,7 @@ fn literal_row_matches_delivery(
                     row.get(9)?,
                     row.get(10)?,
                     row.get(11)?,
+                    row.get(12)?,
                 ))
             },
         )
@@ -395,6 +397,7 @@ fn literal_row_matches_delivery(
         literal_payload_ts,
         literal_body_payload_hash,
         literal_text_landed,
+        literal_text_edit_id,
     )) = literal
     else {
         return Ok(false);
@@ -429,7 +432,7 @@ fn literal_row_matches_delivery(
     // stops here instead of rewriting the alias target.
     if !matches!(media_update, Some((_, Some(_))))
         && literal_body_payload_hash.is_some()
-        && literal_text_landed == 0
+        && (literal_text_landed == 0 || literal_text_edit_id.is_some())
     {
         return Ok(false);
     }
@@ -555,6 +558,7 @@ CREATE TABLE IF NOT EXISTS messages (
     body_edit_id TEXT,
     body_payload_hash TEXT,
     body_text_landed INTEGER NOT NULL DEFAULT 0,
+    body_text_edit_id TEXT,
     edit_payload_hash TEXT,
     edit_payload_ts INTEGER,
     edit_keyed INTEGER,
@@ -990,6 +994,9 @@ fn merge_lid_thread(
              body_text_landed = (\
              SELECT dup.body_text_landed FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
+             body_text_edit_id = (\
+             SELECT dup.body_text_edit_id FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id), \
              kind = CASE WHEN (\
              SELECT dup.media_from_edit FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) = 1 THEN (\
@@ -1082,6 +1089,33 @@ fn merge_lid_thread(
            AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
                            WHERE a.session = ?1 AND a.chat_jid = ?3 \
                              AND a.canonical_id = messages.id)",
+        params![session, lid, pn],
+    )?;
+    // When both copies carry confirmed edits to the same
+    // body at the same key with the same key presence, the
+    // phone number copy stands and the LID copy is deleted
+    // below: a text landing the deleted copy recorded at
+    // that body and key must survive on the survivor, or a
+    // later text replay through an alias rewrites the alias
+    // target instead of stopping at the literal row. The
+    // survivor keeps its own landing identity when it has
+    // one; no pending mark is created for this alone.
+    tx.execute(
+        "UPDATE messages SET \
+             body_text_edit_id = CASE WHEN body_text_landed = 1 THEN body_text_edit_id ELSE (\
+             SELECT dup.body_text_edit_id FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) END, \
+             body_text_landed = MAX(body_text_landed, (\
+             SELECT dup.body_text_landed FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id)) \
+         WHERE session = ?1 AND chat_jid = ?3 \
+           AND EXISTS (SELECT 1 FROM messages AS dup \
+                       WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+                         AND dup.id = messages.id \
+                         AND dup.body IS messages.body \
+                         AND dup.body_ts = messages.body_ts \
+                         AND COALESCE(dup.edit_keyed, 0) = COALESCE(messages.edit_keyed, 0) \
+                         AND dup.body_text_landed = 1)",
         params![session, lid, pn],
     )?;
     // An inferred winner whose body also arrived in this lid
@@ -1309,6 +1343,21 @@ fn merge_lid_thread(
              LIMIT 1), \
              body_text_landed = (\
              SELECT cand.body_text_landed FROM messages AS cand \
+             WHERE cand.session = ?1 AND cand.id = messages.id \
+               AND (cand.edited = 0 \
+                    OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
+               AND (cand.chat_jid = ?3 OR cand.chat_jid = ?2 \
+                    OR cand.chat_jid IN (SELECT lid FROM lid_pn_map \
+                                         WHERE session = ?1 AND pn = ?3)) \
+               AND NOT EXISTS (SELECT 1 FROM message_aliases AS a \
+                               WHERE a.session = ?1 \
+                                 AND a.chat_jid = cand.chat_jid \
+                                 AND a.canonical_id = cand.id) \
+             ORDER BY CASE WHEN cand.edited = 2 AND cand.winner_rowid > 0 \
+                           THEN cand.winner_rowid ELSE cand.rowid END ASC \
+             LIMIT 1), \
+             body_text_edit_id = (\
+             SELECT cand.body_text_edit_id FROM messages AS cand \
              WHERE cand.session = ?1 AND cand.id = messages.id \
                AND (cand.edited = 0 \
                     OR (cand.edited = 2 AND cand.chat_jid = ?3)) \
@@ -1979,10 +2028,10 @@ fn merge_lid_thread(
         "INSERT OR IGNORE INTO messages \
          (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
           is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid, body_ts, \
-          edit_payload_hash, edit_payload_ts, media_from_edit, pending_publish, body_address, body_edit_id, body_payload_hash, body_text_landed) \
+          edit_payload_hash, edit_payload_ts, media_from_edit, pending_publish, body_address, body_edit_id, body_payload_hash, body_text_landed, body_text_edit_id) \
          SELECT session, ?3, id, sender_jid, ts, kind, body, media_json, \
           is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid, body_ts, \
-          edit_payload_hash, edit_payload_ts, media_from_edit, 1, body_address, body_edit_id, body_payload_hash, body_text_landed \
+          edit_payload_hash, edit_payload_ts, media_from_edit, 1, body_address, body_edit_id, body_payload_hash, body_text_landed, body_text_edit_id \
          FROM messages WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid, pn],
     )?;
@@ -2594,6 +2643,12 @@ impl Store {
             "ALTER TABLE messages ADD COLUMN body_text_landed INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        // The edit identity of that text landing, kept apart
+        // from the latest writer: a distinct edit's text
+        // landing must not satisfy a same-id text retry after
+        // a same-id media edit clears the writer identity.
+        // NULL is a same-id text landing, or none.
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN body_text_edit_id TEXT", []);
         // The keyed flag on superseded_edits, which databases
         // created before it existed do not have yet: records
         // written before the flag existed carry only the
@@ -2875,7 +2930,7 @@ impl Store {
         // here instead of leaving a store whose edit writes all
         // fail: preparing a select of the columns errors when
         // any of them is missing.
-        conn.prepare("SELECT edit_payload_hash, edit_payload_ts, edit_keyed, media_from_edit, media_legacy, legacy_key, pending_publish, body_address, body_edit_id, body_payload_hash, body_text_landed FROM messages")?;
+        conn.prepare("SELECT edit_payload_hash, edit_payload_ts, edit_keyed, media_from_edit, media_legacy, legacy_key, pending_publish, body_address, body_edit_id, body_payload_hash, body_text_landed, body_text_edit_id FROM messages")?;
         // The ALTERs above ignore their results (a failure
         // usually means the column is already present), but an
         // open must not succeed with a column the rest of the
@@ -4877,7 +4932,8 @@ impl Store {
                          body_address = CASE WHEN ?10 = 1 THEN body_address ELSE ?11 END, \
                          body_edit_id = CASE WHEN ?10 = 1 THEN body_edit_id ELSE ?12 END, \
                          body_payload_hash = CASE WHEN ?10 = 1 THEN body_payload_hash ELSE ?13 END, \
-                         body_text_landed = CASE WHEN ?10 = 1 THEN body_text_landed WHEN body = ?4 AND body_ts = ?5 THEN body_text_landed ELSE 0 END \
+                         body_text_landed = CASE WHEN ?10 = 1 THEN body_text_landed WHEN body = ?4 AND body_ts = ?5 AND COALESCE(edit_keyed, 0) = ?9 THEN body_text_landed ELSE 0 END, \
+                         body_text_edit_id = CASE WHEN ?10 = 1 THEN body_text_edit_id WHEN body = ?4 AND body_ts = ?5 AND COALESCE(edit_keyed, 0) = ?9 THEN body_text_edit_id ELSE NULL END \
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                         params![
                             session.as_str(),
@@ -4995,7 +5051,7 @@ impl Store {
                              edit_ts = MAX(edit_ts, ?5), body_ts = ?5, \
                              edit_keyed = CASE WHEN ?6 = 1 THEN 1 ELSE edit_keyed END, \
                              body_address = ?7, body_edit_id = ?8, \
-                             body_payload_hash = CASE WHEN body = ?4 AND body_ts = ?5 THEN body_payload_hash ELSE ?9 END, body_text_landed = 1 \
+                             body_payload_hash = CASE WHEN body = ?4 AND body_ts = ?5 THEN body_payload_hash ELSE ?9 END, body_text_landed = 1, body_text_edit_id = ?8 \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                             params![
                                 session.as_str(),
@@ -5015,7 +5071,7 @@ impl Store {
                              edit_ts = MAX(edit_ts, ?5), body_ts = ?5, edit_keyed = ?6, \
                              edit_payload_hash = NULL, edit_payload_ts = NULL, media_legacy = 0, \
                              body_address = ?7, body_edit_id = ?8, \
-                             body_payload_hash = CASE WHEN body = ?4 AND body_ts = ?5 THEN body_payload_hash ELSE ?9 END, body_text_landed = 1 \
+                             body_payload_hash = CASE WHEN body = ?4 AND body_ts = ?5 THEN body_payload_hash ELSE ?9 END, body_text_landed = 1, body_text_edit_id = ?8 \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                             params![
                                 session.as_str(),
@@ -5044,8 +5100,8 @@ impl Store {
                 "INSERT INTO messages \
                  (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
                   is_from_me, quoted_id, read_flag, edited, edit_ts, body_ts, \
-                  edit_payload_hash, edit_payload_ts, media_from_edit, edit_keyed, body_address, body_edit_id, body_payload_hash, body_text_landed) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12, ?13, ?12, ?14, ?15, ?16, ?17, ?18, ?19)",
+                  edit_payload_hash, edit_payload_ts, media_from_edit, edit_keyed, body_address, body_edit_id, body_payload_hash, body_text_landed, body_text_edit_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12, ?13, ?12, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
                 params![
                     session.as_str(),
                     chat_jid.as_str(),
@@ -5066,6 +5122,11 @@ impl Store {
                     stored_edit_id,
                     delivery_payload_hash,
                     i64::from(msg.media.is_none()),
+                    if msg.media.is_none() {
+                        stored_edit_id
+                    } else {
+                        None
+                    },
                 ],
             )?;
         }
@@ -5443,7 +5504,7 @@ impl Store {
                     // still feeds.
                     let target_written_by_this_delivery: bool = tx
                         .query_row(
-                            "SELECT body_address, body_ts, body_edit_id, body, kind, media_json, edit_keyed, body_payload_hash, body_text_landed FROM messages \
+                            "SELECT body_address, body_ts, body_edit_id, body, kind, media_json, edit_keyed, body_payload_hash, body_text_landed, body_text_edit_id FROM messages \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                             params![session.as_str(), chat.as_str(), target.0],
                             |row| {
@@ -5457,6 +5518,7 @@ impl Store {
                                     row.get::<_, Option<i64>>(6)?,
                                     row.get::<_, Option<String>>(7)?,
                                     row.get::<_, i64>(8)?,
+                                    row.get::<_, Option<String>>(9)?,
                                 ))
                             },
                         )
@@ -5472,6 +5534,7 @@ impl Store {
                                 written_keyed,
                                 written_body_payload_hash,
                                 written_text_landed,
+                                written_text_edit_id,
                             )| {
                                 address.as_deref() == Some(original_id.0.as_str())
                                     && written_key == key
@@ -5497,7 +5560,8 @@ impl Store {
                                                 == delivery_payload_hash.as_deref()
                                         } else {
                                             written_body_payload_hash.is_none()
-                                                || written_text_landed != 0
+                                                || (written_text_landed != 0
+                                                    && written_text_edit_id.is_none())
                                         }
                                     }
                             },
@@ -6367,7 +6431,8 @@ impl Store {
                  kind = ?7, media_json = ?8, edit_payload_hash = ?9, \
                  edit_payload_ts = ?10, edit_keyed = ?11, media_from_edit = 1, media_legacy = 0, \
                  body_address = ?12, body_edit_id = ?13, body_payload_hash = ?14, \
-                 body_text_landed = CASE WHEN body = ?4 AND body_ts = ?6 THEN body_text_landed ELSE 0 END \
+                 body_text_landed = CASE WHEN body = ?4 AND body_ts = ?6 AND COALESCE(edit_keyed, 0) = ?11 THEN body_text_landed ELSE 0 END, \
+                 body_text_edit_id = CASE WHEN body = ?4 AND body_ts = ?6 AND COALESCE(edit_keyed, 0) = ?11 THEN body_text_edit_id ELSE NULL END \
                  WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                 params![
                     session.as_str(),
@@ -6406,7 +6471,8 @@ impl Store {
                          edit_keyed = CASE WHEN ?7 = 1 THEN 1 ELSE edit_keyed END, \
                          body_address = CASE WHEN ?7 = 1 THEN ?8 ELSE body_address END, body_edit_id = CASE WHEN ?7 = 1 THEN ?9 ELSE body_edit_id END, \
                          body_payload_hash = CASE WHEN ?7 = 1 AND body_ts != ?6 THEN NULL ELSE body_payload_hash END, \
-                         body_text_landed = CASE WHEN ?7 = 1 THEN 1 ELSE body_text_landed END \
+                         body_text_landed = CASE WHEN ?7 = 1 THEN 1 ELSE body_text_landed END, \
+                         body_text_edit_id = CASE WHEN ?7 = 1 THEN ?9 ELSE body_text_edit_id END \
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                         params![
                             session.as_str(),
@@ -6424,7 +6490,7 @@ impl Store {
                     tx.execute(
                         "UPDATE messages SET body = ?4, edited = 1, edit_ts = ?5, body_ts = ?6, \
                          edit_keyed = ?7, edit_payload_hash = NULL, edit_payload_ts = NULL, \
-                         media_legacy = 0, body_address = ?8, body_edit_id = ?9, body_payload_hash = NULL, body_text_landed = 1 \
+                         media_legacy = 0, body_address = ?8, body_edit_id = ?9, body_payload_hash = NULL, body_text_landed = 1, body_text_edit_id = ?9 \
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                         params![
                             session.as_str(),
