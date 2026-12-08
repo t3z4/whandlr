@@ -1403,7 +1403,7 @@ fn retain_unproven_claim_full(
         )
         .map(|found| found != 0)
         .unwrap_or(false)
-    }) && (media_edit_id.is_none() || media_applied);
+    }) && (media_edit_id.is_none() || alias_exists(conn, session, chat, media_edit_id, target));
     let (edit_id, body, caption_order_key) = if superseded
         && body.is_some()
         && body == media_body
@@ -1591,6 +1591,27 @@ fn alias_already_applied(
         "SELECT EXISTS(SELECT 1 FROM message_aliases \
          WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3 \
            AND canonical_id = ?4 AND applied = 1)",
+        params![session, chat, edit_id, target_id],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|found| found != 0)
+    .unwrap_or(false)
+}
+
+fn alias_exists(
+    conn: &Connection,
+    session: &str,
+    chat: &str,
+    edit_id: Option<&str>,
+    target_id: &str,
+) -> bool {
+    let Some(edit_id) = edit_id else {
+        return false;
+    };
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message_aliases \
+         WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3 \
+           AND canonical_id = ?4)",
         params![session, chat, edit_id, target_id],
         |row| row.get::<_, i64>(0),
     )
@@ -1831,7 +1852,7 @@ fn apply_deferred_claim(
                 }
             });
     let media_superseded = (claim.media_edit_id.is_none()
-        || alias_already_applied(
+        || alias_exists(
             tx,
             session,
             chat,
