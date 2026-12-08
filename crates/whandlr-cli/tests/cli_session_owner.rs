@@ -47,14 +47,56 @@ fn bind_owner(dir: &Path) {
     store.set_owner(&sid, &owner, None).expect("bind owner");
 }
 
-fn run(dir: &Path, json: bool, args: &[&str]) -> Output {
-    // Bind an ephemeral port, then drop the listener so nothing
-    // answers there: the health check fails and the command takes
-    // its offline branch. A hard-coded port could have a real
-    // service behind it on some hosts.
+/// Reserve an ephemeral loopback port without listening on it.
+/// Connections are refused, so the health check fails and the
+/// command takes its offline branch, while the held socket keeps
+/// a parallel test from binding the same port and answering.
+/// A hard-coded port could have a real service behind it on
+/// some hosts.
+#[cfg(unix)]
+fn reserve_closed_port() -> (u16, std::os::fd::OwnedFd) {
+    use std::os::fd::FromRawFd;
+    // SAFETY: plain libc socket calls on a fresh descriptor; the
+    // descriptor is owned by the returned OwnedFd on success and
+    // closed on every failure path.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+        let mut addr: libc::sockaddr_in = std::mem::zeroed();
+        addr.sin_family = libc::AF_INET as libc::sa_family_t;
+        addr.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+        addr.sin_port = 0;
+        if libc::bind(
+            fd,
+            (&raw const addr).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        ) != 0
+        {
+            let err = std::io::Error::last_os_error();
+            libc::close(fd);
+            panic!("bind ephemeral port: {err}");
+        }
+        let mut bound: libc::sockaddr_in = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        if libc::getsockname(fd, (&raw mut bound).cast::<libc::sockaddr>(), &raw mut len) != 0 {
+            let err = std::io::Error::last_os_error();
+            libc::close(fd);
+            panic!("getsockname: {err}");
+        }
+        (u16::from_be(bound.sin_port), std::os::fd::OwnedFd::from_raw_fd(fd))
+    }
+}
+
+#[cfg(not(unix))]
+fn reserve_closed_port() -> (u16, ()) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let port = listener.local_addr().expect("listener addr").port();
     drop(listener);
+    (port, ())
+}
+
+fn run(dir: &Path, json: bool, args: &[&str]) -> Output {
+    let (port, _reserved) = reserve_closed_port();
     let mut command = Command::new(env!("CARGO_BIN_EXE_whandlr"));
     command.arg("--data-dir").arg(dir);
     command
