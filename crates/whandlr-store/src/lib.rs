@@ -15627,7 +15627,6 @@ mod tests {
     fn fresh_caption_claim_beats_superseded_equal_key_claim() {
         let (store, session, chat, sender) = fixtures().expect("fixtures");
         let lid = Jid::parse("27170734866654@lid").unwrap();
-        let other = Jid::parse("27170734866655@lid").unwrap();
         for (body, mime) in [("caption a", "image/png"), ("caption b", "image/gif")] {
             let mut edit = msg("m1", &chat, &sender, 200, Some(body), false);
             edit.kind = MessageKind::Image;
@@ -15640,7 +15639,7 @@ mod tests {
             edit.edit_timestamp_ms = Some(200_000);
             store.upsert_edited_message_snapshot(&session, &edit, None).unwrap();
         }
-        let mut fresh = msg("m1", &chat, &other, 200, Some("caption c"), false);
+        let mut fresh = msg("m1", &chat, &sender, 200, Some("caption c"), false);
         fresh.edit_timestamp_ms = Some(200_000);
         store
             .upsert_edited_message_snapshot(
