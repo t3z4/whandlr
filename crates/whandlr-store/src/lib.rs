@@ -2009,8 +2009,8 @@ fn merge_lid_thread(
     // stays decided after the move.
     tx.execute(
         "INSERT OR IGNORE INTO message_aliases \
-         (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
-         SELECT session, ?3, alias_id, canonical_id, unproven, confirmed \
+         (session, chat_jid, alias_id, canonical_id, unproven, confirmed, applied) \
+         SELECT session, ?3, alias_id, canonical_id, unproven, confirmed, applied \
          FROM message_aliases WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid, pn],
     )?;
@@ -2028,6 +2028,21 @@ fn merge_lid_thread(
                          AND l.alias_id = message_aliases.alias_id \
                          AND l.canonical_id = message_aliases.canonical_id \
                          AND l.confirmed = 1)",
+        params![session, lid, pn],
+    )?;
+    // The landed record merges the same way: when either side
+    // recorded the edit landing on the shared target, the
+    // surviving alias keeps that proof, so its retry can still
+    // collect the announcement; a refusal recorded on one side
+    // never erases a landing recorded on the other.
+    tx.execute(
+        "UPDATE message_aliases SET applied = 1 \
+         WHERE session = ?1 AND chat_jid = ?3 AND applied = 0 \
+           AND EXISTS (SELECT 1 FROM message_aliases AS l \
+                       WHERE l.session = ?1 AND l.chat_jid = ?2 \
+                         AND l.alias_id = message_aliases.alias_id \
+                         AND l.canonical_id = message_aliases.canonical_id \
+                         AND l.applied = 1)",
         params![session, lid, pn],
     )?;
     tx.execute(
@@ -2831,6 +2846,7 @@ impl Store {
         // later write.
         let _ = conn.prepare("SELECT edited, body_ts FROM messages LIMIT 0")?;
         let _ = conn.prepare("SELECT keyed FROM superseded_edits LIMIT 0")?;
+        let _ = conn.prepare("SELECT applied FROM message_aliases LIMIT 0")?;
         // Mark the aliases a merge may have carried: an alias in
         // a chat that is the phone number side of a recorded
         // pairing is the only shape whose provenance is in
@@ -2882,6 +2898,18 @@ impl Store {
             .is_ok();
         let _ = alias_migration.execute(
             "ALTER TABLE message_aliases ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        // The third column records whether the edit behind the
+        // alias ever landed: a stale refusal records the same
+        // alias to keep its redelivery idempotent, but that edit
+        // wrote nothing, so its retry must not collect the
+        // pending announcement another edit owes. Aliases from
+        // before this column keep the landed reading: their
+        // provenance is unknown, and recovery through them is
+        // the behavior their senders already rely on.
+        let _ = alias_migration.execute(
+            "ALTER TABLE message_aliases ADD COLUMN applied INTEGER NOT NULL DEFAULT 1",
             [],
         );
         alias_migration.execute(
@@ -4331,7 +4359,7 @@ impl Store {
                 // alias is proven now, as on the apply path.
                 if let Some(edit_id) = edit_id {
                     tx.execute(
-                        "UPDATE message_aliases SET unproven = 0, confirmed = 1 \
+                        "UPDATE message_aliases SET unproven = 0, confirmed = 1, applied = 1 \
                          WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
                         params![session.as_str(), chat_jid.as_str(), edit_id.0],
                     )?;
@@ -5011,11 +5039,19 @@ impl Store {
         if let Some(edit_id) = edit_id {
             if edit_id.0 != msg.id.0 && edit_id.0 != target_id {
                 tx.execute(
-                    "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
-                     VALUES (?1, ?2, ?3, ?4) \
+                    "INSERT INTO message_aliases \
+                     (session, chat_jid, alias_id, canonical_id, applied) \
+                     VALUES (?1, ?2, ?3, ?4, ?5) \
                      ON CONFLICT (session, chat_jid, alias_id) \
-                     DO UPDATE SET canonical_id = excluded.canonical_id",
-                    params![session.as_str(), chat_jid.as_str(), edit_id.0, target_id],
+                     DO UPDATE SET canonical_id = excluded.canonical_id, \
+                                   applied = MAX(applied, excluded.applied)",
+                    params![
+                        session.as_str(),
+                        chat_jid.as_str(),
+                        edit_id.0,
+                        target_id,
+                        i64::from(!stale_edit)
+                    ],
                 )?;
                 // The alias recorded here can be shadowed by a
                 // legacy envelope row under the same id: reconcile
@@ -5475,15 +5511,17 @@ impl Store {
         let mut carried_alias = false;
         if let Some(edit_id) = edit_id {
             if edit_id != original_id {
-                let already: Option<(String, i64, i64)> = tx
+                let already: Option<(String, i64, i64, i64)> = tx
                     .query_row(
-                        "SELECT canonical_id, unproven, confirmed FROM message_aliases \
+                        "SELECT canonical_id, unproven, confirmed, applied FROM message_aliases \
                          WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
                         params![session.as_str(), chat.as_str(), edit_id.0],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                     )
                     .ok();
-                if let Some((alias_target, alias_unproven, alias_confirmed)) = already {
+                if let Some((alias_target, alias_unproven, alias_confirmed, alias_applied)) =
+                    already
+                {
                     let row_state: Option<(i64, i64)> = tx
                         .query_row(
                             "SELECT edited, body_ts FROM messages \
@@ -5525,81 +5563,33 @@ impl Store {
                         // retry owns the pending announcement: a
                         // stale refusal records the same alias to
                         // keep its redelivery idempotent, and that
-                        // edit never wrote the row. Recovery
-                        // requires the retry to identify the
-                        // announcement it collects, the same
-                        // proof every other recovery path asks
-                        // for: the stored body is the retry's
-                        // body at the retry's key, in the form
-                        // the retry carries. A retry that cannot
-                        // prove it stays a silent duplicate, and
-                        // the announcement waits for the retry
-                        // of the edit that wrote it.
-                        let recovery_row = if alias_target == target.0 {
-                            Some(target.clone())
+                        // edit never wrote the row, so collecting
+                        // the announcement through it would
+                        // publish another edit's content under
+                        // this edit id and clear the mark its own
+                        // retry needs. The alias records whether
+                        // its edit landed; only a landed edit's
+                        // retry recovers, and it recovers the
+                        // row's current pending content even when
+                        // a newer edit followed it, which is the
+                        // duplicate recovery contract. A refused
+                        // edit's retry stays a silent duplicate,
+                        // and the announcement waits for the
+                        // retry of the edit that wrote it.
+                        let recovery = if alias_applied == 0 {
+                            None
+                        } else if alias_target == target.0 {
+                            duplicate_recovery(&tx, session, chat, target, want_snapshot)?
                         } else if alias_target == original_id.0 {
-                            Some(MessageId(alias_target.clone()))
+                            duplicate_recovery(
+                                &tx,
+                                session,
+                                chat,
+                                &MessageId(alias_target.clone()),
+                                want_snapshot,
+                            )?
                         } else {
                             None
-                        };
-                        let recovery = match recovery_row {
-                            Some(row_id) => {
-                                type RecoveryRow = (
-                                    Option<String>,
-                                    i64,
-                                    String,
-                                    Option<String>,
-                                    Option<String>,
-                                );
-                                let stored: Option<RecoveryRow> = tx
-                                    .query_row(
-                                        "SELECT body, body_ts, kind, media_json, body_payload_hash FROM messages \
-                                         WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
-                                        params![session.as_str(), chat.as_str(), row_id.0],
-                                        |row| {
-                                            Ok((
-                                                row.get(0)?,
-                                                row.get(1)?,
-                                                row.get(2)?,
-                                                row.get(3)?,
-                                                row.get(4)?,
-                                            ))
-                                        },
-                                    )
-                                    .ok();
-                                let identifies = stored.is_some_and(
-                                    |(body, body_ts, kind, media_json, body_payload_hash)| {
-                                        body.as_deref() == Some(new_body)
-                                            && edit_ts.is_none_or(|key| key == body_ts)
-                                            && delivery_media_matches(
-                                                &kind,
-                                                media_json.as_deref(),
-                                                &media_update,
-                                            )
-                                            && if matches!(
-                                                &media_update,
-                                                Some((_, Some(_)))
-                                            ) {
-                                                body_payload_hash.as_deref()
-                                                    == delivery_payload_hash.as_deref()
-                                            } else {
-                                                body_payload_hash.is_none()
-                                            }
-                                    },
-                                );
-                                if identifies {
-                                    duplicate_recovery(
-                                        &tx,
-                                        session,
-                                        chat,
-                                        &row_id,
-                                        want_snapshot,
-                                    )?
-                                } else {
-                                    None
-                                }
-                            }
-                            None => None,
                         };
                         return Ok((EditOutcome::Duplicate, recovery));
                     }
@@ -5691,7 +5681,7 @@ impl Store {
             // is proven now, as on the apply path below.
             if let Some(edit_id) = edit_id {
                 tx.execute(
-                    "UPDATE message_aliases SET unproven = 0, confirmed = 1 \
+                    "UPDATE message_aliases SET unproven = 0, confirmed = 1, applied = 1 \
                      WHERE session = ?1 AND chat_jid = ?2 AND alias_id = ?3",
                     params![session.as_str(), chat.as_str(), edit_id.0],
                 )?;
@@ -6226,10 +6216,12 @@ impl Store {
                 if let Some(edit_id) = edit_id {
                     if edit_id != target && edit_id != original_id {
                         tx.execute(
-                            "INSERT INTO message_aliases (session, chat_jid, alias_id, canonical_id) \
-                             VALUES (?1, ?2, ?3, ?4) \
+                            "INSERT INTO message_aliases \
+                             (session, chat_jid, alias_id, canonical_id, applied) \
+                             VALUES (?1, ?2, ?3, ?4, 0) \
                              ON CONFLICT (session, chat_jid, alias_id) \
-                             DO UPDATE SET canonical_id = excluded.canonical_id",
+                             DO UPDATE SET canonical_id = excluded.canonical_id, \
+                                           applied = MAX(applied, excluded.applied)",
                             params![session.as_str(), chat.as_str(), edit_id.0, target.0],
                         )?;
                         // The refusal adjudicates the alias:
@@ -6549,11 +6541,11 @@ impl Store {
                 // alias: the address only resolved the target.
                 tx.execute(
                     "INSERT INTO message_aliases \
-                     (session, chat_jid, alias_id, canonical_id, unproven, confirmed) \
-                     VALUES (?1, ?2, ?3, ?4, 0, 1) \
+                     (session, chat_jid, alias_id, canonical_id, unproven, confirmed, applied) \
+                     VALUES (?1, ?2, ?3, ?4, 0, 1, 1) \
                      ON CONFLICT (session, chat_jid, alias_id) \
                      DO UPDATE SET canonical_id = excluded.canonical_id, \
-                                   unproven = 0, confirmed = 1",
+                                   unproven = 0, confirmed = 1, applied = 1",
                     params![session.as_str(), chat.as_str(), edit_id.0, target.0],
                 )?;
             }
