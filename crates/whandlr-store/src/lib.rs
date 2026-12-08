@@ -15671,6 +15671,22 @@ mod tests {
     }
 
     #[test]
+    fn unproven_fallback_body_never_reaches_chat_preview() {
+        let (store, session, chat, sender) = fixtures().expect("fixtures");
+        let attacker = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        let mut forged = msg("m1", &chat, &attacker, 200, Some("forged wording"), false);
+        forged.edit_timestamp_ms = Some(200_000);
+        store.upsert_edited_message_snapshot(&session, &forged, None).unwrap();
+        let chats = store.list_chats(&session, 10, false, None).unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_ne!(chats[0].last_preview.as_deref(), Some("forged wording"));
+        let original = msg("m1", &chat, &sender, 50, Some("original wording"), false);
+        store.upsert_message(&session, &original).unwrap();
+        let chats = store.list_chats(&session, 10, false, None).unwrap();
+        assert_eq!(chats[0].last_preview.as_deref(), Some("original wording"));
+    }
+
+    #[test]
     fn merge_confirmation_restores_a_captionless_fallback_caption() {
         let (store, session, _group, _sender) = fixtures().expect("fixtures");
         let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
