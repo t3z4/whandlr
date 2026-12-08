@@ -19623,6 +19623,122 @@ mod tests {
         );
     }
 
+    // The edit snapshot entry points return the chat the row
+    // is filed under as the same transaction that produced
+    // the snapshot left it, like the plain persist does: the
+    // publisher binds its event and its clear to that chat,
+    // so a pairing learned after the edit commits cannot
+    // redirect them onto a thread the edit never saw, and a
+    // recovered duplicate names the thread its snapshot was
+    // read from. The fallback entry point follows the same
+    // rule.
+    #[test]
+    fn edit_snapshot_and_chat_come_from_one_store_view() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let original = msg("m1", &lid, &lid, 100, Some("original wording"), false);
+        store.upsert_message(&session, &original).unwrap();
+        let (outcome, snapshot, _seq, chat) = store
+            .apply_edit_delivery_snapshot_with_canonical_chat(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "edited wording",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        assert_eq!(
+            snapshot.and_then(|row| row.body).as_deref(),
+            Some("edited wording"),
+            "control: the applied edit returns its stored row"
+        );
+        assert_eq!(
+            chat, lid,
+            "the edit reports the delivery chat while no pairing is known"
+        );
+        // Learn the pairing now: the lookup moves, the chat
+        // the edit reported does not.
+        let mut pair = msg("in3", &lid, &lid, 400, Some("trigger body"), false);
+        pair.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &pair).unwrap();
+        assert_eq!(
+            store.canonical_chat(&session, &lid),
+            pn,
+            "control: the lookup now resolves the lid chat to the phone number thread"
+        );
+        assert_eq!(
+            chat, lid,
+            "the captured chat stays the delivery chat after the pairing is learned"
+        );
+        // The duplicate redelivery recovers the pending row
+        // from the merged thread and reports that thread with
+        // the snapshot it read there.
+        let (outcome, snapshot, _seq, chat) = store
+            .apply_edit_delivery_snapshot_with_canonical_chat(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "edited wording",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        assert_eq!(
+            snapshot.and_then(|row| row.body).as_deref(),
+            Some("edited wording"),
+            "the recovered duplicate returns the stored row"
+        );
+        assert_eq!(
+            chat, pn,
+            "the recovered duplicate reports the thread its snapshot was read from"
+        );
+        // The fallback for an edit whose target was never
+        // stored reports its chat the same way.
+        let pn2 = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid2 = Jid::parse("33333333333333@lid").unwrap();
+        let mut fallback = msg("m9", &lid2, &lid2, 200, Some("fallback wording"), false);
+        fallback.edit_timestamp_ms = Some(200_000);
+        let (stored, snapshot, _seq, chat) = store
+            .upsert_edited_message_snapshot_with_canonical_chat(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-9".to_owned())),
+            )
+            .unwrap();
+        assert!(stored, "control: the fallback edit stores");
+        assert_eq!(
+            snapshot.and_then(|row| row.body).as_deref(),
+            Some("fallback wording"),
+            "control: the fallback edit returns its stored row"
+        );
+        assert_eq!(
+            chat, lid2,
+            "the fallback reports the delivery chat while no pairing is known"
+        );
+        let mut pair2 = msg("in9", &lid2, &lid2, 500, Some("trigger body"), false);
+        pair2.sender_alt = Some(pn2.clone());
+        store.upsert_message(&session, &pair2).unwrap();
+        assert_eq!(
+            store.canonical_chat(&session, &lid2),
+            pn2,
+            "control: the lookup now resolves the second lid chat"
+        );
+        assert_eq!(
+            chat, lid2,
+            "the fallback chat stays the delivery chat after the pairing is learned"
+        );
+    }
+
     // The same invalidation must not fire when a persist-only
     // write changes nothing: an already-published row keeps
     // its sequence, so a content-neutral merge does not
