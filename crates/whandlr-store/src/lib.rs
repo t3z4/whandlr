@@ -1663,7 +1663,13 @@ fn suppress_applied_caption(
     let caption_discarded = claim.body.as_deref().is_some_and(|body| {
         (claim.edit_id.is_none()
             || claim.edit_id.as_deref() == Some(claim.target_id.as_str())
-            || alias_exists(conn, session, chat, claim.edit_id.as_deref(), &claim.target_id))
+            || alias_exists(
+                conn,
+                session,
+                chat,
+                claim.edit_id.as_deref(),
+                &claim.target_id,
+            ))
             && conn
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM superseded_edits \
@@ -15749,7 +15755,9 @@ mod tests {
         let lid = Jid::parse("27170734866654@lid").unwrap();
         let mut confirmed = msg("m1", &chat, &sender, 200, Some("caption b"), false);
         confirmed.edit_timestamp_ms = Some(200_000);
-        store.upsert_edited_message_snapshot(&session, &confirmed, None).unwrap();
+        store
+            .upsert_edited_message_snapshot(&session, &confirmed, None)
+            .unwrap();
         {
             let conn = store.lock();
             conn.execute(
@@ -15761,7 +15769,9 @@ mod tests {
         }
         let mut claim = msg("m1", &chat, &lid, 200, Some("caption a"), false);
         claim.edit_timestamp_ms = Some(200_000);
-        store.upsert_edited_message_snapshot(&session, &claim, None).unwrap();
+        store
+            .upsert_edited_message_snapshot(&session, &claim, None)
+            .unwrap();
         let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
         original.sender_alt = Some(lid);
         store.upsert_message(&session, &original).unwrap();
@@ -15779,7 +15789,9 @@ mod tests {
         let attacker = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
         let mut fallback = msg("m1", &chat, &attacker, 100, Some("fallback"), false);
         fallback.edit_timestamp_ms = Some(100_000);
-        store.upsert_edited_message_snapshot(&session, &fallback, None).unwrap();
+        store
+            .upsert_edited_message_snapshot(&session, &fallback, None)
+            .unwrap();
         let mut caption = msg("m1", &chat, &sender, 300, Some("retained caption"), false);
         caption.edit_timestamp_ms = Some(300_000);
         store
@@ -15823,16 +15835,24 @@ mod tests {
     fn provisional_insert_keeps_confirmed_chat_activity() {
         let (store, session, chat, sender) = fixtures().expect("fixtures");
         store
-            .upsert_message(&session, &msg("m0", &chat, &sender, 100, Some("confirmed"), false))
+            .upsert_message(
+                &session,
+                &msg("m0", &chat, &sender, 100, Some("confirmed"), false),
+            )
             .unwrap();
         let attacker = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
         let mut forged = msg("m1", &chat, &attacker, 300, Some("forged"), false);
         forged.edit_timestamp_ms = Some(300_000);
-        store.upsert_edited_message_snapshot(&session, &forged, None).unwrap();
+        store
+            .upsert_edited_message_snapshot(&session, &forged, None)
+            .unwrap();
         let chats = store.list_chats(&session, 10, false, None).unwrap();
         assert_eq!(chats[0].last_preview.as_deref(), Some("confirmed"));
         store
-            .upsert_message(&session, &msg("m2", &chat, &sender, 200, Some("newer"), false))
+            .upsert_message(
+                &session,
+                &msg("m2", &chat, &sender, 200, Some("newer"), false),
+            )
             .unwrap();
         let chats = store.list_chats(&session, 10, false, None).unwrap();
         assert_eq!(chats[0].last_preview.as_deref(), Some("newer"));
