@@ -7502,6 +7502,136 @@ mod tests {
         Ok(())
     }
 
+    /// Install (or drop) a trigger that aborts every audit insert,
+    /// so a test can fail the audit write of an owner change
+    /// deterministically, mirroring the store bind tests.
+    fn set_audit_insert_failure(db_path: &Path, fail: bool) -> TestResult {
+        let conn = rusqlite::Connection::open(db_path)?;
+        if fail {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_audit_insert \
+                 BEFORE INSERT ON audit \
+                 BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END",
+            )?;
+        } else {
+            conn.execute_batch("DROP TRIGGER fail_audit_insert")?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_change_rolls_back_when_the_audit_insert_fails() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-change-audit-failure").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let old = jid("15550100001@s.whatsapp.net")?;
+        let next = jid("15550100009@s.whatsapp.net")?;
+        let db_path = cfg.data_dir.join("whandlr.db");
+        set_audit_insert_failure(&db_path, true)?;
+        // The audit insert fails, so the change must roll back with
+        // it and surface an error: a changed owner with no audit row
+        // could never be reconstructed or repaired by a retry.
+        let result = daemon.set_owner(&Caller::Local, &id, &next, &Confirmation::InteractiveLocal);
+        assert!(
+            result.is_err(),
+            "a failed audit write must surface as an error: {result:?}"
+        );
+        let (owner, _) = daemon.owner_principal(&id)?;
+        assert_eq!(
+            owner,
+            Some(old.clone()),
+            "a failed owner change must not persist the new owner"
+        );
+        assert!(
+            daemon
+                .audit_list(&Caller::Local, Some(&id), 100)?
+                .iter()
+                .all(|row| !(row.action == "owner_change" && row.decision == "allow")),
+            "a failed owner change must leave no allow audit row"
+        );
+        // Once the audit table accepts rows again the retry changes
+        // the owner and writes exactly one allow row naming both
+        // owners masked, old first.
+        set_audit_insert_failure(&db_path, false)?;
+        daemon.set_owner(&Caller::Local, &id, &next, &Confirmation::InteractiveLocal)?;
+        let (owner, _) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(next.clone()));
+        let rows = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        let allow_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.action == "owner_change" && row.decision == "allow")
+            .collect();
+        assert_eq!(allow_rows.len(), 1, "the retry must write one allow row");
+        assert_eq!(
+            allow_rows[0].target,
+            format!("{} -> {}", old.masked(), next.masked())
+        );
+        assert_eq!(allow_rows[0].caller, "local");
+        assert_eq!(allow_rows[0].result, "done");
+        assert!(!allow_rows[0].content_hash.is_empty());
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn offline_owner_change_rolls_back_when_the_audit_insert_fails() -> TestResult {
+        let cfg = test_cfg("owner-set-offline-audit-failure");
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let alpha = sid("alpha")?;
+        let old = jid("15550100001@s.whatsapp.net")?;
+        let next = jid("15550100009@s.whatsapp.net")?;
+        let db_path = cfg.data_dir.join("whandlr.db");
+        {
+            let store = Store::open(&db_path)?;
+            store.register_session(&alpha, false)?;
+            store.set_owner(&alpha, &old, None)?;
+        }
+        set_audit_insert_failure(&db_path, true)?;
+        let change = OfflineOwnerChange::begin(&cfg.data_dir)?;
+        let result = change.set_owner(&alpha, &next, &Confirmation::InteractiveLocal);
+        assert!(
+            result.is_err(),
+            "a failed audit write must surface as an error: {result:?}"
+        );
+        drop(change);
+        {
+            let store = Store::open(&db_path)?;
+            assert_eq!(
+                store.owner_jid(&alpha)?,
+                Some(old.clone()),
+                "a failed offline owner change must not persist the new owner"
+            );
+            assert!(
+                store
+                    .list_audit(Some(&alpha), 100)?
+                    .iter()
+                    .all(|row| !(row.action == "owner_change" && row.decision == "allow")),
+                "a failed offline owner change must leave no allow audit row"
+            );
+        }
+        set_audit_insert_failure(&db_path, false)?;
+        let change = OfflineOwnerChange::begin(&cfg.data_dir)?;
+        change.set_owner(&alpha, &next, &Confirmation::InteractiveLocal)?;
+        drop(change);
+        let store = Store::open(&db_path)?;
+        assert_eq!(store.owner_jid(&alpha)?, Some(next.clone()));
+        let rows = store.list_audit(Some(&alpha), 100)?;
+        let allow_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.action == "owner_change" && row.decision == "allow")
+            .collect();
+        assert_eq!(allow_rows.len(), 1, "the retry must write one allow row");
+        assert_eq!(
+            allow_rows[0].target,
+            format!("{} -> {}", old.masked(), next.masked())
+        );
+        assert_eq!(allow_rows[0].caller, "local");
+        assert_eq!(allow_rows[0].result, "done");
+        assert!(!allow_rows[0].content_hash.is_empty());
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn owner_change_survives_a_reconnect_bind_with_the_paired_lid() -> TestResult {
         let (daemon, cfg, id) = daemon_with_session("owner-change-rebind").await?;
