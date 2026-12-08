@@ -1839,13 +1839,13 @@ fn apply_deferred_claim(
             &claim.target_id,
         ))
         && claim.media_payload_hash.as_deref().is_some_and(|hash| {
-        tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM superseded_edit_payloads \
+            tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM superseded_edit_payloads \
              WHERE session = ?1 AND chat_jid = ?2 AND msg_id = ?3 \
                AND edit_ts = ?4 AND payload_hash = ?5)",
-            params![session, chat, claim.target_id, claim.media_order_key, hash],
-            |row| row.get::<_, i64>(0),
-        )
+                params![session, chat, claim.target_id, claim.media_order_key, hash],
+                |row| row.get::<_, i64>(0),
+            )
             .map(|found| found != 0)
             .unwrap_or(false)
         });
@@ -15116,7 +15116,9 @@ mod tests {
                 file_name: None,
             });
             edit.edit_timestamp_ms = Some(200_000);
-            store.upsert_edited_message_snapshot(&session, &edit, None).unwrap();
+            store
+                .upsert_edited_message_snapshot(&session, &edit, None)
+                .unwrap();
         }
         let mut fresh = msg("m1", &chat, &lid, 200, Some("caption"), false);
         fresh.kind = MessageKind::Image;
@@ -15161,7 +15163,9 @@ mod tests {
                 file_name: None,
             });
             edit.edit_timestamp_ms = Some(200_000);
-            store.upsert_edited_message_snapshot(&session, &edit, None).unwrap();
+            store
+                .upsert_edited_message_snapshot(&session, &edit, None)
+                .unwrap();
         }
         let mut retry = msg("m1", &chat, &lid, 200, Some("caption a"), false);
         retry.kind = MessageKind::Image;
@@ -15172,7 +15176,9 @@ mod tests {
             file_name: None,
         });
         retry.edit_timestamp_ms = Some(200_000);
-        store.upsert_edited_message_snapshot(&session, &retry, None).unwrap();
+        store
+            .upsert_edited_message_snapshot(&session, &retry, None)
+            .unwrap();
         let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
         original.sender_alt = Some(lid);
         store.upsert_message(&session, &original).unwrap();
@@ -15210,7 +15216,9 @@ mod tests {
             file_name: None,
         });
         claim.edit_timestamp_ms = Some(200_000);
-        store.upsert_edited_message_snapshot(&session, &claim, None).unwrap();
+        store
+            .upsert_edited_message_snapshot(&session, &claim, None)
+            .unwrap();
         for mime in ["image/png", "image/gif"] {
             let mut edit = msg("m1", &lid, &lid, 200, Some("caption"), false);
             edit.kind = MessageKind::Image;
@@ -15221,7 +15229,9 @@ mod tests {
                 file_name: None,
             });
             edit.edit_timestamp_ms = Some(200_000);
-            store.upsert_edited_message_snapshot(&session, &edit, None).unwrap();
+            store
+                .upsert_edited_message_snapshot(&session, &edit, None)
+                .unwrap();
         }
         let mut trigger = msg("in2", &lid, &lid, 400, Some("trigger"), false);
         trigger.sender_alt = Some(pn.clone());
