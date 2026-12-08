@@ -893,34 +893,59 @@ fn canonical_chat_conn(conn: &Connection, session: &str, chat: &Jid) -> Jid {
     }
 }
 
-/// Every identity form the store knows for one JID: the JID
-/// itself, plus the phone number form when it is a LID with a
-/// recorded pairing, or every recorded LID form when it is a
-/// phone number. This is the same pairing knowledge the thread
-/// merge uses, so an author known under both forms matches in
-/// either, and a form with no recorded pairing matches only
-/// itself.
+/// The account level form of one JID: a phone number or LID
+/// sender can arrive qualified with a linked device component
+/// (`user:device@domain`), and the device is not part of the
+/// author identity, so it is stripped before any comparison
+/// or pairing lookup, exactly as the owner check strips it.
+/// Other JID kinds carry no device component and stand as
+/// they are.
+fn account_form(jid: &Jid) -> String {
+    match jid.kind() {
+        JidKind::User | JidKind::Lid => {
+            let account = jid.user_part().split(':').next().unwrap_or("");
+            let domain = jid.as_str().split('@').nth(1).unwrap_or("");
+            format!("{account}@{domain}")
+        }
+        _ => jid.as_str().to_owned(),
+    }
+}
+
+/// Every identity form the store knows for one JID: its
+/// account level form, plus the phone number form when it is
+/// a LID with a recorded pairing, or every recorded LID form
+/// when it is a phone number. This is the same pairing
+/// knowledge the thread merge uses, so an author known under
+/// both forms matches in either, and a form with no recorded
+/// pairing matches only itself.
 fn identity_forms(conn: &Connection, session: &str, jid: &Jid) -> Vec<String> {
-    let mut forms = vec![jid.as_str().to_owned()];
+    let account = account_form(jid);
+    let mut forms = vec![account.clone()];
     match jid.kind() {
         JidKind::Lid => {
             if let Ok(pn) = conn.query_row(
                 "SELECT pn FROM lid_pn_map WHERE session = ?1 AND lid = ?2",
-                params![session, jid.as_str()],
+                params![session, account],
                 |row| row.get::<_, String>(0),
             ) {
-                forms.push(pn);
+                forms.push(match Jid::parse(&pn) {
+                    Ok(parsed) => account_form(&parsed),
+                    Err(_) => pn,
+                });
             }
         }
         JidKind::User => {
             if let Ok(mut stmt) =
                 conn.prepare("SELECT lid FROM lid_pn_map WHERE session = ?1 AND pn = ?2")
             {
-                if let Ok(rows) = stmt.query_map(params![session, jid.as_str()], |row| {
+                if let Ok(rows) = stmt.query_map(params![session, account], |row| {
                     row.get::<_, String>(0)
                 }) {
                     for lid in rows.flatten() {
-                        forms.push(lid);
+                        forms.push(match Jid::parse(&lid) {
+                            Ok(parsed) => account_form(&parsed),
+                            Err(_) => lid,
+                        });
                     }
                 }
             }
@@ -979,12 +1004,17 @@ fn edit_refused_for_author(
     candidate_ids: &[&str],
     author: &EditAuthor,
 ) -> Result<bool, StoreError> {
+    use rusqlite::OptionalExtension;
     let mut seen: Vec<&str> = Vec::new();
     for id in candidate_ids {
         if seen.contains(id) {
             continue;
         }
         seen.push(id);
+        // Only a genuinely absent row skips the check: a row
+        // whose author metadata cannot decode propagates the
+        // error, so no caller writes or publishes an edit it
+        // could not authorize.
         let stored: Option<(String, i64)> = conn
             .query_row(
                 "SELECT sender_jid, is_from_me FROM messages \
@@ -992,7 +1022,7 @@ fn edit_refused_for_author(
                 params![session, chat, id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .ok();
+            .optional()?;
         if let Some((sender, from_me)) = stored {
             if !edit_author_matches(conn, session, &sender, from_me != 0, author) {
                 return Ok(true);
@@ -6412,9 +6442,29 @@ impl Store {
                     .ok(),
                 None => None,
             };
-            let mut candidates: Vec<&str> = vec![original_id.0.as_str(), target.0.as_str()];
-            if let Some(alias_target) = alias_target.as_deref() {
-                candidates.push(alias_target);
+            // One shape is authorized against the literal row
+            // alone: an exact retry whose recorded edit alias
+            // names the literal address, even though that
+            // address has since become an alias for another
+            // row. The duplicate branch below short-circuits
+            // such a retry to recovering the literal row only
+            // and writes nothing, so refusing it for the alias
+            // target's author would strand its pending
+            // announcement without protecting any write. Every
+            // other shape is checked against every row it
+            // names, as above.
+            let literal_retry = edit_id.is_some_and(|id| id != original_id)
+                && target != original_id
+                && alias_target.as_deref() == Some(original_id.0.as_str());
+            let mut candidates: Vec<&str> = if literal_retry {
+                vec![original_id.0.as_str()]
+            } else {
+                vec![original_id.0.as_str(), target.0.as_str()]
+            };
+            if !literal_retry {
+                if let Some(alias_target) = alias_target.as_deref() {
+                    candidates.push(alias_target);
+                }
             }
             if edit_refused_for_author(&tx, session.as_str(), chat.as_str(), &candidates, author)? {
                 return Ok((EditOutcome::Refused, None, 0));
