@@ -1967,13 +1967,17 @@ impl Daemon {
                 dir.display()
             )));
         }
-        // The row is daemon level (empty session, the removed id
-        // as target): a successor session reusing the id purges
-        // every audit row keyed to it on removal, and that must
-        // not erase the predecessor's cleanup record. The store
-        // audit query shows this row only to admin and local
-        // callers and to the removed id's own scoped listing, so
-        // unrelated session tokens cannot read it.
+        // The row is keyed to a retained-dir pseudo session
+        // naming the removed id, never to the id itself and never
+        // to the empty daemon-level key: a successor session
+        // reusing the id purges every audit row keyed to it on
+        // removal, and that must not erase the predecessor's
+        // cleanup record, while an older daemon rolled back onto
+        // this data directory includes empty-key rows in every
+        // scoped listing and must not disclose this one to
+        // unrelated session tokens. The store audit query shows
+        // the row only to admin and local callers and to the
+        // removed id's own scoped listing.
         let mut entry = Self::allow_audit_entry(
             caller,
             id,
@@ -1983,7 +1987,7 @@ impl Daemon {
             "retained_dir_delete",
             None,
         );
-        entry.session = String::new();
+        entry.session = format!("retained-dir:{}", id.as_str());
         self.store.append_audit(&entry)?;
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => {}
@@ -11659,10 +11663,10 @@ mod tests {
             rows.iter().any(|row| {
                 row.action == "session_remove_retained_dir"
                     && row.decision == "allow"
-                    && row.session.is_empty()
+                    && row.session == format!("retained-dir:{}", id.as_str())
                     && row.target == id.as_str()
             }),
-            "the retained directory deletion must leave a daemon-level audit row: {rows:?}"
+            "the retained directory deletion must leave its audit row: {rows:?}"
         );
         // A successor session reusing the id purges audit rows
         // keyed to the id when it is removed; the daemon-level
