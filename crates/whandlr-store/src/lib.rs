@@ -7436,7 +7436,7 @@ impl Store {
                     session.as_str(),
                     chat_jid.as_str(),
                     &edit_id.0,
-                    Some(&author),
+                    Some(&EditAuthor::from_message(msg)),
                 )?;
             }
         }
