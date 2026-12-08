@@ -1114,6 +1114,51 @@ fn open_lock_file_readonly_guarded(path: &Path) -> std::io::Result<std::fs::File
     Ok(file)
 }
 
+/// Refuse recursive deletion of a directory that is, or
+/// contains, a mount point: remove_dir_all would cross into the
+/// mounted filesystem, including a same-filesystem bind mount
+/// that device checks cannot see. Linux reads the mount table;
+/// other platforms have no equivalent unprivileged check here.
+fn reject_mount_points(dir: &Path) -> Result<(), SessionError> {
+    #[cfg(target_os = "linux")]
+    {
+        let canonical = match std::fs::canonicalize(dir) {
+            Ok(path) => path,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                return Err(SessionError::Validation(format!(
+                    "session directory {}: {err}",
+                    dir.display()
+                )))
+            }
+        };
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|err| {
+            SessionError::Validation(format!("mount table lookup: {err}"))
+        })?;
+        for line in mountinfo.lines() {
+            let Some(mount_point) = line.split_whitespace().nth(4) else {
+                continue;
+            };
+            let unescaped = mount_point
+                .replace("\\040", " ")
+                .replace("\\011", "\t")
+                .replace("\\012", "\n")
+                .replace("\\134", "\\");
+            if Path::new(&unescaped).starts_with(&canonical) {
+                return Err(SessionError::Validation(format!(
+                    "session directory {} contains a mount point at {unescaped}; refusing recursive deletion across it",
+                    dir.display()
+                )));
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
 /// Sync a directory entry to stable storage, so a purge record
 /// or a directory removal survives power loss in the order the
 /// purge flow establishes.
@@ -2389,6 +2434,7 @@ impl Daemon {
                 dir.display()
             )));
         }
+        reject_mount_points(&dir)?;
         // Record the purge outside the directory before probing
         // the lock or deleting anything, and abort if the record
         // cannot be written: actors acquiring the lock after the
@@ -2599,7 +2645,10 @@ impl Daemon {
             let session_dir = self.session_dir(id);
             let removal = match std::fs::symlink_metadata(&session_dir) {
                 Ok(meta) if meta.file_type().is_symlink() => std::fs::remove_file(&session_dir),
-                _ => std::fs::remove_dir_all(&session_dir),
+                _ => match reject_mount_points(&session_dir) {
+                    Ok(()) => std::fs::remove_dir_all(&session_dir),
+                    Err(err) => return Err(err),
+                },
             };
             match removal {
                 Ok(()) => {}
