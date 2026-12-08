@@ -695,6 +695,17 @@ fn persist_incoming_message_impl(
                 // returns, as before: the edit entry points do
                 // not return the chat the persist saw, so the
                 // same window stays open for edits until they do.
+                // An edit over a fallback row whose authorship
+                // the original has not arbitrated yet is stored
+                // but held unpublished: the row may be a
+                // non-author forgery claiming the target id, and
+                // the original's arrival publishes the outcome.
+                if snapshot
+                    .as_ref()
+                    .is_some_and(|stored| stored.author_unproven)
+                {
+                    return Ok(None);
+                }
                 let chat = store.canonical_chat(session, &message.chat_jid);
                 return Ok(match snapshot {
                     Some(stored) => Some((
@@ -716,10 +727,14 @@ fn persist_incoming_message_impl(
             // and the redelivery publishes exactly that stored
             // content, never the redelivered body.
             whandlr_store::EditOutcome::Stale => return Ok(None),
-            // A non-author edit is refused whole: nothing was
+            // A non-author edit is refused whole: no body was
             // stored, nothing is published, and the fallback
             // below must not store the forged body under the
-            // target id either.
+            // target id either. The pairing the delivery carries
+            // was still learned above: it is server stamped
+            // identity information, and learning it before the
+            // check is what lets the check judge both identity
+            // forms and the merged thread.
             whandlr_store::EditOutcome::Refused => {
                 tracing::warn!(
                     session = %session,
@@ -729,6 +744,15 @@ fn persist_incoming_message_impl(
                 return Ok(None);
             }
             whandlr_store::EditOutcome::Duplicate => {
+                // A recovered announcement for a row whose
+                // authorship is still unproven stays held, as on
+                // the applied path above.
+                if snapshot
+                    .as_ref()
+                    .is_some_and(|stored| stored.author_unproven)
+                {
+                    return Ok(None);
+                }
                 // The chat is looked up after the edit's persist
                 // returns, as on the applied path above.
                 let chat = store.canonical_chat(session, &message.chat_jid);
@@ -763,6 +787,18 @@ fn persist_incoming_message_impl(
             )
         };
         if stored {
+            // A fallback row the original has not arbitrated
+            // yet is stored under the edit sender but held
+            // unpublished, as on the applied path above: the
+            // original's arrival publishes the edited body when
+            // it confirms the author, or itself as the
+            // correction when it displaces a forgery.
+            if snapshot
+                .as_ref()
+                .is_some_and(|row| row.author_unproven)
+            {
+                return Ok(None);
+            }
             // The chat is looked up after the edit's persist
             // returns, as before: the edit entry points do not
             // return the chat the persist saw, so the same
@@ -4827,9 +4863,11 @@ mod tests {
             edit_of: Some(MessageId("m9".to_owned())),
             edit_timestamp_ms: None,
         };
+        // Stored under the target id, but held unpublished
+        // until the original arbitrates the authorship.
         assert!(persist_incoming_message(&store, &id, &edit)
             .unwrap()
-            .is_some());
+            .is_none());
         let fetched = store
             .get_message(&id, &chat, &MessageId("m9".to_owned()))
             .unwrap()
