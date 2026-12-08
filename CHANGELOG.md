@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ fix the owner prompt job-control tests forking the multithreaded test process and running the prompt reader without exec, which could hang or flake on state held by other test threads: the session leader and the reader now run in fresh execed helper processes, with the same stop, resume, and cancel assertions
 + fix the offline-owner tests depending on hard-coded TCP port 9 being dead: they now reserve an ephemeral port without listening on it and use that closed port as the unreachable daemon endpoint
 + fix the adversarial store test for a displaced legacy media edit seeding the post-migration state by hand, so it could pass even if the migration backfilled the legacy key wrongly: the fixture now seeds only the pre-upgrade rows and exercises the real migration and GIF displacement
 + fix a Ctrl-C while the `session owner-set` prompt header was printing to a stalled stdout killing the process before any audit row was written: the header now prints under the same SIGINT guard as the confirmation prompt, so the interrupted attempt is cancelled and a denial is attempted
