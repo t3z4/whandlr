@@ -312,12 +312,11 @@ fn owner_set_interrupt_audits_through_the_cli() {
     drop(store);
 }
 
-/// A forked test child plus the parent ends of its terminal and
-/// stdout pipe, cleaned up on drop like `PtyChild`.
+/// A forked test child plus the master end of its terminal,
+/// cleaned up on drop like `PtyChild`.
 struct BlockedStdoutChild {
     pid: libc::pid_t,
     master: libc::c_int,
-    stdout_read: libc::c_int,
     reaped: bool,
 }
 
@@ -325,7 +324,6 @@ impl Drop for BlockedStdoutChild {
     fn drop(&mut self) {
         unsafe {
             libc::close(self.master);
-            libc::close(self.stdout_read);
             if !self.reaped {
                 libc::kill(self.pid, libc::SIGKILL);
                 libc::waitpid(self.pid, std::ptr::null_mut(), 0);
@@ -335,7 +333,7 @@ impl Drop for BlockedStdoutChild {
 }
 
 /// Whether some thread of the child is blocked in `write(1, ..)`:
-/// the header write to the full stdout pipe. Linux exposes the
+/// the header write to the full terminal. Linux exposes the
 /// in-flight syscall per thread under /proc; elsewhere there is
 /// no such probe and the caller falls back to a settle wait.
 #[cfg(target_os = "linux")]
@@ -365,7 +363,7 @@ fn child_blocked_writing_stdout(_pid: libc::pid_t) -> bool {
 #[test]
 fn owner_set_interrupt_during_blocked_header_write_audits_through_the_cli() {
     // The prompt header prints before the confirmation line is
-    // read. With stdout a full pipe the header write blocks; a
+    // read. With the terminal output queue full the header write blocks; a
     // Ctrl-C there must still cancel with a denial audit row
     // instead of killing the process unaudited, so the SIGINT
     // guard has to cover the header write itself.
@@ -395,47 +393,38 @@ fn owner_set_interrupt_during_blocked_header_write_audits_through_the_cli() {
         0,
         "creating the test pty failed"
     );
-    let mut pipe_fds = [0; 2];
+    // Fill the terminal output queue completely so the
+    // child's first stdout write blocks: stdout is the
+    // terminal itself, so the header line flushes on its
+    // newline instead of staying in a block buffer the way a
+    // pipe would. Write to the slave nonblocking until the
+    // queue refuses more; the master is never drained.
+    let flags = unsafe { libc::fcntl(slave, libc::F_GETFL) };
+    assert!(flags >= 0, "reading the terminal flags failed");
     assert_eq!(
-        unsafe { libc::pipe(pipe_fds.as_mut_ptr()) },
+        unsafe { libc::fcntl(slave, libc::F_SETFL, flags | libc::O_NONBLOCK) },
         0,
-        "creating the stdout pipe failed"
-    );
-    let [stdout_read, stdout_write] = pipe_fds;
-    // Fill the pipe completely so the child's first stdout
-    // write blocks: shrink it to one page where the platform
-    // allows, then write nonblocking until it refuses more.
-    #[cfg(target_os = "linux")]
-    unsafe {
-        libc::fcntl(stdout_write, libc::F_SETPIPE_SZ, 4096);
-    }
-    let flags = unsafe { libc::fcntl(stdout_write, libc::F_GETFL) };
-    assert!(flags >= 0, "reading the pipe flags failed");
-    assert_eq!(
-        unsafe { libc::fcntl(stdout_write, libc::F_SETFL, flags | libc::O_NONBLOCK) },
-        0,
-        "setting the pipe nonblocking failed"
+        "setting the terminal nonblocking failed"
     );
     let filler = [b'x'; 4096];
     loop {
-        let written =
-            unsafe { libc::write(stdout_write, filler.as_ptr().cast(), filler.len()) };
+        let written = unsafe { libc::write(slave, filler.as_ptr().cast(), filler.len()) };
         if written < 0 {
             assert_eq!(
                 std::io::Error::last_os_error().kind(),
                 std::io::ErrorKind::WouldBlock,
-                "filling the stdout pipe failed"
+                "filling the terminal output queue failed"
             );
             break;
         }
     }
-    // The child inherits the file status flags, so the write
-    // end goes back to blocking before the fork: its header
-    // write must stall in the kernel, not fail with EAGAIN.
+    // The child inherits the file status flags, so the slave
+    // goes back to blocking before the fork: its header write
+    // must stall in the kernel, not fail with EAGAIN.
     assert_eq!(
-        unsafe { libc::fcntl(stdout_write, libc::F_SETFL, flags) },
+        unsafe { libc::fcntl(slave, libc::F_SETFL, flags) },
         0,
-        "restoring the pipe flags failed"
+        "restoring the terminal flags failed"
     );
     let args: Vec<std::ffi::CString> = [
         env!("CARGO_BIN_EXE_whandlr").to_string(),
@@ -457,12 +446,10 @@ fn owner_set_interrupt_during_blocked_header_write_audits_through_the_cli() {
         unsafe {
             libc::setsid();
             libc::dup2(slave, libc::STDIN_FILENO);
-            libc::dup2(stdout_write, libc::STDOUT_FILENO);
+            libc::dup2(slave, libc::STDOUT_FILENO);
             libc::dup2(slave, libc::STDERR_FILENO);
             libc::close(master);
             libc::close(slave);
-            libc::close(stdout_read);
-            libc::close(stdout_write);
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = libc::SIG_DFL;
             libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
@@ -475,19 +462,17 @@ fn owner_set_interrupt_during_blocked_header_write_audits_through_the_cli() {
     }
     unsafe {
         libc::close(slave);
-        libc::close(stdout_write);
     }
     let mut child = BlockedStdoutChild {
         pid,
         master,
-        stdout_read,
         reaped: false,
     };
     // Wait until the header write is actually blocked, so the
     // signal lands inside it and not during startup: on Linux
     // the in-flight write syscall is the proof; elsewhere a
     // settle wait plus a still-running child is the closest
-    // probe. The stdout pipe is never drained.
+    // probe. The terminal output queue is never drained.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut blocked = false;
     while std::time::Instant::now() <= deadline {
