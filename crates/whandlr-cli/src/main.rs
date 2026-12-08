@@ -7462,6 +7462,96 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn token_create_rolls_back_when_the_audit_insert_fails() -> TestResult {
+        // The CLI mint and its token_create audit row must commit
+        // together, like the daemon mint: when the audit insert
+        // fails, no token row may persist and the mint must error
+        // instead of printing a usable credential with no row.
+        let dir = guard_temp_dir("token-create-audit-failure");
+        let sid = SessionId::new("token-audit-fail").map_err(bx)?;
+        let db_path = dir.join("whandlr.db");
+        {
+            let store = Store::open(&db_path).map_err(bx)?;
+            store.register_session(&sid, false).map_err(bx)?;
+        }
+        let conn = rusqlite::Connection::open(&db_path).map_err(bx)?;
+        conn.execute_batch(
+            "CREATE TRIGGER fail_audit_insert \
+             BEFORE INSERT ON audit \
+             BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END",
+        )
+        .map_err(bx)?;
+        let cli = Cli {
+            json: false,
+            data_dir: Some(dir.clone()),
+            api_url: None,
+            token: None,
+            command: None,
+        };
+        for action in [
+            TokenCommand::Create {
+                scope: TokenScope::Admin,
+                session: None,
+                save_cli: false,
+            },
+            TokenCommand::Create {
+                scope: TokenScope::Session,
+                session: Some(sid.as_str().to_owned()),
+                save_cli: false,
+            },
+        ] {
+            let result = cmd_token(&cli, &action);
+            assert!(
+                result.is_err(),
+                "a failed audit write must fail the CLI mint: {result:?}"
+            );
+        }
+        let token_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tokens", [], |row| row.get(0))
+            .map_err(bx)?;
+        assert_eq!(token_rows, 0, "a failed audit write must leave no token row");
+        conn.execute_batch("DROP TRIGGER fail_audit_insert")
+            .map_err(bx)?;
+        drop(conn);
+        // Once the audit table accepts rows again, both scopes mint
+        // and each writes exactly one token_create row.
+        for action in [
+            TokenCommand::Create {
+                scope: TokenScope::Admin,
+                session: None,
+                save_cli: false,
+            },
+            TokenCommand::Create {
+                scope: TokenScope::Session,
+                session: Some(sid.as_str().to_owned()),
+                save_cli: false,
+            },
+        ] {
+            cmd_token(&cli, &action).map_err(bx)?;
+        }
+        let store = Store::open(&db_path).map_err(bx)?;
+        let rows: Vec<_> = store
+            .list_audit(None, 100)
+            .map_err(bx)?
+            .into_iter()
+            .filter(|row| row.action == "token_create")
+            .collect();
+        assert_eq!(rows.len(), 2, "each retried mint writes one audit row");
+        assert!(rows.iter().all(|row| row.caller == "local"
+            && row.decision == "allow"
+            && row.result == "done"
+            && !row.content_hash.is_empty()));
+        assert!(rows
+            .iter()
+            .any(|row| row.target == "admin" && row.session.is_empty()));
+        assert!(rows
+            .iter()
+            .any(|row| row.target == "session" && row.session == sid.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn cli_token_file_write_race_with_a_hardlink_swapper_never_touches_the_victim() {
