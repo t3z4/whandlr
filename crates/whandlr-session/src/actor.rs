@@ -526,6 +526,12 @@ pub fn merge_seq(persisted: u64, memory: u64) -> u64 {
     persisted.max(memory)
 }
 
+/// What the persist step hands the publisher: the message to
+/// publish, the stored row it came from when known, that row's
+/// publication-mark sequence, and the chat the row is filed
+/// under, as `persist_incoming_message` documents.
+type PersistedMessage = (NormalizedMessage, Option<MessageId>, i64, Jid);
+
 /// Persist one incoming message with the edit routing applied:
 /// a delivery carrying an edit signal is an edit of a stored
 /// message, not a new message, so it is routed to `apply_edit` so
@@ -588,7 +594,7 @@ fn persist_incoming_message(
     store: &Store,
     session: &SessionId,
     message: &NormalizedMessage,
-) -> Result<Option<(NormalizedMessage, Option<MessageId>, i64, Jid)>, whandlr_store::StoreError> {
+) -> Result<Option<PersistedMessage>, whandlr_store::StoreError> {
     persist_incoming_message_impl(store, session, message, true)
 }
 
@@ -611,7 +617,7 @@ fn persist_incoming_message_impl(
     session: &SessionId,
     message: &NormalizedMessage,
     want_snapshot: bool,
-) -> Result<Option<(NormalizedMessage, Option<MessageId>, i64, Jid)>, whandlr_store::StoreError> {
+) -> Result<Option<PersistedMessage>, whandlr_store::StoreError> {
     if let Some(edit_of) = &message.edit_of {
         let body = match message.body.as_deref() {
             Some(body) => body,
