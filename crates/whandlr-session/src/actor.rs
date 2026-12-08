@@ -581,14 +581,13 @@ type PersistedMessage = (NormalizedMessage, Option<MessageId>, i64, Jid);
 /// cleared by this event's ack. It is 0 on the persist only
 /// route, which publishes nothing and clears nothing. The fourth
 /// element is the chat the row is filed under as the persist's
-/// own transaction left it, for a plain delivery: the caller
-/// binds its clear to it instead of looking the canonical chat
-/// up again after the persist returns, where a pairing learned
-/// in between would redirect the clear onto a row the persist
-/// never saw. An edit delivery still reports the canonical chat
-/// looked up after its persist returns, as before: the edit
-/// entry points do not return it, so the same window stays open
-/// for edits until they do. On the persist only route the fourth
+/// own transaction left it, for a plain delivery and an edit
+/// delivery alike: the caller binds its event and its clear to
+/// it instead of looking the canonical chat up again after the
+/// persist returns, where a pairing learned in between would
+/// redirect them onto a row the persist never saw, and the
+/// published event would name a different thread than the
+/// snapshot it announces. On the persist only route the fourth
 /// element is the delivery chat, which no caller uses.
 fn persist_incoming_message(
     store: &Store,
@@ -647,8 +646,8 @@ fn persist_incoming_message_impl(
         // event announces those, not the form the delivery
         // arrived in, and never a later edit's content picked up
         // by a separate read.
-        let (outcome, snapshot, seq) = if want_snapshot {
-            store.apply_edit_delivery_snapshot(
+        let (outcome, snapshot, seq, chat) = if want_snapshot {
+            store.apply_edit_delivery_snapshot_with_canonical_chat(
                 session,
                 &message.chat_jid,
                 edit_of,
@@ -672,6 +671,7 @@ fn persist_incoming_message_impl(
                 )?,
                 None,
                 0,
+                message.chat_jid.clone(),
             )
         };
         match outcome {
@@ -680,11 +680,9 @@ fn persist_incoming_message_impl(
                 // the delivery itself stands in; that route
                 // publishes nothing, so the value is discarded,
                 // and no row id is known to return with it. The
-                // chat is looked up after the edit's persist
-                // returns, as before: the edit entry points do
-                // not return the chat the persist saw, so the
-                // same window stays open for edits until they do.
-                let chat = store.canonical_chat(session, &message.chat_jid);
+                // chat came back with the snapshot from the
+                // edit's own transaction, so the event names
+                // the thread the snapshot was read under.
                 return Ok(match snapshot {
                     Some(stored) => Some((
                         event_message(message, &stored),
@@ -706,9 +704,9 @@ fn persist_incoming_message_impl(
             // content, never the redelivered body.
             whandlr_store::EditOutcome::Stale => return Ok(None),
             whandlr_store::EditOutcome::Duplicate => {
-                // The chat is looked up after the edit's persist
-                // returns, as on the applied path above.
-                let chat = store.canonical_chat(session, &message.chat_jid);
+                // The chat came back with the recovered
+                // snapshot from the same transaction that read
+                // it, as on the applied path above.
                 return Ok(snapshot.map(|stored| {
                     (
                         event_message(message, &stored),
@@ -730,21 +728,20 @@ fn persist_incoming_message_impl(
         // row as its transaction left it: a refusal (a newer edit
         // landed in between, or this edit already landed)
         // publishes nothing, exactly like the stale path above.
-        let (stored, snapshot, seq) = if want_snapshot {
-            store.upsert_edited_message_snapshot(session, &fallback, edit_id)?
+        let (stored, snapshot, seq, chat) = if want_snapshot {
+            store.upsert_edited_message_snapshot_with_canonical_chat(session, &fallback, edit_id)?
         } else {
             (
                 store.upsert_edited_message(session, &fallback, edit_id)?,
                 None,
                 0,
+                message.chat_jid.clone(),
             )
         };
         if stored {
-            // The chat is looked up after the edit's persist
-            // returns, as before: the edit entry points do not
-            // return the chat the persist saw, so the same
-            // window stays open for edits until they do.
-            let chat = store.canonical_chat(session, &message.chat_jid);
+            // The chat came back with the snapshot from the
+            // fallback's own transaction, as on the applied
+            // path above.
             return Ok(match snapshot {
                 Some(row) => Some((
                     event_message(message, &row),
