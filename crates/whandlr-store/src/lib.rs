@@ -4854,6 +4854,29 @@ impl Store {
         msg: &NormalizedMessage,
         edit_id: Option<&MessageId>,
     ) -> Result<(bool, Option<EditSnapshot>, i64), StoreError> {
+        let (stored, snapshot, seq, _) =
+            self.upsert_edited_message_inner(session, msg, edit_id, true)?;
+        Ok((stored, snapshot, seq))
+    }
+
+    /// `upsert_edited_message_snapshot` with the chat the row
+    /// is filed under as this call's transaction left it: the
+    /// canonical form of the delivery chat, resolved inside
+    /// this call's transaction after the pairings the delivery
+    /// teaches are staged, so it is the chat the snapshot was
+    /// read under. The publisher binds its event and its clear
+    /// to it instead of looking the canonical chat up again
+    /// after the persist returns: a pairing learned by another
+    /// delivery in between would redirect that lookup onto a
+    /// thread this persist never saw. The fourth element is
+    /// that chat; the first three are as
+    /// `upsert_edited_message_snapshot`.
+    pub fn upsert_edited_message_snapshot_with_canonical_chat(
+        &self,
+        session: &SessionId,
+        msg: &NormalizedMessage,
+        edit_id: Option<&MessageId>,
+    ) -> Result<(bool, Option<EditSnapshot>, i64, Jid), StoreError> {
         self.upsert_edited_message_inner(session, msg, edit_id, true)
     }
 
@@ -4863,7 +4886,7 @@ impl Store {
         msg: &NormalizedMessage,
         edit_id: Option<&MessageId>,
         want_snapshot: bool,
-    ) -> Result<(bool, Option<EditSnapshot>, i64), StoreError> {
+    ) -> Result<(bool, Option<EditSnapshot>, i64, Jid), StoreError> {
         let media_json = match &msg.media {
             Some(media) => Some(serde_json::to_string(media)?),
             None => None,
@@ -4985,7 +5008,7 @@ impl Store {
                             None => false,
                         };
                     if !demotable {
-                        return Ok((false, None, 0));
+                        return Ok((false, None, 0, chat_jid.clone()));
                     }
                 }
             }
@@ -5013,7 +5036,7 @@ impl Store {
                         .ok();
                     if let Some((alias_unproven, alias_confirmed)) = alias_flags {
                         if alias_unproven != 0 && alias_confirmed == 0 {
-                            return Ok((false, None, 0));
+                            return Ok((false, None, 0, chat_jid.clone()));
                         }
                     }
                 }
@@ -5067,7 +5090,7 @@ impl Store {
                             None => false,
                         };
                     if !unproven {
-                        return Ok((false, None, 0));
+                        return Ok((false, None, 0, chat_jid.clone()));
                     }
                     carried_alias = true;
                 }
@@ -5162,7 +5185,7 @@ impl Store {
             // below, where a bodyless stored row would
             // otherwise compare equal (None == None).
             if carried_alias && msg.body.is_none() {
-                return Ok((false, None, 0));
+                return Ok((false, None, 0, chat_jid.clone()));
             }
             // The unproven carried alias falls through to here:
             // a delivery whose body already equals the stored
@@ -5196,7 +5219,7 @@ impl Store {
                     )?;
                 }
                 tx.commit()?;
-                return Ok((false, None, 0));
+                return Ok((false, None, 0, chat_jid.clone()));
             }
             // A carried alias whose body a merge recorded as
             // superseded at the stored key was already
@@ -5224,7 +5247,7 @@ impl Store {
                 )? != 0
             {
                 tx.commit()?;
-                return Ok((false, None, 0));
+                return Ok((false, None, 0, chat_jid.clone()));
             }
             // A carried alias delivering a payload a merge or a
             // later edit discarded at the stored key is a replay
@@ -5256,7 +5279,7 @@ impl Store {
                 };
             if carried_payload_discarded {
                 tx.commit()?;
-                return Ok((false, None, 0));
+                return Ok((false, None, 0, chat_jid.clone()));
             }
             // The same exact replay rules the normal edit path
             // applies: a delivery with no distinct edit id whose
@@ -5519,7 +5542,7 @@ impl Store {
                 )?;
                 tx.commit()?;
             }
-            return Ok((false, None, 0));
+            return Ok((false, None, 0, chat_jid.clone()));
         }
         if target_exists {
             if stale_edit {
@@ -6053,7 +6076,7 @@ impl Store {
             seq
         };
         tx.commit()?;
-        Ok((!stale_edit, snapshot, seq))
+        Ok((!stale_edit, snapshot, seq, chat_jid))
     }
 
     /// Apply a successful edit to a stored message. The body is
@@ -6111,7 +6134,7 @@ impl Store {
         media_update: Option<(MessageKind, Option<&MediaMeta>)>,
         delivery_aware: bool,
         want_snapshot: bool,
-    ) -> Result<(EditOutcome, Option<EditSnapshot>, i64), StoreError> {
+    ) -> Result<(EditOutcome, Option<EditSnapshot>, i64, Jid), StoreError> {
         // The media an applied edit carries, serialized before the
         // transaction opens: an edit delivery that describes the
         // edited message's media (a caption edit of a media message
@@ -6145,16 +6168,19 @@ impl Store {
                 media_json.as_ref().and_then(|json| json.as_deref()),
             )
         });
-        let resolved = self.canonical_chat(session, chat);
-        let chat = &resolved;
         let conn = self.lock();
-        let canonical = resolve_alias(&conn, session, chat, original_id)?;
-        let target = canonical.as_ref().unwrap_or(original_id);
-        // The alias decision below reads inside the transaction
-        // that applies the edit, so a second handle cannot
-        // change the alias or the row between the decision and
-        // the write it governs.
+        // The canonical chat, the alias decision, and the write
+        // below all read inside the one transaction that
+        // applies the edit, so a second handle cannot learn a
+        // pairing or change the alias or the row between the
+        // resolution and the write it governs, and the chat
+        // returned with the snapshot is the chat that
+        // transaction filed the row under.
         let tx = conn.unchecked_transaction()?;
+        let resolved = canonical_chat_conn(&tx, session.as_str(), chat);
+        let chat = &resolved;
+        let canonical = resolve_alias(&tx, session, chat, original_id)?;
+        let target = canonical.as_ref().unwrap_or(original_id);
         // An edit id equal to the target itself is not a
         // distinct edit id: the same id form carries the target
         // id, and treating it as distinct would let it bypass
@@ -6356,7 +6382,7 @@ impl Store {
                         let (recovery, seq) =
                             duplicate_recovery(&tx, session, chat, original_id, want_snapshot)?;
                         tx.commit()?;
-                        return Ok((EditOutcome::Duplicate, recovery, seq));
+                        return Ok((EditOutcome::Duplicate, recovery, seq, chat.clone()));
                     }
                 }
             }
@@ -6487,7 +6513,7 @@ impl Store {
                         } else {
                             (None, 0)
                         };
-                        return Ok((EditOutcome::Duplicate, recovery, seq));
+                        return Ok((EditOutcome::Duplicate, recovery, seq, chat.clone()));
                     }
                     carried_alias = true;
                 }
@@ -6536,7 +6562,7 @@ impl Store {
         let Some((stored_edit_ts, stored_body, stored_kind, stored_media_json, stored_edited)) =
             stored_row
         else {
-            return Ok((EditOutcome::Missing, None, 0));
+            return Ok((EditOutcome::Missing, None, 0, chat.clone()));
         };
         // The unproven carried alias falls through to here: a
         // delivery whose body already equals the stored body is
@@ -6584,7 +6610,7 @@ impl Store {
             }
             let (recovery, seq) = duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
             tx.commit()?;
-            return Ok((EditOutcome::Duplicate, recovery, seq));
+            return Ok((EditOutcome::Duplicate, recovery, seq, chat.clone()));
         }
         // The payload identity of the delivery that produced the
         // stored state, and the key that delivery was accepted
@@ -6733,7 +6759,7 @@ impl Store {
                         let (recovery, seq) =
                             duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
                         tx.commit()?;
-                        return Ok((EditOutcome::Duplicate, recovery, seq));
+                        return Ok((EditOutcome::Duplicate, recovery, seq, chat.clone()));
                     }
                 }
             }
@@ -6772,7 +6798,7 @@ impl Store {
                         let (recovery, seq) =
                             duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
                         tx.commit()?;
-                        return Ok((EditOutcome::Duplicate, recovery, seq));
+                        return Ok((EditOutcome::Duplicate, recovery, seq, chat.clone()));
                     }
                 }
             }
@@ -6809,7 +6835,7 @@ impl Store {
                         let (recovery, seq) =
                             duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
                         tx.commit()?;
-                        return Ok((EditOutcome::Duplicate, recovery, seq));
+                        return Ok((EditOutcome::Duplicate, recovery, seq, chat.clone()));
                     }
                 }
             }
@@ -6877,7 +6903,7 @@ impl Store {
                         let (recovery, seq) =
                             duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
                         tx.commit()?;
-                        return Ok((EditOutcome::Duplicate, recovery, seq));
+                        return Ok((EditOutcome::Duplicate, recovery, seq, chat.clone()));
                     }
                 }
             }
@@ -6925,7 +6951,7 @@ impl Store {
                         let (recovery, seq) =
                             duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
                         tx.commit()?;
-                        return Ok((EditOutcome::Duplicate, recovery, seq));
+                        return Ok((EditOutcome::Duplicate, recovery, seq, chat.clone()));
                     }
                 }
             }
@@ -7011,7 +7037,7 @@ impl Store {
                     let (recovery, seq) =
                         duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
                     tx.commit()?;
-                    return Ok((EditOutcome::Duplicate, recovery, seq));
+                    return Ok((EditOutcome::Duplicate, recovery, seq, chat.clone()));
                 }
             }
         }
@@ -7097,7 +7123,7 @@ impl Store {
                             let (recovery, seq) =
                                 duplicate_recovery(&tx, session, chat, target, want_snapshot)?;
                             tx.commit()?;
-                            return Ok((EditOutcome::Duplicate, recovery, seq));
+                            return Ok((EditOutcome::Duplicate, recovery, seq, chat.clone()));
                         }
                     }
                 }
@@ -7160,7 +7186,7 @@ impl Store {
                     )?;
                 }
                 tx.commit()?;
-                return Ok((EditOutcome::Stale, None, 0));
+                return Ok((EditOutcome::Stale, None, 0, chat.clone()));
             }
         }
         let applied_edit_ts = match edit_ts {
@@ -7291,7 +7317,7 @@ impl Store {
             }
         };
         if changed == 0 {
-            return Ok((EditOutcome::Missing, None, 0));
+            return Ok((EditOutcome::Missing, None, 0, chat.clone()));
         }
         // A publishing-route edit owes its announcement until
         // the actor publishes it: mark the row, so an
@@ -7544,7 +7570,7 @@ impl Store {
             seq
         };
         tx.commit()?;
-        Ok((EditOutcome::Applied, snapshot, seq))
+        Ok((EditOutcome::Applied, snapshot, seq, chat.clone()))
     }
 
     /// `apply_edit_inner` as a boolean: true when the target is
@@ -7667,6 +7693,45 @@ impl Store {
         kind: MessageKind,
         media: Option<&MediaMeta>,
     ) -> Result<(EditOutcome, Option<EditSnapshot>, i64), StoreError> {
+        let (outcome, snapshot, seq, _) = self.apply_edit_inner(
+            session,
+            chat,
+            original_id,
+            new_body,
+            edit_id,
+            edit_ts,
+            Some((kind, media)),
+            true,
+            true,
+        )?;
+        Ok((outcome, snapshot, seq))
+    }
+
+    /// `apply_edit_delivery_snapshot` with the chat the row
+    /// is filed under as this call's transaction left it: the
+    /// canonical form of the delivery chat, resolved inside
+    /// the transaction that applied or recovered the edit, so
+    /// it is the chat the snapshot was read under. The
+    /// publisher binds its event and its clear to it instead
+    /// of looking the canonical chat up again after the
+    /// persist returns: a pairing learned by another delivery
+    /// in between would redirect that lookup onto a thread
+    /// this persist never saw, and the published event would
+    /// name a different thread than the row it announces.
+    /// The fourth element is that chat; the first three are
+    /// as `apply_edit_delivery_snapshot`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_edit_delivery_snapshot_with_canonical_chat(
+        &self,
+        session: &SessionId,
+        chat: &Jid,
+        original_id: &MessageId,
+        new_body: &str,
+        edit_id: Option<&MessageId>,
+        edit_ts: Option<i64>,
+        kind: MessageKind,
+        media: Option<&MediaMeta>,
+    ) -> Result<(EditOutcome, Option<EditSnapshot>, i64, Jid), StoreError> {
         self.apply_edit_inner(
             session,
             chat,
@@ -19620,6 +19685,122 @@ mod tests {
         assert_eq!(
             chat2, pn,
             "the persist reports the phone number thread once the pairing is known"
+        );
+    }
+
+    // The edit snapshot entry points return the chat the row
+    // is filed under as the same transaction that produced
+    // the snapshot left it, like the plain persist does: the
+    // publisher binds its event and its clear to that chat,
+    // so a pairing learned after the edit commits cannot
+    // redirect them onto a thread the edit never saw, and a
+    // recovered duplicate names the thread its snapshot was
+    // read from. The fallback entry point follows the same
+    // rule.
+    #[test]
+    fn edit_snapshot_and_chat_come_from_one_store_view() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let original = msg("m1", &lid, &lid, 100, Some("original wording"), false);
+        store.upsert_message(&session, &original).unwrap();
+        let (outcome, snapshot, _seq, chat) = store
+            .apply_edit_delivery_snapshot_with_canonical_chat(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "edited wording",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        assert_eq!(
+            snapshot.and_then(|row| row.body).as_deref(),
+            Some("edited wording"),
+            "control: the applied edit returns its stored row"
+        );
+        assert_eq!(
+            chat, lid,
+            "the edit reports the delivery chat while no pairing is known"
+        );
+        // Learn the pairing now: the lookup moves, the chat
+        // the edit reported does not.
+        let mut pair = msg("in3", &lid, &lid, 400, Some("trigger body"), false);
+        pair.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &pair).unwrap();
+        assert_eq!(
+            store.canonical_chat(&session, &lid),
+            pn,
+            "control: the lookup now resolves the lid chat to the phone number thread"
+        );
+        assert_eq!(
+            chat, lid,
+            "the captured chat stays the delivery chat after the pairing is learned"
+        );
+        // The duplicate redelivery recovers the pending row
+        // from the merged thread and reports that thread with
+        // the snapshot it read there.
+        let (outcome, snapshot, _seq, chat) = store
+            .apply_edit_delivery_snapshot_with_canonical_chat(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "edited wording",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        assert_eq!(
+            snapshot.and_then(|row| row.body).as_deref(),
+            Some("edited wording"),
+            "the recovered duplicate returns the stored row"
+        );
+        assert_eq!(
+            chat, pn,
+            "the recovered duplicate reports the thread its snapshot was read from"
+        );
+        // The fallback for an edit whose target was never
+        // stored reports its chat the same way.
+        let pn2 = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
+        let lid2 = Jid::parse("33333333333333@lid").unwrap();
+        let mut fallback = msg("m9", &lid2, &lid2, 200, Some("fallback wording"), false);
+        fallback.edit_timestamp_ms = Some(200_000);
+        let (stored, snapshot, _seq, chat) = store
+            .upsert_edited_message_snapshot_with_canonical_chat(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-9".to_owned())),
+            )
+            .unwrap();
+        assert!(stored, "control: the fallback edit stores");
+        assert_eq!(
+            snapshot.and_then(|row| row.body).as_deref(),
+            Some("fallback wording"),
+            "control: the fallback edit returns its stored row"
+        );
+        assert_eq!(
+            chat, lid2,
+            "the fallback reports the delivery chat while no pairing is known"
+        );
+        let mut pair2 = msg("in9", &lid2, &lid2, 500, Some("trigger body"), false);
+        pair2.sender_alt = Some(pn2.clone());
+        store.upsert_message(&session, &pair2).unwrap();
+        assert_eq!(
+            store.canonical_chat(&session, &lid2),
+            pn2,
+            "control: the lookup now resolves the second lid chat"
+        );
+        assert_eq!(
+            chat, lid2,
+            "the fallback chat stays the delivery chat after the pairing is learned"
         );
     }
 
