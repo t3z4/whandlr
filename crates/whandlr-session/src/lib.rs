@@ -538,7 +538,10 @@ pub(crate) fn open_lock_file_guarded(path: &Path) -> std::io::Result<std::fs::Fi
     }
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(false).write(true);
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    // O_CLOEXEC is named even though std sets it on every open:
+    // an execed child must never carry the daemon or session
+    // lock descriptor, and the flag is the statement of that.
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
     let file = options.open(path)?;
     let handle_meta = file.metadata()?;
     if !handle_meta.is_file() || handle_meta.nlink() > 1 {
@@ -4019,6 +4022,18 @@ impl OfflineOwnerChange {
         let entry = owner_change_audit_entry(&Caller::Local, id, &self.audit_key);
         self.store.set_owner_deriving_lid_audited(id, &pn, &entry)?;
         Ok(())
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        // Unlock explicitly, not only by closing on drop: flock
+        // rides the open file description, so a child forked
+        // while the daemon ran inherits a duplicate descriptor
+        // that would keep a close-only release locked until it
+        // execs or exits, refusing a successor in between.
+        // Shutdown already unlocked; unlocking again is a no-op.
+        let _ = self.daemon_lock_file.unlock();
     }
 }
 
