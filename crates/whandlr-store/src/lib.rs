@@ -1179,6 +1179,72 @@ fn merge_lid_thread(
         params![session, lid, pn],
     )?;
 
+    // Authorship arbitration across the merge: a phone number
+    // copy an edit fallback inserted before its original carries
+    // unproven authorship, and the LID copy of the same id is
+    // the original arbitrating it when that copy is proven (a
+    // plain original, or an edit the original already confirmed).
+    // In a direct message the sender is the peer or the account,
+    // so direction decides authorship here. A proven copy in the
+    // same direction confirms the fallback row and marks it for
+    // the announcement it was held from. A proven copy in the
+    // opposite direction proves the fallback edit was a
+    // non-author forgery: the forged row, its aliases, and its
+    // ordering records are removed so the proven copy moves in
+    // below as the message. Two unproven copies arbitrate
+    // nothing and keep the usual phone number precedence. The
+    // mirror case is the adoption below: an unproven LID copy
+    // adopted onto a phone number original in the same
+    // direction is confirmed by that original, and an unproven
+    // copy in the opposite direction is never adopted over it.
+    tx.execute(
+        "UPDATE messages SET edit_author_unproven = 0, pending_publish = 1, \
+         pending_publish_seq = CASE WHEN pending_publish = 0 THEN MAX(pending_publish_seq, (\
+             SELECT dup.pending_publish_seq FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id)) + 1 \
+             ELSE pending_publish_seq END \
+         WHERE session = ?1 AND chat_jid = ?3 AND edit_author_unproven = 1 \
+           AND EXISTS (SELECT 1 FROM messages AS dup \
+                       WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+                         AND dup.id = messages.id \
+                         AND dup.edit_author_unproven = 0 \
+                         AND dup.is_from_me = messages.is_from_me)",
+        params![session, lid, pn],
+    )?;
+    for table in ["message_aliases", "superseded_edits", "superseded_edit_payloads"] {
+        let id_column = if table == "message_aliases" {
+            "canonical_id"
+        } else {
+            "msg_id"
+        };
+        tx.execute(
+            &format!(
+                "DELETE FROM {table} \
+                 WHERE session = ?1 AND chat_jid = ?3 \
+                   AND EXISTS (SELECT 1 FROM messages AS m \
+                               JOIN messages AS dup \
+                                 ON dup.session = m.session AND dup.chat_jid = ?2 \
+                                AND dup.id = m.id \
+                               WHERE m.session = ?1 AND m.chat_jid = ?3 \
+                                 AND m.id = {table}.{id_column} \
+                                 AND m.edit_author_unproven = 1 \
+                                 AND dup.edit_author_unproven = 0 \
+                                 AND dup.is_from_me != m.is_from_me)"
+            ),
+            params![session, lid, pn],
+        )?;
+    }
+    tx.execute(
+        "DELETE FROM messages \
+         WHERE session = ?1 AND chat_jid = ?3 AND edit_author_unproven = 1 \
+           AND EXISTS (SELECT 1 FROM messages AS dup \
+                       WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+                         AND dup.id = messages.id \
+                         AND dup.edit_author_unproven = 0 \
+                         AND dup.is_from_me != messages.is_from_me)",
+        params![session, lid, pn],
+    )?;
+
     // An edit marks its row (and usually leaves an alias row
     // pointing at the edited message), so a duplicated id whose
     // LID copy carries an edit marker and whose phone number copy
@@ -1342,7 +1408,8 @@ fn merge_lid_thread(
              edit_ts = MAX(edit_ts, (\
              SELECT dup.edit_ts FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id)), \
-             edited = 1, winner_rowid = 0, pending_publish = CASE WHEN (\
+             edited = 1, winner_rowid = 0, edit_author_unproven = 0, \
+             pending_publish = CASE WHEN (\
              SELECT dup.body FROM messages AS dup \
              WHERE dup.session = ?1 AND dup.chat_jid = ?2 AND dup.id = messages.id) IS NOT messages.body OR (((\
              SELECT dup.media_from_edit FROM messages AS dup \
@@ -1382,6 +1449,8 @@ fn merge_lid_thread(
            AND EXISTS (SELECT 1 FROM messages AS dup \
                        WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
                          AND dup.id = messages.id \
+                         AND (dup.edit_author_unproven = 0 \
+                              OR dup.is_from_me = messages.is_from_me) \
                          AND (dup.edited = 1 OR EXISTS (\
                               SELECT 1 FROM message_aliases AS a \
                               WHERE a.session = ?1 AND a.chat_jid = ?2 \
@@ -2617,10 +2686,10 @@ fn merge_lid_thread(
         "INSERT OR IGNORE INTO messages \
          (session, chat_jid, id, sender_jid, ts, kind, body, media_json, \
           is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid, body_ts, \
-          edit_payload_hash, edit_payload_ts, media_from_edit, pending_publish, pending_publish_seq, body_address, body_edit_id, body_payload_hash, body_text_landed, body_text_edit_id, body_text_address) \
+          edit_payload_hash, edit_payload_ts, media_from_edit, pending_publish, pending_publish_seq, body_address, body_edit_id, body_payload_hash, body_text_landed, body_text_edit_id, body_text_address, edit_author_unproven) \
          SELECT session, ?3, id, sender_jid, ts, kind, body, media_json, \
           is_from_me, quoted_id, read_flag, edited, edit_ts, winner_rowid, body_ts, \
-          edit_payload_hash, edit_payload_ts, media_from_edit, 1, pending_publish_seq + 1, body_address, body_edit_id, body_payload_hash, body_text_landed, body_text_edit_id, body_text_address \
+          edit_payload_hash, edit_payload_ts, media_from_edit, 1, pending_publish_seq + 1, body_address, body_edit_id, body_payload_hash, body_text_landed, body_text_edit_id, body_text_address, edit_author_unproven \
          FROM messages WHERE session = ?1 AND chat_jid = ?2",
         params![session, lid, pn],
     )?;
