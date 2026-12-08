@@ -2415,9 +2415,19 @@ fn merge_lid_thread(
     // must also hold the same kind and media: a survivor with the
     // same caption but different media keeps a different payload,
     // so the LID obligation does not describe it and must not
-    // make it eligible for replay.
+    // make it eligible for replay. The transferred mark
+    // advances past both copies' sequences, so an ack bound
+    // to either copy's earlier mark cannot clear it.
     tx.execute(
-        "UPDATE messages SET pending_publish = 1 \
+        "UPDATE messages SET pending_publish = 1, \
+         pending_publish_seq = MAX(pending_publish_seq, COALESCE(( \
+             SELECT dup.pending_publish_seq FROM messages AS dup \
+             WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
+               AND dup.id = messages.id \
+               AND dup.pending_publish = 1 \
+               AND dup.body IS messages.body \
+               AND dup.kind IS messages.kind \
+               AND dup.media_json IS messages.media_json), 0)) + 1 \
          WHERE session = ?1 AND chat_jid = ?3 AND pending_publish = 0 \
            AND EXISTS (SELECT 1 FROM messages AS dup \
                        WHERE dup.session = ?1 AND dup.chat_jid = ?2 \
@@ -5927,10 +5937,16 @@ impl Store {
         // recover through the Duplicate path. Only the snapshot
         // variant marks: the snapshot is the promise to publish.
         // A stale refusal stores nothing new, so it marks
-        // nothing.
+        // nothing. Marking a row that carries no mark yet
+        // advances its mark sequence, the same rule the
+        // snapshot issue below applies, so the ack this
+        // snapshot carries names the mark instance it created
+        // and a stale ack for an earlier mark cannot clear it.
         if !stale_edit && want_snapshot {
             tx.execute(
-                "UPDATE messages SET pending_publish = 1 \
+                "UPDATE messages SET pending_publish = 1, \
+                 pending_publish_seq = pending_publish_seq \
+                     + CASE WHEN pending_publish = 0 THEN 1 ELSE 0 END \
                  WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                 params![session.as_str(), chat_jid.as_str(), target_id],
             )?;
@@ -7206,10 +7222,17 @@ impl Store {
         // hub send. Persist only callers (the overflow sink,
         // body only edits) announce nothing through this path,
         // so they mark nothing and an unchanged plain replay
-        // of their rows stays silent.
+        // of their rows stays silent. Marking a row that
+        // carries no mark yet advances its mark sequence, the
+        // same rule the snapshot issue below applies, so the
+        // ack this snapshot carries names the mark instance it
+        // created and a stale ack for an earlier mark cannot
+        // clear it.
         if delivery_aware && want_snapshot {
             tx.execute(
-                "UPDATE messages SET pending_publish = 1 \
+                "UPDATE messages SET pending_publish = 1, \
+                 pending_publish_seq = pending_publish_seq \
+                     + CASE WHEN pending_publish = 0 THEN 1 ELSE 0 END \
                  WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                 params![session.as_str(), chat.as_str(), target.0],
             )?;
@@ -9864,22 +9887,19 @@ mod tests {
         );
         // The LID edit is snapshot-enabled: it marks its row
         // until the actor publishes it.
-        assert_eq!(
-            store
-                .apply_edit_delivery_snapshot(
-                    &session,
-                    &lid,
-                    &MessageId("m1".to_owned()),
-                    "edited wording",
-                    Some(&MessageId("edit-1".to_owned())),
-                    Some(200_000),
-                    MessageKind::Text,
-                    None,
-                )
-                .unwrap()
-                .0,
-            EditOutcome::Applied
-        );
+        let (outcome, _snapshot, lid_seq) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "edited wording",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
         // Learning the pairing merges the threads: the
         // survivor keeps the edited body, and the pending
         // obligation moves onto it.
@@ -9893,7 +9913,7 @@ mod tests {
         assert_eq!(fetched.body.as_deref(), Some("edited wording"));
         // The exact retry of the LID edit must recover the
         // survivor: neither copy announced the edit.
-        let (outcome, snapshot, _seq) = store
+        let (outcome, snapshot, seq) = store
             .apply_edit_delivery_snapshot(
                 &session,
                 &pn,
@@ -9908,6 +9928,41 @@ mod tests {
         assert_eq!(outcome, EditOutcome::Duplicate);
         let snapshot = snapshot.expect("the merged survivor must still owe its announcement");
         assert_eq!(snapshot.body.as_deref(), Some("edited wording"));
+        // The transferred mark is a fresh mark instance: its
+        // sequence stands past the deleted copy's, so an ack
+        // bound to the LID copy's mark cannot clear it.
+        assert!(
+            seq > lid_seq,
+            "the transferred mark must advance past the deleted copy's sequence"
+        );
+        store
+            .clear_pending_publish(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                Some("edited wording"),
+                MessageKind::Text,
+                None,
+                lid_seq,
+            )
+            .unwrap();
+        let (outcome, snapshot, _seq) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "edited wording",
+                Some(&MessageId("edit-1".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        assert!(
+            snapshot.is_some(),
+            "a stale ack for the deleted copy's mark must not clear the transferred mark"
+        );
     }
 
     #[test]
