@@ -11090,6 +11090,475 @@ mod tests {
     }
 
     #[test]
+    fn deleting_history_deletes_retained_claims() {
+        for mode in 0..3 {
+            let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+            let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+            let mut fallback = msg("m1", &chat, &other, 200, Some("forged wording"), false);
+            fallback.edit_timestamp_ms = Some(200_000);
+            store
+                .upsert_edited_message_snapshot(
+                    &session,
+                    &fallback,
+                    Some(&MessageId("edit-1".to_owned())),
+                )
+                .unwrap();
+            let author = EditAuthor {
+                sender_jid: sender.clone(),
+                sender_alt: None,
+                is_from_me: false,
+            };
+            let outcome = store
+                .apply_edit_delivery_from(
+                    &session,
+                    &chat,
+                    &MessageId("m1".to_owned()),
+                    "author edited wording",
+                    Some(&MessageId("edit-2".to_owned())),
+                    Some(200_000),
+                    MessageKind::Text,
+                    None,
+                    &author,
+                )
+                .unwrap();
+            assert_eq!(outcome, EditOutcome::Deferred);
+            match mode {
+                0 => {
+                    store.clear_chat(&session, &chat).unwrap();
+                }
+                1 => {
+                    store.delete_chat(&session, &chat).unwrap();
+                }
+                _ => {
+                    store.remove_session(&session).unwrap();
+                    store.register_session(&session, false).unwrap();
+                }
+            }
+            let claims: i64 = {
+                let conn = store.lock();
+                conn.query_row(
+                    "SELECT COUNT(*) FROM unproven_edit_claims WHERE session = ?1",
+                    params![session.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            };
+            assert_eq!(claims, 0, "mode {mode} must delete retained claims");
+            store
+                .upsert_message(
+                    &session,
+                    &msg("m1", &chat, &sender, 100, Some("original wording"), false),
+                )
+                .unwrap();
+            let fetched = store
+                .get_message(&session, &chat, &MessageId("m1".to_owned()))
+                .unwrap()
+                .expect("the original must be stored");
+            assert_eq!(fetched.body.as_deref(), Some("original wording"));
+        }
+    }
+
+    #[test]
+    fn merge_rejects_an_opposite_direction_lid_fallback_whole() {
+        let (store, session, _group, _sender) = fixtures().expect("edit authorization fixtures");
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        let mut fallback = msg("m1", &lid, &lid, 200, Some("forged wording"), true);
+        fallback.edit_timestamp_ms = Some(9_000_000_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the original must survive the merge");
+        assert_eq!(fetched.body.as_deref(), Some("original wording"));
+        let read_flag: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT read_flag FROM messages \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'",
+                params![session.as_str(), pn.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(read_flag, 0, "the rejected fallback must not mark it read");
+        let author = EditAuthor {
+            sender_jid: pn.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &pn,
+                &MessageId("m1".to_owned()),
+                "author edited wording",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            EditOutcome::Applied,
+            "the rejected fallback watermark must not stale-block the author"
+        );
+    }
+
+    #[test]
+    fn merge_arbitrates_retained_claims_against_the_proven_original() {
+        let (store, session, _group, _sender) = fixtures().expect("edit authorization fixtures");
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &pn, &pn, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        let mut fallback = msg("m1", &lid, &lid, 200, Some("forged wording"), true);
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let author = EditAuthor {
+            sender_jid: pn.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &lid,
+                &MessageId("m1".to_owned()),
+                "author edited wording",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Deferred);
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let fetched = store
+            .get_message(&session, &pn, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the original must survive the merge");
+        assert_eq!(
+            fetched.body.as_deref(),
+            Some("author edited wording"),
+            "the merge must apply the genuine retained claim"
+        );
+        let claims: i64 = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT COUNT(*) FROM unproven_edit_claims WHERE session = ?1",
+                params![session.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(claims, 0, "the merge must resolve the claim");
+    }
+
+    #[test]
+    fn confirmation_arbitrates_a_newer_retained_claim() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg("m1", &chat, &sender, 200, Some("older edited wording"), false);
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let lid_author = EditAuthor {
+            sender_jid: lid.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "newer edited wording",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+                &lid_author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Deferred);
+        let mut original = msg("m1", &chat, &sender, 100, Some("original wording"), false);
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(
+            fetched.body.as_deref(),
+            Some("newer edited wording"),
+            "confirmation must not discard the newer genuine claim"
+        );
+    }
+
+    #[test]
+    fn claim_application_does_not_rebind_an_owned_edit_id() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        let mut fallback = msg("m1", &chat, &other, 200, Some("forged wording"), false);
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "author edited wording",
+                Some(&MessageId("shared".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Deferred);
+        store
+            .upsert_message(
+                &session,
+                &msg("m2", &chat, &sender, 100, Some("second original"), false),
+            )
+            .unwrap();
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m2".to_owned()),
+                "second edited wording",
+                Some(&MessageId("shared".to_owned())),
+                Some(250_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &chat, &sender, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("author edited wording"));
+        let aliased = store
+            .get_message(&session, &chat, &MessageId("shared".to_owned()))
+            .unwrap()
+            .expect("the shared edit id must still resolve");
+        assert_eq!(aliased.id.0, "m2");
+        assert_eq!(aliased.body.as_deref(), Some("second edited wording"));
+    }
+
+    #[test]
+    fn same_id_recovery_is_authorized_against_the_literal_row() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("e2", &chat, &sender, 100, Some("ordinary wording"), false),
+            )
+            .unwrap();
+        store
+            .upsert_message(
+                &session,
+                &msg("m2", &chat, &other, 100, Some("other wording"), false),
+            )
+            .unwrap();
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let (outcome, _snapshot, _seq) = store
+            .apply_edit_delivery_snapshot_from(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let other_author = EditAuthor {
+            sender_jid: other,
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m2".to_owned()),
+                "A",
+                Some(&MessageId("e2".to_owned())),
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &other_author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        let (outcome, snapshot, _seq) = store
+            .apply_edit_delivery_snapshot_from(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+        let snapshot = snapshot.expect("the retry must recover its literal row");
+        assert_eq!(snapshot.id.0, "e2");
+        assert_eq!(snapshot.body.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn provisional_rows_carry_no_publication_mark() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let mut fallback = msg("m1", &chat, &sender, 200, Some("edited wording"), false);
+        fallback.edit_timestamp_ms = Some(200_000);
+        let (_stored, snapshot, seq) = store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        assert!(snapshot.expect("fallback snapshot").author_unproven);
+        assert_eq!(seq, 0);
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let (outcome, snapshot, seq) = store
+            .apply_edit_delivery_snapshot_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "newer edited wording",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+        assert!(snapshot.expect("edit snapshot").author_unproven);
+        assert_eq!(seq, 0, "an unproven row must not carry a mark sequence");
+        let (pending, pending_seq): (i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq FROM messages \
+                 WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'",
+                params![session.as_str(), chat.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!((pending, pending_seq), (0, 0));
+    }
+
+    #[test]
+    fn merge_move_keeps_an_unproven_row_unmarked() {
+        let (store, session, _group, _sender) = fixtures().expect("edit authorization fixtures");
+        let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg("m1", &lid, &lid, 200, Some("edited wording"), false);
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let mut trigger = msg("in2", &lid, &lid, 300, Some("trigger body"), false);
+        trigger.sender_alt = Some(pn.clone());
+        store.upsert_message(&session, &trigger).unwrap();
+        let (pending, pending_seq, unproven): (i64, i64, i64) = {
+            let conn = store.lock();
+            conn.query_row(
+                "SELECT pending_publish, pending_publish_seq, edit_author_unproven \
+                 FROM messages WHERE session = ?1 AND chat_jid = ?2 AND id = 'm1'",
+                params![session.as_str(), pn.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(unproven, 1);
+        assert_eq!(
+            (pending, pending_seq),
+            (0, 0),
+            "a moved unproven row must stay unmarked"
+        );
+    }
+
+    #[test]
     fn apply_edit_delivery_from_matches_the_author_across_devices() {
         let (store, session, chat, _sender) = fixtures().expect("edit authorization fixtures");
         let device_two = Jid::parse("6281234567890:2@s.whatsapp.net").unwrap();
