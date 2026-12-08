@@ -10014,7 +10014,7 @@ mod tests {
     #[test]
     fn apply_edit_delivery_from_refuses_a_non_author_edit() {
         let (store, session, chat, sender) =
-            fixtures().expect(\"edit authorization fixtures\");
+            fixtures().expect("edit authorization fixtures");
         let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
         let mut original = msg("m1", &chat, &sender, 100, Some("old caption"), false);
         original.kind = MessageKind::Image;
@@ -10095,7 +10095,7 @@ mod tests {
     #[test]
     fn apply_edit_delivery_from_binds_own_messages_to_the_account() {
         let (store, session, chat, sender) =
-            fixtures().expect(\"edit authorization fixtures\");
+            fixtures().expect("edit authorization fixtures");
         // A message the account sent in the group.
         store
             .upsert_message(
@@ -10178,7 +10178,7 @@ mod tests {
     #[test]
     fn upsert_edited_message_refuses_a_non_author_fallback() {
         let (store, session, chat, sender) =
-            fixtures().expect(\"edit authorization fixtures\");
+            fixtures().expect("edit authorization fixtures");
         let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
         store
             .upsert_message(
