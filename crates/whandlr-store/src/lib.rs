@@ -1114,7 +1114,7 @@ fn merge_lid_thread(
                          AND dup.id = messages.id \
                          AND dup.body IS messages.body \
                          AND dup.body_ts = messages.body_ts \
-                         AND COALESCE(dup.edit_keyed, 0) = COALESCE(messages.edit_keyed, 0) \
+                         AND (COALESCE(dup.edit_keyed, 0) = COALESCE(messages.edit_keyed, 0) OR messages.body_ts > 0) \
                          AND dup.body_text_landed = 1)",
         params![session, lid, pn],
     )?;
@@ -4932,8 +4932,8 @@ impl Store {
                          body_address = CASE WHEN ?10 = 1 THEN body_address ELSE ?11 END, \
                          body_edit_id = CASE WHEN ?10 = 1 THEN body_edit_id ELSE ?12 END, \
                          body_payload_hash = CASE WHEN ?10 = 1 THEN body_payload_hash ELSE ?13 END, \
-                         body_text_landed = CASE WHEN ?10 = 1 THEN body_text_landed WHEN body = ?4 AND body_ts = ?5 AND COALESCE(edit_keyed, 0) = ?9 THEN body_text_landed ELSE 0 END, \
-                         body_text_edit_id = CASE WHEN ?10 = 1 THEN body_text_edit_id WHEN body = ?4 AND body_ts = ?5 AND COALESCE(edit_keyed, 0) = ?9 THEN body_text_edit_id ELSE NULL END \
+                         body_text_landed = CASE WHEN ?10 = 1 THEN body_text_landed WHEN body = ?4 AND body_ts = ?5 AND (COALESCE(edit_keyed, 0) = ?9 OR ?5 > 0) THEN body_text_landed ELSE 0 END, \
+                         body_text_edit_id = CASE WHEN ?10 = 1 THEN body_text_edit_id WHEN body = ?4 AND body_ts = ?5 AND (COALESCE(edit_keyed, 0) = ?9 OR ?5 > 0) THEN body_text_edit_id ELSE NULL END \
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                         params![
                             session.as_str(),
@@ -6431,8 +6431,8 @@ impl Store {
                  kind = ?7, media_json = ?8, edit_payload_hash = ?9, \
                  edit_payload_ts = ?10, edit_keyed = ?11, media_from_edit = 1, media_legacy = 0, \
                  body_address = ?12, body_edit_id = ?13, body_payload_hash = ?14, \
-                 body_text_landed = CASE WHEN body = ?4 AND body_ts = ?6 AND COALESCE(edit_keyed, 0) = ?11 THEN body_text_landed ELSE 0 END, \
-                 body_text_edit_id = CASE WHEN body = ?4 AND body_ts = ?6 AND COALESCE(edit_keyed, 0) = ?11 THEN body_text_edit_id ELSE NULL END \
+                 body_text_landed = CASE WHEN body = ?4 AND body_ts = ?6 AND (COALESCE(edit_keyed, 0) = ?11 OR ?6 > 0) THEN body_text_landed ELSE 0 END, \
+                 body_text_edit_id = CASE WHEN body = ?4 AND body_ts = ?6 AND (COALESCE(edit_keyed, 0) = ?11 OR ?6 > 0) THEN body_text_edit_id ELSE NULL END \
                  WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                 params![
                     session.as_str(),
