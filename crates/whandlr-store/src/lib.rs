@@ -1657,10 +1657,12 @@ fn apply_deferred_claim(
                 standing_media_legacy
             },
             claim_payload_hash,
+            // A caption change clears the payload identity
+            // hash above, but the standing media keeps its
+            // acceptance key: erasing it would let older
+            // retained media replace newer standing media.
             if media_eligible {
                 Some(claim.media_order_key)
-            } else if body_supplied {
-                None
             } else {
                 standing_payload_ts
             },
@@ -7332,7 +7334,7 @@ impl Store {
                         tx.execute(
                             "UPDATE messages SET body = ?4, edited = 1, \
                              edit_ts = MAX(edit_ts, ?5), body_ts = ?5, edit_keyed = ?6, \
-                             edit_payload_hash = NULL, edit_payload_ts = NULL, media_legacy = 0, \
+                             edit_payload_hash = NULL, media_legacy = 0, \
                              body_address = ?7, body_edit_id = ?8, \
                              body_payload_hash = CASE WHEN body = ?4 AND body_ts = ?5 THEN body_payload_hash ELSE ?9 END, body_text_landed = 1, body_text_edit_id = ?8, body_text_address = ?7 \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
@@ -8909,7 +8911,7 @@ impl Store {
                 } else {
                     tx.execute(
                         "UPDATE messages SET body = ?4, edited = 1, edit_ts = ?5, body_ts = ?6, \
-                         edit_keyed = ?7, edit_payload_hash = NULL, edit_payload_ts = NULL, \
+                         edit_keyed = ?7, edit_payload_hash = NULL, \
                          media_legacy = 0, body_address = ?8, body_edit_id = ?9, body_payload_hash = NULL, body_text_landed = 1, body_text_edit_id = ?9, body_text_address = ?8 \
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                         params![
