@@ -492,11 +492,7 @@ fn literal_row_matches_delivery(
     // before its address was kept has none to disagree.
     if !matches!(media_update, Some((_, Some(_))))
         && literal_body_payload_hash.is_some()
-        && (literal_text_landed == 0
-            || literal_text_edit_id.is_some()
-            || literal_text_address
-                .as_deref()
-                .is_some_and(|address| address != original_id.0.as_str()))
+        && !landing_identifies
     {
         return Ok(false);
     }
