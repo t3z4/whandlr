@@ -1274,7 +1274,6 @@ fn retain_unproven_claim(
     Ok(())
 }
 
-
 /// Load retained claims in one chat, optionally for one target.
 fn load_unproven_claims(
     conn: &Connection,
@@ -3285,9 +3284,7 @@ fn merge_lid_thread(
                 .iter()
                 .filter(|claim| claim.target_id == target)
                 .filter(|claim| claim.order_key > edit_ts)
-                .filter(|claim| {
-                    claim_matches_author(tx, session, &sender, from_me != 0, claim)
-                })
+                .filter(|claim| claim_matches_author(tx, session, &sender, from_me != 0, claim))
                 .max_by_key(|claim| claim.order_key);
             tx.execute(
                 "DELETE FROM unproven_edit_claims \
@@ -5259,8 +5256,8 @@ impl Store {
                     // form the store did not know yet) applies
                     // over the confirmed body below instead of
                     // being discarded with the other claims.
-                    deferred_claim = matching_claim(claims)
-                        .filter(|claim| claim.order_key > fallback_edit_ts);
+                    deferred_claim =
+                        matching_claim(claims).filter(|claim| claim.order_key > fallback_edit_ts);
                     delete_claims(&tx)?;
                 } else {
                     deferred_claim = matching_claim(claims);
@@ -11543,7 +11540,14 @@ mod tests {
     fn confirmation_arbitrates_a_newer_retained_claim() {
         let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
         let lid = Jid::parse("27170734866654@lid").unwrap();
-        let mut fallback = msg("m1", &chat, &sender, 200, Some("older edited wording"), false);
+        let mut fallback = msg(
+            "m1",
+            &chat,
+            &sender,
+            200,
+            Some("older edited wording"),
+            false,
+        );
         fallback.edit_timestamp_ms = Some(200_000);
         store
             .upsert_edited_message_snapshot(
