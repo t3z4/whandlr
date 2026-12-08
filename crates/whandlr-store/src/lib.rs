@@ -15730,7 +15730,8 @@ mod tests {
     fn retained_caption_and_media_select_independently() {
         let (store, session, chat, sender) = fixtures().expect("fixtures");
         let lid = Jid::parse("27170734866654@lid").unwrap();
-        let mut fallback = msg("m1", &chat, &sender, 100, Some("fallback"), false);
+        let attacker = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        let mut fallback = msg("m1", &chat, &attacker, 100, Some("fallback"), false);
         fallback.edit_timestamp_ms = Some(100_000);
         store.upsert_edited_message_snapshot(&session, &fallback, None).unwrap();
         let mut caption = msg("m1", &chat, &sender, 300, Some("retained caption"), false);
