@@ -9774,9 +9774,14 @@ mod tests {
         assert!(first >= 0, "forking the session leader failed");
         if first == 0 {
             // Only async-signal-safe calls between fork and
-            // exec, and never return into test code.
+            // exec, and never return into test code. Helper
+            // stdout goes to stderr so the libtest startup
+            // banner cannot pollute the outer harness stdout
+            // (for example a JSON format stream); the exit
+            // status stays the success check.
             unsafe {
-                if libc::dup2(slave_fd, JOB_CONTROL_SLAVE_FD) < 0
+                if libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) < 0
+                    || libc::dup2(slave_fd, JOB_CONTROL_SLAVE_FD) < 0
                     || libc::dup2(master_fd, JOB_CONTROL_MASTER_FD) < 0
                     || libc::dup2(ready_read_fd, JOB_CONTROL_READY_READ_FD) < 0
                     || libc::dup2(ready_write_fd, JOB_CONTROL_READY_WRITE_FD) < 0
@@ -9806,21 +9811,39 @@ mod tests {
         drop(go_read);
         drop(go_write);
         // Bound the wait: a helper that never returns must fail
-        // the test instead of hanging the suite.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // the test instead of hanging the suite. The bound
+        // covers the leader phase budgets (two 5 second stop
+        // waits, the 200 ms cancel settle, the 5 second reader
+        // exit wait) with headroom, so a slow but successful
+        // scenario on a loaded runner is not killed early.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let status = loop {
             let mut status = 0;
             let waited = unsafe { libc::waitpid(first, &mut status, libc::WNOHANG) };
             if waited == first {
                 break status;
             }
-            if waited < 0 || std::time::Instant::now() >= deadline {
+            if waited < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                // ECHILD (for example an inherited SIGCHLD
+                // SIG_IGN auto-reaped the helper) or any other
+                // wait failure: the pid is no longer owned, so
+                // never signal it; it may have been reused.
+                return Err(format!(
+                    "the {mode} job-control helper exit status is unavailable: {err}"
+                )
+                .into());
+            }
+            if std::time::Instant::now() >= deadline {
                 unsafe {
                     libc::kill(first, libc::SIGKILL);
                     libc::waitpid(first, std::ptr::null_mut(), 0);
                 }
                 return Err(format!(
-                    "the {mode} job-control check did not return within 10 seconds"
+                    "the {mode} job-control check did not return within 20 seconds"
                 )
                 .into());
             }
@@ -10031,7 +10054,17 @@ mod tests {
                 reaped = true;
                 break libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == expected;
             }
-            if waited < 0 || std::time::Instant::now() >= deadline {
+            if waited < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                // ECHILD or any other wait failure: the pid is
+                // no longer owned, so do not signal it below.
+                reaped = true;
+                break false;
+            }
+            if std::time::Instant::now() >= deadline {
                 break false;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
