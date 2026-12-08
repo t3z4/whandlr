@@ -1116,7 +1116,7 @@ fn open_lock_file_readonly_guarded(path: &Path) -> std::io::Result<std::fs::File
 
 /// Sync a directory entry to stable storage, so a purge record
 /// or a directory removal survives power loss in the order the
-/// purge flow establishes. A no-op off Unix.
+/// purge flow establishes.
 fn sync_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
