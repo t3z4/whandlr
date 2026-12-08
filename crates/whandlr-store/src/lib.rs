@@ -8607,6 +8607,63 @@ impl Store {
         Ok(())
     }
 
+    /// Save a token and record its mint in the audit log in the
+    /// same transaction. The token row and its `token_create` row
+    /// commit together or not at all: when the audit write fails,
+    /// the token rolls back, so no usable credential exists with
+    /// no audit row. An error from this call always means the
+    /// token did not commit: the retention prune after the commit
+    /// is best-effort, so a prune failure never reports a
+    /// committed mint as failed.
+    pub fn save_token_audited(
+        &self,
+        hash_hex: &str,
+        caller: &str,
+        session: Option<&SessionId>,
+        entry: &AuditEntry,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.lock();
+        // Immediate, as in `set_owner_deriving_lid_audited`: the
+        // write lock is held from the start, so no other
+        // connection can commit between the token write and the
+        // audit insert.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO tokens (hash, caller, session) VALUES (?1, ?2, ?3) \
+             ON CONFLICT (hash) DO UPDATE SET caller = excluded.caller, \
+             session = excluded.session",
+            params![hash_hex, caller, session.map(|s| s.as_str())],
+        )?;
+        tx.execute(
+            "INSERT INTO audit \
+             (ts_unix, caller, session, action, target, content_hash, decision, result, operation_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                entry.ts_unix,
+                entry.caller,
+                entry.session,
+                entry.action,
+                entry.target,
+                entry.content_hash,
+                entry.decision,
+                entry.result,
+                entry.operation_id,
+            ],
+        )?;
+        tx.commit()?;
+        // Retention runs after the commit, but best-effort here,
+        // unlike `append_audit`: a prune failure must not report a
+        // committed mint as failed, so an error from the audited
+        // mint always means the token rolled back. The prune is
+        // re-attempted by the next audit append.
+        let _ = conn.execute(
+            "DELETE FROM audit WHERE session = ?1 AND id NOT IN \
+             (SELECT id FROM audit WHERE session = ?1 ORDER BY id DESC LIMIT 10000)",
+            params![entry.session],
+        );
+        Ok(())
+    }
+
     pub fn find_token(&self, hash_hex: &str) -> Result<Option<TokenRecord>, StoreError> {
         let conn = self.lock();
         let mut stmt = conn.prepare("SELECT caller, session FROM tokens WHERE hash = ?1")?;
@@ -29851,6 +29908,63 @@ mod tests {
             .find(|row| row.action == "owner_change")
             .expect("the owner_change row must survive a retention prune failure");
         assert_eq!(row.target, format!("{} -> {}", old.masked(), next.masked()));
+    }
+
+    #[test]
+    fn save_token_audited_keeps_the_token_when_retention_fails() {
+        let Some((store, session, _chat, _sender)) = fixtures() else {
+            return;
+        };
+        let entry = AuditEntry {
+            id: 0,
+            ts_unix: 1,
+            caller: "local".to_owned(),
+            session: session.as_str().to_owned(),
+            action: "token_create".to_owned(),
+            target: "session".to_owned(),
+            content_hash: String::new(),
+            decision: "allow".to_owned(),
+            result: "done".to_owned(),
+            operation_id: None,
+        };
+        {
+            let conn = store.lock();
+            // Seed one row past the retention cap so the prune
+            // after the mint really has a row to delete, and abort
+            // any audit delete.
+            conn.execute(
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 10001) \
+                 INSERT INTO audit (ts_unix, caller, session, action, target, content_hash, decision, result, operation_id) \
+                 SELECT 1, 'local', ?1, 'seed', 'seed', '', 'deny', 'seed', NULL FROM cnt",
+                params![session.as_str()],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_audit_delete \
+                 BEFORE DELETE ON audit \
+                 BEGIN SELECT RAISE(ABORT, 'injected audit delete failure'); END",
+            )
+            .unwrap();
+        }
+        // The prune after the commit fails, but the token and its
+        // row are durable: only a rolled-back mint may report an
+        // error, so the caller never mistakes a committed mint for
+        // a failed one and discards a live credential.
+        let hash = hash_token("retention-token");
+        store
+            .save_token_audited(&hash, "session", Some(&session), &entry)
+            .unwrap();
+        let record = store
+            .find_token(&hash)
+            .unwrap()
+            .expect("the token must survive a retention prune failure");
+        assert_eq!(record.caller, "session");
+        assert_eq!(record.session, Some(session.clone()));
+        let rows = store.list_audit(Some(&session), 100).unwrap();
+        assert!(
+            rows.iter().any(|row| row.action == "token_create"),
+            "the token_create row must survive a retention prune failure"
+        );
     }
 
     /// Seed a split history for one pair: an incoming message under
