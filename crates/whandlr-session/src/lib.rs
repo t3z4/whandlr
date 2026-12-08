@@ -1855,6 +1855,12 @@ impl Daemon {
         result
     }
 
+    /// Remove a session and its directory. When the registry row
+    /// is already gone but a retained directory remains, for
+    /// example after `remove_session_keep_dir`, this deletes that
+    /// retained directory instead: the same admin or local caller
+    /// and the same typed confirmation as a session removal, so
+    /// leftover credentials always have a supported deletion path.
     pub async fn remove_session(
         &self,
         caller: &Caller,
@@ -1864,6 +1870,120 @@ impl Daemon {
         let _guard = self.lifecycle.lock().await;
         self.remove_session_locked(caller, id, confirmation, false)
             .await
+    }
+
+    /// Delete a retained session directory whose registry row is
+    /// already gone. Refuses while the session still exists, so
+    /// this path can never delete a live session directory; a live
+    /// session goes through `remove_session`. The directory must
+    /// be a real directory directly under `<data-dir>/sessions`:
+    /// a symlinked sessions parent or session directory is refused
+    /// rather than followed, and the session id charset already
+    /// rules out path traversal in the id itself. An audit row is
+    /// written before the deletion and a failed audit write leaves
+    /// the directory in place, so retained credentials are never
+    /// deleted with no record of who authorized it.
+    pub async fn remove_retained_session_dir(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        confirmation: Confirmation,
+    ) -> Result<(), SessionError> {
+        let _guard = self.lifecycle.lock().await;
+        self.remove_retained_session_dir_locked(caller, id, confirmation)
+    }
+
+    /// Body of `remove_retained_session_dir`; the caller must hold
+    /// the lifecycle lock, and the registry lock below covers the
+    /// existence check and the deletion against a concurrent
+    /// create of the same id.
+    fn remove_retained_session_dir_locked(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        confirmation: Confirmation,
+    ) -> Result<(), SessionError> {
+        if !matches!(caller, Caller::Admin | Caller::Local) {
+            return Err(self.forbidden(caller, id, "session_remove", ""));
+        }
+        self.check_confirmation(
+            caller,
+            id,
+            "session_remove",
+            &confirmation,
+            id.as_str(),
+            id.as_str(),
+        )?;
+        let _registry = lock(&self.registry_lock);
+        if self.store.session(id)?.is_some() {
+            return Err(SessionError::Validation(format!(
+                "session {} still exists; remove the session itself instead of its retained directory",
+                id.as_str()
+            )));
+        }
+        let sessions_dir = self.cfg.data_dir.join("sessions");
+        let dir = sessions_dir.join(id.as_str());
+        for (path, what) in [(&sessions_dir, "sessions directory"), (&dir, "session directory")] {
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(SessionError::Validation(format!(
+                        "retained {what} {} is not a real directory; refusing to delete through it",
+                        path.display()
+                    )))
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(SessionError::NotFound)
+                }
+                Err(err) => {
+                    return Err(SessionError::Validation(format!(
+                        "retained {what} {}: {err}",
+                        path.display()
+                    )))
+                }
+            }
+        }
+        // Canonical containment, on top of the symlink checks
+        // above: the directory deleted must be exactly
+        // <data-dir>/sessions/<id> once every link in the data
+        // directory path itself is resolved.
+        let canonical = |path: &Path| {
+            std::fs::canonicalize(path).map_err(|err| {
+                SessionError::Validation(format!("retained session directory {}: {err}", path.display()))
+            })
+        };
+        let expected = canonical(&self.cfg.data_dir)?.join("sessions").join(id.as_str());
+        if canonical(&dir)? != expected {
+            return Err(SessionError::Validation(format!(
+                "retained session directory {} does not resolve inside the daemon data directory; refusing to delete it",
+                dir.display()
+            )));
+        }
+        let entry = Self::allow_audit_entry(
+            caller,
+            id,
+            "session_remove_retained_dir",
+            id.as_str(),
+            &content_hash(&self.audit_key, "session_remove_retained_dir"),
+            "retained_dir_delete",
+            None,
+        );
+        self.store.append_audit(&entry)?;
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(SessionError::Validation(format!(
+                    "retained session dir removal: {err}"
+                )))
+            }
+        }
+        lock(&self.pairing_attempts).remove(id);
+        lock(&self.policies).remove(id);
+        lock(&self.hub).remove(id);
+        lock(&self.fake_handles).remove(id);
+        lock(&self.seq_high_water).remove(id);
+        Ok(())
     }
 
     /// Remove a session but leave its directory on disk. This is
@@ -1903,7 +2023,17 @@ impl Daemon {
         if !matches!(caller, Caller::Admin | Caller::Local) {
             return Err(self.forbidden(caller, id, "session_remove", ""));
         }
-        self.session_record(id)?;
+        if self.store.session(id)?.is_none() {
+            // No registry row: a plain removal deletes a retained
+            // directory left by an earlier keep-dir removal, so
+            // the leftover credentials have a full deletion path
+            // through the same surface. A keep-dir removal of a
+            // session that is already gone stays a plain not found.
+            if keep_dir {
+                return Err(SessionError::NotFound);
+            }
+            return self.remove_retained_session_dir_locked(caller, id, confirmation);
+        }
         self.check_confirmation(
             caller,
             id,
@@ -11508,6 +11638,178 @@ mod tests {
                     && row.session == id.as_str()
             }),
             "the retained directory deletion must leave an audit row: {rows:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retained_dir_deletion_refuses_a_live_session() -> TestResult {
+        // The retained path must never delete the directory of a
+        // session that still exists; that session goes through a
+        // plain removal instead.
+        let (daemon, cfg, id) = daemon_with_session("remove-retained-live").await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        let denied = daemon
+            .remove_retained_session_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::Validation(_))),
+            "retained deletion of a live session must refuse: {denied:?}"
+        );
+        assert!(dir.is_dir(), "the live session directory must survive");
+        assert!(
+            daemon.store().session(&id)?.is_some(),
+            "the live session row must survive"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retained_dir_deletion_of_a_missing_directory_is_not_found() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("remove-retained-missing").await?;
+        daemon
+            .remove_session(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        let again = daemon
+            .remove_session(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await;
+        assert!(
+            matches!(again, Err(SessionError::NotFound)),
+            "removing a session with no row and no retained directory stays not found: {again:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retained_dir_deletion_never_follows_a_linked_directory() -> TestResult {
+        // A retained path swapped for a symlink must be refused,
+        // never recursed through: the link target may hold data
+        // that was never a session directory.
+        let (daemon, cfg, id) = daemon_with_session("remove-retained-link").await?;
+        daemon
+            .remove_session_keep_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        std::fs::remove_dir_all(&dir)?;
+        let outside = cfg.data_dir.join("outside");
+        std::fs::create_dir_all(&outside)?;
+        std::fs::write(outside.join("victim.txt"), "victim")?;
+        std::os::unix::fs::symlink(&outside, &dir)?;
+        let denied = daemon
+            .remove_session(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::Validation(_))),
+            "a linked retained directory must be refused: {denied:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("victim.txt"))?,
+            "victim",
+            "the link target must survive untouched"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retained_dir_deletion_keeps_inner_link_targets() -> TestResult {
+        // Links inside a real retained directory are removed as
+        // links; their targets outside the directory survive.
+        let (daemon, cfg, id) = daemon_with_session("remove-retained-inner-link").await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        let outside = cfg.data_dir.join("outside.txt");
+        std::fs::write(&outside, "outside")?;
+        std::os::unix::fs::symlink(&outside, dir.join("linked.txt"))?;
+        daemon
+            .remove_session_keep_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        daemon
+            .remove_session(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        assert!(!dir.exists(), "the retained directory must be deleted");
+        assert_eq!(
+            std::fs::read_to_string(&outside)?,
+            "outside",
+            "an inner link target must survive the deletion"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retained_dir_deletion_needs_admin_and_typed_confirmation() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("remove-retained-auth").await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        daemon
+            .remove_session_keep_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        let scoped = daemon
+            .remove_session(
+                &Caller::Session(id.clone()),
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await;
+        assert!(
+            matches!(scoped, Err(SessionError::Forbidden)),
+            "a session scoped caller must not delete a retained directory: {scoped:?}"
+        );
+        let unconfirmed = daemon
+            .remove_session(
+                &Caller::Admin,
+                &id,
+                Confirmation::TypedExact("wrong".to_owned()),
+            )
+            .await;
+        assert!(
+            unconfirmed.is_err(),
+            "a wrong typed confirmation must refuse: {unconfirmed:?}"
+        );
+        assert!(
+            dir.is_dir(),
+            "refused retained deletions must leave the directory"
         );
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);

@@ -1020,6 +1020,55 @@ async fn api_remove_session_keep_dir_keeps_the_directory() {
 }
 
 #[tokio::test]
+async fn api_plain_delete_after_keep_dir_deletes_the_retained_directory() {
+    // The retained directory left by ?keep_dir=true has a full
+    // deletion path through the same endpoint: a later plain
+    // DELETE of the same id, with the same admin token and typed
+    // confirmation, removes the directory itself.
+    let daemon = fake_daemon("keep-dir-then-delete").await;
+    started_session(&daemon, "alpha").await;
+    let dir = std::env::temp_dir()
+        .join(format!(
+            "whandlr-api-test-{}-keep-dir-then-delete",
+            std::process::id()
+        ))
+        .join("sessions")
+        .join("alpha");
+    let token = admin_token(&daemon).await;
+    let app = router(Arc::clone(&daemon));
+    let (status, body) = call_confirm(
+        app,
+        Method::DELETE,
+        "/v1/sessions/alpha?keep_dir=true",
+        Some(&token),
+        None,
+        Some("alpha"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "admin remove with keep_dir: {body}");
+    assert!(dir.is_dir(), "the retained directory survives keep_dir");
+    let app = router(Arc::clone(&daemon));
+    let (status, body) = call_confirm(
+        app,
+        Method::DELETE,
+        "/v1/sessions/alpha",
+        Some(&token),
+        None,
+        Some("alpha"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "plain delete of the retained directory: {body}"
+    );
+    assert!(
+        !dir.exists(),
+        "the plain delete must remove the retained directory"
+    );
+}
+
+#[tokio::test]
 async fn api_docs_page() {
     use axum::extract::ConnectInfo;
     use std::net::SocketAddr;
