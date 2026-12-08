@@ -1341,12 +1341,8 @@ impl Daemon {
             result: "done".to_owned(),
             operation_id: None,
         };
-        self.store.save_token_audited(
-            &hash_token(&raw),
-            stored_caller,
-            stored_session,
-            &entry,
-        )?;
+        self.store
+            .save_token_audited(&hash_token(&raw), stored_caller, stored_session, &entry)?;
         Ok(raw)
     }
 
