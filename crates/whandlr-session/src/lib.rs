@@ -1082,10 +1082,15 @@ fn retained_purge_record_path(data_dir: &Path, id: &SessionId) -> PathBuf {
     data_dir.join("retained-purges").join(id.as_str())
 }
 
-/// Write the purge record for `id`, creating its directory.
-/// An existing record is a retry of an earlier failed purge and
-/// stands. Any other failure aborts the purge before deletion.
-fn write_retained_purge_record(data_dir: &Path, id: &SessionId) -> Result<PathBuf, SessionError> {
+/// Write the purge record for `id`, creating its directory, and
+/// report whether this call created it. An existing record is a
+/// retry of an earlier failed purge and stands; only a record
+/// this call created may be cleared by a purge that never
+/// started. Any other failure aborts the purge before deletion.
+fn write_retained_purge_record(
+    data_dir: &Path,
+    id: &SessionId,
+) -> Result<(PathBuf, bool), SessionError> {
     let record = retained_purge_record_path(data_dir, id);
     if let Some(parent) = record.parent() {
         std::fs::create_dir_all(parent).map_err(|err| {
@@ -1116,9 +1121,9 @@ fn write_retained_purge_record(data_dir: &Path, id: &SessionId) -> Result<PathBu
                     record.display()
                 ))
             })?;
-            Ok(record)
+            Ok((record, true))
         }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(record),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok((record, false)),
         Err(err) => Err(SessionError::Validation(format!(
             "retained purge record {}: {err}",
             record.display()
@@ -2160,12 +2165,17 @@ impl Daemon {
         // failed or interrupted purge then keeps the id out of
         // session creation until cleanup finishes, even when the
         // directory itself refuses the in-directory marker.
-        let purge_record = write_retained_purge_record(&self.cfg.data_dir, id)?;
+        let (purge_record, purge_record_created) =
+            write_retained_purge_record(&self.cfg.data_dir, id)?;
         if let Err(err) = self.store.append_audit(&audit_entry(caller)) {
             // Nothing was deleted and no audit row exists: clear
-            // the record so the id is not quarantined by a purge
-            // that never started.
-            let _ = std::fs::remove_file(&purge_record);
+            // a record this attempt created so the id is not
+            // quarantined by a purge that never started, but keep
+            // a pre-existing record from an earlier failed purge
+            // until cleanup succeeds.
+            if purge_record_created {
+                let _ = std::fs::remove_file(&purge_record);
+            }
             return Err(err.into());
         }
         match std::fs::remove_dir_all(&dir) {
@@ -12123,7 +12133,7 @@ mod tests {
             dir.join(".whandlr-purge-failed").exists(),
             "the purge-failed marker must be left in the directory"
         );
-        let record = write_retained_purge_record(&cfg.data_dir, &id)?;
+        let (record, _) = write_retained_purge_record(&cfg.data_dir, &id)?;
         assert!(record.exists(), "the purge record must exist");
         let denied = daemon.create_session(&Caller::Local, id.clone(), false);
         assert!(
