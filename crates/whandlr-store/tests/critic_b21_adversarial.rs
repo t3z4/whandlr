@@ -535,13 +535,14 @@ fn b46_edit_redelivery_publishes_after_an_interrupted_publish() {
     );
 }
 
-/// B46, fallback shape: the edit's target was never stored, so the
-/// actor stores the edited body under the target id (content plus
-/// alias, in one transaction) and publishes after; the same
-/// interruption leaves the repeat delivery a Duplicate with no event.
-/// The fallback commit marks the row too, so the redelivery surfaces it.
+/// B46, fallback shape, under author arbitration: the edit's target
+/// was never stored, so the actor stores the edited body under the
+/// target id with authorship unproven and holds it unpublished. A
+/// redelivery of the edit surfaces nothing while unproven; the
+/// author's original confirms the row and surfaces the edited body
+/// with its mark, and a cleared mark does not publish it again.
 #[test]
-fn b46_fallback_edit_redelivery_publishes_after_an_interrupted_publish() {
+fn b46_fallback_edit_surfaces_when_the_original_confirms_it() {
     let (store, session) = setup();
     let chat = Jid::parse("6281234567890@s.whatsapp.net").unwrap();
     let sender = chat.clone();
@@ -551,12 +552,14 @@ fn b46_fallback_edit_redelivery_publishes_after_an_interrupted_publish() {
         .upsert_edited_message_snapshot(&session, &fallback, Some(&MessageId("edit-1".to_owned())))
         .unwrap();
     assert!(stored, "the fallback edit must land");
-    assert_eq!(
-        snapshot.as_ref().and_then(|snap| snap.body.as_deref()),
-        Some("edited wording")
+    assert!(
+        snapshot
+            .as_ref()
+            .is_some_and(|snap| snap.author_unproven),
+        "the fallback row carries unproven authorship"
     );
-    // No clear_pending_publish call: the publish never reached the hub.
-    let (outcome, snapshot, seq) = store
+    // A redelivery while unproven surfaces nothing to publish.
+    let (outcome, snapshot, _seq) = store
         .apply_edit_delivery_snapshot_from(
             &session,
             &chat,
@@ -570,11 +573,21 @@ fn b46_fallback_edit_redelivery_publishes_after_an_interrupted_publish() {
         )
         .unwrap();
     assert_eq!(outcome, EditOutcome::Duplicate);
-    assert_eq!(
-        snapshot.as_ref().and_then(|snap| snap.body.as_deref()),
-        Some("edited wording"),
-        "the interrupted fallback edit must surface on redelivery"
+    assert!(
+        snapshot.is_none(),
+        "an unproven fallback edit must not surface on redelivery"
     );
+    // The author's original confirms the row: the edited body
+    // surfaces as the enrichment, marked for its ack.
+    let original = msg("m1", &chat, &sender, 100, Some("original wording"), false);
+    let (stored, enriched, seq) = store.upsert_message_snapshot(&session, &original).unwrap();
+    assert!(!stored, "the original body does not replace the edited body");
+    assert_eq!(
+        enriched.as_ref().and_then(|snap| snap.body.as_deref()),
+        Some("edited wording"),
+        "the confirming original must surface the edited body"
+    );
+    assert!(seq > 0, "the confirmation mark carries a sequence");
     store
         .clear_pending_publish(
             &session,
