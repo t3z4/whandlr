@@ -15592,7 +15592,9 @@ mod tests {
                 file_name: None,
             });
             edit.edit_timestamp_ms = Some(200_000);
-            store.upsert_edited_message_snapshot(&session, &edit, None).unwrap();
+            store
+                .upsert_edited_message_snapshot(&session, &edit, None)
+                .unwrap();
         }
         let mut retry = msg("m1", &chat, &lid, 200, Some("caption"), false);
         retry.kind = MessageKind::Image;
@@ -15604,11 +15606,7 @@ mod tests {
         });
         retry.edit_timestamp_ms = Some(200_000);
         store
-            .upsert_edited_message_snapshot(
-                &session,
-                &retry,
-                Some(&MessageId("m1".to_owned())),
-            )
+            .upsert_edited_message_snapshot(&session, &retry, Some(&MessageId("m1".to_owned())))
             .unwrap();
         let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
         original.sender_alt = Some(lid);
@@ -15637,7 +15635,9 @@ mod tests {
                 file_name: None,
             });
             edit.edit_timestamp_ms = Some(200_000);
-            store.upsert_edited_message_snapshot(&session, &edit, None).unwrap();
+            store
+                .upsert_edited_message_snapshot(&session, &edit, None)
+                .unwrap();
         }
         let mut fresh = msg("m1", &chat, &sender, 200, Some("caption c"), false);
         fresh.edit_timestamp_ms = Some(200_000);
@@ -15657,7 +15657,9 @@ mod tests {
             file_name: None,
         });
         replay.edit_timestamp_ms = Some(200_000);
-        store.upsert_edited_message_snapshot(&session, &replay, None).unwrap();
+        store
+            .upsert_edited_message_snapshot(&session, &replay, None)
+            .unwrap();
         let mut original = msg("m1", &chat, &sender, 50, Some("original"), false);
         original.sender_alt = Some(lid);
         store.upsert_message(&session, &original).unwrap();
