@@ -1564,6 +1564,7 @@ async fn api_openapi_paths_match_router_routes() {
         "/v1/health",
         "/v1/sessions",
         "/v1/sessions/{id}",
+        "/v1/sessions/{id}/retained-dir",
         "/v1/sessions/{id}/start",
         "/v1/sessions/{id}/stop",
         "/v1/sessions/{id}/logout",
@@ -1668,6 +1669,10 @@ async fn api_openapi_paths_match_router_routes() {
         ("/v1/health", ["get"].into_iter().collect()),
         ("/v1/sessions", ["get", "post"].into_iter().collect()),
         ("/v1/sessions/{id}", ["delete", "get"].into_iter().collect()),
+        (
+            "/v1/sessions/{id}/retained-dir",
+            ["delete"].into_iter().collect(),
+        ),
         ("/v1/sessions/{id}/start", ["post"].into_iter().collect()),
         ("/v1/sessions/{id}/stop", ["post"].into_iter().collect()),
         ("/v1/sessions/{id}/logout", ["post"].into_iter().collect()),
