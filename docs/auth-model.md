@@ -53,7 +53,11 @@ also binds a trusted owner principal to the session:
 - The binding is first-bind-wins. Reconnects and re-pairing never
   move an already bound owner on their own. A session paired before
   owner binding existed is bound from its stored account JID the
-  next time the daemon starts or the session reconnects.
+  next time the daemon starts or the session reconnects, unless that
+  stored JID is LID-only with no phone number mapping; then it stays
+  unbound until the human binds an owner with `session owner-set`, a
+  later daemon start resolves that LID to a phone number, or a
+  reconnect or link binds the live session account.
 - The recorded LID follows the bound owner: when a bind whose PN
   equals the bound `owner_jid` presents a LID, `owner_lid` is set
   to the presented LID, filling a missing one or replacing a stale
