@@ -7690,6 +7690,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn set_allowlist_rolls_back_when_the_audit_insert_fails() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("allowlist-audit-failure").await?;
+        let db_path = cfg.data_dir.join("whandlr.db");
+        set_audit_insert_failure(&db_path, true)?;
+        // The audit insert fails, so the allowlist change must roll
+        // back with it and surface an error: a changed allowlist
+        // with no audit row must not persist.
+        let result = daemon.set_allowlist(&Caller::Local, &id, vec![DM_JID.to_owned()]);
+        assert!(
+            result.is_err(),
+            "a failed audit write must surface as an error: {result:?}"
+        );
+        assert!(
+            daemon.allowlist(&id).is_empty(),
+            "a failed allowlist change must not update the in-memory policy"
+        );
+        assert_eq!(
+            daemon.store.get_meta(&id, "allowlist")?,
+            None,
+            "a failed allowlist change must not persist"
+        );
+        assert!(
+            daemon
+                .audit_list(&Caller::Local, Some(&id), 100)?
+                .iter()
+                .all(|row| row.action != "set_allowlist"),
+            "a failed allowlist change must leave no audit row"
+        );
+        set_audit_insert_failure(&db_path, false)?;
+        daemon.set_allowlist(&Caller::Local, &id, vec![DM_JID.to_owned()])?;
+        assert_eq!(daemon.allowlist(&id), vec![DM_JID.to_owned()]);
+        let rows = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        let allow_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.action == "set_allowlist" && row.decision == "allow")
+            .collect();
+        assert_eq!(allow_rows.len(), 1, "the retry must write one allow row");
+        assert_eq!(allow_rows[0].session, id.as_str());
+        assert_eq!(allow_rows[0].caller, "local");
+        assert_eq!(allow_rows[0].target, "");
+        assert_eq!(allow_rows[0].result, "done");
+        assert!(!allow_rows[0].content_hash.is_empty());
+        assert!(allow_rows[0].operation_id.is_none());
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_writes_enabled_rolls_back_when_the_audit_insert_fails() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("writes-enabled-audit-failure").await?;
+        let db_path = cfg.data_dir.join("whandlr.db");
+        set_audit_insert_failure(&db_path, true)?;
+        // The audit insert fails, so enabling writes must roll back
+        // with it and surface an error: writes must not turn on
+        // with no audit row.
+        let result = daemon.set_writes_enabled(&Caller::Local, &id, true);
+        assert!(
+            result.is_err(),
+            "a failed audit write must surface as an error: {result:?}"
+        );
+        assert!(
+            !daemon
+                .store
+                .session(&id)?
+                .ok_or("the session must exist")?
+                .writes_enabled,
+            "a failed writes_enabled change must not persist"
+        );
+        assert!(
+            daemon
+                .audit_list(&Caller::Local, Some(&id), 100)?
+                .iter()
+                .all(|row| row.action != "set_writes_enabled"),
+            "a failed writes_enabled change must leave no audit row"
+        );
+        set_audit_insert_failure(&db_path, false)?;
+        daemon.set_writes_enabled(&Caller::Local, &id, true)?;
+        assert!(
+            daemon
+                .store
+                .session(&id)?
+                .ok_or("the session must exist")?
+                .writes_enabled
+        );
+        let rows = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        let allow_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.action == "set_writes_enabled" && row.decision == "allow")
+            .collect();
+        assert_eq!(allow_rows.len(), 1, "the retry must write one allow row");
+        assert_eq!(allow_rows[0].session, id.as_str());
+        assert_eq!(allow_rows[0].caller, "local");
+        assert_eq!(allow_rows[0].target, "");
+        assert_eq!(allow_rows[0].result, "done");
+        assert!(!allow_rows[0].content_hash.is_empty());
+        assert!(allow_rows[0].operation_id.is_none());
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn owner_change_survives_a_reconnect_bind_with_the_paired_lid() -> TestResult {
         let (daemon, cfg, id) = daemon_with_session("owner-change-rebind").await?;
         daemon.start_session(&Caller::Local, &id).await?;
