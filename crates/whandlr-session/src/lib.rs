@@ -2246,12 +2246,26 @@ impl Daemon {
             Ok(meta) => meta.is_dir(),
             Err(err) => err.kind() == std::io::ErrorKind::NotFound,
         };
+        // A record lookup failure other than absence is not
+        // absence: report it, since creation refuses reuse on
+        // the same error and the operator must restore access
+        // before retrying.
+        let purge_record_exists = match std::fs::symlink_metadata(&purge_record) {
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                return Err(SessionError::Validation(format!(
+                    "retained purge record {}: {err}",
+                    purge_record.display()
+                )))
+            }
+        };
         if sessions_parent_ok
             && matches!(
                 std::fs::symlink_metadata(&dir),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound
             )
-            && std::fs::symlink_metadata(&purge_record).is_ok()
+            && purge_record_exists
         {
             self.store.append_audit(&audit_entry(caller))?;
             // Persist the directory removal before clearing the
