@@ -1687,6 +1687,7 @@ fn apply_deferred_claim(
                 claim.media_order_key > payload_ts
                     || (claim.media_order_key == payload_ts
                         && claim.media_edit_id.as_deref() != standing_edit_id.as_deref())
+            }
             });
     let effective_body = claim.body.clone().or_else(|| standing_body.clone());
     let (effective_kind, effective_media) = if media_eligible {
