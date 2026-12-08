@@ -1475,7 +1475,13 @@ fn load_unproven_claims(
          FROM unproven_edit_claims \
          WHERE session = ?1 AND chat_jid = ?2"
     })?;
-    let rows = stmt.query_map(params![session, chat, target], |row| {
+    let rows = stmt.query_map(
+        rusqlite::params_from_iter(
+            [Some(session), Some(chat), target]
+                .into_iter()
+                .take(if target.is_some() { 3 } else { 2 }),
+        ),
+        |row| {
         Ok(UnprovenEditClaim {
             target_id: row.get(0)?,
             sender_jid: row.get(1)?,
@@ -1492,7 +1498,8 @@ fn load_unproven_claims(
             media_body: row.get(12)?,
             media_payload_hash: row.get(13)?,
         })
-    })?;
+        },
+    )?;
     let mut claims = Vec::new();
     for claim in rows {
         claims.push(claim?);
