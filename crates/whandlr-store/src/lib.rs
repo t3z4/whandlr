@@ -938,9 +938,9 @@ fn identity_forms(conn: &Connection, session: &str, jid: &Jid) -> Vec<String> {
             if let Ok(mut stmt) =
                 conn.prepare("SELECT lid FROM lid_pn_map WHERE session = ?1 AND pn = ?2")
             {
-                if let Ok(rows) = stmt.query_map(params![session, account], |row| {
-                    row.get::<_, String>(0)
-                }) {
+                if let Ok(rows) =
+                    stmt.query_map(params![session, account], |row| row.get::<_, String>(0))
+                {
                     for lid in rows.flatten() {
                         forms.push(match Jid::parse(&lid) {
                             Ok(parsed) => account_form(&parsed),
@@ -10063,8 +10063,7 @@ mod tests {
 
     #[test]
     fn apply_edit_delivery_from_refuses_a_non_author_edit() {
-        let (store, session, chat, sender) =
-            fixtures().expect("edit authorization fixtures");
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
         let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
         let mut original = msg("m1", &chat, &sender, 100, Some("old caption"), false);
         original.kind = MessageKind::Image;
@@ -10144,8 +10143,7 @@ mod tests {
 
     #[test]
     fn apply_edit_delivery_from_binds_own_messages_to_the_account() {
-        let (store, session, chat, sender) =
-            fixtures().expect("edit authorization fixtures");
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
         // A message the account sent in the group.
         store
             .upsert_message(
@@ -10227,8 +10225,7 @@ mod tests {
 
     #[test]
     fn upsert_edited_message_refuses_a_non_author_fallback() {
-        let (store, session, chat, sender) =
-            fixtures().expect("edit authorization fixtures");
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
         let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
         store
             .upsert_message(
@@ -10277,8 +10274,7 @@ mod tests {
 
     #[test]
     fn apply_edit_delivery_from_matches_the_author_across_devices() {
-        let (store, session, chat, _sender) =
-            fixtures().expect("edit authorization fixtures");
+        let (store, session, chat, _sender) = fixtures().expect("edit authorization fixtures");
         let device_two = Jid::parse("6281234567890:2@s.whatsapp.net").unwrap();
         let device_five = Jid::parse("6281234567890:5@s.whatsapp.net").unwrap();
         store
@@ -10318,8 +10314,7 @@ mod tests {
 
     #[test]
     fn apply_edit_delivery_from_recovers_a_retry_after_its_address_became_an_alias() {
-        let (store, session, chat, sender) =
-            fixtures().expect("edit authorization fixtures");
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
         let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
         store
             .upsert_message(
@@ -10394,8 +10389,7 @@ mod tests {
 
     #[test]
     fn apply_edit_delivery_from_propagates_an_unreadable_author() {
-        let (store, session, chat, sender) =
-            fixtures().expect("edit authorization fixtures");
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
         store
             .upsert_message(
                 &session,
