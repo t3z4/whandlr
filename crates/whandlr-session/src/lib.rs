@@ -2499,8 +2499,13 @@ impl Daemon {
                 // until the retained deletion is retried and
                 // finishes.
                 leave_purge_failed_marker(&dir, id);
+                let guidance = if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    "; restore the daemon's write access to the retained directory and its subdirectories, then retry"
+                } else {
+                    ""
+                };
                 return Err(SessionError::Validation(format!(
-                    "retained session dir removal: {err}; retry the retained directory deletion to finish cleanup"
+                    "retained session dir removal: {err}{guidance}; retry the retained directory deletion to finish cleanup"
                 )));
             }
         }
