@@ -1097,6 +1097,41 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Validate a purge record path before acting on it: its parent
+/// must be a real directory and the record itself a regular
+/// file, never a link or a special file a local planter could
+/// use to redirect or block the purge flow.
+fn validate_purge_record_path(record: &Path) -> Result<(), SessionError> {
+    if let Some(parent) = record.parent() {
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(SessionError::Validation(format!(
+                    "retained purge record directory {} is not a real directory; refusing to act through it",
+                    parent.display()
+                )))
+            }
+            Err(err) => {
+                return Err(SessionError::Validation(format!(
+                    "retained purge record directory {}: {err}",
+                    parent.display()
+                )))
+            }
+        }
+    }
+    match std::fs::symlink_metadata(record) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(SessionError::Validation(format!(
+            "retained purge record {} is not a regular file; refusing to act on it",
+            record.display()
+        ))),
+        Err(err) => Err(SessionError::Validation(format!(
+            "retained purge record {}: {err}",
+            record.display()
+        ))),
+    }
+}
+
 /// Write the purge record for `id`, creating its directory, and
 /// report whether this call created it. An existing record is a
 /// retry of an earlier failed purge and stands; only a record
@@ -1204,8 +1239,17 @@ fn write_retained_purge_record(
             // before this retry deletes anything. It stays a
             // pre-existing record either way, so an audit failure
             // cannot clear it.
-            let synced = std::fs::OpenOptions::new()
-                .write(true)
+            validate_purge_record_path(&record)?;
+            let mut open_options = std::fs::OpenOptions::new();
+            open_options.write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                // Never block on a special file swapped in after
+                // validation.
+                open_options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let synced = open_options
                 .open(&record)
                 .and_then(|file| file.sync_all())
                 .and_then(|()| match record.parent() {
@@ -1232,6 +1276,7 @@ fn write_retained_purge_record(
 /// reused: an unlink lost to power loss would resurrect the
 /// record over a healthy successor session.
 fn clear_retained_purge_record(record: &Path) -> Result<(), SessionError> {
+    validate_purge_record_path(record)?;
     std::fs::remove_file(record).map_err(|err| {
         SessionError::Validation(format!(
             "retained purge record {}: {err}; retry the retained directory deletion to finish cleanup",
