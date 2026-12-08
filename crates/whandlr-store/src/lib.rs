@@ -18267,7 +18267,8 @@ mod tests {
                 .0,
             EditOutcome::Applied
         );
-        // Edit x lands on y, recording the alias x -> y.
+        // Edit x, addressed to y, resolves through y -> z and
+        // lands on z, recording the alias x -> z.
         assert_eq!(
             store
                 .apply_edit_delivery_snapshot(
@@ -18285,11 +18286,11 @@ mod tests {
             EditOutcome::Applied
         );
         // The retry of edit y, addressed to x at a newer key,
-        // resolves through the chain x -> y -> z to z. The
-        // recorded y -> z alias proves the edit already landed
-        // on that row, so the retry is a duplicate that
-        // recovers z's pending announcement instead of
-        // overwriting it, and y keeps its body.
+        // resolves to z. The recorded y -> z alias proves the
+        // edit already landed on that row, so the retry is a
+        // duplicate that recovers z's pending announcement,
+        // whose body the newer edit x wrote, instead of
+        // overwriting it.
         let (outcome, snapshot) = store
             .apply_edit_delivery_snapshot(
                 &session,
@@ -18305,7 +18306,7 @@ mod tests {
         assert_eq!(outcome, EditOutcome::Duplicate);
         let snapshot = snapshot.expect("the landed edit recovers its row");
         assert_eq!(snapshot.id.0, "z");
-        assert_eq!(snapshot.body.as_deref(), Some("Bz"));
+        assert_eq!(snapshot.body.as_deref(), Some("By"));
     }
 
     #[test]
