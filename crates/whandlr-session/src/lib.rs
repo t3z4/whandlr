@@ -3857,26 +3857,20 @@ impl Daemon {
             pn.as_str(),
             &pn.masked(),
         )?;
-        let previous = self.store.owner_jid(id)?;
         // The LID is derived from history inside the store
         // transaction that writes the owner, so a live bind cannot
         // rotate it between a lookup and the write and have the
         // stale value written back over it. An unambiguous history
         // adopts its one LID; an ambiguous one keeps the stored
         // LID when the requested owner is already bound and stores
-        // none for a different owner.
-        self.store.set_owner_deriving_lid(id, &pn)?;
-        let hash = content_hash(&self.audit_key, "owner_change");
-        // The success row's target carries both owners, masked, old
-        // first, so an operator can reconstruct the change from the
-        // audit log alone. When there was no previous owner (or it
-        // did not change), the target is just the new owner masked,
-        // like the other single principal rows.
-        let target = match &previous {
-            Some(old) if *old != pn => format!("{} -> {}", old.masked(), pn.masked()),
-            _ => pn.masked(),
-        };
-        self.audit_target(caller, id, "owner_change", &target, &hash, "done", None);
+        // none for a different owner. The success audit row is
+        // written in that same transaction, with its target naming
+        // both owners masked, old first: when the audit write
+        // fails, the change rolls back and the error surfaces, so
+        // a changed owner always has its row and a retry can still
+        // reconstruct the transition.
+        let entry = owner_change_audit_entry(caller, id, &self.audit_key);
+        self.store.set_owner_deriving_lid_audited(id, &pn, &entry)?;
         Ok(())
     }
 }
@@ -3963,36 +3957,18 @@ impl OfflineOwnerChange {
             }
             return Err(err);
         }
-        let previous = self.store.owner_jid(id)?;
-        // Adopt a LID from history only when the mapping is
-        // unambiguous; with several historical LIDs the new owner
-        // starts with no LID and the next live bind presents the
-        // current one.
-        let lid = self.store.lid_for_pn_unambiguous(id, &pn)?;
-        self.store.set_owner(id, &pn, lid.as_ref())?;
-        let hash = content_hash(&self.audit_key, "owner_change");
-        // The success row's target carries both owners, masked, old
-        // first, so an operator can reconstruct the change from the
-        // audit log alone. When there was no previous owner (or it
-        // did not change), the target is just the new owner masked,
-        // like the other single principal rows.
-        let target = match &previous {
-            Some(old) if *old != pn => format!("{} -> {}", old.masked(), pn.masked()),
-            _ => pn.masked(),
-        };
-        let entry = AuditEntry {
-            id: 0,
-            ts_unix: now_unix(),
-            caller: Caller::Local.label(),
-            session: id.as_str().to_owned(),
-            action: "owner_change".to_owned(),
-            target,
-            content_hash: hash,
-            decision: "allow".to_owned(),
-            result: "done".to_owned(),
-            operation_id: None,
-        };
-        let _ = self.store.append_audit(&entry);
+        // The same audited store write the daemon gate performs:
+        // the LID is derived from history inside the transaction
+        // (an unambiguous mapping adopts its one LID; with several
+        // historical LIDs a different new owner starts with no LID
+        // and the next live bind presents the current one), and
+        // the success audit row commits in that same transaction,
+        // naming both owners masked, old first. When the audit
+        // write fails, the change rolls back and the error
+        // surfaces instead of reporting a changed owner with no
+        // row.
+        let entry = owner_change_audit_entry(&Caller::Local, id, &self.audit_key);
+        self.store.set_owner_deriving_lid_audited(id, &pn, &entry)?;
         Ok(())
     }
 }
@@ -4000,6 +3976,25 @@ impl OfflineOwnerChange {
 impl Drop for OfflineOwnerChange {
     fn drop(&mut self) {
         let _ = self.daemon_lock_file.unlock();
+    }
+}
+
+/// Build the success audit row for an owner change. The target is
+/// left empty here: the store fills it inside the change
+/// transaction from the previous owner it reads there, so the row
+/// names the owner the change actually replaced.
+fn owner_change_audit_entry(caller: &Caller, id: &SessionId, audit_key: &[u8; 32]) -> AuditEntry {
+    AuditEntry {
+        id: 0,
+        ts_unix: now_unix(),
+        caller: caller.label(),
+        session: id.as_str().to_owned(),
+        action: "owner_change".to_owned(),
+        target: String::new(),
+        content_hash: content_hash(audit_key, "owner_change"),
+        decision: "allow".to_owned(),
+        result: "done".to_owned(),
+        operation_id: None,
     }
 }
 
@@ -7498,6 +7493,136 @@ mod tests {
             "the non-local owner change refusals must be audited: {rows:?}"
         );
         daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    /// Install (or drop) a trigger that aborts every audit insert,
+    /// so a test can fail the audit write of an owner change
+    /// deterministically, mirroring the store bind tests.
+    fn set_audit_insert_failure(db_path: &Path, fail: bool) -> TestResult {
+        let conn = rusqlite::Connection::open(db_path)?;
+        if fail {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_audit_insert \
+                 BEFORE INSERT ON audit \
+                 BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END",
+            )?;
+        } else {
+            conn.execute_batch("DROP TRIGGER fail_audit_insert")?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_change_rolls_back_when_the_audit_insert_fails() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-change-audit-failure").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let old = jid("15550100001@s.whatsapp.net")?;
+        let next = jid("15550100009@s.whatsapp.net")?;
+        let db_path = cfg.data_dir.join("whandlr.db");
+        set_audit_insert_failure(&db_path, true)?;
+        // The audit insert fails, so the change must roll back with
+        // it and surface an error: a changed owner with no audit row
+        // could never be reconstructed or repaired by a retry.
+        let result = daemon.set_owner(&Caller::Local, &id, &next, &Confirmation::InteractiveLocal);
+        assert!(
+            result.is_err(),
+            "a failed audit write must surface as an error: {result:?}"
+        );
+        let (owner, _) = daemon.owner_principal(&id)?;
+        assert_eq!(
+            owner,
+            Some(old.clone()),
+            "a failed owner change must not persist the new owner"
+        );
+        assert!(
+            daemon
+                .audit_list(&Caller::Local, Some(&id), 100)?
+                .iter()
+                .all(|row| !(row.action == "owner_change" && row.decision == "allow")),
+            "a failed owner change must leave no allow audit row"
+        );
+        // Once the audit table accepts rows again the retry changes
+        // the owner and writes exactly one allow row naming both
+        // owners masked, old first.
+        set_audit_insert_failure(&db_path, false)?;
+        daemon.set_owner(&Caller::Local, &id, &next, &Confirmation::InteractiveLocal)?;
+        let (owner, _) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(next.clone()));
+        let rows = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        let allow_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.action == "owner_change" && row.decision == "allow")
+            .collect();
+        assert_eq!(allow_rows.len(), 1, "the retry must write one allow row");
+        assert_eq!(
+            allow_rows[0].target,
+            format!("{} -> {}", old.masked(), next.masked())
+        );
+        assert_eq!(allow_rows[0].caller, "local");
+        assert_eq!(allow_rows[0].result, "done");
+        assert!(!allow_rows[0].content_hash.is_empty());
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn offline_owner_change_rolls_back_when_the_audit_insert_fails() -> TestResult {
+        let cfg = test_cfg("owner-set-offline-audit-failure");
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let alpha = sid("alpha")?;
+        let old = jid("15550100001@s.whatsapp.net")?;
+        let next = jid("15550100009@s.whatsapp.net")?;
+        let db_path = cfg.data_dir.join("whandlr.db");
+        {
+            let store = Store::open(&db_path)?;
+            store.register_session(&alpha, false)?;
+            store.set_owner(&alpha, &old, None)?;
+        }
+        set_audit_insert_failure(&db_path, true)?;
+        let change = OfflineOwnerChange::begin(&cfg.data_dir)?;
+        let result = change.set_owner(&alpha, &next, &Confirmation::InteractiveLocal);
+        assert!(
+            result.is_err(),
+            "a failed audit write must surface as an error: {result:?}"
+        );
+        drop(change);
+        {
+            let store = Store::open(&db_path)?;
+            assert_eq!(
+                store.owner_jid(&alpha)?,
+                Some(old.clone()),
+                "a failed offline owner change must not persist the new owner"
+            );
+            assert!(
+                store
+                    .list_audit(Some(&alpha), 100)?
+                    .iter()
+                    .all(|row| !(row.action == "owner_change" && row.decision == "allow")),
+                "a failed offline owner change must leave no allow audit row"
+            );
+        }
+        set_audit_insert_failure(&db_path, false)?;
+        let change = OfflineOwnerChange::begin(&cfg.data_dir)?;
+        change.set_owner(&alpha, &next, &Confirmation::InteractiveLocal)?;
+        drop(change);
+        let store = Store::open(&db_path)?;
+        assert_eq!(store.owner_jid(&alpha)?, Some(next.clone()));
+        let rows = store.list_audit(Some(&alpha), 100)?;
+        let allow_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.action == "owner_change" && row.decision == "allow")
+            .collect();
+        assert_eq!(allow_rows.len(), 1, "the retry must write one allow row");
+        assert_eq!(
+            allow_rows[0].target,
+            format!("{} -> {}", old.masked(), next.masked())
+        );
+        assert_eq!(allow_rows[0].caller, "local");
+        assert_eq!(allow_rows[0].result, "done");
+        assert!(!allow_rows[0].content_hash.is_empty());
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
     }

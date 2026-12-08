@@ -53,7 +53,11 @@ also binds a trusted owner principal to the session:
 - The binding is first-bind-wins. Reconnects and re-pairing never
   move an already bound owner on their own. A session paired before
   owner binding existed is bound from its stored account JID the
-  next time the daemon starts or the session reconnects.
+  next time the daemon starts or the session reconnects, unless that
+  stored JID is LID-only with no phone number mapping; then it stays
+  unbound until the human binds an owner with `session owner-set`, a
+  later daemon start resolves that LID to a phone number, or a
+  reconnect or link binds the live session account.
 - The recorded LID follows the bound owner: when a bind whose PN
   equals the bound `owner_jid` presents a LID, `owner_lid` is set
   to the presented LID, filling a missing one or replacing a stale
@@ -141,6 +145,12 @@ and the result:
   owner, each masked, in `old -> new` form, or just the attempted
   owner masked when no owner was bound, the attempted owner
   equals the bound owner, or the bound owner could not be read).
+  A successful change and its audit row commit in one
+  transaction, on both the daemon gate and the offline
+  `session owner-set` path, so a failed audit write leaves the
+  previous owner bound, reports an error, and a retry can still
+  record the transition instead of leaving a changed owner with
+  no row.
 - `token_create`: a token mint succeeded on the daemon path or from
   the local CLI (`whandlr token create`). The raw token and its hash
   never enter the log.
