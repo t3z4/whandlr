@@ -1682,7 +1682,12 @@ fn suppress_applied_caption(
                         claim.target_id,
                         claim.caption_order_key,
                         hash_token(body),
-                        i64::from(claim.media_json.is_some())
+                        i64::from(
+                            claim.media_json.is_some()
+                                && claim.edit_id == claim.media_edit_id
+                                && claim.caption_order_key == claim.media_order_key
+                                && claim.body == claim.media_body,
+                        )
                     ],
                     |row| row.get::<_, i64>(0),
                 )
@@ -1690,10 +1695,21 @@ fn suppress_applied_caption(
                 .unwrap_or(false)
     });
     if caption_discarded {
+        let same_delivery = claim.media_json.is_some()
+            && claim.edit_id == claim.media_edit_id
+            && claim.caption_order_key == claim.media_order_key
+            && claim.body == claim.media_body;
         claim.body = None;
         claim.caption_order_key = 0;
         if claim.edit_id != claim.media_edit_id {
             claim.edit_id = claim.media_edit_id.clone();
+        }
+        if same_delivery {
+            claim.kind = None;
+            claim.media_json = None;
+            claim.media_order_key = 0;
+            claim.media_body = None;
+            claim.media_payload_hash = None;
         }
     }
     let media_superseded = (claim.media_edit_id.is_none()
@@ -10968,9 +10984,9 @@ impl Store {
     }
 
     pub fn delete_chat(&self, session: &SessionId, chat: &Jid) -> Result<(), StoreError> {
-        let resolved = self.canonical_chat(session, chat);
-        let chat = &resolved;
         let conn = self.lock();
+        let resolved = canonical_chat_conn(&conn, session.as_str(), chat);
+        let chat = &resolved;
         // One transaction for the whole deletion, like
         // remove_session: a failure partway must not leave the
         // chat half deleted.
@@ -11022,9 +11038,9 @@ impl Store {
     }
 
     pub fn clear_chat(&self, session: &SessionId, chat: &Jid) -> Result<usize, StoreError> {
-        let resolved = self.canonical_chat(session, chat);
-        let chat = &resolved;
         let conn = self.lock();
+        let resolved = canonical_chat_conn(&conn, session.as_str(), chat);
+        let chat = &resolved;
         // One transaction for the whole clearing, like
         // remove_session: a failure partway must not leave the
         // chat half cleared.
