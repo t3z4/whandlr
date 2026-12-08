@@ -2622,6 +2622,18 @@ impl Daemon {
             id.as_str(),
             id.as_str(),
         )?;
+        // Mount prerequisite before disconnecting the actor: a
+        // refusal here leaves the session running untouched. The
+        // deletion-time check below still applies.
+        if !keep_dir {
+            let session_dir = self.session_dir(id);
+            if !matches!(
+                std::fs::symlink_metadata(&session_dir),
+                Ok(meta) if meta.file_type().is_symlink()
+            ) {
+                reject_mount_points(&session_dir)?;
+            }
+        }
         let _ = self.stop_actor(id, false).await;
         // The registry lock covers the synchronous deletion segment
         // below (directory, store rows, map entries) against a
