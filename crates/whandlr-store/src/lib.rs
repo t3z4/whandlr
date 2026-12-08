@@ -1716,7 +1716,7 @@ fn apply_deferred_claim(
     });
     let media_eligible = claim.media_json.is_some()
         && (standing_media.is_none()
-            || standing_media_from_edit == 0
+            || standing_media_from_edit != 1
             || match standing_payload_ts {
                 None => true,
                 Some(payload_ts) => {
@@ -3901,7 +3901,7 @@ fn merge_lid_thread(
                 .query_row(
                     "SELECT sender_jid, is_from_me, edit_ts, kind, edit_author_unproven, \
                             body, body_edit_id, \
-                            CASE WHEN media_json IS NULL OR media_from_edit = 0 THEN NULL ELSE edit_payload_ts END \
+                            CASE WHEN media_json IS NULL OR media_from_edit != 1 THEN NULL ELSE edit_payload_ts END \
                      FROM messages \
                      WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                     params![session, pn, target],
@@ -6067,7 +6067,7 @@ impl Store {
             let unproven_row: Option<ClaimTargetRow> = tx
                 .query_row(
                     "SELECT sender_jid, is_from_me, edit_ts, body, body_edit_id, \
-                         CASE WHEN media_json IS NULL OR media_from_edit = 0 THEN NULL ELSE edit_payload_ts END FROM messages \
+                         CASE WHEN media_json IS NULL OR media_from_edit != 1 THEN NULL ELSE edit_payload_ts END FROM messages \
                      WHERE session = ?1 AND chat_jid = ?2 AND id = ?3 \
                        AND edit_author_unproven = 1",
                     params![session.as_str(), chat_jid.as_str(), msg.id.0],
@@ -6182,7 +6182,7 @@ impl Store {
                 let proven_row: Option<ClaimTargetRow> = tx
                     .query_row(
                         "SELECT sender_jid, is_from_me, edit_ts, body, body_edit_id, \
-                         CASE WHEN media_json IS NULL OR media_from_edit = 0 THEN NULL ELSE edit_payload_ts END FROM messages \
+                         CASE WHEN media_json IS NULL OR media_from_edit != 1 THEN NULL ELSE edit_payload_ts END FROM messages \
                          WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
                         params![session.as_str(), chat_jid.as_str(), msg.id.0],
                         |row| {
