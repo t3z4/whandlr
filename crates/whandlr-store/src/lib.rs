@@ -10350,6 +10350,68 @@ mod tests {
     }
 
     #[test]
+    fn upsert_message_displaces_an_unproven_fallback_from_another_author() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let other = Jid::parse("6281234567891@s.whatsapp.net").unwrap();
+        // A non-author edit arrives before the original, at a far
+        // future ordering key: the fallback stores it under the
+        // edit sender, with authorship unproven.
+        let mut fallback = msg("m1", &chat, &other, 200, Some("forged wording"), false);
+        fallback.edit_timestamp_ms = Some(9_000_000_000);
+        let (stored, snapshot, _seq) = store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        assert!(stored, "the fallback body is stored pending arbitration");
+        assert!(snapshot.is_some(), "the fallback returns its row");
+        // The author's original displaces the forged row whole:
+        // body, sender, alias, and the forged ordering watermark.
+        store
+            .upsert_message(
+                &session,
+                &msg("m1", &chat, &sender, 100, Some("original wording"), false),
+            )
+            .unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("original wording"));
+        assert_eq!(fetched.sender_jid, sender);
+        assert!(
+            store
+                .get_message(&session, &chat, &MessageId("edit-1".to_owned()))
+                .unwrap()
+                .is_none(),
+            "the forged edit id must not resolve as an alias"
+        );
+        // The author's edit at an ordinary key applies: the
+        // forged watermark must not stale-block it.
+        let author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "author edited wording",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+                &author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Applied);
+    }
+
+    #[test]
     fn apply_edit_delivery_from_matches_the_author_across_devices() {
         let (store, session, chat, _sender) = fixtures().expect("edit authorization fixtures");
         let device_two = Jid::parse("6281234567890:2@s.whatsapp.net").unwrap();
