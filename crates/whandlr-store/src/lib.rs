@@ -12700,6 +12700,108 @@ mod tests {
     }
 
     #[test]
+    fn caption_change_keeps_the_standing_media_acceptance_key() {
+        let (store, session, chat, sender) = fixtures().expect("edit authorization fixtures");
+        let lid = Jid::parse("27170734866654@lid").unwrap();
+        let mut fallback = msg("m1", &chat, &sender, 200, Some("fallback caption"), false);
+        fallback.kind = MessageKind::Image;
+        fallback.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        });
+        fallback.edit_timestamp_ms = Some(200_000);
+        store
+            .upsert_edited_message_snapshot(
+                &session,
+                &fallback,
+                Some(&MessageId("edit-1".to_owned())),
+            )
+            .unwrap();
+        let sender_author = EditAuthor {
+            sender_jid: sender.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "caption at 250",
+                Some(&MessageId("edit-2".to_owned())),
+                Some(250_000),
+                MessageKind::Text,
+                None,
+                &sender_author,
+            )
+            .unwrap();
+        let lid_author = EditAuthor {
+            sender_jid: lid.clone(),
+            sender_alt: None,
+            is_from_me: false,
+        };
+        let stale_media = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/gif".to_owned()),
+            size_bytes: Some(300),
+            file_name: None,
+        };
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "stale caption",
+                Some(&MessageId("edit-3".to_owned())),
+                Some(100_000),
+                MessageKind::Image,
+                Some(&stale_media),
+                &lid_author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Deferred);
+        let outcome = store
+            .apply_edit_delivery_from(
+                &session,
+                &chat,
+                &MessageId("m1".to_owned()),
+                "newer caption",
+                Some(&MessageId("edit-4".to_owned())),
+                Some(300_000),
+                MessageKind::Text,
+                None,
+                &lid_author,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Deferred);
+        let mut original = msg("m1", &chat, &sender, 100, Some("original caption"), false);
+        original.kind = MessageKind::Image;
+        original.media = Some(MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/jpeg".to_owned()),
+            size_bytes: Some(100),
+            file_name: None,
+        });
+        original.sender_alt = Some(lid);
+        store.upsert_message(&session, &original).unwrap();
+        let fetched = store
+            .get_message(&session, &chat, &MessageId("m1".to_owned()))
+            .unwrap()
+            .expect("the target must be stored");
+        assert_eq!(fetched.body.as_deref(), Some("newer caption"));
+        assert_eq!(
+            fetched
+                .media
+                .as_ref()
+                .and_then(|media| media.mime.as_deref()),
+            Some("image/png"),
+            "a caption change must not erase the standing media acceptance key"
+        );
+    }
+
+    #[test]
     fn merge_claim_arbitration_preserves_media_across_identity_forms() {
         let (store, session, _group, _sender) = fixtures().expect("edit authorization fixtures");
         let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
