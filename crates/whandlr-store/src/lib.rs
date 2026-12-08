@@ -5002,8 +5002,8 @@ impl Store {
                 };
                 if arbitrates {
                     let watermark = proven_row.map(|(_, _, edit_ts)| edit_ts).unwrap_or(0);
-                    deferred_claim = matching_claim(claims)
-                        .filter(|claim| claim.order_key > watermark);
+                    deferred_claim =
+                        matching_claim(claims).filter(|claim| claim.order_key > watermark);
                     delete_claims(&tx)?;
                 }
             }
@@ -7038,9 +7038,7 @@ impl Store {
                         edit_id.map(|id| id.0.as_str()),
                         new_body,
                         media_update.as_ref().map(|(kind, _)| kind_str(*kind)),
-                        media_json
-                            .as_ref()
-                            .and_then(|json| json.as_deref()),
+                        media_json.as_ref().and_then(|json| json.as_deref()),
                         edit_ts.unwrap_or(0),
                     )?;
                     tx.commit()?;
