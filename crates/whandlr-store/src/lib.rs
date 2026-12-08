@@ -448,10 +448,26 @@ fn literal_row_matches_delivery(
     // written through another address holds a different
     // delivery's content, even when body and key coincide.
     // A legacy row with no recorded address keeps the old
-    // reading, since no address exists to disagree.
-    if literal_body_address
-        .as_deref()
-        .is_some_and(|address| address != original_id.0.as_str())
+    // reading, since no address exists to disagree. One
+    // shape is identified by its text landing instead: a
+    // media write at the same caption and key through
+    // another address records itself as the latest writer
+    // while keeping the landing, and the landing's own
+    // address and edit id still name the text delivery, so
+    // its retry matches here rather than rewriting the
+    // alias target. A landing through another address does
+    // not prove this delivery, and media retries keep the
+    // latest-writer check.
+    let landing_identifies = !matches!(media_update, Some((_, Some(_))))
+        && literal_text_landed != 0
+        && literal_text_edit_id.is_none()
+        && literal_text_address
+            .as_deref()
+            .is_none_or(|address| address == original_id.0.as_str());
+    if !landing_identifies
+        && literal_body_address
+            .as_deref()
+            .is_some_and(|address| address != original_id.0.as_str())
     {
         return Ok(false);
     }
@@ -6288,39 +6304,47 @@ impl Store {
                                 written_text_edit_id,
                                 written_text_address,
                             )| {
-                                address.as_deref() == Some(original_id.0.as_str())
-                                    && written_key == key
+                                // The body write must match the retry delivery form:
+                                // a text retry collects only a body a text delivery
+                                // wrote, a media retry only a body a media delivery
+                                // wrote. The latest media record cannot prove this:
+                                // a captionless write can replace it while leaving the
+                                // body key and writer intact. A retained text
+                                // landing identifies the target by its own
+                                // address and edit id: a media write at the
+                                // same caption and key through another address
+                                // records itself as the latest writer while
+                                // keeping the landing, so the latest-writer
+                                // address cannot be required of a text retry
+                                // the landing names. Media retries keep the
+                                // latest-writer checks.
+                                let retry_has_media =
+                                    matches!(&media_update, Some((_, Some(_))));
+                                let landing_identifies = !retry_has_media
+                                    && written_text_landed != 0
+                                    && written_text_edit_id.is_none()
+                                    && written_text_address.as_deref().is_none_or(|address| {
+                                        address == original_id.0.as_str()
+                                    });
+                                let writer_identifies =
+                                    address.as_deref() == Some(original_id.0.as_str())
+                                        && written_edit_id.is_none()
+                                        && if retry_has_media {
+                                            written_body_payload_hash.as_deref()
+                                                == delivery_payload_hash.as_deref()
+                                        } else {
+                                            written_body_payload_hash.is_none()
+                                                || landing_identifies
+                                        };
+                                written_key == key
                                     && (written_keyed.unwrap_or(0) != 0 || written_key != 0)
-                                    && written_edit_id.is_none()
                                     && written_body.as_deref() == Some(new_body)
                                     && delivery_media_matches(
                                         &written_kind,
                                         written_media.as_deref(),
                                         &media_update,
                                     )
-                                    && {
-                                        // The body write must match the retry delivery form:
-                                        // a text retry collects only a body a text delivery
-                                        // wrote, a media retry only a body a media delivery
-                                        // wrote. The latest media record cannot prove this:
-                                        // a captionless write can replace it while leaving
-                                        // the body key and writer intact.
-                                        let retry_has_media =
-                                            matches!(&media_update, Some((_, Some(_))));
-                                        if retry_has_media {
-                                            written_body_payload_hash.as_deref()
-                                                == delivery_payload_hash.as_deref()
-                                        } else {
-                                            written_body_payload_hash.is_none()
-                                                || (written_text_landed != 0
-                                                    && written_text_edit_id.is_none()
-                                                    && written_text_address.as_deref().is_none_or(
-                                                        |address| {
-                                                            address == original_id.0.as_str()
-                                                        },
-                                                    ))
-                                        }
-                                    }
+                                    && (writer_identifies || landing_identifies)
                             },
                         );
                     if !target_written_by_this_delivery {

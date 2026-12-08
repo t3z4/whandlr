@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ fix a text retry overwriting the alias target or recovering the literal row instead of its pending target when a media write at the same caption and key through another address recorded itself as the latest writer while keeping the text landing: a retained landing now identifies the retry by its own address and edit id in both the literal match and the target check, while media retries keep the latest-writer checks
 + fix a first text edit being dropped as a duplicate when an earlier text landing arrived through another address and a media write at the same caption and key recorded this row as the writer, and a negative-keyed text landing being cleared by a media edit on the other route: each row now records the address its text landing arrived through and the landing evidence must name the delivery's address, while a recorded nonzero body key retains the landing regardless of the route flag
 + fix a Ctrl-C during the `session owner-set` confirmation prompt killing the process before any audit row was written: on Unix, the interrupted attempt is now cancelled and a denial is attempted, like a typed mismatch
 + fix `whandlr session owner` showing the full owner number from the local store when the daemon was running on a custom port: the offline view now masks the owner unless local state says the daemon is stopped
