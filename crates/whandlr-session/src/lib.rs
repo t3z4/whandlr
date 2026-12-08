@@ -1132,9 +1132,8 @@ fn reject_mount_points(dir: &Path) -> Result<(), SessionError> {
                 )))
             }
         };
-        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|err| {
-            SessionError::Validation(format!("mount table lookup: {err}"))
-        })?;
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+            .map_err(|err| SessionError::Validation(format!("mount table lookup: {err}")))?;
         for line in mountinfo.lines() {
             let Some(mount_point) = line.split_whitespace().nth(4) else {
                 continue;
