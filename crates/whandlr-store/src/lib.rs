@@ -441,7 +441,7 @@ fn literal_row_matches_delivery(
     let key_known = literal_keyed.unwrap_or(0) != 0;
     let key_matches = (literal_edited == 1 || literal_edited == -1)
         && (literal_body_ts == edit_ts || (literal_body_ts == 0 && !key_known));
-    if body.as_deref() != Some(new_body) || !key_matches || literal_body_edit_id.is_some() {
+    if body.as_deref() != Some(new_body) || !key_matches {
         return Ok(false);
     }
     // A known writer address must name this delivery: a row
@@ -451,13 +451,15 @@ fn literal_row_matches_delivery(
     // reading, since no address exists to disagree. One
     // shape is identified by its text landing instead: a
     // media write at the same caption and key through
-    // another address records itself as the latest writer
-    // while keeping the landing, and the landing's own
-    // address and edit id still name the text delivery, so
-    // its retry matches here rather than rewriting the
-    // alias target. A landing through another address does
-    // not prove this delivery, and media retries keep the
-    // latest-writer check.
+    // another address records itself as the latest writer,
+    // address and edit id alike, while keeping the landing,
+    // and the landing's own address and edit id still name
+    // the text delivery, so its retry matches here rather
+    // than rewriting the alias target. A landing through
+    // another address does not prove this delivery, a
+    // distinct-id text landing does not prove a same-id
+    // retry, and media retries keep the latest-writer
+    // checks.
     let landing_identifies = !matches!(media_update, Some((_, Some(_))))
         && literal_text_landed != 0
         && literal_text_edit_id.is_none()
@@ -465,9 +467,10 @@ fn literal_row_matches_delivery(
             .as_deref()
             .is_none_or(|address| address == original_id.0.as_str());
     if !landing_identifies
-        && literal_body_address
-            .as_deref()
-            .is_some_and(|address| address != original_id.0.as_str())
+        && (literal_body_edit_id.is_some()
+            || literal_body_address
+                .as_deref()
+                .is_some_and(|address| address != original_id.0.as_str()))
     {
         return Ok(false);
     }
