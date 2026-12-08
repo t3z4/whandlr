@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ fix `session owner-set` opening the writable store and creating the audit key before the target session was confirmed under the daemon lock, so a mistyped session id that reached the offline change still left those side effects behind a failed command: the target is now confirmed read-only under the lock first, and the audit key is created only after the target is confirmed
 + fix an allowlist or writes_enabled change committing before its audit row, so a failed audit write left a policy switch changed with no row: each change and its audit row now commit in one transaction, and a failed audit write rolls the change back and reports an error
 + fix the owner prompt job-control tests forking the multithreaded test process and running the prompt reader without exec, which could hang or flake on state held by other test threads: the session leader and the reader now run in fresh execed helper processes, with the same stop, resume, and cancel assertions
 + fix the offline-owner tests depending on hard-coded TCP port 9 being dead: they now reserve an ephemeral port without listening on it and use that closed port as the unreachable daemon endpoint

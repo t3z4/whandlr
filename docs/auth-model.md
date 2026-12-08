@@ -117,7 +117,9 @@ wants to treat as trusted) can only be set locally:
 - `whandlr session owner-set <name> <number>` is the local path. It
   runs in an interactive terminal with the daemon stopped, shows
   the new number, and requires typing the number back exactly
-  before it calls the daemon gate as `Local`.
+  before it calls the daemon gate as `Local`. The target session
+  is confirmed under the daemon lock before the audit key is
+  created, so a mistyped name fails without creating one.
 - An owner change replaces the recorded LID with the new owner's
   known LID, or clears it when none is known, so a previous owner's
   LID is never mistaken for the new owner's.
