@@ -3763,16 +3763,18 @@ impl Daemon {
         // The persisted allowlist and its audit row commit in one
         // transaction, so a failed audit write rolls the change
         // back and surfaces an error instead of leaving a changed
-        // allowlist with no row. The in-memory policy updates only
-        // after that commit, so it never diverges from the store.
+        // allowlist with no row. The policies lock is held across
+        // the commit and the in-memory update (the same lock order
+        // the write gate uses when it audits a denial), so no
+        // write check can pass against the prior list after the
+        // row is durable, and the live policy never diverges from
+        // the store on failure.
         let hash = content_hash(&self.audit_key, "set_allowlist");
         let entry = Self::allow_audit_entry(caller, id, "set_allowlist", "", &hash, "done", None);
+        let mut policies = lock(&self.policies);
         self.store.set_allowlist_audited(id, &stored, &entry)?;
-        {
-            let mut policies = lock(&self.policies);
-            let policy = policies.entry(id.clone()).or_default();
-            policy.set_allowlist(id, validated);
-        }
+        let policy = policies.entry(id.clone()).or_default();
+        policy.set_allowlist(id, validated);
         Ok(())
     }
 
