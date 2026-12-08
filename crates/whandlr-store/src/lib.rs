@@ -7715,7 +7715,7 @@ impl Store {
                         tx.execute(
                             "UPDATE messages SET body = ?4, edited = 1, \
                              edit_ts = MAX(edit_ts, ?5), body_ts = ?5, edit_keyed = ?6, \
-                             edit_payload_hash = NULL, media_legacy = 0, \
+                             media_legacy = 0, \
                              body_address = ?7, body_edit_id = ?8, \
                              body_payload_hash = CASE WHEN body = ?4 AND body_ts = ?5 THEN body_payload_hash ELSE ?9 END, body_text_landed = 1, body_text_edit_id = ?8, body_text_address = ?7 \
                              WHERE session = ?1 AND chat_jid = ?2 AND id = ?3",
