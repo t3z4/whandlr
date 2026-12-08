@@ -2242,10 +2242,16 @@ impl Daemon {
         // its record leaves the record behind: a retry clears it
         // and finishes, instead of reporting not found forever.
         let purge_record = retained_purge_record_path(&self.cfg.data_dir, id);
-        if matches!(
-            std::fs::symlink_metadata(&dir),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound
-        ) && std::fs::symlink_metadata(&purge_record).is_ok()
+        let sessions_parent_ok = match std::fs::symlink_metadata(&sessions_dir) {
+            Ok(meta) => meta.is_dir(),
+            Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+        };
+        if sessions_parent_ok
+            && matches!(
+                std::fs::symlink_metadata(&dir),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound
+            )
+            && std::fs::symlink_metadata(&purge_record).is_ok()
         {
             self.store.append_audit(&audit_entry(caller))?;
             // Persist the directory removal before clearing the
@@ -2318,29 +2324,26 @@ impl Daemon {
         // lock independently. Probe the lock and hold it across
         // the deletion; a held lock refuses.
         let lock_path = dir.join("session.lock");
-        let _dir_lock = match std::fs::symlink_metadata(&lock_path) {
-            Ok(_) => {
-                let file = open_lock_file_guarded(&lock_path).map_err(|err| {
-                    SessionError::Validation(format!(
-                        "retained session directory lock {}: {err}",
-                        lock_path.display()
-                    ))
-                })?;
-                file.try_lock_exclusive().map_err(|_| {
-                    SessionError::Validation(format!(
-                        "retained session directory {} is still locked by its previous actor; retry once it has stopped",
-                        dir.display()
-                    ))
-                })?;
-                Some(file)
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(err) => {
-                return Err(SessionError::Validation(format!(
+        // A missing lock is not proof the previous actor is
+        // done: it can be stalled in synchronous startup before
+        // creating the file. Create and hold the lock ourselves
+        // in that case, so the stalled actor fails its own lock
+        // attempt instead of recreating the directory after the
+        // purge reports success.
+        let _dir_lock = {
+            let file = open_lock_file_guarded(&lock_path).map_err(|err| {
+                SessionError::Validation(format!(
                     "retained session directory lock {}: {err}",
                     lock_path.display()
-                )))
-            }
+                ))
+            })?;
+            file.try_lock_exclusive().map_err(|_| {
+                SessionError::Validation(format!(
+                    "retained session directory {} is still locked by its previous actor; retry once it has stopped",
+                    dir.display()
+                ))
+            })?;
+            file
         };
         // Record the purge outside the directory before deletion
         // begins, and abort if the record cannot be written: a
@@ -2364,6 +2367,12 @@ impl Daemon {
             }
             return Err(err.into());
         }
+        // Windows cannot delete a directory tree while a file
+        // inside it is open: release the lock handle there. The
+        // purge record still quarantines the id, and a retry can
+        // finish if removal fails.
+        #[cfg(windows)]
+        drop(_dir_lock);
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}

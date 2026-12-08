@@ -1526,6 +1526,17 @@ impl SessionActor {
                 }
             }
         }
+        // A retained purge in progress quarantines the id: an
+        // actor stalled before this point must not recreate the
+        // directory the purge is deleting.
+        if let Some(data_dir) = self.session_dir.parent().and_then(|p| p.parent()) {
+            let record = data_dir
+                .join("retained-purges")
+                .join(self.id.as_str());
+            if std::fs::symlink_metadata(&record).is_ok() {
+                return;
+            }
+        }
         let _ = std::fs::create_dir_all(&self.session_dir);
         if let Ok(meta) = std::fs::symlink_metadata(&self.session_dir) {
             if meta.file_type().is_symlink() {
