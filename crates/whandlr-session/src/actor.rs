@@ -1530,9 +1530,7 @@ impl SessionActor {
         // actor stalled before this point must not recreate the
         // directory the purge is deleting.
         if let Some(data_dir) = self.session_dir.parent().and_then(|p| p.parent()) {
-            let record = data_dir
-                .join("retained-purges")
-                .join(self.id.as_str());
+            let record = data_dir.join("retained-purges").join(self.id.as_str());
             if std::fs::symlink_metadata(&record).is_ok() {
                 return;
             }
