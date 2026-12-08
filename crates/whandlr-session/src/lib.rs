@@ -1320,38 +1320,33 @@ impl Daemon {
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
-        self.store
-            .save_token(&hash_token(&raw), stored_caller, stored_session)?;
-        // A successful mint is a credential event: audit it with the
-        // caller principal and the scope as the target. The raw token
-        // and its hash never enter the audit log.
-        let hash = content_hash(&self.audit_key, "token_create");
-        match stored_session {
-            Some(id) => self.audit_target(
-                caller,
-                id,
-                "token_create",
-                stored_caller,
-                &hash,
-                "done",
-                None,
-            ),
-            None => {
-                let entry = AuditEntry {
-                    id: 0,
-                    ts_unix: now_unix(),
-                    caller: caller.label(),
-                    session: String::new(),
-                    action: "token_create".to_owned(),
-                    target: stored_caller.to_owned(),
-                    content_hash: hash,
-                    decision: "allow".to_owned(),
-                    result: "done".to_owned(),
-                    operation_id: None,
-                };
-                let _ = self.store.append_audit(&entry);
-            }
-        }
+        // A successful mint is a credential event: audit it with
+        // the caller principal and the scope as the target, in the
+        // same transaction as the token write. The raw token and
+        // its hash never enter the audit log. A failed audit write
+        // rolls the token back and surfaces an error, so the raw
+        // token is returned only when both committed and no usable
+        // credential exists with no audit row.
+        let entry = AuditEntry {
+            id: 0,
+            ts_unix: now_unix(),
+            caller: caller.label(),
+            session: stored_session
+                .map(|id| id.as_str().to_owned())
+                .unwrap_or_default(),
+            action: "token_create".to_owned(),
+            target: stored_caller.to_owned(),
+            content_hash: content_hash(&self.audit_key, "token_create"),
+            decision: "allow".to_owned(),
+            result: "done".to_owned(),
+            operation_id: None,
+        };
+        self.store.save_token_audited(
+            &hash_token(&raw),
+            stored_caller,
+            stored_session,
+            &entry,
+        )?;
         Ok(raw)
     }
 
