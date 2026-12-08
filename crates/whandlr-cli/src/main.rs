@@ -9578,6 +9578,13 @@ mod tests {
         let _signal_lock = SIGNAL_GUARD_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Wrap each descriptor in OwnedFd as soon as it is
+        // acquired, before acquiring the next one, so every
+        // early return and panic after the first acquisition
+        // (a pipe assertion, a relocation failure, the helper
+        // status assertion) closes everything acquired so far
+        // instead of leaking it into later tests.
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         let mut master = 0;
         let mut slave = 0;
         assert_eq!(
@@ -9593,30 +9600,30 @@ mod tests {
             0,
             "creating the test pty failed"
         );
+        let master = unsafe { OwnedFd::from_raw_fd(master) };
+        let slave = unsafe { OwnedFd::from_raw_fd(slave) };
         let mut ready = [0 as libc::c_int; 2];
         assert_eq!(
             unsafe { libc::pipe(ready.as_mut_ptr()) },
             0,
             "creating the readiness pipe failed"
         );
+        let ready_read = unsafe { OwnedFd::from_raw_fd(ready[0]) };
+        let ready_write = unsafe { OwnedFd::from_raw_fd(ready[1]) };
         let mut go = [0 as libc::c_int; 2];
         assert_eq!(
             unsafe { libc::pipe(go.as_mut_ptr()) },
             0,
             "creating the go pipe failed"
         );
-        let [ready_read, ready_write] = ready;
-        let [go_read, go_write] = go;
-        // Own every descriptor from acquisition, so a setup
-        // failure or a status assertion panic closes them all
-        // instead of leaking them into later tests.
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        let master = move_fd_above(unsafe { OwnedFd::from_raw_fd(master) }, 10)?;
-        let slave = move_fd_above(unsafe { OwnedFd::from_raw_fd(slave) }, 10)?;
-        let ready_read = move_fd_above(unsafe { OwnedFd::from_raw_fd(ready_read) }, 10)?;
-        let ready_write = move_fd_above(unsafe { OwnedFd::from_raw_fd(ready_write) }, 10)?;
-        let go_read = move_fd_above(unsafe { OwnedFd::from_raw_fd(go_read) }, 10)?;
-        let go_write = move_fd_above(unsafe { OwnedFd::from_raw_fd(go_write) }, 10)?;
+        let go_read = unsafe { OwnedFd::from_raw_fd(go[0]) };
+        let go_write = unsafe { OwnedFd::from_raw_fd(go[1]) };
+        let master = move_fd_above(master, 10)?;
+        let slave = move_fd_above(slave, 10)?;
+        let ready_read = move_fd_above(ready_read, 10)?;
+        let ready_write = move_fd_above(ready_write, 10)?;
+        let go_read = move_fd_above(go_read, 10)?;
+        let go_write = move_fd_above(go_write, 10)?;
         let (master_fd, slave_fd) = (master.as_raw_fd(), slave.as_raw_fd());
         let (ready_read_fd, ready_write_fd) = (ready_read.as_raw_fd(), ready_write.as_raw_fd());
         let (go_read_fd, go_write_fd) = (go_read.as_raw_fd(), go_write.as_raw_fd());
@@ -9712,16 +9719,102 @@ mod tests {
             "reader" => job_control_reader_helper(),
             "leader-cancel" => job_control_leader_helper(true),
             "leader-resume" => job_control_leader_helper(false),
+            "fd-leak-probe" => job_control_fd_leak_probe(),
             // A plain --ignored run selects this entry point
             // with no mode: return normally. The scenario
             // checks the helper exit status against
             // JOB_CONTROL_OK, so this cannot pass a scenario.
             "" => {}
             _ => assert!(
-                matches!(mode.as_str(), "reader" | "leader-cancel" | "leader-resume"),
+                matches!(
+                    mode.as_str(),
+                    "reader" | "leader-cancel" | "leader-resume" | "fd-leak-probe"
+                ),
                 "job_control_helper_process only runs as an execed helper with {JOB_CONTROL_HELPER_ENV} set, got {mode:?}"
             ),
         }
+    }
+
+    /// Count the open descriptors below `scan_max` without
+    /// opening anything, so the count itself cannot skew the
+    /// leak probe.
+    #[cfg(unix)]
+    fn count_open_descriptors(scan_max: libc::c_int) -> libc::c_int {
+        let mut count = 0;
+        for fd in 0..scan_max {
+            if unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0 {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// The descriptor-leak probe helper, execed by
+    /// job_control_scenario_closes_descriptors_when_relocation_fails.
+    /// It runs in its own process because lowering
+    /// RLIMIT_NOFILE is process-wide: in the shared test
+    /// process it would race tests running in parallel. The
+    /// soft limit leaves room for exactly the six descriptors
+    /// the scenario acquires (pty pair, ready pipe, go pipe),
+    /// so the first relocation must fail; every acquired
+    /// descriptor has to be closed on that error path.
+    /// Exits JOB_CONTROL_OK when the scenario failed and the
+    /// open count is unchanged, 3 otherwise.
+    #[cfg(unix)]
+    fn job_control_fd_leak_probe() -> ! {
+        let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0,
+            "reading RLIMIT_NOFILE failed"
+        );
+        let scan_max = limit.rlim_cur.min(65536) as libc::c_int;
+        let before = count_open_descriptors(scan_max);
+        limit.rlim_cur = (before + 6) as libc::rlim_t;
+        assert_eq!(
+            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) },
+            0,
+            "lowering RLIMIT_NOFILE failed"
+        );
+        let result = run_job_control_scenario("leader-resume", "fd leak probe");
+        let after = count_open_descriptors(scan_max);
+        eprintln!(
+            "fd leak probe: before={before} after={after} scenario_err={}",
+            result.is_err()
+        );
+        let ok = result.is_err() && after == before;
+        unsafe {
+            libc::_exit(if ok { JOB_CONTROL_OK } else { 3 });
+        }
+    }
+
+    /// A relocation failure partway through scenario setup
+    /// must close every descriptor acquired so far, not leak
+    /// the ones not yet relocated into later tests. The probe
+    /// runs in an execed helper (see job_control_fd_leak_probe)
+    /// so its RLIMIT_NOFILE change cannot race parallel tests.
+    #[cfg(unix)]
+    #[test]
+    fn job_control_scenario_closes_descriptors_when_relocation_fails() -> TestResult {
+        let exe = std::env::current_exe()?;
+        let output = std::process::Command::new(exe)
+            .args([
+                "--ignored",
+                "--exact",
+                "tests::job_control_helper_process",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(JOB_CONTROL_HELPER_ENV, "fd-leak-probe")
+            .output()?;
+        assert_eq!(
+            output.status.code(),
+            Some(JOB_CONTROL_OK),
+            "descriptor leak probe failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
     }
 
     /// The reader helper: the shipped prompt path, the
