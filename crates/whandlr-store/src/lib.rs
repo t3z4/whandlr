@@ -18300,8 +18300,7 @@ mod tests {
         // y -> z into it, and the retry addressed to x
         // resolves to y with edit id y, entering the
         // normalization branch the fix changed.
-        let (store, session, _group, _sender) =
-            fixtures().expect("edit recovery fixtures");
+        let (store, session, _group, _sender) = fixtures().expect("edit recovery fixtures");
         let pn = Jid::parse("6285196519731@s.whatsapp.net").unwrap();
         let lid = Jid::parse("27170734866654@lid").unwrap();
         for id in ["x", "y"] {
