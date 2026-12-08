@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ fix the adversarial store test for a displaced legacy media edit seeding the post-migration state by hand, so it could pass even if the migration backfilled the legacy key wrongly: the fixture now seeds only the pre-upgrade rows and exercises the real migration and GIF displacement
 + fix a `whandlr token create` mint committing before its audit row, so a failed audit write printed a usable credential with no row: the CLI token and its `token_create` row now commit in one transaction, like the daemon mint, and a failed audit write rolls the mint back, reports an error, and prints no raw token
 + fix a daemon token mint committing before its audit row, so a failed audit write returned a usable credential with no row: the token and its `token_create` row now commit in one transaction, and a failed audit write rolls the mint back, reports an error, and returns no raw token
 + fix a local owner change committing before its audit row, so a failed audit write left the owner changed with no row and a retry could not reconstruct the previous owner: the change and its `owner_change` row now commit in one transaction on both the daemon and offline paths, and a failed audit write rolls the change back and reports an error
