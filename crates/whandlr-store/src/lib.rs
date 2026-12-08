@@ -19204,6 +19204,87 @@ mod tests {
     }
 
     #[test]
+    fn a_stanza_keyed_text_landing_survives_a_normal_route_media_edit() {
+        // CodeRabbit review 6236116826 on PR #55: a text edit
+        // reaching the fallback without an edit timestamp
+        // stores a stanza-derived body key with the keyed flag
+        // clear, while the normal route stores the same key
+        // with the flag set. A media edit keeping the caption
+        // at that key compared the route flags, cleared the
+        // text landing, and the later text retry rewrote the
+        // alias target instead of stopping at the literal row.
+        // A positive recorded key is a key on either route;
+        // only a keyless zero must not match an explicit zero.
+        let (store, session, chat, sender) = fixtures().expect("edit recovery fixtures");
+        let png = MediaMeta {
+            kind: MessageKind::Image,
+            mime: Some("image/png".to_owned()),
+            size_bytes: Some(200),
+            file_name: None,
+        };
+        let ordinary = msg("e2", &chat, &sender, 100, Some("ordinary wording"), false);
+        store.upsert_message(&session, &ordinary).unwrap();
+        let second = msg("m2", &chat, &sender, 100, Some("B"), false);
+        store.upsert_message(&session, &second).unwrap();
+        // The fallback stores the text edit A at the stanza
+        // key 200999 with no edit timestamp.
+        let edit = msg("e2", &chat, &sender, 200, Some("A"), false);
+        assert!(store.upsert_edited_message(&session, &edit, None).unwrap());
+        // The normal route media edit keeps caption A at the
+        // same key, recording it as keyed.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("e2".to_owned()),
+                    "A",
+                    None,
+                    Some(200_999),
+                    MessageKind::Image,
+                    Some(&png),
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // An edit of m2 addressed with e2 as its edit id makes
+        // e2 an alias for m2 and leaves m2 holding B.
+        assert_eq!(
+            store
+                .apply_edit_delivery_snapshot(
+                    &session,
+                    &chat,
+                    &MessageId("m2".to_owned()),
+                    "B",
+                    Some(&MessageId("e2".to_owned())),
+                    Some(100_000),
+                    MessageKind::Text,
+                    None,
+                )
+                .unwrap()
+                .0,
+            EditOutcome::Applied
+        );
+        // The text retry stops at literal e2; m2 keeps B. The
+        // fallback write marked no announcement, so the
+        // duplicate recovers no snapshot.
+        let (outcome, _snapshot) = store
+            .apply_edit_delivery_snapshot(
+                &session,
+                &chat,
+                &MessageId("e2".to_owned()),
+                "A",
+                None,
+                Some(200_999),
+                MessageKind::Text,
+                None,
+            )
+            .unwrap();
+        assert_eq!(outcome, EditOutcome::Duplicate);
+    }
+
+    #[test]
     fn edit_snapshot_carries_the_canonical_row_id() {
         // CodeRabbit review 6216877804 on PR #55: the
         // acknowledgement must use the row the snapshot came
