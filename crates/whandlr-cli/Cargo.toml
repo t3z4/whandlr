@@ -41,3 +41,8 @@ libc = { workspace = true }
 uuid = { workspace = true }
 qrcode = "0.14"
 fs2 = "0.4"
+
+[dev-dependencies]
+# Only the token mint atomicity test needs raw SQLite: it installs a
+# trigger that aborts audit inserts and counts token rows directly.
+rusqlite = { version = "0.32", features = ["bundled"] }
