@@ -2,6 +2,7 @@
 
 ## Unreleased
 
++ fix the offline-owner tests depending on hard-coded TCP port 9 being dead: they now reserve an ephemeral port without listening on it and use that closed port as the unreachable daemon endpoint
 + fix the adversarial store test for a displaced legacy media edit seeding the post-migration state by hand, so it could pass even if the migration backfilled the legacy key wrongly: the fixture now seeds only the pre-upgrade rows and exercises the real migration and GIF displacement
 + fix a Ctrl-C while the `session owner-set` prompt header was printing to a stalled stdout killing the process before any audit row was written: the header now prints under the same SIGINT guard as the confirmation prompt, so the interrupted attempt is cancelled and a denial is attempted
 + fix a `whandlr token create` mint committing before its audit row, so a failed audit write printed a usable credential with no row: the CLI token and its `token_create` row now commit in one transaction, like the daemon mint, and a failed audit write rolls the mint back, reports an error, and prints no raw token
