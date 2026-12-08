@@ -1115,12 +1115,29 @@ fn write_retained_purge_record(
     match options.open(&record) {
         Ok(mut file) => {
             let content = format!("session: {}\n", id.as_str());
-            std::io::Write::write_all(&mut file, content.as_bytes()).map_err(|err| {
-                SessionError::Validation(format!(
+            // The record must reach stable storage before
+            // deletion begins, or power loss could persist a
+            // partly deleted directory without its quarantine.
+            // A write or sync failure removes the new file: the
+            // purge never started, so the untouched directory
+            // must not stay blocked.
+            let written = std::io::Write::write_all(&mut file, content.as_bytes())
+                .and_then(|()| file.sync_all())
+                .and_then(|()| {
+                    #[cfg(unix)]
+                    if let Some(parent) = record.parent() {
+                        std::fs::File::open(parent)?.sync_all()?;
+                    }
+                    Ok(())
+                });
+            if let Err(err) = written {
+                drop(file);
+                let _ = std::fs::remove_file(&record);
+                return Err(SessionError::Validation(format!(
                     "retained purge record {}: {err}",
                     record.display()
-                ))
-            })?;
+                )));
+            }
             Ok((record, true))
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok((record, false)),
@@ -2174,7 +2191,12 @@ impl Daemon {
             // a pre-existing record from an earlier failed purge
             // until cleanup succeeds.
             if purge_record_created {
-                let _ = std::fs::remove_file(&purge_record);
+                if let Err(remove_err) = std::fs::remove_file(&purge_record) {
+                    return Err(SessionError::Validation(format!(
+                        "retained purge audit failed ({err}) and its purge record {} could not be cleared ({remove_err}); retry the retained directory deletion",
+                        purge_record.display()
+                    )));
+                }
             }
             return Err(err.into());
         }
