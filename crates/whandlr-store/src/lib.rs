@@ -18285,9 +18285,11 @@ mod tests {
             EditOutcome::Applied
         );
         // The retry of edit y, addressed to x at a newer key,
-        // resolves to y. The recorded y -> z alias proves the
-        // edit already landed elsewhere, so the retry is a
-        // silent duplicate and y keeps its body.
+        // resolves through the chain x -> y -> z to z. The
+        // recorded y -> z alias proves the edit already landed
+        // on that row, so the retry is a duplicate that
+        // recovers z's pending announcement instead of
+        // overwriting it, and y keeps its body.
         let (outcome, snapshot) = store
             .apply_edit_delivery_snapshot(
                 &session,
@@ -18301,10 +18303,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(outcome, EditOutcome::Duplicate);
-        assert!(
-            snapshot.is_none(),
-            "the retry of an edit that landed on another row recovers nothing here"
-        );
+        let snapshot = snapshot.expect("the landed edit recovers its row");
+        assert_eq!(snapshot.id.0, "z");
+        assert_eq!(snapshot.body.as_deref(), Some("Bz"));
     }
 
     #[test]
