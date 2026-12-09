@@ -1114,6 +1114,27 @@ fn open_lock_file_readonly_guarded(path: &Path) -> std::io::Result<std::fs::File
     Ok(file)
 }
 
+/// Find a mount point at or under `canonical` in mountinfo
+/// content, returning the first one found.
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn mount_point_under(mountinfo: &[u8], canonical: &Path) -> Option<PathBuf> {
+    let mountinfo = std::str::from_utf8(mountinfo).ok()?;
+    for line in mountinfo.lines() {
+        let Some(mount_point) = line.split_whitespace().nth(4) else {
+            continue;
+        };
+        let unescaped = mount_point
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\");
+        if Path::new(&unescaped).starts_with(canonical) {
+            return Some(PathBuf::from(unescaped));
+        }
+    }
+    None
+}
+
 /// Refuse recursive deletion of a directory that is, or
 /// contains, a mount point: remove_dir_all would cross into the
 /// mounted filesystem, including a same-filesystem bind mount
@@ -1134,21 +1155,12 @@ fn reject_mount_points(dir: &Path) -> Result<(), SessionError> {
         };
         let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
             .map_err(|err| SessionError::Validation(format!("mount table lookup: {err}")))?;
-        for line in mountinfo.lines() {
-            let Some(mount_point) = line.split_whitespace().nth(4) else {
-                continue;
-            };
-            let unescaped = mount_point
-                .replace("\\040", " ")
-                .replace("\\011", "\t")
-                .replace("\\012", "\n")
-                .replace("\\134", "\\");
-            if Path::new(&unescaped).starts_with(&canonical) {
-                return Err(SessionError::Validation(format!(
-                    "session directory {} contains a mount point at {unescaped}; refusing recursive deletion across it",
-                    dir.display()
-                )));
-            }
+        if let Some(mount_point) = mount_point_under(mountinfo.as_bytes(), &canonical) {
+            return Err(SessionError::Validation(format!(
+                "session directory {} contains a mount point at {}; refusing recursive deletion across it",
+                dir.display(),
+                mount_point.display()
+            )));
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -6652,6 +6664,87 @@ mod tests {
 
     fn sid(raw: &str) -> Result<SessionId, Box<dyn std::error::Error>> {
         Ok(SessionId::new(raw)?)
+    }
+
+    #[cfg(unix)]
+    fn mountinfo_line(mount_point: &[u8]) -> Vec<u8> {
+        let mut line = b"36 25 8:1 / ".to_vec();
+        line.extend_from_slice(mount_point);
+        line.extend_from_slice(b" rw,relatime shared:1 - ext4 /dev/sda1 rw\n");
+        line
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_point_with_non_breaking_space_under_target_is_detected() {
+        let canonical = PathBuf::from("/data\u{00a0}dir/sessions/alpha");
+        let mountinfo = mountinfo_line("/data\u{00a0}dir/sessions/alpha/inner".as_bytes());
+        assert_eq!(
+            mount_point_under(&mountinfo, &canonical),
+            Some(PathBuf::from("/data\u{00a0}dir/sessions/alpha/inner"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_point_with_em_space_under_target_is_detected() {
+        let canonical = PathBuf::from("/data\u{2003}dir/sessions/alpha");
+        let mountinfo = mountinfo_line("/data\u{2003}dir/sessions/alpha".as_bytes());
+        assert_eq!(
+            mount_point_under(&mountinfo, &canonical),
+            Some(PathBuf::from("/data\u{2003}dir/sessions/alpha"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_mount_elsewhere_does_not_hide_mount_under_target() {
+        let canonical = PathBuf::from("/data/sessions/alpha");
+        let mut mountinfo = mountinfo_line(b"/mnt/\xffunrelated");
+        assert_eq!(mount_point_under(&mountinfo, &canonical), None);
+        mountinfo.extend_from_slice(&mountinfo_line(b"/data/sessions/alpha/inner"));
+        assert_eq!(
+            mount_point_under(&mountinfo, &canonical),
+            Some(PathBuf::from("/data/sessions/alpha/inner"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kernel_escaped_ascii_whitespace_in_mount_point_is_detected() {
+        let canonical = PathBuf::from("/data dir/sessions/alpha");
+        let mountinfo = mountinfo_line(b"/data\\040dir/sessions/alpha/inner");
+        assert_eq!(
+            mount_point_under(&mountinfo, &canonical),
+            Some(PathBuf::from("/data dir/sessions/alpha/inner"))
+        );
+        let canonical = PathBuf::from("/data\tdir\\back/sessions/alpha");
+        let mountinfo = mountinfo_line(b"/data\\011dir\\134back/sessions/alpha/inner");
+        assert_eq!(
+            mount_point_under(&mountinfo, &canonical),
+            Some(PathBuf::from("/data\tdir\\back/sessions/alpha/inner"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_target_path_mount_is_detected() {
+        use std::os::unix::ffi::OsStrExt;
+        let canonical = PathBuf::from(std::ffi::OsStr::from_bytes(b"/data/\xffdir/sessions/alpha"));
+        let mountinfo = mountinfo_line(b"/data/\xffdir/sessions/alpha/inner");
+        let expected =
+            PathBuf::from(std::ffi::OsStr::from_bytes(b"/data/\xffdir/sessions/alpha/inner"));
+        assert_eq!(mount_point_under(&mountinfo, &canonical), Some(expected));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_outside_target_is_not_reported() {
+        let canonical = PathBuf::from("/data/sessions/alpha");
+        let mut mountinfo = mountinfo_line(b"/data/sessions/alpha-two/inner");
+        mountinfo.extend_from_slice(&mountinfo_line(b"/data/sessions"));
+        mountinfo.extend_from_slice(&mountinfo_line(b"/"));
+        assert_eq!(mount_point_under(&mountinfo, &canonical), None);
     }
 
     fn audit_key_dir(tag: &str) -> PathBuf {
