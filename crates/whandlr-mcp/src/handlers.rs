@@ -456,17 +456,38 @@ pub(crate) async fn call_tool(
             }
             "session_remove" => {
                 let account = args.account()?;
+                let retained_dir = args.bool_or("retained_dir", false)?;
+                let (action, detail) = if retained_dir {
+                    (
+                        "delete retained session directory",
+                        "Deleting the retained directory removes the stored credentials and data left behind for this removed session id. This cannot be undone.",
+                    )
+                } else {
+                    (
+                        "remove session",
+                        "Removing a session deletes the session and all of its stored data from this daemon. This cannot be undone.",
+                    )
+                };
                 let confirmed = elicit_action_l4(shared, session.as_ref(), account.as_str(),
-                    "remove session", account.as_str(),
-                    "Removing a session deletes the session and all of its stored data from this daemon. This cannot be undone.").await?;
+                    action, account.as_str(), detail).await?;
                 if !confirmed {
                     // Defer to the daemon gate, as in session_logout.
-                    daemon
-                        .remove_session(caller, &account, Confirmation::TypedExact(String::new()))
-                        .await?;
+                    if retained_dir {
+                        daemon
+                            .remove_retained_session_dir(caller, &account, Confirmation::TypedExact(String::new()))
+                            .await?;
+                    } else {
+                        daemon
+                            .remove_session(caller, &account, Confirmation::TypedExact(String::new()))
+                            .await?;
+                    }
                     return Err(BackendError::new("CONFIRMATION_REQUIRED", "removing a session needs explicit confirmation first"));
                 }
-                daemon.remove_session(caller, &account, l4_confirmation(confirmed)).await?;
+                if retained_dir {
+                    daemon.remove_retained_session_dir(caller, &account, l4_confirmation(confirmed)).await?;
+                } else {
+                    daemon.remove_session(caller, &account, l4_confirmation(confirmed)).await?;
+                }
                 Ok(json!({ "account_id": account.as_str(), "removed": true }))
             }
             "daemon_get_status" => Ok(to_value(daemon.daemon_status(caller)?)),

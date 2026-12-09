@@ -1526,7 +1526,20 @@ impl SessionActor {
                 }
             }
         }
-        let _ = std::fs::create_dir_all(&self.session_dir);
+        // A retained purge in progress quarantines the id: an
+        // actor stalled before this point must not recreate the
+        // directory the purge is deleting.
+        if let Some(data_dir) = self.session_dir.parent().and_then(|p| p.parent()) {
+            let record = data_dir.join("retained-purges").join(self.id.as_str());
+            if std::fs::symlink_metadata(&record).is_ok() {
+                return;
+            }
+        }
+        // No directory creation here: the spawn path already
+        // ensured the directory, and an actor stalled in startup
+        // must not recreate it after a retained purge deleted it
+        // and cleared its record. A missing directory fails the
+        // guarded lock open below instead.
         if let Ok(meta) = std::fs::symlink_metadata(&self.session_dir) {
             if meta.file_type().is_symlink() {
                 return;
@@ -1549,6 +1562,30 @@ impl SessionActor {
         };
         if lock_file.try_lock_exclusive().is_err() {
             return;
+        }
+        // Recheck the purge quarantine after taking the lock: a
+        // purge that began while this actor was stalled in
+        // startup must not be raced by it.
+        if let Some(data_dir) = self.session_dir.parent().and_then(|p| p.parent()) {
+            let record = data_dir.join("retained-purges").join(self.id.as_str());
+            if std::fs::symlink_metadata(&record).is_ok() {
+                return;
+            }
+        }
+        // The locked file must still be the one linked at
+        // session.lock: a retained purge can have deleted the
+        // directory under a stalled actor, and locking the
+        // unlinked inode must not restart it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let linked = std::fs::symlink_metadata(&lock_path);
+            let held = lock_file.metadata();
+            match (linked, held) {
+                (Ok(linked), Ok(held))
+                    if linked.dev() == held.dev() && linked.ino() == held.ino() => {}
+                _ => return,
+            }
         }
         loop {
             let backoff_dur = match self.state {

@@ -33,7 +33,8 @@ use serde_json::{json, Value};
 
 use whandlr_core::{
     clamp_page_limit, Confirmation, Jid, MessageId, MessageKind, OperationId, Page, SessionId,
-    DEFAULT_PAGE_SIZE, DEFAULT_PER_CHAT_LIMIT, SESSION_REMOVE_KEEP_DIR_FEATURE, VERSION,
+    DEFAULT_PAGE_SIZE, DEFAULT_PER_CHAT_LIMIT, SESSION_REMOVE_KEEP_DIR_FEATURE,
+    SESSION_REMOVE_RETAINED_DIR_FEATURE, VERSION,
 };
 use whandlr_policy::Caller;
 use whandlr_session::{Daemon, PairingAttemptView, PairingMethod, SessionError};
@@ -359,6 +360,10 @@ pub fn router(daemon: Arc<Daemon>) -> Router {
             "/v1/sessions/{id}",
             get(session_status).delete(remove_session),
         )
+        .route(
+            "/v1/sessions/{id}/retained-dir",
+            delete(remove_retained_session_dir),
+        )
         .route("/v1/sessions/{id}/start", post(start_session))
         .route("/v1/sessions/{id}/stop", post(stop_session))
         .route("/v1/sessions/{id}/logout", post(logout_session))
@@ -647,7 +652,7 @@ async fn health() -> Response {
             "data": {
                 "status": "ok",
                 "version": VERSION,
-                "features": [SESSION_REMOVE_KEEP_DIR_FEATURE],
+                "features": [SESSION_REMOVE_KEEP_DIR_FEATURE, SESSION_REMOVE_RETAINED_DIR_FEATURE],
             },
         })),
     )
@@ -674,6 +679,9 @@ async fn openapi(State(state): State<ApiState>, req: axum::extract::Request) -> 
             "/v1/sessions/{id}": {
                 "get": { "summary": "session status" },
                 "delete": { "summary": "remove a session and its stored data (keep_dir=true keeps the session directory)" }
+            },
+            "/v1/sessions/{id}/retained-dir": {
+                "delete": { "summary": "delete a retained session directory whose session is already gone (admin, typed confirmation; refuses while the session still exists)" }
             },
             "/v1/sessions/{id}/start": { "post": { "summary": "start a session" } },
             "/v1/sessions/{id}/stop": { "post": { "summary": "stop a session" } },
@@ -793,7 +801,7 @@ async fn openapi(State(state): State<ApiState>, req: axum::extract::Request) -> 
             "Cursor": { "name": "cursor", "in": "query", "schema": { "type": "string" }, "description": "the next_cursor value from the previous page" },
             "Query": { "name": "query", "in": "query", "schema": { "type": "string" }, "description": "name or JID substring filter" },
             "OnlyUnread": { "name": "only_unread", "in": "query", "schema": { "type": "boolean" } },
-            "KeepDir": { "name": "keep_dir", "in": "query", "schema": { "type": "boolean" }, "description": "on session removal, drop the registry row but leave the session directory on disk, with a .whandlr-retained record left in it when the directory accepts one, naming the removed session" },
+            "KeepDir": { "name": "keep_dir", "in": "query", "schema": { "type": "boolean" }, "description": "on session removal, drop the registry row but leave the session directory on disk, with a .whandlr-retained record left in it when the directory accepts one, naming the removed session; delete the retained directory later with DELETE /v1/sessions/{id}/retained-dir" },
             "Chat": { "name": "chat", "in": "query", "schema": { "type": "string" }, "description": "chat JID" },
             "ChatRequired": { "name": "chat", "in": "query", "required": true, "schema": { "type": "string" }, "description": "chat JID" },
             "TimeoutSecs": { "name": "timeout_secs", "in": "query", "schema": { "type": "integer" }, "description": "max seconds to wait for a new message" },
@@ -1093,10 +1101,39 @@ async fn remove_session(
 /// add over a directory that pre-existed the run cleans up with
 /// this, so the directory, which may hold another session's
 /// credentials, survives. Without it removal deletes the
-/// directory too.
+/// directory too. The explicit full deletion for a retained
+/// directory whose registry row an earlier keep-dir removal
+/// already dropped is `DELETE /v1/sessions/{id}/retained-dir`, a
+/// route an older daemon does not have, so it rejects the
+/// request instead of carrying it out as a plain removal. A
+/// plain removal of a gone id stays not found and never deletes
+/// a retained directory as a side effect.
 #[derive(Debug, Deserialize)]
 struct RemoveQuery {
     keep_dir: Option<bool>,
+}
+
+/// Delete a retained session directory whose registry row is
+/// already gone. Same admin caller and typed confirmation as
+/// session removal; refuses while the session still exists.
+async fn remove_retained_session_dir(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    ApiQuery(query): ApiQuery<RemoveQuery>,
+) -> ApiResult<Response> {
+    let caller = authenticate(&state, &headers)?;
+    let id = parse_session(&id)?;
+    if query.keep_dir.unwrap_or(false) {
+        return Err(ApiError::validation(
+            "keep_dir cannot be combined with retained directory deletion",
+        ));
+    }
+    state
+        .daemon
+        .remove_retained_session_dir(&caller, &id, typed_confirmation(&headers))
+        .await?;
+    ok(json!({ "removed": id.as_str() }))
 }
 
 #[derive(Debug, Deserialize)]

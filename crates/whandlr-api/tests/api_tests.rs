@@ -145,7 +145,10 @@ async fn api_health_without_auth() {
     assert_eq!(body["data"]["version"], json!(whandlr_core::VERSION));
     assert_eq!(
         body["data"]["features"],
-        json!([whandlr_core::SESSION_REMOVE_KEEP_DIR_FEATURE])
+        json!([
+            whandlr_core::SESSION_REMOVE_KEEP_DIR_FEATURE,
+            whandlr_core::SESSION_REMOVE_RETAINED_DIR_FEATURE
+        ])
     );
 }
 
@@ -1020,6 +1023,92 @@ async fn api_remove_session_keep_dir_keeps_the_directory() {
 }
 
 #[tokio::test]
+async fn api_retained_dir_delete_after_keep_dir_deletes_the_directory() {
+    // The retained directory left by ?keep_dir=true has a full
+    // deletion path through its own route, but only when asked
+    // for explicitly: DELETE .../retained-dir with the same
+    // admin token and typed confirmation removes the directory
+    // itself, while a plain DELETE of the gone id stays not
+    // found and leaves the directory alone.
+    let daemon = fake_daemon("keep-dir-then-delete").await;
+    started_session(&daemon, "alpha").await;
+    let dir = std::env::temp_dir()
+        .join(format!(
+            "whandlr-api-test-{}-keep-dir-then-delete",
+            std::process::id()
+        ))
+        .join("sessions")
+        .join("alpha");
+    let token = admin_token(&daemon).await;
+    let app = router(Arc::clone(&daemon));
+    let (status, body) = call_confirm(
+        app,
+        Method::DELETE,
+        "/v1/sessions/alpha?keep_dir=true",
+        Some(&token),
+        None,
+        Some("alpha"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "admin remove with keep_dir: {body}");
+    assert!(dir.is_dir(), "the retained directory survives keep_dir");
+    let app = router(Arc::clone(&daemon));
+    let (status, body) = call_confirm(
+        app,
+        Method::DELETE,
+        "/v1/sessions/alpha",
+        Some(&token),
+        None,
+        Some("alpha"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "plain delete of a gone session stays not found: {body}"
+    );
+    assert!(
+        dir.is_dir(),
+        "a plain delete must not remove the retained directory"
+    );
+    let app = router(Arc::clone(&daemon));
+    let (status, body) = call_confirm(
+        app,
+        Method::DELETE,
+        "/v1/sessions/alpha/retained-dir?keep_dir=true",
+        Some(&token),
+        None,
+        Some("alpha"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "keep_dir on the retained-dir route is a conflict: {body}"
+    );
+    assert!(dir.is_dir(), "a refused combination deletes nothing");
+    let app = router(Arc::clone(&daemon));
+    let (status, body) = call_confirm(
+        app,
+        Method::DELETE,
+        "/v1/sessions/alpha/retained-dir",
+        Some(&token),
+        None,
+        Some("alpha"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "retained-dir delete of the retained directory: {body}"
+    );
+    assert!(
+        !dir.exists(),
+        "the retained-dir delete must remove the retained directory"
+    );
+}
+
+#[tokio::test]
 async fn api_docs_page() {
     use axum::extract::ConnectInfo;
     use std::net::SocketAddr;
@@ -1491,6 +1580,7 @@ async fn api_openapi_paths_match_router_routes() {
         "/v1/health",
         "/v1/sessions",
         "/v1/sessions/{id}",
+        "/v1/sessions/{id}/retained-dir",
         "/v1/sessions/{id}/start",
         "/v1/sessions/{id}/stop",
         "/v1/sessions/{id}/logout",
@@ -1595,6 +1685,10 @@ async fn api_openapi_paths_match_router_routes() {
         ("/v1/health", ["get"].into_iter().collect()),
         ("/v1/sessions", ["get", "post"].into_iter().collect()),
         ("/v1/sessions/{id}", ["delete", "get"].into_iter().collect()),
+        (
+            "/v1/sessions/{id}/retained-dir",
+            ["delete"].into_iter().collect(),
+        ),
         ("/v1/sessions/{id}/start", ["post"].into_iter().collect()),
         ("/v1/sessions/{id}/stop", ["post"].into_iter().collect()),
         ("/v1/sessions/{id}/logout", ["post"].into_iter().collect()),

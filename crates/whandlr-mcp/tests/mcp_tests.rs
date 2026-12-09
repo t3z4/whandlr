@@ -878,6 +878,54 @@ async fn mcp_exp_session_logout_without_elicitation_is_audited_deny() {
 }
 
 #[tokio::test]
+async fn mcp_session_remove_retained_dir_without_elicitation_keeps_the_directory() {
+    // session_remove with retained_dir set is the explicit
+    // retained-directory deletion. Without elicitation it must
+    // refuse with CONFIRMATION_REQUIRED and leave the retained
+    // directory in place.
+    let daemon = fake_daemon("session-remove-retained").await;
+    started_session(&daemon).await;
+    let dir = std::env::temp_dir()
+        .join(format!(
+            "whandlr-mcp-test-{}-session-remove-retained",
+            std::process::id()
+        ))
+        .join("sessions")
+        .join(ACCOUNT);
+    assert!(dir.is_dir(), "session dir exists while the session lives");
+    daemon
+        .remove_session_keep_dir(
+            &Caller::Local,
+            &session_id(),
+            Confirmation::TypedExact(ACCOUNT.to_owned()),
+        )
+        .await
+        .expect("keep-dir removal");
+    assert!(dir.is_dir(), "the retained directory survives keep_dir");
+    let admin = token(&daemon, "admin", None);
+    let app = router(Arc::clone(&daemon), enabled_config());
+    let (mcp_session, _) = initialize(app.clone(), &admin, false).await;
+    let body = call_tool(
+        app,
+        &admin,
+        &mcp_session,
+        "session_remove",
+        json!({ "account_id": ACCOUNT, "retained_dir": true }),
+    )
+    .await;
+    assert_eq!(body["result"]["isError"], json!(true), "body: {body}");
+    let text = result_text(&body);
+    assert!(
+        text.contains("CONFIRMATION_REQUIRED"),
+        "expected CONFIRMATION_REQUIRED, got: {text}"
+    );
+    assert!(
+        dir.is_dir(),
+        "an unconfirmed retained-dir deletion must keep the directory"
+    );
+}
+
+#[tokio::test]
 async fn mcp_exp_chat_delete_foreign_account_is_session_not_found() {
     let daemon = fake_daemon("exp-chat-delete-foreign").await;
     let alpha = session_id();

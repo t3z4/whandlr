@@ -298,6 +298,10 @@ enum SessionCommand {
         id: String,
         #[arg(long)]
         yes: bool,
+        /// Delete a retained session directory whose session is
+        /// already gone, instead of removing a live session.
+        #[arg(long)]
+        retained_dir: bool,
     },
     /// Show one session.
     Status { id: String },
@@ -1361,6 +1365,19 @@ impl Rest {
         }
     }
 
+    /// Whether the daemon serves the retained-dir deletion route,
+    /// from the same health feature flags. A daemon that predates
+    /// the flag reads as not supporting it, so the caller refuses
+    /// with the upgrade path instead of a bare not found.
+    async fn daemon_supports_retained_dir_delete(&self) -> bool {
+        match self.get("/v1/health").await {
+            Ok(health) => {
+                health_supports_feature(&health, whandlr_core::SESSION_REMOVE_RETAINED_DIR_FEATURE)
+            }
+            Err(_) => false,
+        }
+    }
+
     async fn get(&self, path: &str) -> CliResult<Value> {
         self.request(reqwest::Method::GET, path, None, false).await
     }
@@ -1398,14 +1415,22 @@ impl Rest {
 /// than the flag is never sent a preservation request it would
 /// carry out as a full deletion.
 fn health_supports_keep_dir(health: &Value) -> bool {
+    health_supports_feature(health, whandlr_core::SESSION_REMOVE_KEEP_DIR_FEATURE)
+}
+
+/// Whether a `GET /v1/health` body advertises one feature flag:
+/// the `data.features` array must contain it. Anything else, a
+/// missing array, a missing data object, or a non-string entry,
+/// reads as unsupported.
+fn health_supports_feature(health: &Value, flag: &str) -> bool {
     health
         .get("data")
         .and_then(|data| data.get("features"))
         .and_then(Value::as_array)
         .map(|features| {
-            features.iter().any(|feature| {
-                feature.as_str() == Some(whandlr_core::SESSION_REMOVE_KEEP_DIR_FEATURE)
-            })
+            features
+                .iter()
+                .any(|feature| feature.as_str() == Some(flag))
         })
         .unwrap_or(false)
 }
@@ -5423,7 +5448,11 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
             print_value(cli, &value, render_sessions);
             Ok(())
         }
-        SessionCommand::Remove { id, yes } => {
+        SessionCommand::Remove {
+            id,
+            yes,
+            retained_dir,
+        } => {
             let sid = parse_session(id)?;
             require_type_name_confirmation(*yes, sid.as_str(), "session remove")?;
             // Surface a client build failure (for example a missing
@@ -5436,9 +5465,24 @@ async fn cmd_session(cli: &Cli, rest: &Rest, action: &SessionCommand) -> CliResu
                      refuses to delete a session registry behind the daemon's back",
                 )
             })?;
-            let value = rest
-                .delete_with_confirm_value(&format!("/v1/sessions/{}", sid.as_str()), sid.as_str())
-                .await?;
+            // A daemon older than the retained-dir route rejects
+            // the request outright, which is safe but opaque.
+            // Check the advertised capability first so the
+            // operator gets the upgrade path instead.
+            if *retained_dir && !rest.daemon_supports_retained_dir_delete().await {
+                return Err(CliError::validation(format!(
+                    "refusing to delete the retained directory of session {}: the daemon at {} predates retained-dir deletion; upgrade the daemon, or follow the README manual cleanup: stop all whandlr processes, keep them stopped until the registry-row check and deletion are complete, and delete <data-dir>/sessions/{} by hand only when no registry row exists for the id",
+                    sid.as_str(),
+                    rest.base,
+                    sid.as_str()
+                )));
+            }
+            let path = if *retained_dir {
+                format!("/v1/sessions/{}/retained-dir", sid.as_str())
+            } else {
+                format!("/v1/sessions/{}", sid.as_str())
+            };
+            let value = rest.delete_with_confirm_value(&path, sid.as_str()).await?;
             print_value(cli, &value, render_generic);
             Ok(())
         }
@@ -7156,6 +7200,10 @@ mod tests {
             .route("/v1/sessions/{id}", axum::routing::get(fake_get_session))
             .route(
                 "/v1/sessions/{id}",
+                axum::routing::delete(fake_delete_session),
+            )
+            .route(
+                "/v1/sessions/{id}/retained-dir",
                 axum::routing::delete(fake_delete_session),
             )
             .route(
@@ -12240,6 +12288,74 @@ mod tests {
         Ok(())
     }
 
+    fn retained_remove_cli(base: String, dir: PathBuf) -> Cli {
+        Cli {
+            json: true,
+            data_dir: Some(dir),
+            api_url: Some(base),
+            token: None,
+            command: Some(Command::Session {
+                action: SessionCommand::Remove {
+                    id: "main".to_owned(),
+                    yes: true,
+                    retained_dir: true,
+                },
+            }),
+        }
+    }
+
+    /// A daemon that does not advertise retained-dir deletion
+    /// gets no DELETE at all: the CLI refuses with the upgrade
+    /// path instead of sending a request an older daemon would
+    /// reject as an unknown route.
+    #[tokio::test]
+    async fn session_remove_retained_dir_refuses_a_daemon_without_the_capability() -> TestResult {
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        let base = spawn_fake_rest(&fake).await?;
+        let dir = guard_temp_dir("b61-retained-no-capability");
+        let cli = retained_remove_cli(base, dir.clone());
+        let result = run(&cli).await;
+        assert!(
+            result.is_err(),
+            "retained-dir removal must refuse an incapable daemon"
+        );
+        assert_eq!(
+            fake.delete_calls.load(Ordering::SeqCst),
+            0,
+            "no deletion may be sent to a daemon without the capability"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A capable daemon gets the retained-dir route, never a
+    /// plain session removal.
+    #[tokio::test]
+    async fn session_remove_retained_dir_uses_the_retained_dir_route() -> TestResult {
+        let fake = Arc::new(FakeRest::new(None, "online"));
+        fake.serve_health_features(&["session_remove_retained_dir"]);
+        let base = spawn_fake_rest(&fake).await?;
+        let dir = guard_temp_dir("b61-retained-route");
+        let cli = retained_remove_cli(base, dir.clone());
+        run(&cli).await.map_err(bx)?;
+        assert_eq!(
+            fake.delete_calls.load(Ordering::SeqCst),
+            1,
+            "a capable daemon must receive the retained-dir deletion"
+        );
+        let last = match fake.last_delete_uri.lock() {
+            Ok(last) => last.clone(),
+            Err(_) => None,
+        };
+        assert_eq!(
+            last.as_deref(),
+            Some("/v1/sessions/main/retained-dir"),
+            "the deletion must use the retained-dir route"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn rest_create_strict_sends_strict_and_maps_session_exists() -> TestResult {
         let fake = Arc::new(FakeRest::new(Some("dup-one"), "pairing"));
@@ -13247,6 +13363,7 @@ mod tests {
                 action: SessionCommand::Remove {
                     id: "main".to_owned(),
                     yes: true,
+                    retained_dir: false,
                 },
             }),
         };
