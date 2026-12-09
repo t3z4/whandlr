@@ -1115,21 +1115,47 @@ fn open_lock_file_readonly_guarded(path: &Path) -> std::io::Result<std::fs::File
 }
 
 /// Find a mount point at or under `canonical` in mountinfo
-/// content, returning the first one found.
+/// content, returning the first one found. Parsed as bytes:
+/// the kernel separates fields with ASCII space and escapes
+/// only ASCII space, tab, newline, and backslash in paths, so
+/// other whitespace (for example U+00A0) and non-UTF-8 bytes
+/// stay literal in the mount-point field and must not split
+/// or reject it.
 #[cfg(all(unix, any(target_os = "linux", test)))]
 fn mount_point_under(mountinfo: &[u8], canonical: &Path) -> Option<PathBuf> {
-    let mountinfo = std::str::from_utf8(mountinfo).ok()?;
-    for line in mountinfo.lines() {
-        let Some(mount_point) = line.split_whitespace().nth(4) else {
+    use std::os::unix::ffi::OsStrExt;
+    for line in mountinfo.split(|byte| *byte == b'\n') {
+        let Some(field) = line
+            .split(|byte| *byte == b' ')
+            .filter(|field| !field.is_empty())
+            .nth(4)
+        else {
             continue;
         };
-        let unescaped = mount_point
-            .replace("\\040", " ")
-            .replace("\\011", "\t")
-            .replace("\\012", "\n")
-            .replace("\\134", "\\");
-        if Path::new(&unescaped).starts_with(canonical) {
-            return Some(PathBuf::from(unescaped));
+        let mut decoded = Vec::with_capacity(field.len());
+        let mut rest = field;
+        while let Some((&first, tail)) = rest.split_first() {
+            let escaped = match rest {
+                [b'\\', b'0', b'4', b'0', tail @ ..] => Some((b' ', tail)),
+                [b'\\', b'0', b'1', b'1', tail @ ..] => Some((b'\t', tail)),
+                [b'\\', b'0', b'1', b'2', tail @ ..] => Some((b'\n', tail)),
+                [b'\\', b'1', b'3', b'4', tail @ ..] => Some((b'\\', tail)),
+                _ => None,
+            };
+            match escaped {
+                Some((byte, tail)) => {
+                    decoded.push(byte);
+                    rest = tail;
+                }
+                None => {
+                    decoded.push(first);
+                    rest = tail;
+                }
+            }
+        }
+        let mount_point = PathBuf::from(std::ffi::OsStr::from_bytes(&decoded));
+        if mount_point.starts_with(canonical) {
+            return Some(mount_point);
         }
     }
     None
@@ -1153,9 +1179,9 @@ fn reject_mount_points(dir: &Path) -> Result<(), SessionError> {
                 )))
             }
         };
-        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+        let mountinfo = std::fs::read("/proc/self/mountinfo")
             .map_err(|err| SessionError::Validation(format!("mount table lookup: {err}")))?;
-        if let Some(mount_point) = mount_point_under(mountinfo.as_bytes(), &canonical) {
+        if let Some(mount_point) = mount_point_under(&mountinfo, &canonical) {
             return Err(SessionError::Validation(format!(
                 "session directory {} contains a mount point at {}; refusing recursive deletion across it",
                 dir.display(),
@@ -6732,8 +6758,9 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let canonical = PathBuf::from(std::ffi::OsStr::from_bytes(b"/data/\xffdir/sessions/alpha"));
         let mountinfo = mountinfo_line(b"/data/\xffdir/sessions/alpha/inner");
-        let expected =
-            PathBuf::from(std::ffi::OsStr::from_bytes(b"/data/\xffdir/sessions/alpha/inner"));
+        let expected = PathBuf::from(std::ffi::OsStr::from_bytes(
+            b"/data/\xffdir/sessions/alpha/inner",
+        ));
         assert_eq!(mount_point_under(&mountinfo, &canonical), Some(expected));
     }
 
