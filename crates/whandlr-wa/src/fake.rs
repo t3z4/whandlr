@@ -324,6 +324,8 @@ fn try_fixture_messages(now: i64) -> Option<Vec<NormalizedMessage>> {
             quoted_id: None,
             sender_alt: None,
             recipient_alt: None,
+            edit_of: None,
+            edit_timestamp_ms: None,
         },
         NormalizedMessage {
             id: MessageId("FAKE-M2".to_owned()),
@@ -337,6 +339,8 @@ fn try_fixture_messages(now: i64) -> Option<Vec<NormalizedMessage>> {
             quoted_id: None,
             sender_alt: None,
             recipient_alt: None,
+            edit_of: None,
+            edit_timestamp_ms: None,
         },
         NormalizedMessage {
             id: MessageId("FAKE-M3".to_owned()),
@@ -350,6 +354,8 @@ fn try_fixture_messages(now: i64) -> Option<Vec<NormalizedMessage>> {
             quoted_id: None,
             sender_alt: None,
             recipient_alt: None,
+            edit_of: None,
+            edit_timestamp_ms: None,
         },
     ])
 }
@@ -430,6 +436,8 @@ impl FakeHandle {
                 quoted_id: None,
                 sender_alt: None,
                 recipient_alt: None,
+                edit_of: None,
+                edit_timestamp_ms: None,
             };
             let event = message_event(&state.session_id.clone(), message);
             (state.sink.clone(), event)
@@ -817,6 +825,7 @@ impl FakeWaAdapter {
         SendOutcome {
             message_id: MessageId(format!("FAKE-OUT-{}", state.out_counter)),
             timestamp_unix: now_unix(),
+            edit_timestamp_ms: None,
         }
     }
 }

@@ -18,6 +18,8 @@ use std::sync::Mutex;
 
 use serde_json::{json, Value};
 
+use whandlr_core::{Jid, JidKind};
+
 use crate::style::{Style, BULLET, CHECK};
 
 /// Product version shown in the menu header.
@@ -141,8 +143,15 @@ pub trait MenuActions: Send + Sync {
     fn open_docs(&self);
     /// The last log lines for Doctor & logs.
     fn tail_logs(&self) -> Vec<String>;
-    /// Stop the daemon.
-    fn stop_daemon(&self);
+    /// Stop the daemon. Returns 0 when the stop was delivered
+    /// (SIGTERM sent) or the daemon was not running, and the stop
+    /// error's code when the stop was refused and the daemon may
+    /// still be running, so the menu can tell the operator the
+    /// stop did not go through instead of exiting as if it
+    /// worked. Zero here means the request went out, not that
+    /// shutdown has finished: the daemon can still be winding
+    /// down when the menu exits.
+    fn stop_daemon(&self) -> i32;
 }
 
 /// A [`MenuActions`] double that records every call instead of acting.
@@ -153,6 +162,10 @@ pub trait MenuActions: Send + Sync {
 pub struct FakeActions {
     calls: Mutex<Vec<String>>,
     logs: Vec<String>,
+    /// The exit code `stop_daemon` returns: 0 for a clean stop, the
+    /// stop error's code for a refusal (for example a daemon that is
+    /// running but whose recorded pid does not hold its lock).
+    stop_code: i32,
 }
 
 #[cfg(test)]
@@ -162,7 +175,14 @@ impl FakeActions {
         Self {
             calls: Mutex::new(Vec::new()),
             logs,
+            stop_code: 0,
         }
+    }
+
+    /// A fake whose `stop_daemon` returns `code`.
+    pub fn with_stop_code(mut self, code: i32) -> Self {
+        self.stop_code = code;
+        self
     }
 
     /// Every recorded call, in order, as `name` or `name:argument`.
@@ -212,8 +232,9 @@ impl MenuActions for FakeActions {
         self.logs.clone()
     }
 
-    fn stop_daemon(&self) {
+    fn stop_daemon(&self) -> i32 {
         self.record("stop_daemon".to_owned());
+        self.stop_code
     }
 }
 
@@ -451,10 +472,24 @@ fn state_name(value: &Value) -> Option<String> {
 }
 
 /// Mask a JID or phone for display: keep the first 4 and last 3
-/// characters of the user part, hide the middle.
+/// characters of the user part, hide the middle. A JID that is not
+/// a phone number (user) JID has no presentable number, not even
+/// masked, so it masks to `-`: its digits are not a phone number.
 fn mask_number(raw: &str) -> String {
-    let user = raw.split('@').next().unwrap_or_default();
-    let user = user.split(':').next().unwrap_or_default();
+    let user_owned: String = if raw.contains('@') {
+        match Jid::parse(raw) {
+            Ok(jid) if jid.kind() == JidKind::User => jid
+                .user_part()
+                .split(':')
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
+            _ => return "-".to_owned(),
+        }
+    } else {
+        raw.split(':').next().unwrap_or_default().to_owned()
+    };
+    let user = user_owned.as_str();
     let chars: Vec<char> = user.chars().collect();
     if chars.len() > 7 {
         let head: String = chars.iter().take(4).collect();
@@ -789,7 +824,12 @@ fn prompt(out: &mut impl Write, text: &str) {
     let _ = out.flush();
 }
 
-/// Run the interactive main menu until the user exits. Returns 0.
+/// Run the interactive main menu until the user exits. Returns 0,
+/// or the stop failure code when the user asked to stop the daemon
+/// and the stop was refused. Zero after a stop means the signal
+/// was delivered or nothing was running, not that shutdown has
+/// finished: the daemon can still be winding down when the menu
+/// exits.
 ///
 /// Input is read line by line; end of input at the main menu exits
 /// quietly with the daemon left running.
@@ -833,7 +873,15 @@ pub async fn run_menu<D: MenuData>(
                 prompt(&mut out, "Leave the daemon running? [Y/n] ");
                 let answer = read_line(&mut input).unwrap_or_default();
                 if answer.trim() == "n" || answer.trim() == "N" {
-                    actions.stop_daemon();
+                    let code = actions.stop_daemon();
+                    if code != 0 {
+                        let _ = writeln!(
+                            out,
+                            "{}",
+                            style.err("the daemon may still be running; stop it with Ctrl-C in its terminal or retry `whandlr daemon stop`")
+                        );
+                        return code;
+                    }
                 }
                 return 0;
             }
@@ -1133,6 +1181,19 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    #[test]
+    fn mask_number_only_masks_a_phone_number_jid() {
+        assert_eq!(mask_number("6281234567890@s.whatsapp.net"), "6281***890");
+        assert_eq!(mask_number("6281234567890:5@s.whatsapp.net"), "6281***890");
+        assert_eq!(mask_number("6281234567890"), "6281***890");
+        // A non phone number identity has no presentable number,
+        // not even masked: its digits are not a phone number.
+        assert_eq!(mask_number("27170734866654@lid"), "-");
+        assert_eq!(mask_number("120207012345678901@g.us"), "-");
+        assert_eq!(mask_number("6281234567890@newsletter"), "-");
+        assert_eq!(mask_number("6281234567890@broadcast"), "-");
+    }
+
     struct FakeMenuData {
         recorded: Mutex<Vec<String>>,
         settings_value: MenuSettings,
@@ -1214,13 +1275,33 @@ mod tests {
     }
 
     async fn run_script(script: &str) -> (i32, String, FakeActions, FakeMenuData) {
+        run_script_with_actions(
+            script,
+            FakeActions::with_logs(vec!["log line one".to_owned()]),
+        )
+        .await
+    }
+
+    async fn run_script_with_actions(
+        script: &str,
+        actions: FakeActions,
+    ) -> (i32, String, FakeActions, FakeMenuData) {
         let data = FakeMenuData::new();
-        let actions = FakeActions::with_logs(vec!["log line one".to_owned()]);
         let input = Cursor::new(script.as_bytes().to_vec());
         let mut out: Cursor<Vec<u8>> = Cursor::new(Vec::new());
         let code = run_menu(&data, input, &mut out, Style::plain(), &actions).await;
         let text = String::from_utf8(out.get_ref().clone()).unwrap_or_default();
         (code, text, actions, data)
+    }
+
+    async fn run_script_with_stop_code(script: &str, stop_code: i32) -> (i32, String, FakeActions) {
+        let data = FakeMenuData::new();
+        let actions = FakeActions::default().with_stop_code(stop_code);
+        let input = Cursor::new(script.as_bytes().to_vec());
+        let mut out: Cursor<Vec<u8>> = Cursor::new(Vec::new());
+        let code = run_menu(&data, input, &mut out, Style::plain(), &actions).await;
+        let text = String::from_utf8(out.get_ref().clone()).unwrap_or_default();
+        (code, text, actions)
     }
 
     #[tokio::test]
@@ -1249,6 +1330,36 @@ mod tests {
 
         let (_, _, actions, _) = run_script("7\nn\n").await;
         assert_eq!(actions.count("stop_daemon"), 1);
+    }
+
+    #[tokio::test]
+    async fn menu_exit_reports_a_refused_daemon_stop() {
+        let actions = FakeActions::with_logs(vec!["log line one".to_owned()]).with_stop_code(1);
+        let (code, text, actions, _) = run_script_with_actions("7\nn\n", actions).await;
+        assert_eq!(actions.count("stop_daemon"), 1);
+        assert_ne!(code, 0, "a refused stop must not exit as if it worked");
+        assert!(
+            text.contains("may still be running"),
+            "the menu must tell the operator the daemon may still be running: {text}"
+        );
+
+        let (code, _, _, _) = run_script("7\nn\n").await;
+        assert_eq!(code, 0, "a stop that succeeds still exits 0");
+    }
+
+    #[tokio::test]
+    async fn menu_stop_refusal_is_not_a_clean_exit() {
+        // A refused stop reports the general error code (1), as a
+        // PidNotLockHolder daemon stop does: the menu must return
+        // that code instead of 0, so the operator is not told the
+        // daemon stopped when it is still running.
+        let (code, _, actions) = run_script_with_stop_code("7\nn\n", 1).await;
+        assert_eq!(actions.count("stop_daemon"), 1);
+        assert_eq!(code, 1, "a refused stop must not exit 0");
+
+        // A clean stop still exits 0.
+        let (code, _, _) = run_script_with_stop_code("7\nn\n", 0).await;
+        assert_eq!(code, 0);
     }
 
     #[test]

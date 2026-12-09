@@ -385,10 +385,24 @@ fn core_jid(raw: &str) -> Option<Jid> {
     Jid::parse(raw).ok()
 }
 
+/// The ordering key an outgoing edit carries: the send result
+/// holds the message exactly as the pipeline built it, and an
+/// edit built by the pipeline is a protocol MESSAGE_EDIT whose
+/// timestamp_ms is the moment the edit was made, in milliseconds.
+fn protocol_edit_timestamp_ms(msg: &wa::Message) -> Option<i64> {
+    let protocol = msg.protocol_message.as_option()?;
+    if protocol.r#type == Some(wa::message::protocol_message::Type::MESSAGE_EDIT) {
+        protocol.timestamp_ms
+    } else {
+        None
+    }
+}
+
 fn send_outcome(result: &SendResult) -> SendOutcome {
     SendOutcome {
         message_id: MessageId(result.message_id.to_string()),
         timestamp_unix: now_unix(),
+        edit_timestamp_ms: protocol_edit_timestamp_ms(&result.message),
     }
 }
 
@@ -413,6 +427,153 @@ fn sticker_message(
     let mut message = wa::Message::default();
     message.sticker_message = MessageField::some(inner);
     message
+}
+
+/// Detect the edit signal on an incoming message, returning the id
+/// of the message it edits and the edited body when the envelope
+/// itself carries one in readable form.
+///
+/// Three signals, strongest first:
+/// - a protocol message of type MESSAGE_EDIT: its key names the
+///   target and its edited_message carries the new body;
+/// - a secret encrypted edit envelope: its target key names the
+///   target, but the body is encrypted with the edited message's
+///   stored secret, which whandlr does not keep, so no body is
+///   returned and the edit is recognised but not applied;
+/// - the stanza edit attribute (`MessageInfo.edit`): the delivery
+///   is the edited form of the message under its own id, as
+///   history sync and server redelivery present it, and the body
+///   is the message body itself, read by the caller. In both
+///   readable forms, an edited message carrying media but no
+///   caption is a caption removal and reports an empty body.
+fn detect_edit(
+    msg: &wa::Message,
+    info_edit: &whatsapp_rust::wacore::types::message::EditAttribute,
+    own_id: &str,
+) -> (Option<MessageId>, Option<String>, Option<i64>) {
+    use whatsapp_rust::wacore::types::message::EditAttribute;
+    if let Some(protocol) = msg.protocol_message.as_option() {
+        if protocol.r#type == Some(wa::message::protocol_message::Type::MESSAGE_EDIT) {
+            let target = protocol
+                .key
+                .as_option()
+                .and_then(|key| key.id.clone())
+                .map(MessageId);
+            let body = protocol.edited_message.as_option().and_then(|edited| {
+                edited
+                    .conversation
+                    .clone()
+                    .or_else(|| {
+                        edited
+                            .extended_text_message
+                            .as_option()
+                            .and_then(|ext| ext.text.clone())
+                    })
+                    .or_else(|| {
+                        edited
+                            .image_message
+                            .as_option()
+                            .and_then(|image| image.caption.clone())
+                    })
+                    .or_else(|| {
+                        edited
+                            .video_message
+                            .as_option()
+                            .and_then(|video| video.caption.clone())
+                    })
+                    .or_else(|| {
+                        edited
+                            .document_message
+                            .as_option()
+                            .and_then(|doc| doc.caption.clone())
+                    })
+                    .or_else(|| {
+                        // A readable edited message that carries
+                        // media but no caption is a caption
+                        // removal, not an unreadable edit: the
+                        // body is the empty string, so the removal
+                        // reaches the store instead of taking the
+                        // bodyless path reserved for encrypted
+                        // envelopes.
+                        let has_media = edited.image_message.as_option().is_some()
+                            || edited.video_message.as_option().is_some()
+                            || edited.document_message.as_option().is_some();
+                        has_media.then(String::new)
+                    })
+            });
+            if target.is_some() {
+                // The protocol envelope carries the moment the
+                // edit was made in milliseconds, finer than the
+                // stanza timestamp: it is the ordering key for
+                // this edit.
+                return (target, body, protocol.timestamp_ms);
+            }
+        }
+    }
+    if let Some(envelope) = whatsapp_rust::features::message_edit::extract_envelope(msg) {
+        if let Some(target) = envelope.target_id() {
+            return (Some(MessageId(target.to_owned())), None, None);
+        }
+    }
+    if *info_edit == EditAttribute::MessageEdit {
+        // The same caption removal rule as the protocol form:
+        // a readable delivery carrying media but no caption is a
+        // removal, reported as an empty body; anything else in
+        // this form carries its body as the message body itself,
+        // read by the caller.
+        let has_media = msg.image_message.as_option().is_some()
+            || msg.video_message.as_option().is_some()
+            || msg.document_message.as_option().is_some();
+        let body = has_media.then(String::new);
+        return (Some(MessageId(own_id.to_owned())), body, None);
+    }
+    (None, None, None)
+}
+
+/// The media a protocol edit's edited message carries, if any:
+/// a caption edit of a media message describes the media in the
+/// nested message, and the normalized delivery keeps that kind
+/// and metadata instead of collapsing to plain text.
+fn edited_media(msg: &wa::Message) -> Option<(MessageKind, MediaMeta)> {
+    let edited = msg
+        .protocol_message
+        .as_option()?
+        .edited_message
+        .as_option()?;
+    if let Some(image) = edited.image_message.as_option() {
+        return Some((
+            MessageKind::Image,
+            MediaMeta {
+                kind: MessageKind::Image,
+                mime: image.mimetype.clone(),
+                size_bytes: image.file_length,
+                file_name: None,
+            },
+        ));
+    }
+    if let Some(video) = edited.video_message.as_option() {
+        return Some((
+            MessageKind::Video,
+            MediaMeta {
+                kind: MessageKind::Video,
+                mime: video.mimetype.clone(),
+                size_bytes: video.file_length,
+                file_name: None,
+            },
+        ));
+    }
+    if let Some(doc) = edited.document_message.as_option() {
+        return Some((
+            MessageKind::Document,
+            MediaMeta {
+                kind: MessageKind::Document,
+                mime: doc.mimetype.clone(),
+                size_bytes: doc.file_length,
+                file_name: doc.file_name.clone(),
+            },
+        ));
+    }
+    None
 }
 
 fn message_key(chat: &Jid, id: &MessageId, target: &MessageTarget) -> wa::MessageKey {
@@ -732,6 +893,37 @@ impl WaPort for UpstreamAdapter {
                             .recipient_alt
                             .as_ref()
                             .and_then(|alt| Jid::parse(&alt.to_string()).ok());
+                        // An edit signal re-targets this delivery
+                        // at the message it edits; the session actor
+                        // routes such deliveries to the store's edit
+                        // path instead of the plain upsert, so a
+                        // genuine later edit is not dropped as a
+                        // stale replay of a marked row. A protocol
+                        // edit envelope carries the edited body
+                        // inside it, which the extraction above
+                        // never sees, so it is read here.
+                        let (edit_of, edit_body, edit_timestamp_ms) =
+                            detect_edit(msg, &ctx.info.edit, ctx.info.id.as_ref());
+                        if body.is_none() {
+                            if let Some(edit_body) = edit_body {
+                                body = Some(edit_body);
+                                if media.is_none() {
+                                    // A stanza delivery already
+                                    // carries its own kind and
+                                    // media, which stand. A
+                                    // protocol edit describes the
+                                    // media in its nested message;
+                                    // adopt it. Only a plain text
+                                    // edit collapses to text.
+                                    if let Some((media_kind, meta)) = edited_media(msg) {
+                                        kind = media_kind;
+                                        media = Some(meta);
+                                    } else {
+                                        kind = MessageKind::Text;
+                                    }
+                                }
+                            }
+                        }
                         let message = NormalizedMessage {
                             id: MessageId(ctx.info.id.to_string()),
                             chat_jid,
@@ -744,6 +936,8 @@ impl WaPort for UpstreamAdapter {
                             quoted_id,
                             sender_alt,
                             recipient_alt,
+                            edit_of,
+                            edit_timestamp_ms,
                         };
                         let mut event = NormalizedEvent::new(
                             session_id,
@@ -2225,6 +2419,151 @@ mod catalog_pager_tests {
         );
         assert_eq!(sticker.media_key.as_deref(), Some(vec![7u8; 32].as_slice()));
         assert_eq!(sticker.file_length, Some(1234));
+    }
+
+    #[test]
+    fn detect_edit_reads_a_protocol_message_edit() {
+        use whatsapp_rust::wacore::types::message::EditAttribute;
+        let mut edited = wa::Message::default();
+        edited.conversation = Some("edited wording".to_owned());
+        let mut protocol = wa::message::ProtocolMessage::default();
+        protocol.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
+        let mut key = wa::MessageKey::default();
+        key.id = Some("m1".to_owned());
+        protocol.key = MessageField::some(key);
+        protocol.edited_message = MessageField::some(edited);
+        protocol.timestamp_ms = Some(1_700_000_300_900);
+        let mut msg = wa::Message::default();
+        msg.protocol_message = MessageField::some(protocol);
+        let (target, body, edit_ts_ms) = detect_edit(&msg, &EditAttribute::Empty, "edit-1");
+        assert_eq!(target, Some(MessageId("m1".to_owned())));
+        assert_eq!(body.as_deref(), Some("edited wording"));
+        assert_eq!(
+            edit_ts_ms,
+            Some(1_700_000_300_900),
+            "the protocol edit timestamp is the ordering key"
+        );
+    }
+
+    #[test]
+    fn detect_edit_reports_a_removed_media_caption_as_an_empty_body() {
+        use whatsapp_rust::wacore::types::message::EditAttribute;
+        // A readable protocol edit of an image whose caption was
+        // removed: the edited message carries the image and no
+        // caption. That is a removal, not an unreadable edit: the
+        // body is the empty string.
+        let mut edited = wa::Message::default();
+        edited.image_message = MessageField::some(wa::message::ImageMessage::default());
+        let mut protocol = wa::message::ProtocolMessage::default();
+        protocol.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
+        let mut key = wa::MessageKey::default();
+        key.id = Some("m1".to_owned());
+        protocol.key = MessageField::some(key);
+        protocol.edited_message = MessageField::some(edited);
+        protocol.timestamp_ms = Some(1_700_000_300_900);
+        let mut msg = wa::Message::default();
+        msg.protocol_message = MessageField::some(protocol);
+        let (target, body, _) = detect_edit(&msg, &EditAttribute::Empty, "edit-1");
+        assert_eq!(target, Some(MessageId("m1".to_owned())));
+        assert_eq!(
+            body.as_deref(),
+            Some(""),
+            "a removed caption is an empty body, not a bodyless edit"
+        );
+    }
+
+    #[test]
+    fn detect_edit_reports_a_removed_caption_in_the_stanza_form_as_an_empty_body() {
+        use whatsapp_rust::wacore::types::message::EditAttribute;
+        // The stanza form of the same removal: the delivery is
+        // the edited message itself under its own id, carrying
+        // media and no caption.
+        let mut msg = wa::Message::default();
+        msg.image_message = MessageField::some(wa::message::ImageMessage::default());
+        let (target, body, _) = detect_edit(&msg, &EditAttribute::MessageEdit, "m1");
+        assert_eq!(target, Some(MessageId("m1".to_owned())));
+        assert_eq!(
+            body.as_deref(),
+            Some(""),
+            "a removed caption in the stanza form is an empty body, not a bodyless edit"
+        );
+        // Without the edit attribute the same delivery is not an
+        // edit at all.
+        let (target, _, _) = detect_edit(&msg, &EditAttribute::Empty, "m1");
+        assert_eq!(target, None);
+    }
+
+    #[test]
+    fn edited_media_reads_the_media_of_a_protocol_edit() {
+        let mut edited = wa::Message::default();
+        let mut image = wa::message::ImageMessage::default();
+        image.mimetype = Some("image/jpeg".to_owned());
+        image.file_length = Some(4321);
+        edited.image_message = MessageField::some(image);
+        let mut protocol = wa::message::ProtocolMessage::default();
+        protocol.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
+        protocol.edited_message = MessageField::some(edited);
+        let mut msg = wa::Message::default();
+        msg.protocol_message = MessageField::some(protocol);
+        let (kind, meta) = edited_media(&msg).expect("the nested image must be read");
+        assert_eq!(kind, MessageKind::Image);
+        assert_eq!(meta.kind, MessageKind::Image);
+        assert_eq!(meta.mime.as_deref(), Some("image/jpeg"));
+        assert_eq!(meta.size_bytes, Some(4321));
+        let plain = wa::Message::default();
+        assert!(edited_media(&plain).is_none());
+    }
+
+    #[test]
+    fn protocol_edit_timestamp_ms_reads_the_outgoing_edit_key() {
+        let mut protocol = wa::message::ProtocolMessage::default();
+        protocol.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
+        protocol.timestamp_ms = Some(1_700_000_300_900);
+        let mut msg = wa::Message::default();
+        msg.protocol_message = MessageField::some(protocol);
+        assert_eq!(
+            protocol_edit_timestamp_ms(&msg),
+            Some(1_700_000_300_900),
+            "an outgoing protocol edit reports its own ordering key"
+        );
+        let plain = wa::Message::default();
+        assert_eq!(protocol_edit_timestamp_ms(&plain), None);
+    }
+
+    #[test]
+    fn detect_edit_reads_the_stanza_edit_attribute_as_a_self_edit() {
+        use whatsapp_rust::wacore::types::message::EditAttribute;
+        let mut msg = wa::Message::default();
+        msg.conversation = Some("edited wording".to_owned());
+        let (target, body, edit_ts_ms) = detect_edit(&msg, &EditAttribute::MessageEdit, "m1");
+        assert_eq!(target, Some(MessageId("m1".to_owned())));
+        assert_eq!(body, None, "the body is the message body itself");
+        assert_eq!(edit_ts_ms, None, "the stanza form carries no finer key");
+        let (target, _, _) = detect_edit(&msg, &EditAttribute::Empty, "m1");
+        assert_eq!(target, None, "a plain delivery carries no edit signal");
+    }
+
+    #[test]
+    fn detect_edit_names_the_target_of_a_secret_encrypted_edit() {
+        use whatsapp_rust::wacore::types::message::EditAttribute;
+        let mut secret = wa::message::SecretEncryptedMessage::default();
+        let mut key = wa::MessageKey::default();
+        key.remote_jid = Some("6281234567890@s.whatsapp.net".to_owned());
+        key.from_me = Some(false);
+        key.id = Some("m1".to_owned());
+        secret.target_message_key = MessageField::some(key);
+        secret.enc_payload = Some(vec![7u8; 32]);
+        secret.enc_iv = Some(vec![3u8; 12]);
+        secret.secret_enc_type =
+            Some(wa::message::secret_encrypted_message::SecretEncType::MESSAGE_EDIT);
+        let mut msg = wa::Message::default();
+        msg.secret_encrypted_message = MessageField::some(secret);
+        let (target, body, _) = detect_edit(&msg, &EditAttribute::MessageEdit, "edit-9");
+        assert_eq!(target, Some(MessageId("m1".to_owned())));
+        assert_eq!(
+            body, None,
+            "an encrypted edit carries no readable body for the caller"
+        );
     }
 
     #[test]
