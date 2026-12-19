@@ -54,6 +54,14 @@ pub struct DaemonConfig {
     pub max_sessions: usize,
     pub adapter_mode: AdapterMode,
     pub owner: OwnerConfig,
+    /// A session that must exist for the start to proceed, checked
+    /// after the daemon lock is acquired and before any
+    /// initialization. `session owner-set` sets this to its target:
+    /// the pre-check runs before the lock is held, so without the
+    /// recheck a display probe holding the lock at pre-check time
+    /// would let a missing target start the daemon first, backfill
+    /// other sessions, and only then fail on the missing target.
+    pub require_session: Option<SessionId>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -147,15 +155,42 @@ impl SessionError {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct SessionView {
     pub id: SessionId,
     pub state: SessionState,
     pub own_jid: Option<Jid>,
+    /// The trusted owner principal bound at pairing time, in phone
+    /// number form. `None` until pairing completes (or for a session
+    /// paired before owner binding existed and not yet reconnected).
+    /// The field itself carries the full principal for daemon logic;
+    /// serialization masks it (see the `Serialize` impl below), so
+    /// no serialized view on REST, MCP, or any other surface ever
+    /// discloses the owner number in full.
+    pub owner_jid: Option<Jid>,
     pub needs_repair: bool,
     pub unread_count: u32,
     pub writes_enabled: bool,
     pub autostart: bool,
+}
+
+impl Serialize for SessionView {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("SessionView", 8)?;
+        state.serialize_field("id", &self.id)?;
+        state.serialize_field("state", &self.state)?;
+        state.serialize_field("own_jid", &self.own_jid)?;
+        state.serialize_field(
+            "owner_jid",
+            &self.owner_jid.as_ref().map(|jid| jid.masked()),
+        )?;
+        state.serialize_field("needs_repair", &self.needs_repair)?;
+        state.serialize_field("unread_count", &self.unread_count)?;
+        state.serialize_field("writes_enabled", &self.writes_enabled)?;
+        state.serialize_field("autostart", &self.autostart)?;
+        state.end()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -165,6 +200,11 @@ pub struct SendReceipt {
     pub message_id: Option<String>,
     pub chat_jid: String,
     pub timestamp_unix: i64,
+    /// For an edit send, the edit's ordering key in milliseconds
+    /// when the adapter reported one. Receipts stored before this
+    /// field existed deserialize with `None`.
+    #[serde(default)]
+    pub edit_timestamp_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -388,6 +428,39 @@ fn content_hash(key: &[u8; 32], text: &str) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Keyed content hash for an audit row written outside the daemon
+/// (for example by the CLI): the HMAC-SHA256 of `text` under the
+/// data dir's audit key, exactly the value the daemon's audit
+/// writers store. Loading the key creates it when no daemon has
+/// run yet, the same file the daemon creates at start, mode 0600.
+pub fn audit_content_hash(dir: &Path, text: &str) -> Result<String, SessionError> {
+    let key = load_or_create_audit_key(dir)?;
+    Ok(content_hash(&key, text))
+}
+
+/// The phone number (PN) form of a user JID: the bare digits before
+/// any device suffix, on the phone number domain. Returns `None` for
+/// non-user JIDs and for a user part with no digits. Owner binding
+/// always stores this form, so the principal compares equal no
+/// matter which device form the adapter reported.
+pub(crate) fn pn_form(jid: &Jid) -> Option<Jid> {
+    if jid.kind() != JidKind::User {
+        return None;
+    }
+    let digits: String = jid
+        .user_part()
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    Jid::parse(&format!("{digits}@s.whatsapp.net")).ok()
+}
+
 /// Canonical content hash for an idempotent operation payload. The
 /// action and every field are encoded as `{len}:{value}` (byte length)
 /// and concatenated in order, so field boundaries are unambiguous:
@@ -465,7 +538,10 @@ pub(crate) fn open_lock_file_guarded(path: &Path) -> std::io::Result<std::fs::Fi
     }
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(false).write(true);
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    // O_CLOEXEC is named even though std sets it on every open:
+    // an execed child must never carry the daemon or session
+    // lock descriptor, and the flag is the statement of that.
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
     let file = options.open(path)?;
     let handle_meta = file.metadata()?;
     if !handle_meta.is_file() || handle_meta.nlink() > 1 {
@@ -479,11 +555,62 @@ pub(crate) fn open_lock_file_guarded(path: &Path) -> std::io::Result<std::fs::Fi
 
 #[cfg(not(unix))]
 pub(crate) fn open_lock_file_guarded(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
+    // The same discipline as the Unix open above: refuse a link
+    // or other reparse point before opening, and verify the opened
+    // handle is a regular file before the caller may lock it. The
+    // link count is not exposed by std on Windows, so it is not
+    // checked here.
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the path is a link or not a regular file",
+            ));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            // FILE_ATTRIBUTE_REPARSE_POINT: junctions and other
+            // reparse points are links too.
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "the path is a reparse point",
+                ));
+            }
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open the entry itself, not
+        // its target, so a link swapped in after the check above
+        // cannot redirect the lock to another file.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(path)?;
+    let handle_meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT: the opened entry is a link
+        // or junction, not the daemon's lock file.
+        if handle_meta.file_attributes() & 0x400 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the opened file is a link or not a regular file",
+            ));
+        }
+    }
+    if !handle_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the opened file is not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 /// Probe data dir writability for the doctor check without ever
@@ -554,53 +681,94 @@ fn read_audit_key_guarded(path: &Path) -> std::io::Result<String> {
     std::fs::read_to_string(path)
 }
 
+fn parse_audit_key(raw: &str) -> Result<[u8; 32], SessionError> {
+    let parsed: Option<Vec<u8>> = raw
+        .trim()
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            std::str::from_utf8(pair)
+                .ok()
+                .and_then(|text| u8::from_str_radix(text, 16).ok())
+        })
+        .collect();
+    match parsed {
+        Some(bytes) => <[u8; 32]>::try_from(bytes.as_slice())
+            .map_err(|_| SessionError::Locked("audit key file is malformed".to_owned())),
+        None => Err(SessionError::Locked(
+            "audit key file is malformed".to_owned(),
+        )),
+    }
+}
+
 fn load_or_create_audit_key(dir: &Path) -> Result<[u8; 32], SessionError> {
     let path = dir.join("audit.key");
     match read_audit_key_guarded(&path) {
-        Ok(raw) => {
-            let parsed: Option<Vec<u8>> = raw
-                .trim()
-                .as_bytes()
-                .chunks(2)
-                .map(|pair| {
-                    std::str::from_utf8(pair)
-                        .ok()
-                        .and_then(|text| u8::from_str_radix(text, 16).ok())
-                })
-                .collect();
-            match parsed {
-                Some(bytes) => <[u8; 32]>::try_from(bytes.as_slice())
-                    .map_err(|_| SessionError::Locked("audit key file is malformed".to_owned())),
-                None => Err(SessionError::Locked(
-                    "audit key file is malformed".to_owned(),
-                )),
-            }
-        }
+        Ok(raw) => parse_audit_key(&raw),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let mut raw_key = uuid::Uuid::new_v4().as_bytes().to_vec();
-            raw_key.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
-            let key = <[u8; 32]>::try_from(raw_key.as_slice())
-                .map_err(|_| SessionError::Locked("audit key generation failed".to_owned()))?;
-            let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options
-                .open(&path)
-                .map_err(|e| SessionError::Locked(format!("writing the audit key: {e}")))?;
-            use std::io::Write;
-            file.write_all(hex.as_bytes())
-                .map_err(|e| SessionError::Locked(format!("writing the audit key: {e}")))?;
-            Ok(key)
+            create_audit_key_locked(dir, &path)
         }
         Err(err) => Err(SessionError::Locked(format!(
             "reading the audit key: {err}"
         ))),
     }
+}
+
+/// Create the audit key under the creation lock: serialize first
+/// loads across processes, recheck the destination once the lock
+/// is held, then publish the complete key with an atomic rename.
+/// The rename keeps audit.key a single-link regular file at every
+/// moment, which the guarded reader requires; a publisher that
+/// dies mid-write leaves only a stale temporary file behind, and
+/// the next load retries the creation.
+fn create_audit_key_locked(dir: &Path, path: &Path) -> Result<[u8; 32], SessionError> {
+    let lock_file = open_lock_file_guarded(&dir.join(".audit.key.lock"))
+        .map_err(|e| SessionError::Locked(format!("audit key lock file: {e}")))?;
+    lock_file
+        .lock_exclusive()
+        .map_err(|e| SessionError::Locked(format!("audit key lock: {e}")))?;
+    // Recheck under the lock: another creator may have published
+    // while this process waited, and its key is the one to use.
+    match read_audit_key_guarded(path) {
+        Ok(raw) => return parse_audit_key(&raw),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(SessionError::Locked(format!(
+                "reading the audit key: {err}"
+            )));
+        }
+    }
+    let mut raw_key = uuid::Uuid::new_v4().as_bytes().to_vec();
+    raw_key.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+    let key = <[u8; 32]>::try_from(raw_key.as_slice())
+        .map_err(|_| SessionError::Locked("audit key generation failed".to_owned()))?;
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp_path = dir.join(format!(
+        ".audit.key.tmp-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp_path)
+        .map_err(|e| SessionError::Locked(format!("writing the audit key: {e}")))?;
+    use std::io::Write;
+    if let Err(err) = file.write_all(hex.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(SessionError::Locked(format!(
+            "writing the audit key: {err}"
+        )));
+    }
+    drop(file);
+    std::fs::rename(&tmp_path, path)
+        .map_err(|e| SessionError::Locked(format!("writing the audit key: {e}")))?;
+    Ok(key)
 }
 
 fn kind_from_extension(path: &Path) -> MessageKind {
@@ -673,6 +841,606 @@ pub struct Daemon {
     started_unix: i64,
 }
 
+/// Check a required session in a throwaway recovered copy of the
+/// store, without touching the original: the copy is opened
+/// read-write, so a hot journal or a WAL without its index is
+/// recovered there, and the original keeps its journal when the
+/// session turns out absent. The -shm index is process-shared
+/// memory and is never copied; the copy rebuilds it from the WAL
+/// on open. The copy lives in a fresh owner-only directory under
+/// the system temp dir, created exclusively with an unpredictable
+/// name, and is removed when the check returns; a snapshot left
+/// behind by a killed process is swept by the next check, which
+/// only removes directories whose owner pid is dead. It briefly
+/// holds the same rows the data directory holds, for the same
+/// local user only.
+/// Returns `None` when the copy cannot be built or opened, so the
+/// caller keeps refusing the start.
+fn required_session_in_recovered_copy(data_dir: &Path, required: &SessionId) -> Option<bool> {
+    let dir = create_recovery_dir()?;
+    let db_path = data_dir.join("whandlr.db");
+    if !is_regular_file_nonblocking(&db_path) {
+        return None;
+    }
+    let copy_db = dir.0.join("whandlr.db");
+    std::fs::copy(&db_path, &copy_db).ok()?;
+    for suffix in ["db-journal", "db-wal"] {
+        let sidecar = db_path.with_extension(suffix);
+        if sidecar.exists() {
+            if !is_regular_file_nonblocking(&sidecar) {
+                return None;
+            }
+            if std::fs::copy(&sidecar, copy_db.with_extension(suffix)).is_err() {
+                return None;
+            }
+        }
+    }
+    Store::open(&copy_db)
+        .ok()
+        .and_then(|store| store.session(required).ok())
+        .map(|row| row.is_some())
+}
+
+/// A throwaway recovery directory, removed when it drops, so a
+/// panic or an early return cannot leave the copied store behind.
+struct RecoveryDir(std::path::PathBuf);
+
+impl Drop for RecoveryDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Create a fresh recovery directory under the system temp dir:
+/// an exclusive, owner-only directory with an unpredictable name.
+/// A pre-existing path is never adopted or removed: creation
+/// fails when the name is taken, and the caller tries another
+/// name. The mode is set at creation and tightened right after,
+/// so no umask can leave the directory readable by another
+/// local user before the copy lands in it.
+fn create_recovery_dir() -> Option<RecoveryDir> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    #[cfg(unix)]
+    sweep_stale_recovery_dirs();
+    for _ in 0..16 {
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "whandlr-required-session-{}-{n}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        #[cfg(unix)]
+        let created = {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)
+        };
+        #[cfg(not(unix))]
+        let created = std::fs::create_dir(&dir);
+        match created {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                        .is_err()
+                    {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return None;
+                    }
+                }
+                return Some(RecoveryDir(dir));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Remove recovery directories left behind by processes that are
+/// no longer running: an abrupt kill cannot run the Drop cleanup,
+/// so the next check sweeps snapshots whose owner pid is dead.
+/// Only entries that parse as a recovery directory of a dead pid
+/// and are real directories go: a live pid, an unparsable name,
+/// or a symlink is always left alone.
+#[cfg(unix)]
+fn sweep_stale_recovery_dirs() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("whandlr-required-session-") else {
+            continue;
+        };
+        let Some(pid_str) = rest.split('-').next() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<libc::pid_t>() else {
+            continue;
+        };
+        if pid <= 0 {
+            continue;
+        }
+        // A process that exists, or one owned by another user
+        // (EPERM), reads as alive: only a confirmed dead pid is
+        // swept, so a live check never loses its directory.
+        let dead = unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM);
+        if !dead {
+            continue;
+        }
+        let path = entry.path();
+        if !matches!(std::fs::symlink_metadata(&path), Ok(meta) if meta.is_dir()) {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(&path);
+    }
+}
+
+/// Whether `path` is a regular file, checked without blocking:
+/// opening a FIFO for reading would block forever, so the open
+/// uses O_NONBLOCK and the opened handle is verified regular,
+/// the same guard the read-only probe in whandlr-store uses.
+/// Anything else (missing, a symlink to a FIFO, a device, a
+/// directory) reads as not regular, so the caller refuses
+/// instead of hanging in a copy.
+#[cfg(unix)]
+fn is_regular_file_nonblocking(path: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    file.metadata().map(|meta| meta.is_file()).unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_regular_file_nonblocking(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file())
+        .unwrap_or(false)
+}
+
+/// Record a keep-dir retention in the kept directory itself:
+/// the session id, the reason, and the time, so a later full
+/// deletion can find the orphaned directory and know which
+/// removed session it belonged to. A directory that was swapped
+/// for a symlink is never written through: the marker goes only
+/// into a real directory. The marker itself is created
+/// exclusively: a pre-planted entry at its path, including a
+/// symlink, is never opened or followed, and when one already
+/// exists the record stands as-is. Best effort throughout: a
+/// directory that cannot take the record still has its row
+/// dropped, so the marker is promised only when the directory
+/// accepts it.
+fn leave_retained_marker(dir: &Path, id: &SessionId) {
+    let is_real_dir = matches!(std::fs::symlink_metadata(dir), Ok(meta) if meta.is_dir());
+    if !is_real_dir {
+        return;
+    }
+    let retained_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let content = format!(
+        "session: {}\nretained_by: session_remove_keep_dir\nretained_unix: {retained_unix}\n",
+        id.as_str()
+    );
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    if let Ok(mut file) = options.open(dir.join(".whandlr-retained")) {
+        let _ = std::io::Write::write_all(&mut file, content.as_bytes());
+    }
+}
+
+/// Record a failed retained-directory purge in the directory
+/// that remains: creation refuses a directory carrying this
+/// marker, so a partly cleaned credential directory cannot be
+/// adopted by a new session before cleanup finishes. Same
+/// discipline as the retained marker: only into a real
+/// directory, created exclusively, best effort.
+fn leave_purge_failed_marker(dir: &Path, id: &SessionId) {
+    let is_real_dir = matches!(std::fs::symlink_metadata(dir), Ok(meta) if meta.is_dir());
+    if !is_real_dir {
+        return;
+    }
+    let content = format!(
+        "session: {}\npurge_failed_by: session_remove_retained_dir\n",
+        id.as_str()
+    );
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    if let Ok(mut file) = options.open(dir.join(".whandlr-purge-failed")) {
+        let _ = std::io::Write::write_all(&mut file, content.as_bytes());
+    }
+}
+
+/// Where a retained purge in progress is recorded, outside the
+/// session directory itself: a directory that became
+/// non-writable can refuse the in-directory marker, and the
+/// record must exist before deletion begins so a failed or
+/// interrupted purge keeps the id out of session creation until
+/// cleanup finishes.
+fn retained_purge_record_path(data_dir: &Path, id: &SessionId) -> PathBuf {
+    data_dir.join("retained-purges").join(id.as_str())
+}
+
+/// Open an existing lock file read-only with the same guarded
+/// discipline as `open_lock_file_guarded`, for a retained
+/// directory that denies write opens. The exclusive lock can
+/// still be taken on the read handle.
+fn open_lock_file_readonly_guarded(path: &Path) -> std::io::Result<std::fs::File> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the path is a link or not a regular file",
+            ))
+        }
+        Err(err) => return Err(err),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the opened file is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Find a mount point at or under `canonical` in mountinfo
+/// content, returning the first one found. Parsed as bytes:
+/// the kernel separates fields with ASCII space and escapes
+/// only ASCII space, tab, newline, and backslash in paths, so
+/// other whitespace (for example U+00A0) and non-UTF-8 bytes
+/// stay literal in the mount-point field and must not split
+/// or reject it.
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn mount_point_under(mountinfo: &[u8], canonical: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    for line in mountinfo.split(|byte| *byte == b'\n') {
+        let Some(field) = line
+            .split(|byte| *byte == b' ')
+            .filter(|field| !field.is_empty())
+            .nth(4)
+        else {
+            continue;
+        };
+        let mut decoded = Vec::with_capacity(field.len());
+        let mut rest = field;
+        while let Some((&first, tail)) = rest.split_first() {
+            let escaped = match rest {
+                [b'\\', b'0', b'4', b'0', tail @ ..] => Some((b' ', tail)),
+                [b'\\', b'0', b'1', b'1', tail @ ..] => Some((b'\t', tail)),
+                [b'\\', b'0', b'1', b'2', tail @ ..] => Some((b'\n', tail)),
+                [b'\\', b'1', b'3', b'4', tail @ ..] => Some((b'\\', tail)),
+                _ => None,
+            };
+            match escaped {
+                Some((byte, tail)) => {
+                    decoded.push(byte);
+                    rest = tail;
+                }
+                None => {
+                    decoded.push(first);
+                    rest = tail;
+                }
+            }
+        }
+        let mount_point = PathBuf::from(std::ffi::OsStr::from_bytes(&decoded));
+        if mount_point.starts_with(canonical) {
+            return Some(mount_point);
+        }
+    }
+    None
+}
+
+/// Refuse recursive deletion of a directory that is, or
+/// contains, a mount point: remove_dir_all would cross into the
+/// mounted filesystem, including a same-filesystem bind mount
+/// that device checks cannot see. Linux reads the mount table;
+/// other platforms have no equivalent unprivileged check here.
+fn reject_mount_points(dir: &Path) -> Result<(), SessionError> {
+    #[cfg(target_os = "linux")]
+    {
+        let canonical = match std::fs::canonicalize(dir) {
+            Ok(path) => path,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                return Err(SessionError::Validation(format!(
+                    "session directory {}: {err}",
+                    dir.display()
+                )))
+            }
+        };
+        let mountinfo = std::fs::read("/proc/self/mountinfo")
+            .map_err(|err| SessionError::Validation(format!("mount table lookup: {err}")))?;
+        if let Some(mount_point) = mount_point_under(&mountinfo, &canonical) {
+            return Err(SessionError::Validation(format!(
+                "session directory {} contains a mount point at {}; refusing recursive deletion across it",
+                dir.display(),
+                mount_point.display()
+            )));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+/// Sync a directory entry to stable storage, so a purge record
+/// or a directory removal survives power loss in the order the
+/// purge flow establishes.
+fn sync_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(path)?.sync_all()?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_BACKUP_SEMANTICS lets the open return a
+        // directory handle, and sync_all flushes it, so the
+        // purge durability ordering holds on Windows too.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        // FlushFileBuffers requires write access on the handle.
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?
+            .sync_all()?;
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Validate a purge record path before acting on it: its parent
+/// must be a real directory and the record itself a regular
+/// file, never a link or a special file a local planter could
+/// use to redirect or block the purge flow.
+fn validate_purge_record_path(record: &Path) -> Result<(), SessionError> {
+    if let Some(parent) = record.parent() {
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(SessionError::Validation(format!(
+                    "retained purge record directory {} is not a real directory; refusing to act through it",
+                    parent.display()
+                )))
+            }
+            Err(err) => {
+                return Err(SessionError::Validation(format!(
+                    "retained purge record directory {}: {err}",
+                    parent.display()
+                )))
+            }
+        }
+    }
+    match std::fs::symlink_metadata(record) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(SessionError::Validation(format!(
+            "retained purge record {} is not a regular file; refusing to act on it",
+            record.display()
+        ))),
+        Err(err) => Err(SessionError::Validation(format!(
+            "retained purge record {}: {err}",
+            record.display()
+        ))),
+    }
+}
+
+/// Write the purge record for `id`, creating its directory, and
+/// report whether this call created it. An existing record is a
+/// retry of an earlier failed purge and stands; only a record
+/// this call created may be cleared by a purge that never
+/// started. Any other failure aborts the purge before deletion.
+fn write_retained_purge_record(
+    data_dir: &Path,
+    id: &SessionId,
+) -> Result<(PathBuf, bool), SessionError> {
+    let record = retained_purge_record_path(data_dir, id);
+    if let Some(parent) = record.parent() {
+        // Inspect the raw path before anything can follow a
+        // link: the purge records must live in a real directory
+        // inside the data directory, never through a planted
+        // symlink to somewhere else.
+        let parent_error = |err: std::io::Error| {
+            SessionError::Validation(format!(
+                "retained purge record directory {}: {err}",
+                parent.display()
+            ))
+        };
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(SessionError::Validation(format!(
+                    "retained purge record directory {} is not a real directory; refusing to write through it",
+                    parent.display()
+                )))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(parent) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        match std::fs::symlink_metadata(parent) {
+                            Ok(meta) if meta.is_dir() => {}
+                            Ok(_) => {
+                                return Err(SessionError::Validation(format!(
+                                    "retained purge record directory {} is not a real directory; refusing to write through it",
+                                    parent.display()
+                                )))
+                            }
+                            Err(err) => return Err(parent_error(err)),
+                        }
+                    }
+                    Err(err) => return Err(parent_error(err)),
+                }
+            }
+            Err(err) => return Err(parent_error(err)),
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+        // Persist the retained-purges directory entry itself
+        // before any deletion relies on the record inside it.
+        sync_dir(data_dir).map_err(|err| {
+            SessionError::Validation(format!(
+                "retained purge record directory {}: {err}",
+                parent.display()
+            ))
+        })?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(&record) {
+        Ok(mut file) => {
+            let content = format!("session: {}\n", id.as_str());
+            // The record must reach stable storage before
+            // deletion begins, or power loss could persist a
+            // partly deleted directory without its quarantine.
+            // A write or sync failure removes the new file: the
+            // purge never started, so the untouched directory
+            // must not stay blocked.
+            let written = std::io::Write::write_all(&mut file, content.as_bytes())
+                .and_then(|()| file.sync_all())
+                .and_then(|()| match record.parent() {
+                    Some(parent) => sync_dir(parent),
+                    None => Ok(()),
+                });
+            if let Err(err) = written {
+                drop(file);
+                // Release durably, like a finished purge: an
+                // unlink lost to power loss would resurrect the
+                // record over an untouched directory.
+                if let Err(clear_err) = clear_retained_purge_record(&record) {
+                    return Err(SessionError::Validation(format!(
+                        "retained purge record {}: {err}; releasing it also failed ({clear_err})",
+                        record.display()
+                    )));
+                }
+                return Err(SessionError::Validation(format!(
+                    "retained purge record {}: {err}",
+                    record.display()
+                )));
+            }
+            Ok((record, true))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            // A record from an earlier attempt may never have
+            // reached stable storage: sync it and its directory
+            // before this retry deletes anything. It stays a
+            // pre-existing record either way, so an audit failure
+            // cannot clear it.
+            validate_purge_record_path(&record)?;
+            let mut open_options = std::fs::OpenOptions::new();
+            open_options.write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                // Never block on a special file swapped in after
+                // validation.
+                open_options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let synced = open_options
+                .open(&record)
+                .and_then(|file| file.sync_all())
+                .and_then(|()| match record.parent() {
+                    Some(parent) => sync_dir(parent),
+                    None => Ok(()),
+                });
+            synced.map_err(|err| {
+                SessionError::Validation(format!(
+                    "retained purge record {}: {err}",
+                    record.display()
+                ))
+            })?;
+            Ok((record, false))
+        }
+        Err(err) => Err(SessionError::Validation(format!(
+            "retained purge record {}: {err}",
+            record.display()
+        ))),
+    }
+}
+
+/// Clear a purge record and sync its parent directory, so the
+/// release of the quarantine is durable before the id can be
+/// reused: an unlink lost to power loss would resurrect the
+/// record over a healthy successor session.
+fn clear_retained_purge_record(record: &Path) -> Result<(), SessionError> {
+    validate_purge_record_path(record)?;
+    std::fs::remove_file(record).map_err(|err| {
+        SessionError::Validation(format!(
+            "retained purge record {}: {err}; retry the retained directory deletion to finish cleanup",
+            record.display()
+        ))
+    })?;
+    if let Some(parent) = record.parent() {
+        if let Err(err) = sync_dir(parent) {
+            // The unlink is not durable and the record is gone,
+            // so a retry would find nothing to clear and the id
+            // would be reusable over a record that power loss
+            // can resurrect. Restore the record so the
+            // quarantine stands until a retry releases it
+            // durably.
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(record);
+            return Err(SessionError::Validation(format!(
+                "retained purge record {} removal sync: {err}; retry the retained directory deletion to finish cleanup",
+                record.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Daemon {
     pub async fn new_fake(data_dir: &Path) -> Result<Arc<Self>, SessionError> {
         Self::start(DaemonConfig {
@@ -681,6 +1449,7 @@ impl Daemon {
             max_sessions: whandlr_core::DEFAULT_MAX_SESSIONS,
             adapter_mode: AdapterMode::Fake,
             owner: OwnerConfig::NotConfigured,
+            require_session: None,
         })
         .await
     }
@@ -708,10 +1477,61 @@ impl Daemon {
             use std::os::unix::fs::PermissionsExt;
             let _ = lock_file.set_permissions(std::fs::Permissions::from_mode(0o600));
         }
-        lock_file
-            .try_lock_exclusive()
-            .map_err(|_| SessionError::Locked("daemon".to_owned()))?;
+        // Display probes such as `session owner` briefly take this
+        // lock to tell a running daemon from a stopped one, so one
+        // attempt can fail on transient contention even though no
+        // daemon owns the directory. Retry briefly: a genuinely
+        // running daemon still holds the lock when the attempts run
+        // out, and the start is refused as before.
+        let mut acquired = false;
+        for _ in 0..20 {
+            if lock_file.try_lock_exclusive().is_ok() {
+                acquired = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        if !acquired {
+            return Err(SessionError::Locked("daemon".to_owned()));
+        }
+        // A rejected owner-set must not reach the store's
+        // initialization: a read-only existence check runs first,
+        // and only a conclusive absence refuses here. When the
+        // check cannot tell, a rollback-mode database with a hot
+        // journal or an unreadable WAL, the session is checked in
+        // a throwaway recovered copy instead: a confirmed target
+        // stays usable, while an absent target is still refused
+        // without the original store ever being opened. A corrupt
+        // file, which no copy can open either, is refused as
+        // before. A normal start, with no required session, still
+        // recovers the store.
+        if let Some(required) = &cfg.require_session {
+            match Store::session_exists_read_only(&cfg.data_dir.join("whandlr.db"), required) {
+                Some(false) => return Err(SessionError::NotFound),
+                Some(true) => {}
+                None => match required_session_in_recovered_copy(&cfg.data_dir, required) {
+                    Some(true) => {}
+                    Some(false) => return Err(SessionError::NotFound),
+                    None => {
+                        return Err(SessionError::Store(StoreError::InvalidPath(
+                            "the store could not be read before the required-session check"
+                                .to_owned(),
+                        )));
+                    }
+                },
+            }
+        }
         let store = Arc::new(Store::open(&cfg.data_dir.join("whandlr.db"))?);
+        // A required session is rechecked here, after the lock is
+        // held: the read-only probe above is the check that runs
+        // before any initialization, and this recheck confirms it
+        // after the open, so a missing target still fails before
+        // reconciliation, owner backfill, or autostart.
+        if let Some(required) = &cfg.require_session {
+            if store.session(required)?.is_none() {
+                return Err(SessionError::NotFound);
+            }
+        }
         let audit_key = load_or_create_audit_key(&cfg.data_dir)?;
         // No actor can be running yet at daemon start: the daemon
         // lock above guarantees a single daemon, and actors are only
@@ -758,6 +1578,64 @@ impl Daemon {
             started_unix: now_unix(),
         });
         tracing::info!("whandlr daemon started");
+        // Bind the trusted owner principal for sessions that were
+        // paired before owner binding existed: their own JID is
+        // already stored, so the bind can be completed here without
+        // waiting for a reconnect. Sessions paired from now on bind
+        // in the actor when pairing completes; the store bind is
+        // first-bind-wins, so the two paths never fight.
+        for record in daemon.store.list_sessions()? {
+            let Some(own) = &record.own_jid else {
+                continue;
+            };
+            let (pn, lid) = match own.kind() {
+                JidKind::User => (
+                    pn_form(own),
+                    // History may hold a retired LID next to the
+                    // current one, so only an unambiguous mapping may
+                    // be derived here; the live link path remains the
+                    // only rotation authority.
+                    daemon
+                        .store
+                        .lid_for_pn_unambiguous(&record.id, own)
+                        .ok()
+                        .flatten(),
+                ),
+                JidKind::Lid => (
+                    daemon.store.pn_for_lid(&record.id, own).ok().flatten(),
+                    Some(own.clone()),
+                ),
+                _ => (None, None),
+            };
+            if let Some(pn) = pn {
+                // The backfill and its audit row commit in one
+                // transaction, so a failed audit write rolls the
+                // backfill back and the next daemon start retries
+                // it instead of leaving a bound owner with no row.
+                let entry = AuditEntry {
+                    id: 0,
+                    ts_unix: now_unix(),
+                    caller: Caller::Local.label(),
+                    session: record.id.as_str().to_owned(),
+                    action: "owner_bind".to_owned(),
+                    target: pn.masked(),
+                    content_hash: content_hash(&daemon.audit_key, "owner_bind"),
+                    decision: "allow".to_owned(),
+                    result: "bound".to_owned(),
+                    operation_id: None,
+                };
+                if let Err(err) =
+                    daemon
+                        .store
+                        .backfill_owner_audited(&record.id, &pn, lid.as_ref(), &entry)
+                {
+                    tracing::warn!(
+                        session = %record.id,
+                        "backfilling the owner principal failed: {err}"
+                    );
+                }
+            }
+        }
         // Restore the persisted per-session allowlists into the
         // in-memory policies; set_allowlist writes them through to
         // the store, and a restart must bring them back.
@@ -841,8 +1719,29 @@ impl Daemon {
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
+        // A successful mint is a credential event: audit it with
+        // the caller principal and the scope as the target, in the
+        // same transaction as the token write. The raw token and
+        // its hash never enter the audit log. A failed audit write
+        // rolls the token back and surfaces an error, so the raw
+        // token is returned only when both committed and no usable
+        // credential exists with no audit row.
+        let entry = AuditEntry {
+            id: 0,
+            ts_unix: now_unix(),
+            caller: caller.label(),
+            session: stored_session
+                .map(|id| id.as_str().to_owned())
+                .unwrap_or_default(),
+            action: "token_create".to_owned(),
+            target: stored_caller.to_owned(),
+            content_hash: content_hash(&self.audit_key, "token_create"),
+            decision: "allow".to_owned(),
+            result: "done".to_owned(),
+            operation_id: None,
+        };
         self.store
-            .save_token(&hash_token(&raw), stored_caller, stored_session)?;
+            .save_token_audited(&hash_token(&raw), stored_caller, stored_session, &entry)?;
         Ok(raw)
     }
 
@@ -874,6 +1773,7 @@ impl Daemon {
             id: record.id.clone(),
             state,
             own_jid: record.own_jid.clone(),
+            owner_jid: self.store.owner_jid(id).unwrap_or(None),
             needs_repair: state == SessionState::LoggedOut,
             unread_count: self.store.unread_count(id)?,
             writes_enabled: record.writes_enabled,
@@ -883,6 +1783,34 @@ impl Daemon {
 
     fn ensure_session_dir(&self, id: &SessionId) -> Result<PathBuf, SessionError> {
         let dir = self.session_dir(id);
+        // A retained purge in progress or failed partway is
+        // recorded outside the directory, and a failed purge also
+        // marks the directory itself: adopting either would
+        // register a session over partly cleaned credentials and
+        // close the retained deletion recovery path, so creation
+        // and actor spawn refuse until the purge finishes. A
+        // lookup failure other than absence also refuses, rather
+        // than adopting a directory whose state cannot be read.
+        for quarantine in [
+            retained_purge_record_path(&self.cfg.data_dir, id),
+            dir.join(".whandlr-purge-failed"),
+        ] {
+            match std::fs::symlink_metadata(&quarantine) {
+                Ok(_) => {
+                    return Err(SessionError::Validation(format!(
+                        "session dir {} is a retained directory whose purge has not finished; finish the retained directory deletion before reusing the id",
+                        dir.display()
+                    )))
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(SessionError::Validation(format!(
+                        "retained purge state {}: {err}",
+                        quarantine.display()
+                    )))
+                }
+            }
+        }
         // A session dir planted as a symlink would move every state
         // file in it (the session database, the fake adapter state)
         // outside the sessions tree, where remove_session cannot
@@ -1010,9 +1938,9 @@ impl Daemon {
     /// physical terminal step and is accepted only from local callers;
     /// ElicitedDouble attests that the calling layer already performed
     /// its two elicitations for a token caller; TypedExact must equal
-    /// the target identifier exactly.
+    /// the target identifier exactly. Takes no daemon state, so the
+    /// offline owner change can reuse it without a daemon.
     fn validate_confirmation(
-        &self,
         caller: &Caller,
         action: &str,
         confirmation: &Confirmation,
@@ -1054,7 +1982,7 @@ impl Daemon {
         target: &str,
         audit_target: &str,
     ) -> Result<(), SessionError> {
-        match self.validate_confirmation(caller, action, confirmation, target) {
+        match Self::validate_confirmation(caller, action, confirmation, target) {
             Ok(()) => Ok(()),
             Err(err) => {
                 self.audit_deny(caller, id, action, audit_target, err.code());
@@ -1148,6 +2076,7 @@ impl Daemon {
                 self.hub_sender(id),
                 Arc::clone(&self.fake_handles),
                 Arc::clone(&self.seq_high_water),
+                self.audit_key,
                 Arc::clone(&self.pairing_gate_counter),
             );
             actors.insert(id.clone(), handle);
@@ -1353,6 +2282,12 @@ impl Daemon {
         result
     }
 
+    /// Remove a session and its directory. A retained directory
+    /// left by `remove_session_keep_dir` is deleted only through
+    /// `remove_retained_session_dir`, never as a side effect of a
+    /// plain removal of an id whose row is already gone: a stale
+    /// plain cleanup must not erase a newer session's retained
+    /// credentials after the id was reused.
     pub async fn remove_session(
         &self,
         caller: &Caller,
@@ -1360,18 +2295,358 @@ impl Daemon {
         confirmation: Confirmation,
     ) -> Result<(), SessionError> {
         let _guard = self.lifecycle.lock().await;
-        self.remove_session_locked(caller, id, confirmation).await
+        self.remove_session_locked(caller, id, confirmation, false)
+            .await
+    }
+
+    /// Delete a retained session directory whose registry row is
+    /// already gone. Refuses while the session still exists, so
+    /// this path can never delete a live session directory; a live
+    /// session goes through `remove_session`. The directory must
+    /// be a real directory directly under `<data-dir>/sessions`:
+    /// a symlinked sessions parent or session directory is refused
+    /// rather than followed, and the session id charset already
+    /// rules out path traversal in the id itself. An audit row is
+    /// written before the deletion and a failed audit write leaves
+    /// the directory in place, so retained credentials are never
+    /// deleted with no record of who authorized it.
+    pub async fn remove_retained_session_dir(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        confirmation: Confirmation,
+    ) -> Result<(), SessionError> {
+        let _guard = self.lifecycle.lock().await;
+        self.remove_retained_session_dir_locked(caller, id, confirmation)
+    }
+
+    /// Body of `remove_retained_session_dir`; the caller must hold
+    /// the lifecycle lock, and the registry lock below covers the
+    /// existence check and the deletion against a concurrent
+    /// create of the same id.
+    fn remove_retained_session_dir_locked(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        confirmation: Confirmation,
+    ) -> Result<(), SessionError> {
+        if !matches!(caller, Caller::Admin | Caller::Local) {
+            return Err(self.forbidden(caller, id, "session_remove", ""));
+        }
+        self.check_confirmation(
+            caller,
+            id,
+            "session_remove",
+            &confirmation,
+            id.as_str(),
+            id.as_str(),
+        )?;
+        let _registry = lock(&self.registry_lock);
+        if self.store.session(id)?.is_some() {
+            return Err(SessionError::Validation(format!(
+                "session {} still exists; remove the session itself instead of its retained directory",
+                id.as_str()
+            )));
+        }
+        let sessions_dir = self.cfg.data_dir.join("sessions");
+        let dir = sessions_dir.join(id.as_str());
+        // The audit row for this deletion, keyed to a
+        // retained-dir pseudo session naming the removed id,
+        // never to the id itself and never to the empty
+        // daemon-level key: a successor session reusing the id
+        // purges every audit row keyed to it on removal, and that
+        // must not erase the predecessor's cleanup record, while
+        // an older daemon rolled back onto this data directory
+        // includes empty-key rows in every scoped listing and
+        // must not disclose this one to unrelated session tokens.
+        // The store audit query shows the row only to admin and
+        // local callers and to the removed id's own scoped
+        // listing.
+        let audit_entry = |caller: &Caller| {
+            let mut entry = Self::allow_audit_entry(
+                caller,
+                id,
+                "session_remove_retained_dir",
+                id.as_str(),
+                &content_hash(&self.audit_key, "session_remove_retained_dir"),
+                "retained_dir_delete",
+                None,
+            );
+            entry.session = format!("retained-dir:{}", id.as_str());
+            entry
+        };
+        // A purge that removed the directory but could not clear
+        // its record leaves the record behind: a retry clears it
+        // and finishes, instead of reporting not found forever.
+        let purge_record = retained_purge_record_path(&self.cfg.data_dir, id);
+        let sessions_parent_ok = match std::fs::symlink_metadata(&sessions_dir) {
+            Ok(meta) => meta.is_dir(),
+            Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+        };
+        // A record lookup failure other than absence is not
+        // absence: report it, since creation refuses reuse on
+        // the same error and the operator must restore access
+        // before retrying.
+        let purge_record_exists = match std::fs::symlink_metadata(&purge_record) {
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => {
+                return Err(SessionError::Validation(format!(
+                    "retained purge record {}: {err}",
+                    purge_record.display()
+                )))
+            }
+        };
+        if sessions_parent_ok
+            && matches!(
+                std::fs::symlink_metadata(&dir),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound
+            )
+            && purge_record_exists
+        {
+            self.store.append_audit(&audit_entry(caller))?;
+            // Persist the directory removal before clearing the
+            // record, or power loss could resurrect the directory
+            // without its quarantine.
+            let sync_target = match std::fs::symlink_metadata(&sessions_dir) {
+                Ok(_) => &sessions_dir,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => &self.cfg.data_dir,
+                Err(err) => {
+                    return Err(SessionError::Validation(format!(
+                        "retained session directory removal sync {}: {err}; retry the retained directory deletion",
+                        sessions_dir.display()
+                    )))
+                }
+            };
+            sync_dir(sync_target).map_err(|err| {
+                SessionError::Validation(format!(
+                    "retained session directory removal sync {}: {err}; retry the retained directory deletion",
+                    sync_target.display()
+                ))
+            })?;
+            clear_retained_purge_record(&purge_record)?;
+            return Ok(());
+        }
+        for (path, what) in [
+            (&sessions_dir, "sessions directory"),
+            (&dir, "session directory"),
+        ] {
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(SessionError::Validation(format!(
+                        "retained {what} {} is not a real directory; refusing to delete through it",
+                        path.display()
+                    )))
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(SessionError::NotFound)
+                }
+                Err(err) => {
+                    return Err(SessionError::Validation(format!(
+                        "retained {what} {}: {err}",
+                        path.display()
+                    )))
+                }
+            }
+        }
+        // Canonical containment, on top of the symlink checks
+        // above: the directory deleted must be exactly
+        // <data-dir>/sessions/<id> once every link in the data
+        // directory path itself is resolved.
+        let canonical = |path: &Path| {
+            std::fs::canonicalize(path).map_err(|err| {
+                SessionError::Validation(format!(
+                    "retained session directory {}: {err}",
+                    path.display()
+                ))
+            })
+        };
+        let expected = canonical(&self.cfg.data_dir)?
+            .join("sessions")
+            .join(id.as_str());
+        if canonical(&dir)? != expected {
+            return Err(SessionError::Validation(format!(
+                "retained session directory {} does not resolve inside the daemon data directory; refusing to delete it",
+                dir.display()
+            )));
+        }
+        reject_mount_points(&dir)?;
+        // Record the purge outside the directory before probing
+        // the lock or deleting anything, and abort if the record
+        // cannot be written: actors acquiring the lock after the
+        // probe then observe the quarantine, and a failed or
+        // interrupted purge keeps the id out of session creation
+        // until cleanup finishes.
+        let (purge_record, purge_record_created) =
+            write_retained_purge_record(&self.cfg.data_dir, id)?;
+        // Verified release of the previous actor's directory
+        // lock: a keep-dir removal can drop the row after a
+        // bounded stop wait even if the actor has not joined, and
+        // deleting the directory under a still-running actor
+        // would unlink its lock pathname while it owns the
+        // original lock, letting a later actor take a replacement
+        // lock independently. Probe the lock and hold it across
+        // the deletion; a held lock refuses.
+        let lock_path = dir.join("session.lock");
+        // A missing lock is not proof the previous actor is
+        // done: it can be stalled in synchronous startup before
+        // creating the file. Create and hold the lock ourselves
+        // in that case, so the stalled actor fails its own lock
+        // attempt instead of recreating the directory after the
+        // purge reports success.
+        let lock_probe = || -> Result<Option<std::fs::File>, SessionError> {
+            // A retained directory can be non-writable, which
+            // denies the write open of an existing lock file:
+            // fall back to a guarded read-only open, which can
+            // still take the exclusive lock. A missing lock
+            // keeps the create path above.
+            let file = match open_lock_file_guarded(&lock_path) {
+                Ok(file) => Some(file),
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    match open_lock_file_readonly_guarded(&lock_path) {
+                        Ok(file) => Some(file),
+                        // No lock file and the directory denies
+                        // creating one: a stalled actor cannot
+                        // create it either, and the directory is
+                        // still removable through its parent, so
+                        // the purge proceeds without the lock.
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(err) => {
+                            return Err(SessionError::Validation(format!(
+                                "retained session directory lock {}: {err}",
+                                lock_path.display()
+                            )))
+                        }
+                    }
+                }
+                Err(err) => {
+                    return Err(SessionError::Validation(format!(
+                        "retained session directory lock {}: {err}",
+                        lock_path.display()
+                    )))
+                }
+            };
+            if let Some(file) = &file {
+                file.try_lock_exclusive().map_err(|_| {
+                    SessionError::Validation(format!(
+                        "retained session directory {} is still locked by its previous actor; retry once it has stopped",
+                        dir.display()
+                    ))
+                })?;
+            }
+            Ok(file)
+        };
+        let _dir_lock = match lock_probe() {
+            Ok(lock) => lock,
+            Err(err) => {
+                // The purge never started: release a record this
+                // attempt created, keep a pre-existing one.
+                if purge_record_created {
+                    if let Err(clear_err) = clear_retained_purge_record(&purge_record) {
+                        return Err(SessionError::Validation(format!(
+                            "{err}; releasing its purge record also failed ({clear_err})"
+                        )));
+                    }
+                }
+                return Err(err);
+            }
+        };
+        if let Err(err) = self.store.append_audit(&audit_entry(caller)) {
+            // Nothing was deleted and no audit row exists: clear
+            // a record this attempt created so the id is not
+            // quarantined by a purge that never started, but keep
+            // a pre-existing record from an earlier failed purge
+            // until cleanup succeeds.
+            if purge_record_created {
+                if let Err(clear_err) = clear_retained_purge_record(&purge_record) {
+                    return Err(SessionError::Validation(format!(
+                        "retained purge audit failed ({err}) and its purge record could not be released durably ({clear_err})"
+                    )));
+                }
+            }
+            return Err(err.into());
+        }
+        // Windows cannot delete a directory tree while a file
+        // inside it is open: release the lock handle there. The
+        // purge record still quarantines the id, and a retry can
+        // finish if removal fails.
+        #[cfg(windows)]
+        drop(_dir_lock);
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                // A partly cleaned directory must not be adopted
+                // by a later create: mark it so creation refuses
+                // until the retained deletion is retried and
+                // finishes.
+                leave_purge_failed_marker(&dir, id);
+                let guidance = if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    "; restore the daemon's write access to the retained directory and its subdirectories, then retry"
+                } else {
+                    ""
+                };
+                return Err(SessionError::Validation(format!(
+                    "retained session dir removal: {err}{guidance}; retry the retained directory deletion to finish cleanup"
+                )));
+            }
+        }
+        // Persist the directory removal before clearing the
+        // record, or power loss could resurrect a partly deleted
+        // directory without its quarantine.
+        sync_dir(&sessions_dir).map_err(|err| {
+            SessionError::Validation(format!(
+                "retained session directory removal sync {}: {err}; retry the retained directory deletion to finish cleanup",
+                sessions_dir.display()
+            ))
+        })?;
+        // The directory is gone: clear the purge record. A
+        // failure here leaves the record behind, and a retry of
+        // the retained deletion clears it through the
+        // missing-directory recovery above.
+        clear_retained_purge_record(&purge_record)?;
+        lock(&self.pairing_attempts).remove(id);
+        lock(&self.policies).remove(id);
+        lock(&self.hub).remove(id);
+        lock(&self.fake_handles).remove(id);
+        lock(&self.seq_high_water).remove(id);
+        Ok(())
+    }
+
+    /// Remove a session but leave its directory on disk. This is
+    /// the failed-add cleanup for a session directory that
+    /// pre-existed the run: only the registry row and in-memory
+    /// state go, so a directory that may hold another session's
+    /// credentials survives. A `.whandlr-retained` record is left
+    /// in the kept directory when the directory accepts it, naming
+    /// the removed session, so the leftover credentials can be
+    /// found again for a full deletion retry. A caller that
+    /// created the directory itself must use `remove_session`
+    /// instead.
+    pub async fn remove_session_keep_dir(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        confirmation: Confirmation,
+    ) -> Result<(), SessionError> {
+        let _guard = self.lifecycle.lock().await;
+        self.remove_session_locked(caller, id, confirmation, true)
+            .await
     }
 
     /// Body of `remove_session`; the caller must hold the lifecycle
     /// lock for the whole stop, directory deletion, and store
     /// deletion sequence, so no start or pair can respawn the actor
-    /// (or recreate the session directory) in between.
+    /// (or recreate the session directory) in between. With
+    /// `keep_dir` the directory deletion is skipped and only the
+    /// registry row and in-memory state are removed.
     async fn remove_session_locked(
         &self,
         caller: &Caller,
         id: &SessionId,
         confirmation: Confirmation,
+        keep_dir: bool,
     ) -> Result<(), SessionError> {
         if !matches!(caller, Caller::Admin | Caller::Local) {
             return Err(self.forbidden(caller, id, "session_remove", ""));
@@ -1385,6 +2660,18 @@ impl Daemon {
             id.as_str(),
             id.as_str(),
         )?;
+        // Mount prerequisite before disconnecting the actor: a
+        // refusal here leaves the session running untouched. The
+        // deletion-time check below still applies.
+        if !keep_dir {
+            let session_dir = self.session_dir(id);
+            if !matches!(
+                std::fs::symlink_metadata(&session_dir),
+                Ok(meta) if meta.file_type().is_symlink()
+            ) {
+                reject_mount_points(&session_dir)?;
+            }
+        }
         let _ = self.stop_actor(id, false).await;
         // The registry lock covers the synchronous deletion segment
         // below (directory, store rows, map entries) against a
@@ -1401,21 +2688,38 @@ impl Daemon {
         // itself, never followed: remove_dir_all would leave the
         // link target's contents in place either way, and stating
         // the rule keeps removal from ever recursing through a link.
-        let session_dir = self.session_dir(id);
-        let removal = match std::fs::symlink_metadata(&session_dir) {
-            Ok(meta) if meta.file_type().is_symlink() => std::fs::remove_file(&session_dir),
-            _ => std::fs::remove_dir_all(&session_dir),
-        };
-        match removal {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(SessionError::Validation(format!(
-                    "session dir removal: {err}"
-                )))
+        // A keep-dir removal skips this whole segment: the
+        // directory pre-existed the caller and stays on disk.
+        if !keep_dir {
+            let session_dir = self.session_dir(id);
+            let removal = match std::fs::symlink_metadata(&session_dir) {
+                Ok(meta) if meta.file_type().is_symlink() => std::fs::remove_file(&session_dir),
+                _ => match reject_mount_points(&session_dir) {
+                    Ok(()) => std::fs::remove_dir_all(&session_dir),
+                    Err(err) => return Err(err),
+                },
+            };
+            match removal {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(SessionError::Validation(format!(
+                        "session dir removal: {err}"
+                    )))
+                }
             }
         }
         self.store.remove_session(id)?;
+        // A keep-dir removal leaves the directory on disk with no
+        // registry row behind: record the retention in the
+        // directory itself, so the leftover credentials can be
+        // found again for a full deletion retry instead of sitting
+        // orphaned with no trace of which session they belonged
+        // to. Best effort: an unwritable directory must not fail
+        // a removal that already dropped the row.
+        if keep_dir {
+            leave_retained_marker(&self.session_dir(id), id);
+        }
         lock(&self.pairing_attempts).remove(id);
         lock(&self.policies).remove(id);
         lock(&self.hub).remove(id);
@@ -2282,6 +3586,33 @@ impl Daemon {
         self.audit_target(caller, id, action, &chat.masked(), hash, result, op);
     }
 
+    /// The allow audit row `audit_target` writes, built without
+    /// writing it, for callers that commit the row in the same
+    /// transaction as the change it records.
+    #[allow(clippy::too_many_arguments)]
+    fn allow_audit_entry(
+        caller: &Caller,
+        id: &SessionId,
+        action: &str,
+        target: &str,
+        hash: &str,
+        result: &str,
+        op: Option<&OperationId>,
+    ) -> AuditEntry {
+        AuditEntry {
+            id: 0,
+            ts_unix: now_unix(),
+            caller: caller.label(),
+            session: id.as_str().to_owned(),
+            action: action.to_owned(),
+            target: target.to_owned(),
+            content_hash: hash.to_owned(),
+            decision: "allow".to_owned(),
+            result: result.to_owned(),
+            operation_id: op.map(|o| o.0.clone()),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn audit_target(
         &self,
@@ -2293,18 +3624,7 @@ impl Daemon {
         result: &str,
         op: Option<&OperationId>,
     ) {
-        let entry = AuditEntry {
-            id: 0,
-            ts_unix: now_unix(),
-            caller: caller.label(),
-            session: id.as_str().to_owned(),
-            action: action.to_owned(),
-            target: target.to_owned(),
-            content_hash: hash.to_owned(),
-            decision: "allow".to_owned(),
-            result: result.to_owned(),
-            operation_id: op.map(|o| o.0.clone()),
-        };
+        let entry = Self::allow_audit_entry(caller, id, action, target, hash, result, op);
         let _ = self.store.append_audit(&entry);
     }
 
@@ -2385,18 +3705,7 @@ impl Daemon {
         target: &str,
         result: &str,
     ) {
-        let entry = AuditEntry {
-            id: 0,
-            ts_unix: now_unix(),
-            caller: caller.label(),
-            session: id.as_str().to_owned(),
-            action: action.to_owned(),
-            target: target.to_owned(),
-            content_hash: String::new(),
-            decision: "deny".to_owned(),
-            result: result.to_owned(),
-            operation_id: None,
-        };
+        let entry = deny_audit_entry(caller, id, action, target, result);
         if let Err(err) = self.store.append_audit(&entry) {
             tracing::warn!("writing a deny audit entry failed: {err}");
         }
@@ -2494,6 +3803,7 @@ impl Daemon {
             message_id: Some(outcome.message_id.0.clone()),
             chat_jid: chat.as_str().to_owned(),
             timestamp_unix: outcome.timestamp_unix,
+            edit_timestamp_ms: outcome.edit_timestamp_ms,
         };
         let json =
             serde_json::to_string(&receipt).map_err(|e| SessionError::Validation(e.to_string()))?;
@@ -2793,6 +4103,8 @@ impl Daemon {
             quoted_id: quote.map(|quote| quote.message_id.clone()),
             sender_alt: None,
             recipient_alt: None,
+            edit_of: None,
+            edit_timestamp_ms: None,
         };
         if let Err(err) = self.store.upsert_message(id, &message) {
             tracing::warn!("persisting a sent message failed: {err}");
@@ -3211,8 +4523,19 @@ impl Daemon {
         // while writes stayed enabled, refusing every send.
         let stored = serde_json::to_string(&validated)
             .map_err(|e| SessionError::Validation(format!("storing the allowlist: {e}")))?;
-        self.store.set_meta(id, "allowlist", &stored)?;
+        // The persisted allowlist and its audit row commit in one
+        // transaction, so a failed audit write rolls the change
+        // back and surfaces an error instead of leaving a changed
+        // allowlist with no row. The policies lock is held across
+        // the commit and the in-memory update (the same lock order
+        // the write gate uses when it audits a denial), so no
+        // write check can pass against the prior list after the
+        // row is durable, and the live policy never diverges from
+        // the store on failure.
+        let hash = content_hash(&self.audit_key, "set_allowlist");
+        let entry = Self::allow_audit_entry(caller, id, "set_allowlist", "", &hash, "done", None);
         let mut policies = lock(&self.policies);
+        self.store.set_allowlist_audited(id, &stored, &entry)?;
         let policy = policies.entry(id.clone()).or_default();
         policy.set_allowlist(id, validated);
         Ok(())
@@ -3236,7 +4559,292 @@ impl Daemon {
             return Err(self.forbidden(caller, id, "set_writes_enabled", ""));
         }
         self.session_record(id)?;
-        Ok(self.store.set_writes_enabled(id, enabled)?)
+        // The setting and its audit row commit in one transaction,
+        // so a failed audit write rolls the change back and
+        // surfaces an error instead of leaving writes toggled with
+        // no row.
+        let hash = content_hash(
+            &self.audit_key,
+            if enabled {
+                "set_writes_enabled:true"
+            } else {
+                "set_writes_enabled:false"
+            },
+        );
+        let entry =
+            Self::allow_audit_entry(caller, id, "set_writes_enabled", "", &hash, "done", None);
+        self.store.set_writes_enabled_audited(id, enabled, &entry)?;
+        Ok(())
+    }
+
+    /// The trusted owner principal bound to this session at pairing
+    /// time, in phone number form, with its LID form alongside.
+    pub fn owner_principal(
+        &self,
+        id: &SessionId,
+    ) -> Result<(Option<Jid>, Option<Jid>), SessionError> {
+        self.session_record(id)?;
+        Ok((self.store.owner_jid(id)?, self.store.owner_lid(id)?))
+    }
+
+    /// True when `jid` names this session's bound owner principal,
+    /// in either its phone number or its LID form. Device suffixes
+    /// are ignored, matching `OwnerConfig::is_owner`.
+    pub fn owner_matches(&self, id: &SessionId, jid: &Jid) -> bool {
+        let (owner, lid) = match self.owner_principal(id) {
+            Ok(pair) => pair,
+            Err(_) => return false,
+        };
+        let same = |a: &Jid, b: &Jid| {
+            a.kind() == b.kind()
+                && a.user_part().split(':').next() == b.user_part().split(':').next()
+                && a.as_str().split('@').nth(1) == b.as_str().split('@').nth(1)
+        };
+        owner.as_ref().is_some_and(|owner| same(owner, jid))
+            || lid.as_ref().is_some_and(|lid| {
+                // The LID half matches only when both sides are
+                // genuine LIDs, so a wrong kind value stored in
+                // owner_lid by an older build can never match.
+                lid.kind() == JidKind::Lid && jid.kind() == JidKind::Lid && same(lid, jid)
+            })
+    }
+
+    /// Change the trusted owner principal of a session. This is an
+    /// L4 class, local-only operation: only a `Local` caller may
+    /// change the owner, and only with an L4 confirmation (the local
+    /// interactive step, or the new owner's exact JID typed back).
+    /// Token callers are refused and the refusal is audited, so a
+    /// leaked token can never re-point approvals at another number.
+    pub fn set_owner(
+        &self,
+        caller: &Caller,
+        id: &SessionId,
+        new_owner: &Jid,
+        confirmation: &Confirmation,
+    ) -> Result<(), SessionError> {
+        if !matches!(caller, Caller::Local) {
+            return Err(self.forbidden(caller, id, "owner_change", &new_owner.masked()));
+        }
+        self.session_record(id)?;
+        let pn = pn_form(new_owner).ok_or_else(|| {
+            SessionError::Validation(
+                "the trusted owner must be a phone number (user) JID".to_owned(),
+            )
+        })?;
+        self.check_confirmation(
+            caller,
+            id,
+            "owner_change",
+            confirmation,
+            pn.as_str(),
+            &pn.masked(),
+        )?;
+        // The LID is derived from history inside the store
+        // transaction that writes the owner, so a live bind cannot
+        // rotate it between a lookup and the write and have the
+        // stale value written back over it. An unambiguous history
+        // adopts its one LID; an ambiguous one keeps the stored
+        // LID when the requested owner is already bound and stores
+        // none for a different owner. The success audit row is
+        // written in that same transaction, with its target naming
+        // both owners masked, old first: when the audit write
+        // fails, the change rolls back and the error surfaces, so
+        // a changed owner always has its row and a retry can still
+        // reconstruct the transition.
+        let entry = owner_change_audit_entry(caller, id, &self.audit_key);
+        self.store.set_owner_deriving_lid_audited(id, &pn, &entry)?;
+        Ok(())
+    }
+}
+
+/// A trusted owner change performed straight against the local
+/// store, without starting a daemon.
+///
+/// `session owner-set` used to start an in-process daemon and then
+/// call `Daemon::set_owner`, but daemon start backfills owners for
+/// every stored session and starts every autostart actor before the
+/// change runs, so a valid-target owner change for one session
+/// permanently bound other sessions' owners (and connected their
+/// autostart actors) as a side effect. The offline change does the
+/// same owner write `Daemon::set_owner` does, for one session only:
+/// it takes the daemon lock for the whole change, so a running
+/// daemon still refuses the command exactly as before, and it skips
+/// the backfill, the autostart starts, the transient state reset,
+/// and the in-progress sweep a daemon start performs.
+pub struct OfflineOwnerChange {
+    store: Store,
+    audit_key: [u8; 32],
+    daemon_lock_file: std::fs::File,
+    target: SessionId,
+}
+
+impl OfflineOwnerChange {
+    /// Take the daemon lock, confirm the target session exists,
+    /// open the local store, and load (or create) the audit key,
+    /// with the same guarded discipline `Daemon::start` uses, but
+    /// without any of the start's per-session work. The target is
+    /// confirmed under the lock before the store is opened for
+    /// writing or the audit key is created: a read-only existence
+    /// check decides first, so a missing
+    /// target fails as not found with no writable store open and
+    /// no audit key created. Only when that check cannot judge
+    /// the store (an unrecovered journal, WAL content with no
+    /// index, and the like) does the writable open decide, and
+    /// even then the audit key waits until the target is
+    /// confirmed in the opened store. Every other failure here is
+    /// a `Daemon::start` failure, so the caller reports it as
+    /// one. The lock is held until this value is dropped.
+    pub fn begin(data_dir: &Path, target: &SessionId) -> Result<Self, SessionError> {
+        std::fs::create_dir_all(data_dir)
+            .map_err(|e| SessionError::Locked(format!("daemon data dir: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let lock_path = data_dir.join("daemon.lock");
+        let lock_file = open_lock_file_guarded(&lock_path)
+            .map_err(|e| SessionError::Locked(format!("daemon lock file: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = lock_file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        lock_file
+            .try_lock_exclusive()
+            .map_err(|_| SessionError::Locked("daemon".to_owned()))?;
+        let db_path = data_dir.join("whandlr.db");
+        // Confirm the target before the writable open: opening
+        // the store runs maintenance and creating the audit key
+        // writes a file, and neither may happen for a session
+        // that does not exist. The read-only check writes
+        // nothing, and under the daemon lock no daemon can add or
+        // remove the session between the check and the change. An
+        // unjudgeable store defers to the writable open below,
+        // which is the only way to decide there; the target is
+        // then confirmed in the opened store before the audit
+        // key is created, so a missing target still creates no
+        // key.
+        if Store::session_exists_read_only(&db_path, target) == Some(false) {
+            return Err(SessionError::NotFound);
+        }
+        let store = Store::open(&db_path)?;
+        if store.session(target)?.is_none() {
+            return Err(SessionError::NotFound);
+        }
+        let audit_key = load_or_create_audit_key(data_dir)?;
+        Ok(Self {
+            store,
+            audit_key,
+            daemon_lock_file: lock_file,
+            target: target.clone(),
+        })
+    }
+
+    /// Change the trusted owner of the session `begin` confirmed,
+    /// with the exact checks, LID derivation, store write, and
+    /// audit row `Daemon::set_owner` performs for that session,
+    /// and no write to any other session. The caller is always
+    /// local: this runs in-process from the CLI, never over REST
+    /// or MCP.
+    pub fn set_owner(
+        &self,
+        new_owner: &Jid,
+        confirmation: &Confirmation,
+    ) -> Result<(), SessionError> {
+        let id = &self.target;
+        self.store.session(id)?.ok_or(SessionError::NotFound)?;
+        let pn = pn_form(new_owner).ok_or_else(|| {
+            SessionError::Validation(
+                "the trusted owner must be a phone number (user) JID".to_owned(),
+            )
+        })?;
+        if let Err(err) =
+            Daemon::validate_confirmation(&Caller::Local, "owner_change", confirmation, pn.as_str())
+        {
+            let entry =
+                deny_audit_entry(&Caller::Local, id, "owner_change", &pn.masked(), err.code());
+            if let Err(write_err) = self.store.append_audit(&entry) {
+                tracing::warn!("writing a deny audit entry failed: {write_err}");
+            }
+            return Err(err);
+        }
+        // The same audited store write the daemon gate performs:
+        // the LID is derived from history inside the transaction
+        // (an unambiguous mapping adopts its one LID; with several
+        // historical LIDs a different new owner starts with no LID
+        // and the next live bind presents the current one), and
+        // the success audit row commits in that same transaction,
+        // naming both owners masked, old first. When the audit
+        // write fails, the change rolls back and the error
+        // surfaces instead of reporting a changed owner with no
+        // row.
+        let entry = owner_change_audit_entry(&Caller::Local, id, &self.audit_key);
+        self.store.set_owner_deriving_lid_audited(id, &pn, &entry)?;
+        Ok(())
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        // Unlock explicitly, not only by closing on drop: flock
+        // rides the open file description, so a child forked
+        // while the daemon ran inherits a duplicate descriptor
+        // that would keep a close-only release locked until it
+        // execs or exits, refusing a successor in between.
+        // Shutdown already unlocked; unlocking again is a no-op.
+        let _ = self.daemon_lock_file.unlock();
+    }
+}
+
+impl Drop for OfflineOwnerChange {
+    fn drop(&mut self) {
+        let _ = self.daemon_lock_file.unlock();
+    }
+}
+
+/// Build the success audit row for an owner change. The target is
+/// left empty here: the store fills it inside the change
+/// transaction from the previous owner it reads there, so the row
+/// names the owner the change actually replaced.
+fn owner_change_audit_entry(caller: &Caller, id: &SessionId, audit_key: &[u8; 32]) -> AuditEntry {
+    AuditEntry {
+        id: 0,
+        ts_unix: now_unix(),
+        caller: caller.label(),
+        session: id.as_str().to_owned(),
+        action: "owner_change".to_owned(),
+        target: String::new(),
+        content_hash: content_hash(audit_key, "owner_change"),
+        decision: "allow".to_owned(),
+        result: "done".to_owned(),
+        operation_id: None,
+    }
+}
+
+/// Build the deny audit row `Daemon::audit_deny` writes: `target`
+/// must already be masked when it names a principal. There is no
+/// content and no operation for a denied call, so the hash stays
+/// empty and the operation id stays `None`; `result` carries the
+/// denial error code.
+fn deny_audit_entry(
+    caller: &Caller,
+    id: &SessionId,
+    action: &str,
+    target: &str,
+    result: &str,
+) -> AuditEntry {
+    AuditEntry {
+        id: 0,
+        ts_unix: now_unix(),
+        caller: caller.label(),
+        session: id.as_str().to_owned(),
+        action: action.to_owned(),
+        target: target.to_owned(),
+        content_hash: String::new(),
+        decision: "deny".to_owned(),
+        result: result.to_owned(),
+        operation_id: None,
     }
 }
 
@@ -4637,10 +6245,27 @@ impl Daemon {
             .message_id
             .as_ref()
             .map(|raw| MessageId(raw.clone()));
-        if let Err(err) = self
-            .store
-            .apply_edit(id, chat, message_id, text, edit_id.as_ref())
-        {
+        // The receipt carries the edit's own ordering key when
+        // the adapter reported one (the protocol timestamp the
+        // send pipeline stamped on the outgoing edit); record it
+        // so a delayed inbound edit made before this local edit
+        // cannot revert it, while a genuinely newer inbound edit
+        // still supersedes it. Without a reported key, the send
+        // time is ordered at the start of its second: a receipt
+        // with no finer key (including one stored before the key
+        // existed, replayed after an upgrade) must not block an
+        // inbound edit made later in that same second.
+        let order_key = receipt
+            .edit_timestamp_ms
+            .unwrap_or_else(|| receipt.timestamp_unix.saturating_mul(1000));
+        if let Err(err) = self.store.apply_edit_at(
+            id,
+            chat,
+            message_id,
+            text,
+            edit_id.as_ref(),
+            Some(order_key),
+        ) {
             tracing::warn!("persisting a message edit failed: {err}");
         }
         Ok(receipt)
@@ -4905,7 +6530,26 @@ impl Daemon {
                         }
                         if let Some(message) = event.message {
                             let matches = match chat {
-                                Some(want) => &message.chat_jid == want,
+                                Some(want) => {
+                                    // The published event names the
+                                    // canonical chat, so a filter
+                                    // given in the pre-merge form
+                                    // must be compared by canonical
+                                    // identity, not literally: a
+                                    // waiter on the linked id would
+                                    // otherwise time out on a
+                                    // delivery that matched before
+                                    // the pairing was learned. The
+                                    // comparison judges both sides
+                                    // under one store view, so a
+                                    // pairing learned mid-compare
+                                    // cannot split an exact match,
+                                    // and a wait that started before
+                                    // the pairing was learned
+                                    // matches once the pairing
+                                    // exists.
+                                    self.store.same_canonical_chat(id, want, &message.chat_jid)
+                                }
                                 None => true,
                             };
                             if matches {
@@ -5040,11 +6684,94 @@ mod tests {
             max_sessions: 20,
             adapter_mode: AdapterMode::Fake,
             owner: OwnerConfig::NotConfigured,
+            require_session: None,
         }
     }
 
     fn sid(raw: &str) -> Result<SessionId, Box<dyn std::error::Error>> {
         Ok(SessionId::new(raw)?)
+    }
+
+    #[cfg(unix)]
+    fn mountinfo_line(mount_point: &[u8]) -> Vec<u8> {
+        let mut line = b"36 25 8:1 / ".to_vec();
+        line.extend_from_slice(mount_point);
+        line.extend_from_slice(b" rw,relatime shared:1 - ext4 /dev/sda1 rw\n");
+        line
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_point_with_non_breaking_space_under_target_is_detected() {
+        let canonical = PathBuf::from("/data\u{00a0}dir/sessions/alpha");
+        let mountinfo = mountinfo_line("/data\u{00a0}dir/sessions/alpha/inner".as_bytes());
+        assert_eq!(
+            mount_point_under(&mountinfo, &canonical),
+            Some(PathBuf::from("/data\u{00a0}dir/sessions/alpha/inner"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_point_with_em_space_under_target_is_detected() {
+        let canonical = PathBuf::from("/data\u{2003}dir/sessions/alpha");
+        let mountinfo = mountinfo_line("/data\u{2003}dir/sessions/alpha".as_bytes());
+        assert_eq!(
+            mount_point_under(&mountinfo, &canonical),
+            Some(PathBuf::from("/data\u{2003}dir/sessions/alpha"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_mount_elsewhere_does_not_hide_mount_under_target() {
+        let canonical = PathBuf::from("/data/sessions/alpha");
+        let mut mountinfo = mountinfo_line(b"/mnt/\xffunrelated");
+        assert_eq!(mount_point_under(&mountinfo, &canonical), None);
+        mountinfo.extend_from_slice(&mountinfo_line(b"/data/sessions/alpha/inner"));
+        assert_eq!(
+            mount_point_under(&mountinfo, &canonical),
+            Some(PathBuf::from("/data/sessions/alpha/inner"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kernel_escaped_ascii_whitespace_in_mount_point_is_detected() {
+        let canonical = PathBuf::from("/data dir/sessions/alpha");
+        let mountinfo = mountinfo_line(b"/data\\040dir/sessions/alpha/inner");
+        assert_eq!(
+            mount_point_under(&mountinfo, &canonical),
+            Some(PathBuf::from("/data dir/sessions/alpha/inner"))
+        );
+        let canonical = PathBuf::from("/data\tdir\\back/sessions/alpha");
+        let mountinfo = mountinfo_line(b"/data\\011dir\\134back/sessions/alpha/inner");
+        assert_eq!(
+            mount_point_under(&mountinfo, &canonical),
+            Some(PathBuf::from("/data\tdir\\back/sessions/alpha/inner"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_target_path_mount_is_detected() {
+        use std::os::unix::ffi::OsStrExt;
+        let canonical = PathBuf::from(std::ffi::OsStr::from_bytes(b"/data/\xffdir/sessions/alpha"));
+        let mountinfo = mountinfo_line(b"/data/\xffdir/sessions/alpha/inner");
+        let expected = PathBuf::from(std::ffi::OsStr::from_bytes(
+            b"/data/\xffdir/sessions/alpha/inner",
+        ));
+        assert_eq!(mount_point_under(&mountinfo, &canonical), Some(expected));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_outside_target_is_not_reported() {
+        let canonical = PathBuf::from("/data/sessions/alpha");
+        let mut mountinfo = mountinfo_line(b"/data/sessions/alpha-two/inner");
+        mountinfo.extend_from_slice(&mountinfo_line(b"/data/sessions"));
+        mountinfo.extend_from_slice(&mountinfo_line(b"/"));
+        assert_eq!(mount_point_under(&mountinfo, &canonical), None);
     }
 
     fn audit_key_dir(tag: &str) -> PathBuf {
@@ -5082,6 +6809,60 @@ mod tests {
         let reloaded = load_or_create_audit_key(&dir).unwrap();
         assert_eq!(key, reloaded);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_content_hash_is_stable_and_keyed_per_data_dir() {
+        let dir = audit_key_dir("content-hash");
+        let first = audit_content_hash(&dir, "token_create").unwrap();
+        assert!(!first.is_empty());
+        assert_eq!(first, audit_content_hash(&dir, "token_create").unwrap());
+        assert_eq!(
+            first,
+            content_hash(&load_or_create_audit_key(&dir).unwrap(), "token_create"),
+            "the helper must match the daemon's own hash for the same key"
+        );
+        let other = audit_key_dir("content-hash-other");
+        assert_ne!(
+            first,
+            audit_content_hash(&other, "token_create").unwrap(),
+            "different data dirs must hash under different keys"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn audit_key_concurrent_first_loads_agree_on_one_key() {
+        // A CLI mint and a daemon start can create the key at the
+        // same time; every concurrent first load must return the
+        // same key, never an error from the losing create. The
+        // handles are collected before any join, and a barrier
+        // releases all workers together, so the loads really
+        // compete instead of running one after another.
+        let dir = std::sync::Arc::new(audit_key_dir("concurrent"));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<std::thread::JoinHandle<Result<[u8; 32], SessionError>>> = (0..8)
+            .map(|_| {
+                let dir = std::sync::Arc::clone(&dir);
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    load_or_create_audit_key(&dir)
+                })
+            })
+            .collect();
+        let keys: Vec<[u8; 32]> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap().unwrap())
+            .collect();
+        let first = keys[0];
+        assert!(
+            keys.iter().all(|key| *key == first),
+            "concurrent first loads must agree on one key: {keys:?}"
+        );
+        assert_eq!(load_or_create_audit_key(&dir).unwrap(), first);
+        let _ = std::fs::remove_dir_all(&*dir);
     }
 
     #[cfg(unix)]
@@ -5213,6 +6994,464 @@ mod tests {
         );
         let mode = std::fs::metadata(&victim).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o644, "the victim mode must not change");
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_start_retries_a_transiently_held_lock() {
+        let cfg = test_cfg("lock-transient");
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(cfg.data_dir.join("daemon.lock"))
+            .unwrap();
+        lock_file.try_lock_exclusive().unwrap();
+        // Let go of the lock shortly after the start begins: without
+        // the retry the first attempt fails at once, with it the
+        // start lands once the holder lets go. The release is
+        // anchored to the startup worker itself, not to the test's
+        // own clock: the worker signals when it starts, the release
+        // thread then waits 50 ms, which covers runtime setup (a few
+        // milliseconds) while staying inside the retry window (20
+        // attempts 5 ms apart), so the first attempt certainly
+        // meets the held lock and a later attempt lands after the
+        // release. A fixed delay from the test start would do
+        // neither: a slow runtime setup could let the first attempt
+        // succeed with no contention at all, and a late release
+        // could let the attempts run out first.
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let release = std::thread::spawn(move || {
+            let _ = started_rx.recv();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(lock_file);
+        });
+        let data_dir = cfg.data_dir.clone();
+        let outcome = run_bounded(move || {
+            let _ = started_tx.send(());
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let daemon = Daemon::start(cfg.clone()).await;
+                if let Ok(daemon) = &daemon {
+                    daemon.shutdown().await;
+                }
+                daemon.map(|_| ())
+            })
+        });
+        let _ = release.join();
+        assert!(
+            matches!(outcome, Some(Ok(()))),
+            "a daemon start must survive a lock held only briefly"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// Build a rollback-mode database with a hot journal left by
+    /// an exited writer subprocess, and return the daemon config
+    /// for its data directory, the journal path, and the committed
+    /// session id. A copy of the fixture is opened writable first,
+    /// to prove the fixture is a recoverable hot journal and not a
+    /// corrupt database: the committed row reads back there. The
+    /// hot journal is made by a writer subprocess, this test binary
+    /// re-run with the database path in its environment, that writes
+    /// enough to spill its page cache and then exits without closing
+    /// the connection: a small write would stay in cache and leave
+    /// the database file clean, and a writer that is still alive
+    /// would leave the probe failing on its lock instead of on the
+    /// journal.
+    #[cfg(unix)]
+    fn hot_journal_cfg(
+        tag: &str,
+    ) -> Result<(DaemonConfig, PathBuf, SessionId), Box<dyn std::error::Error>> {
+        let cfg = test_cfg(tag);
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let data_dir = cfg.data_dir.clone();
+        let db_path = data_dir.join("whandlr.db");
+        let sid = SessionId::new("require-hot-journal")?;
+        {
+            let conn = rusqlite::Connection::open(&db_path)?;
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, own_jid TEXT, \
+                 state TEXT NOT NULL DEFAULT 'created', autostart INTEGER NOT NULL DEFAULT 0, \
+                 writes_enabled INTEGER NOT NULL DEFAULT 0, created_unix INTEGER NOT NULL DEFAULT 0); \
+                 INSERT INTO sessions (id) VALUES ('require-hot-journal');",
+            )?;
+        }
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "tests::hot_journal_writer"])
+            .env("WHANDLR_HOT_JOURNAL_DB", &db_path)
+            .output()?;
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "the writer must die uncommitted"
+        );
+        let journal_path = db_path.with_extension("db-journal");
+        assert!(journal_path.exists(), "the writer must leave a hot journal");
+        let copy_dir = data_dir.join("copy");
+        std::fs::create_dir_all(&copy_dir)?;
+        let copy_db = copy_dir.join("whandlr.db");
+        std::fs::copy(&db_path, &copy_db)?;
+        std::fs::copy(&journal_path, copy_db.with_extension("db-journal"))?;
+        {
+            let store = Store::open(&copy_db)?;
+            assert!(
+                store.session(&sid)?.is_some(),
+                "a writable open must recover the journal and read the committed row"
+            );
+        }
+        assert_eq!(
+            Store::session_exists_read_only(&db_path, &sid),
+            None,
+            "a hot journal must leave the probe undecided"
+        );
+        Ok((cfg, journal_path, sid))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_start_with_a_recoverable_required_store_starts() -> TestResult {
+        // A rollback-mode database with a hot journal cannot be
+        // read through a read-only connection, so the probe cannot
+        // tell whether the required session is there. The session
+        // is checked in a throwaway recovered copy instead: the
+        // committed row reads back there, so the start proceeds
+        // and the original store is recovered by the real open.
+        // The journal file being gone afterwards proves the
+        // recovery ran on the original once the session was
+        // confirmed present.
+        let (mut cfg, journal_path, sid) = hot_journal_cfg("require-hot-journal")?;
+        let data_dir = cfg.data_dir.clone();
+        cfg.require_session = Some(sid.clone());
+        let daemon = start_daemon_bounded(cfg)
+            .ok_or("a recoverable required store must start: no outcome")?
+            .map_err(|e| format!("a recoverable required store must start: {e}"))?;
+        assert!(
+            daemon.store().session(&sid)?.is_some(),
+            "the required session must read back after the start"
+        );
+        assert!(
+            !journal_path.exists(),
+            "the start must recover the original journal once the session is confirmed"
+        );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&data_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_start_with_a_missing_required_session_in_a_hot_journal_refuses_without_recovery(
+    ) -> TestResult {
+        // The same undecidable store, but the required session is
+        // not the committed row: the recovered copy says absent,
+        // so the start refuses with NotFound and the original
+        // journal is left untouched, the same refusal a missing
+        // target gets on a readable store.
+        let (mut cfg, journal_path, _) = hot_journal_cfg("require-hot-journal-missing")?;
+        let data_dir = cfg.data_dir.clone();
+        cfg.require_session = Some(SessionId::new("require-missing-typo")?);
+        let outcome = start_daemon_bounded(cfg);
+        assert!(
+            matches!(outcome, Some(Err(SessionError::NotFound))),
+            "an absent session in an undecidable store must refuse as not found"
+        );
+        assert!(
+            journal_path.exists(),
+            "the refused start must not roll back the journal"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+        Ok(())
+    }
+
+    /// Helper for the hot-journal test above, run only as a
+    /// subprocess: when `WHANDLR_HOT_JOURNAL_DB` is set, it opens
+    /// that database, spills its page cache inside a transaction,
+    /// and exits without closing the connection, leaving a hot
+    /// journal behind. Without the variable it does nothing, so
+    /// the ordinary test run passes it by.
+    #[cfg(unix)]
+    #[test]
+    fn hot_journal_writer() {
+        let Ok(db) = std::env::var("WHANDLR_HOT_JOURNAL_DB") else {
+            return;
+        };
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA cache_size=1; BEGIN IMMEDIATE;")
+            .unwrap();
+        for i in 0..2000 {
+            let id = format!("beta-{i:04}{}", "x".repeat(200));
+            conn.execute(
+                "INSERT INTO sessions (id) VALUES (?1)",
+                rusqlite::params![id],
+            )
+            .unwrap();
+        }
+        std::process::exit(1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_start_with_a_missing_required_session_creates_no_store() -> TestResult {
+        // A rejected owner-set must not reach the store at all:
+        // refusing a target that was never stored must leave no
+        // database behind, not even a freshly migrated one.
+        let mut cfg = test_cfg("require-missing-no-store");
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let data_dir = cfg.data_dir.clone();
+        cfg.require_session = Some(SessionId::new("require-missing-typo")?);
+        let outcome = start_daemon_bounded(cfg);
+        assert!(
+            matches!(outcome, Some(Err(SessionError::NotFound))),
+            "a missing required session must fail the start"
+        );
+        assert!(
+            !data_dir.join("whandlr.db").exists(),
+            "the refused start must not create the store"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_start_with_a_missing_required_session_fails_before_side_effects() -> TestResult {
+        // The owner-set pre-check runs before the daemon lock is
+        // held, so it defers when a display probe holds the lock.
+        // The start must recheck its required target after
+        // acquiring the lock and before any initialization, or a
+        // mistyped target would backfill other sessions first and
+        // only then fail.
+        let mut cfg = test_cfg("require-missing");
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let data_dir = cfg.data_dir.clone();
+        let other = SessionId::new("require-missing-other")?;
+        let own_pn = Jid::parse("15550100007@s.whatsapp.net")?;
+        let own_lid = Jid::parse("27170734866655@lid")?;
+        {
+            let store = Store::open(&cfg.data_dir.join("whandlr.db"))?;
+            store.register_session(&other, false)?;
+            store.set_session_state(&other, "created", Some(&own_pn))?;
+            store.record_lid_pn_pair(&other, &own_lid, &own_pn)?;
+            assert_eq!(
+                store.owner_jid(&other)?,
+                None,
+                "the other session must start with no owner bound"
+            );
+        }
+        cfg.require_session = Some(SessionId::new("require-missing-typo")?);
+        let outcome = start_daemon_bounded(cfg);
+        assert!(
+            matches!(outcome, Some(Err(SessionError::NotFound))),
+            "a missing required session must fail the start"
+        );
+        let store = Store::open(&data_dir.join("whandlr.db"))?;
+        assert_eq!(
+            store.owner_jid(&other)?,
+            None,
+            "the failed start must not bind the other session's owner"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_start_with_an_existing_required_session_starts() -> TestResult {
+        let mut cfg = test_cfg("require-existing");
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let data_dir = cfg.data_dir.clone();
+        let other = SessionId::new("require-existing-other")?;
+        {
+            let store = Store::open(&cfg.data_dir.join("whandlr.db"))?;
+            store.register_session(&other, false)?;
+        }
+        cfg.require_session = Some(other);
+        let outcome = run_bounded(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let daemon = Daemon::start(cfg).await;
+                if let Ok(daemon) = &daemon {
+                    daemon.shutdown().await;
+                }
+                daemon.map(|_| ())
+            })
+        });
+        assert!(
+            matches!(outcome, Some(Ok(()))),
+            "an existing required session must not block the start"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+        Ok(())
+    }
+
+    /// Squatted recovery paths must not be adopted: pre-create the
+    /// predictable temp names this check used to use, directories
+    /// holding a sentinel and symlinks to a victim directory, and
+    /// the check must still find the session while leaving every
+    /// squatted path untouched. The old code removed the squatted
+    /// path and recreated it, so the sentinel vanished and the
+    /// copy landed in a directory another local user could have
+    /// pre-created. One test holds both squats so the two cannot
+    /// race each other through the shared per-process temp names.
+    #[cfg(unix)]
+    #[test]
+    fn recovered_copy_ignores_squatted_temp_paths() {
+        let cfg = test_cfg("require-squat");
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let data_dir = cfg.data_dir.clone();
+        let id = SessionId::new("require-squat-session").unwrap();
+        {
+            let store = Store::open(&data_dir.join("whandlr.db")).unwrap();
+            store.register_session(&id, false).unwrap();
+        }
+        let pid = std::process::id();
+        let mut squatted_dirs = Vec::new();
+        for n in 0..64u64 {
+            let dir = std::env::temp_dir().join(format!("whandlr-required-session-{pid}-{n}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("sentinel.txt"), "squatted").unwrap();
+            squatted_dirs.push(dir);
+        }
+        let victim = std::env::temp_dir().join(format!(
+            "whandlr-squat-victim-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("sentinel.txt"), "victim").unwrap();
+        let mut squatted_links = Vec::new();
+        for n in 64..80u64 {
+            let link = std::env::temp_dir().join(format!("whandlr-required-session-{pid}-{n}"));
+            let _ = std::fs::remove_file(&link);
+            let _ = std::fs::remove_dir_all(&link);
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            squatted_links.push(link);
+        }
+        let found = required_session_in_recovered_copy(&data_dir, &id);
+        assert_eq!(
+            found,
+            Some(true),
+            "the check must still find the session despite the squat"
+        );
+        for dir in &squatted_dirs {
+            assert!(
+                dir.join("sentinel.txt").exists(),
+                "a squatted recovery path must be left alone: {}",
+                dir.display()
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        for link in &squatted_links {
+            assert!(
+                link.is_symlink(),
+                "a squatted recovery symlink must be left alone: {}",
+                link.display()
+            );
+            let _ = std::fs::remove_file(link);
+        }
+        assert!(
+            victim.join("sentinel.txt").exists(),
+            "the squat target must be untouched"
+        );
+        assert!(
+            !victim.join("whandlr.db").exists(),
+            "nothing may be copied through the squatted link"
+        );
+        let _ = std::fs::remove_dir_all(&victim);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// A recovery directory left behind by a dead process is swept
+    /// when the next check creates its own: the stale snapshot
+    /// must be gone afterwards, and the check must still find the
+    /// session.
+    #[cfg(unix)]
+    #[test]
+    fn recovered_copy_sweeps_a_stale_snapshot_from_a_dead_process() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        child.wait().unwrap();
+        let stale = std::env::temp_dir().join(format!(
+            "whandlr-required-session-{dead_pid}-0-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("whandlr.db"), "stale").unwrap();
+        let cfg = test_cfg("require-sweep");
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let data_dir = cfg.data_dir.clone();
+        let id = SessionId::new("require-sweep-session").unwrap();
+        {
+            let store = Store::open(&data_dir.join("whandlr.db")).unwrap();
+            store.register_session(&id, false).unwrap();
+        }
+        let found = required_session_in_recovered_copy(&data_dir, &id);
+        assert_eq!(found, Some(true), "the check must still find the session");
+        assert!(
+            !stale.exists(),
+            "a stale snapshot from a dead process must be swept"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// A FIFO at the store path must be refused without blocking:
+    /// copying it would open the FIFO for reading and hang forever.
+    #[cfg(unix)]
+    #[test]
+    fn recovered_copy_refuses_a_fifo_store_without_blocking() {
+        let cfg = test_cfg("require-fifo");
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let data_dir = cfg.data_dir.clone();
+        let db_path = data_dir.join("whandlr.db");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&db_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo must succeed");
+        let id = SessionId::new("require-fifo-missing").unwrap();
+        let outcome = run_bounded(move || required_session_in_recovered_copy(&data_dir, &id));
+        assert_eq!(
+            outcome,
+            Some(None),
+            "a FIFO store must be refused without blocking"
+        );
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    /// The same refusal for a FIFO sidecar: the journal and WAL
+    /// copies hang the same way the main copy does.
+    #[cfg(unix)]
+    #[test]
+    fn recovered_copy_refuses_a_fifo_sidecar_without_blocking() {
+        let cfg = test_cfg("require-fifo-wal");
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let data_dir = cfg.data_dir.clone();
+        let id = SessionId::new("require-fifo-wal-session").unwrap();
+        {
+            let store = Store::open(&data_dir.join("whandlr.db")).unwrap();
+            store.register_session(&id, false).unwrap();
+        }
+        let wal_path = data_dir.join("whandlr.db-wal");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&wal_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo must succeed");
+        let outcome = run_bounded(move || required_session_in_recovered_copy(&data_dir, &id));
+        assert_eq!(
+            outcome,
+            Some(None),
+            "a FIFO sidecar must be refused without blocking"
+        );
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
     }
 
@@ -5503,6 +7742,8 @@ mod tests {
                 quoted_id: None,
                 sender_alt: None,
                 recipient_alt: None,
+                edit_of: None,
+                edit_timestamp_ms: None,
             },
         )?;
         Ok(())
@@ -6026,6 +8267,833 @@ mod tests {
         };
         assert_eq!(pairing.qr.as_deref(), Some("FAKE-QR-PAYLOAD"));
         assert_eq!(pairing.code.as_deref(), Some("FAKE1234"));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pairing_completion_binds_the_owner_to_the_paired_account() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-bind").await?;
+        // Before the session comes online no owner is bound.
+        let (owner, _lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, None);
+        daemon.start_session(&Caller::Local, &id).await?;
+        // The fake adapter account JID (FAKE_OWN_JID in whandlr-wa):
+        // the default trusted owner is the paired account itself, in
+        // phone number form.
+        let paired = jid("15550100001@s.whatsapp.net")?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(paired.clone()));
+        assert_eq!(lid, None, "the fake adapter reports no lid");
+        let view = daemon.session_status(&Caller::Local, &id)?;
+        assert_eq!(view.owner_jid, Some(paired.clone()));
+        assert!(daemon.owner_matches(&id, &paired));
+        // The bind is audited with the principal and the result.
+        let rows = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        let bind_row = rows
+            .iter()
+            .find(|row| row.action == "owner_bind")
+            .ok_or("an owner_bind audit row must exist")?;
+        assert_eq!(bind_row.caller, "local");
+        assert_eq!(bind_row.decision, "allow");
+        assert_eq!(bind_row.result, "bound");
+        assert!(
+            !bind_row.target.contains("15550100001"),
+            "the audit target must be masked, got {}",
+            bind_row.target
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_change_is_local_only_l4_and_audited() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-change").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let next = jid("15550100009@s.whatsapp.net")?;
+        // A token caller can never change the owner, whatever
+        // confirmation it presents; the refusal is audited.
+        for caller in [Caller::Admin, Caller::Session(id.clone())] {
+            let refused = daemon.set_owner(
+                &caller,
+                &id,
+                &next,
+                &Confirmation::TypedExact(next.as_str().to_owned()),
+            );
+            assert!(
+                matches!(refused, Err(SessionError::Forbidden)),
+                "a non-local owner change must be refused: {refused:?}"
+            );
+        }
+        let (owner, _) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(jid("15550100001@s.whatsapp.net")?));
+        // A local caller still needs the L4 confirmation: a wrong
+        // typed value is refused and the owner does not move.
+        let refused = daemon.set_owner(
+            &Caller::Local,
+            &id,
+            &next,
+            &Confirmation::TypedExact("15550100001@s.whatsapp.net".to_owned()),
+        );
+        assert!(matches!(refused, Err(SessionError::ConfirmationRequired)));
+        // A non-user JID is a validation error, not a principal.
+        let refused = daemon.set_owner(
+            &Caller::Local,
+            &id,
+            &jid(GROUP_JID)?,
+            &Confirmation::InteractiveLocal,
+        );
+        assert!(matches!(refused, Err(SessionError::Validation(_))));
+        // The local interactive step changes the owner.
+        daemon.set_owner(&Caller::Local, &id, &next, &Confirmation::InteractiveLocal)?;
+        let (owner, _) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(next.clone()));
+        assert!(daemon.owner_matches(&id, &next));
+        // A reconnect does not move the changed owner back to the
+        // paired account: the bind is first-bind-wins.
+        daemon.stop_session(&Caller::Local, &id).await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let (owner, _) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(next.clone()));
+        // The change and the non-local refusals are all audited.
+        let rows = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        assert!(
+            rows.iter().any(|row| row.action == "owner_change"
+                && row.decision == "allow"
+                && row.result == "done"
+                && row.caller == "local"),
+            "the owner change must write an allow audit row: {rows:?}"
+        );
+        // The success row alone must let an operator reconstruct the
+        // change: both the old and the new owner appear in it, in
+        // masked form only.
+        let change_row = rows
+            .iter()
+            .find(|row| {
+                row.action == "owner_change" && row.decision == "allow" && row.result == "done"
+            })
+            .ok_or("the owner change allow row must exist")?;
+        let old_masked = jid("15550100001@s.whatsapp.net")?.masked();
+        assert!(
+            change_row.target.contains(&old_masked),
+            "the success row must record the old owner masked ({old_masked}): {}",
+            change_row.target
+        );
+        assert!(
+            change_row.target.contains(&next.masked()),
+            "the success row must record the new owner masked ({}): {}",
+            next.masked(),
+            change_row.target
+        );
+        assert!(
+            !change_row.target.contains("15550100001")
+                && !change_row.target.contains("15550100009"),
+            "the success row must not contain a full owner number: {}",
+            change_row.target
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.action == "owner_change" && row.decision == "deny"),
+            "the non-local owner change refusals must be audited: {rows:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    /// Install (or drop) a trigger that aborts every audit insert,
+    /// so a test can fail the audit write of an owner change
+    /// deterministically, mirroring the store bind tests.
+    fn set_audit_insert_failure(db_path: &Path, fail: bool) -> TestResult {
+        let conn = rusqlite::Connection::open(db_path)?;
+        if fail {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_audit_insert \
+                 BEFORE INSERT ON audit \
+                 BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END",
+            )?;
+        } else {
+            conn.execute_batch("DROP TRIGGER fail_audit_insert")?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_change_rolls_back_when_the_audit_insert_fails() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-change-audit-failure").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let old = jid("15550100001@s.whatsapp.net")?;
+        let next = jid("15550100009@s.whatsapp.net")?;
+        let db_path = cfg.data_dir.join("whandlr.db");
+        set_audit_insert_failure(&db_path, true)?;
+        // The audit insert fails, so the change must roll back with
+        // it and surface an error: a changed owner with no audit row
+        // could never be reconstructed or repaired by a retry.
+        let result = daemon.set_owner(&Caller::Local, &id, &next, &Confirmation::InteractiveLocal);
+        assert!(
+            result.is_err(),
+            "a failed audit write must surface as an error: {result:?}"
+        );
+        let (owner, _) = daemon.owner_principal(&id)?;
+        assert_eq!(
+            owner,
+            Some(old.clone()),
+            "a failed owner change must not persist the new owner"
+        );
+        assert!(
+            daemon
+                .audit_list(&Caller::Local, Some(&id), 100)?
+                .iter()
+                .all(|row| !(row.action == "owner_change" && row.decision == "allow")),
+            "a failed owner change must leave no allow audit row"
+        );
+        // Once the audit table accepts rows again the retry changes
+        // the owner and writes exactly one allow row naming both
+        // owners masked, old first.
+        set_audit_insert_failure(&db_path, false)?;
+        daemon.set_owner(&Caller::Local, &id, &next, &Confirmation::InteractiveLocal)?;
+        let (owner, _) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(next.clone()));
+        let rows = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        let allow_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.action == "owner_change" && row.decision == "allow")
+            .collect();
+        assert_eq!(allow_rows.len(), 1, "the retry must write one allow row");
+        assert_eq!(
+            allow_rows[0].target,
+            format!("{} -> {}", old.masked(), next.masked())
+        );
+        assert_eq!(allow_rows[0].caller, "local");
+        assert_eq!(allow_rows[0].result, "done");
+        assert!(!allow_rows[0].content_hash.is_empty());
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn offline_owner_change_rolls_back_when_the_audit_insert_fails() -> TestResult {
+        let cfg = test_cfg("owner-set-offline-audit-failure");
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let alpha = sid("alpha")?;
+        let old = jid("15550100001@s.whatsapp.net")?;
+        let next = jid("15550100009@s.whatsapp.net")?;
+        let db_path = cfg.data_dir.join("whandlr.db");
+        {
+            let store = Store::open(&db_path)?;
+            store.register_session(&alpha, false)?;
+            store.set_owner(&alpha, &old, None)?;
+        }
+        set_audit_insert_failure(&db_path, true)?;
+        let change = OfflineOwnerChange::begin(&cfg.data_dir, &alpha)?;
+        let result = change.set_owner(&next, &Confirmation::InteractiveLocal);
+        assert!(
+            result.is_err(),
+            "a failed audit write must surface as an error: {result:?}"
+        );
+        drop(change);
+        {
+            let store = Store::open(&db_path)?;
+            assert_eq!(
+                store.owner_jid(&alpha)?,
+                Some(old.clone()),
+                "a failed offline owner change must not persist the new owner"
+            );
+            assert!(
+                store
+                    .list_audit(Some(&alpha), 100)?
+                    .iter()
+                    .all(|row| !(row.action == "owner_change" && row.decision == "allow")),
+                "a failed offline owner change must leave no allow audit row"
+            );
+        }
+        set_audit_insert_failure(&db_path, false)?;
+        let change = OfflineOwnerChange::begin(&cfg.data_dir, &alpha)?;
+        change.set_owner(&next, &Confirmation::InteractiveLocal)?;
+        drop(change);
+        let store = Store::open(&db_path)?;
+        assert_eq!(store.owner_jid(&alpha)?, Some(next.clone()));
+        let rows = store.list_audit(Some(&alpha), 100)?;
+        let allow_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.action == "owner_change" && row.decision == "allow")
+            .collect();
+        assert_eq!(allow_rows.len(), 1, "the retry must write one allow row");
+        assert_eq!(
+            allow_rows[0].target,
+            format!("{} -> {}", old.masked(), next.masked())
+        );
+        assert_eq!(allow_rows[0].caller, "local");
+        assert_eq!(allow_rows[0].result, "done");
+        assert!(!allow_rows[0].content_hash.is_empty());
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn token_create_rolls_back_when_the_audit_insert_fails() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("token-create-audit-failure").await?;
+        let db_path = cfg.data_dir.join("whandlr.db");
+        set_audit_insert_failure(&db_path, true)?;
+        // The audit insert fails, so both mints must roll back with
+        // it and surface an error instead of returning a raw token:
+        // a minted credential with no audit row must not exist.
+        let admin = daemon.create_token(&Caller::Local, "admin", None);
+        assert!(
+            admin.is_err(),
+            "a failed audit write must surface as an error and return no raw admin token"
+        );
+        let session = daemon.create_token(&Caller::Local, "session", Some(&id));
+        assert!(
+            session.is_err(),
+            "a failed audit write must surface as an error and return no raw session token"
+        );
+        let token_rows: i64 = rusqlite::Connection::open(&db_path)?.query_row(
+            "SELECT COUNT(*) FROM tokens",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(token_rows, 0, "a failed mint must persist no token row");
+        assert!(
+            daemon
+                .audit_list(&Caller::Local, Some(&id), 100)?
+                .iter()
+                .all(|row| row.action != "token_create"),
+            "a failed mint must leave no token_create audit row"
+        );
+        // Once the audit table accepts rows again the retries mint
+        // usable tokens and write exactly one allow row per mint, in
+        // the established shape.
+        set_audit_insert_failure(&db_path, false)?;
+        let admin_raw = daemon.create_token(&Caller::Local, "admin", None)?;
+        assert_eq!(daemon.authenticate(&admin_raw), Some(Caller::Admin));
+        let session_raw = daemon.create_token(&Caller::Local, "session", Some(&id))?;
+        assert_eq!(
+            daemon.authenticate(&session_raw),
+            Some(Caller::Session(id.clone()))
+        );
+        let rows = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        let mint_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.action == "token_create" && row.decision == "allow")
+            .collect();
+        assert_eq!(mint_rows.len(), 2, "each retry must write one allow row");
+        let admin_row = mint_rows
+            .iter()
+            .find(|row| row.target == "admin")
+            .ok_or("the admin mint allow row must exist")?;
+        assert_eq!(admin_row.session, "");
+        assert_eq!(admin_row.caller, "local");
+        assert_eq!(admin_row.result, "done");
+        assert!(!admin_row.content_hash.is_empty());
+        assert!(admin_row.operation_id.is_none());
+        let session_row = mint_rows
+            .iter()
+            .find(|row| row.target == "session")
+            .ok_or("the session mint allow row must exist")?;
+        assert_eq!(session_row.session, id.as_str());
+        assert_eq!(session_row.caller, "local");
+        assert_eq!(session_row.result, "done");
+        assert!(!session_row.content_hash.is_empty());
+        assert!(session_row.operation_id.is_none());
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_allowlist_rolls_back_when_the_audit_insert_fails() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("allowlist-audit-failure").await?;
+        let db_path = cfg.data_dir.join("whandlr.db");
+        set_audit_insert_failure(&db_path, true)?;
+        // The audit insert fails, so the allowlist change must roll
+        // back with it and surface an error: a changed allowlist
+        // with no audit row must not persist.
+        let result = daemon.set_allowlist(&Caller::Local, &id, vec![DM_JID.to_owned()]);
+        assert!(
+            result.is_err(),
+            "a failed audit write must surface as an error: {result:?}"
+        );
+        assert!(
+            daemon.allowlist(&id).is_empty(),
+            "a failed allowlist change must not update the in-memory policy"
+        );
+        assert_eq!(
+            daemon.store.get_meta(&id, "allowlist")?,
+            None,
+            "a failed allowlist change must not persist"
+        );
+        assert!(
+            daemon
+                .audit_list(&Caller::Local, Some(&id), 100)?
+                .iter()
+                .all(|row| row.action != "set_allowlist"),
+            "a failed allowlist change must leave no audit row"
+        );
+        set_audit_insert_failure(&db_path, false)?;
+        daemon.set_allowlist(&Caller::Local, &id, vec![DM_JID.to_owned()])?;
+        assert_eq!(daemon.allowlist(&id), vec![DM_JID.to_owned()]);
+        let rows = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        let allow_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.action == "set_allowlist" && row.decision == "allow")
+            .collect();
+        assert_eq!(allow_rows.len(), 1, "the retry must write one allow row");
+        assert_eq!(allow_rows[0].session, id.as_str());
+        assert_eq!(allow_rows[0].caller, "local");
+        assert_eq!(allow_rows[0].target, "");
+        assert_eq!(allow_rows[0].result, "done");
+        assert!(!allow_rows[0].content_hash.is_empty());
+        assert!(allow_rows[0].operation_id.is_none());
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_writes_enabled_rolls_back_when_the_audit_insert_fails() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("writes-enabled-audit-failure").await?;
+        let db_path = cfg.data_dir.join("whandlr.db");
+        set_audit_insert_failure(&db_path, true)?;
+        // The audit insert fails, so enabling writes must roll back
+        // with it and surface an error: writes must not turn on
+        // with no audit row.
+        let result = daemon.set_writes_enabled(&Caller::Local, &id, true);
+        assert!(
+            result.is_err(),
+            "a failed audit write must surface as an error: {result:?}"
+        );
+        assert!(
+            !daemon
+                .store
+                .session(&id)?
+                .ok_or("the session must exist")?
+                .writes_enabled,
+            "a failed writes_enabled change must not persist"
+        );
+        assert!(
+            daemon
+                .audit_list(&Caller::Local, Some(&id), 100)?
+                .iter()
+                .all(|row| row.action != "set_writes_enabled"),
+            "a failed writes_enabled change must leave no audit row"
+        );
+        set_audit_insert_failure(&db_path, false)?;
+        daemon.set_writes_enabled(&Caller::Local, &id, true)?;
+        assert!(
+            daemon
+                .store
+                .session(&id)?
+                .ok_or("the session must exist")?
+                .writes_enabled
+        );
+        let rows = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        let allow_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.action == "set_writes_enabled" && row.decision == "allow")
+            .collect();
+        assert_eq!(allow_rows.len(), 1, "the retry must write one allow row");
+        assert_eq!(allow_rows[0].session, id.as_str());
+        assert_eq!(allow_rows[0].caller, "local");
+        assert_eq!(allow_rows[0].target, "");
+        assert_eq!(allow_rows[0].result, "done");
+        assert!(!allow_rows[0].content_hash.is_empty());
+        assert!(allow_rows[0].operation_id.is_none());
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_change_survives_a_reconnect_bind_with_the_paired_lid() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-change-rebind").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let paired = jid("15550100001@s.whatsapp.net")?;
+        let paired_lid = jid("27170734866654@lid")?;
+        let next = jid("15550100009@s.whatsapp.net")?;
+        daemon.set_owner(&Caller::Local, &id, &next, &Confirmation::InteractiveLocal)?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(next.clone()));
+        assert_eq!(lid, None);
+        // A reconnect or restart binds again from the paired account,
+        // and an adapter that reports a LID supplies it this time.
+        // That bind must not refill the previous owner's LID.
+        daemon.store().bind_owner(&id, &paired, Some(&paired_lid))?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(next.clone()));
+        assert_eq!(lid, None, "the previous owner's lid must stay cleared");
+        assert!(daemon.owner_matches(&id, &next));
+        assert!(!daemon.owner_matches(&id, &paired));
+        assert!(!daemon.owner_matches(&id, &paired_lid));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_lid_rotates_when_the_bound_owner_rebinds_with_a_new_lid() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-lid-rotation").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let paired = jid("15550100001@s.whatsapp.net")?;
+        let lid1 = jid("27170734866654@lid")?;
+        let lid2 = jid("19998887776655@lid")?;
+        let other = jid("15550100009@s.whatsapp.net")?;
+        daemon.store().bind_owner(&id, &paired, Some(&lid1))?;
+        assert!(daemon.owner_matches(&id, &lid1));
+        // The same PN presenting a different LID rotates the
+        // recorded LID to the presented one.
+        daemon.store().bind_owner(&id, &paired, Some(&lid2))?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(paired.clone()));
+        assert_eq!(lid, Some(lid2.clone()));
+        assert!(daemon.owner_matches(&id, &lid2));
+        assert!(!daemon.owner_matches(&id, &lid1));
+        // A bind from any other PN never touches owner_lid.
+        daemon.store().bind_owner(&id, &other, Some(&lid1))?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(paired));
+        assert_eq!(lid, Some(lid2));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_backfill_never_resurrects_a_retired_owner_lid() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-backfill-rotation").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let paired = jid("15550100001@s.whatsapp.net")?;
+        // The retired LID sorts first in the map (inserted first and
+        // lexicographically smaller), so the unordered history query
+        // returns it; the current LID is the one bound live last.
+        let retired = jid("11112222333344@lid")?;
+        let current = jid("29998887776655@lid")?;
+        daemon.store().bind_owner(&id, &paired, Some(&retired))?;
+        daemon.store().bind_owner(&id, &paired, Some(&current))?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(paired.clone()));
+        assert_eq!(lid, Some(current.clone()));
+        // The map still holds both historical LIDs for the owner PN.
+        assert_eq!(
+            daemon.store().lid_for_pn(&id, &paired)?,
+            Some(retired.clone()),
+            "the unordered history query must return the retired lid in this arrangement"
+        );
+        // Run the daemon start backfill exactly as Daemon::start
+        // performs it for a user form own JID.
+        let derived = daemon
+            .store()
+            .lid_for_pn_unambiguous(&id, &paired)
+            .ok()
+            .flatten();
+        daemon
+            .store()
+            .backfill_owner(&id, &paired, derived.as_ref())?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(paired.clone()));
+        assert_eq!(
+            lid,
+            Some(current.clone()),
+            "the startup backfill must never overwrite the current owner lid with a retired one"
+        );
+        assert!(daemon.owner_matches(&id, &current));
+        assert!(!daemon.owner_matches(&id, &retired));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_owner_with_two_historical_lids_adopts_none_of_them() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-change-ambiguous-lid").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let next = jid("15550100009@s.whatsapp.net")?;
+        let lid_a = jid("11112222333344@lid")?;
+        let lid_b = jid("29998887776655@lid")?;
+        // The new owner PN has two historical LIDs in the map (a
+        // rotation happened before the owner change), so history
+        // alone cannot say which one is current.
+        daemon.store().record_lid_pn_pair(&id, &lid_a, &next)?;
+        daemon.store().record_lid_pn_pair(&id, &lid_b, &next)?;
+        daemon.set_owner(&Caller::Local, &id, &next, &Confirmation::InteractiveLocal)?;
+        let (owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(next.clone()));
+        assert_eq!(
+            lid, None,
+            "an ambiguous historical lid must not be adopted as the owner lid"
+        );
+        assert!(!daemon.owner_matches(&id, &lid_a));
+        assert!(!daemon.owner_matches(&id, &lid_b));
+        assert!(daemon.owner_matches(&id, &next));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_owner_reconfirming_the_same_owner_keeps_the_stored_lid() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-reconfirm-keeps-lid").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        // The fake adapter's paired account is the bound owner after
+        // start; a rebind presenting its current LID records it.
+        let owner = jid("15550100001@s.whatsapp.net")?;
+        let current = jid("27170734866654@lid")?;
+        let retired = jid("11112222333344@lid")?;
+        daemon.store().bind_owner(&id, &owner, Some(&current))?;
+        // A retired LID for the same PN stays in history, so the
+        // lookup is ambiguous from here on.
+        daemon.store().record_lid_pn_pair(&id, &retired, &owner)?;
+        let (bound, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(bound, Some(owner.clone()));
+        assert_eq!(lid, Some(current.clone()));
+        // Re-confirming the same owner is a no-op for the principal,
+        // so it must not clear the stored LID.
+        daemon.set_owner(&Caller::Local, &id, &owner, &Confirmation::InteractiveLocal)?;
+        let (bound, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(bound, Some(owner.clone()));
+        assert_eq!(
+            lid,
+            Some(current.clone()),
+            "re-confirming the current owner must keep its stored lid"
+        );
+        assert!(daemon.owner_matches(&id, &current));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_owner_with_one_historical_lid_adopts_it() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-change-single-lid").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let next = jid("15550100009@s.whatsapp.net")?;
+        let lid = jid("27170734866654@lid")?;
+        daemon.store().record_lid_pn_pair(&id, &lid, &next)?;
+        daemon.set_owner(&Caller::Local, &id, &next, &Confirmation::InteractiveLocal)?;
+        let (owner, adopted) = daemon.owner_principal(&id)?;
+        assert_eq!(owner, Some(next));
+        assert_eq!(
+            adopted,
+            Some(lid.clone()),
+            "an unambiguous historical lid is still adopted on an owner change"
+        );
+        assert!(daemon.owner_matches(&id, &lid));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_set_offline_changes_only_the_target_session() -> TestResult {
+        // B35: `session owner-set` for alpha used to start the daemon
+        // first, and daemon start backfills owners for every stored
+        // session and starts every autostart actor, so a valid-target
+        // owner change permanently bound beta's owner (and connected
+        // its autostart actor) as a side effect. The offline change
+        // must touch only the target session: alpha's owner moves and
+        // is audited, beta keeps its unbound owner, its persisted
+        // state, and no audit row.
+        let cfg = test_cfg("owner-set-offline-only-target");
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let alpha = sid("alpha")?;
+        let beta = sid("beta")?;
+        let beta_own = jid("15550100007@s.whatsapp.net")?;
+        let beta_lid = jid("27170734866655@lid")?;
+        {
+            let store = Store::open(&cfg.data_dir.join("whandlr.db"))?;
+            store.register_session(&alpha, false)?;
+            store.register_session(&beta, true)?;
+            store.set_session_state(&beta, "created", Some(&beta_own))?;
+            store.record_lid_pn_pair(&beta, &beta_lid, &beta_own)?;
+            assert_eq!(
+                store.owner_jid(&beta)?,
+                None,
+                "beta must start with no owner bound"
+            );
+        }
+        let next = jid("15550100009@s.whatsapp.net")?;
+        let change = OfflineOwnerChange::begin(&cfg.data_dir, &alpha)?;
+        change.set_owner(&next, &Confirmation::InteractiveLocal)?;
+        drop(change);
+        let store = Store::open(&cfg.data_dir.join("whandlr.db"))?;
+        assert_eq!(store.owner_jid(&alpha)?, Some(next.clone()));
+        assert_eq!(
+            store.owner_jid(&beta)?,
+            None,
+            "changing alpha's owner must not backfill beta's owner"
+        );
+        assert_eq!(
+            store.session(&beta)?.map(|record| record.state),
+            Some("created".to_owned()),
+            "changing alpha's owner must not start beta's autostart actor or reset its state"
+        );
+        let rows = store.list_audit(Some(&alpha), 100)?;
+        let row = rows
+            .iter()
+            .find(|row| row.action == "owner_change" && row.decision == "allow")
+            .ok_or("the owner change must write an allow audit row")?;
+        assert_eq!(row.target, next.masked());
+        assert_eq!(row.result, "done");
+        assert!(!row.content_hash.is_empty());
+        assert!(
+            store
+                .list_audit(Some(&beta), 100)?
+                .iter()
+                .all(|row| row.action != "owner_change"),
+            "beta must gain no owner change audit row"
+        );
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_set_offline_refuses_a_missing_session_and_a_held_lock() -> TestResult {
+        // The offline change keeps the old path's refusals: a missing
+        // target fails as not found before any write, and a held
+        // daemon lock (a running daemon) refuses a second change, so
+        // the operator gets the same stop-the-daemon-first outcome.
+        // The lock is released when the change is dropped, so a later
+        // change can begin.
+        let cfg = test_cfg("owner-set-offline-lock");
+        std::fs::create_dir_all(&cfg.data_dir)?;
+        let alpha = sid("alpha")?;
+        {
+            let store = Store::open(&cfg.data_dir.join("whandlr.db"))?;
+            store.register_session(&alpha, false)?;
+        }
+        let change = OfflineOwnerChange::begin(&cfg.data_dir, &alpha)?;
+        assert!(
+            matches!(
+                OfflineOwnerChange::begin(&cfg.data_dir, &alpha),
+                Err(SessionError::Locked(_))
+            ),
+            "a second change must refuse while the first holds the daemon lock"
+        );
+        drop(change);
+        let missing = sid("ghost")?;
+        assert!(
+            matches!(
+                OfflineOwnerChange::begin(&cfg.data_dir, &missing),
+                Err(SessionError::NotFound)
+            ),
+            "a missing target session must fail as not found"
+        );
+        let _again = OfflineOwnerChange::begin(&cfg.data_dir, &alpha)?;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_matches_never_matches_a_wrong_kind_lid_from_bind() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-wrong-kind-lid").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let paired = jid("15550100001@s.whatsapp.net")?;
+        let attacker = jid("6289998887776@s.whatsapp.net")?;
+        let group = jid("120207012345678901@g.us")?;
+        // A bind presenting a phone number JID in the lid slot must
+        // not persist it, and that number must not match as owner.
+        daemon.store().bind_owner(&id, &paired, Some(&attacker))?;
+        let (_owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(lid, None, "a PN form lid must not be persisted");
+        assert!(!daemon.owner_matches(&id, &attacker));
+        // Same for a group JID in the lid slot, through set_owner.
+        daemon.store().set_owner(&id, &paired, Some(&group))?;
+        let (_owner, lid) = daemon.owner_principal(&id)?;
+        assert_eq!(lid, None, "a group form lid must not be persisted");
+        assert!(!daemon.owner_matches(&id, &group));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_matches_never_matches_a_legacy_wrong_kind_owner_lid_row() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-legacy-wrong-kind").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let attacker = jid("6289998887776@s.whatsapp.net")?;
+        let group = jid("120207012345678901@g.us")?;
+        let genuine = jid("27170734866654@lid")?;
+        // Simulate a row written before the store validated the lid
+        // kind, by writing the meta key directly.
+        daemon
+            .store()
+            .set_meta(&id, "owner_lid", attacker.as_str())?;
+        assert!(
+            !daemon.owner_matches(&id, &attacker),
+            "a PN form value stored in owner_lid must never match as owner"
+        );
+        daemon.store().set_meta(&id, "owner_lid", group.as_str())?;
+        assert!(
+            !daemon.owner_matches(&id, &group),
+            "a group form value stored in owner_lid must never match as owner"
+        );
+        // A genuine lid row still matches, and a lid candidate never
+        // matches a wrong kind stored value either.
+        daemon
+            .store()
+            .set_meta(&id, "owner_lid", genuine.as_str())?;
+        assert!(daemon.owner_matches(&id, &genuine));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_scoped_view_masks_the_changed_owner() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("owner-view-mask").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let next = jid("15550100009@s.whatsapp.net")?;
+        daemon.set_owner(&Caller::Local, &id, &next, &Confirmation::InteractiveLocal)?;
+        // The internal view still carries the full principal for
+        // daemon logic, but every serialized form (REST and MCP
+        // session views are built from this serialization) must mask
+        // it, so a session scoped token holder never reads the new
+        // owner number in full.
+        let view = daemon.session_status(&Caller::Session(id.clone()), &id)?;
+        assert_eq!(view.owner_jid, Some(next.clone()));
+        let serialized = serde_json::to_string(&view)?;
+        assert!(
+            !serialized.contains("15550100009"),
+            "a serialized session view must not contain the owner in full: {serialized}"
+        );
+        assert!(
+            serialized.contains(&next.masked()),
+            "a serialized session view must carry the masked owner: {serialized}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn policy_and_token_successes_are_audited() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("policy-audit").await?;
+        daemon.set_allowlist(&Caller::Local, &id, vec![DM_JID.to_owned()])?;
+        daemon.set_writes_enabled(&Caller::Local, &id, true)?;
+        let _raw = daemon.create_token(&Caller::Local, "session", Some(&id))?;
+        let _admin = daemon.create_token(&Caller::Local, "admin", None)?;
+        let rows = daemon.audit_list(&Caller::Local, Some(&id), 100)?;
+        for action in ["set_allowlist", "set_writes_enabled", "token_create"] {
+            assert!(
+                rows.iter().any(|row| row.action == action
+                    && row.decision == "allow"
+                    && row.result == "done"
+                    && row.caller == "local"),
+                "a successful {action} must write an audit row: {rows:?}"
+            );
+        }
+        // The admin mint lands in the unscoped audit view too.
+        let all = daemon.audit_list(&Caller::Local, None, 100)?;
+        assert_eq!(
+            all.iter()
+                .filter(|row| row.action == "token_create")
+                .count(),
+            2,
+            "both token mints must be audited: {all:?}"
+        );
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
         Ok(())
@@ -7343,6 +10411,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn r6_local_edit_records_an_ordering_key_against_inbound_edits() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("edit-order-key").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = prepare_writable(&daemon, &id).await?;
+        let original = MessageId("FAKE-M1".to_owned());
+        let receipt = daemon
+            .edit_message(
+                &Caller::Local,
+                &id,
+                &OperationId::new_random(),
+                &dm,
+                &original,
+                "local edit wording",
+                true,
+            )
+            .await?;
+        // An inbound edit keyed one minute before the local edit's
+        // send time is older than the local edit: it must not
+        // revert it.
+        let older_key = (receipt.timestamp_unix - 60) * 1000;
+        assert!(daemon.store().apply_edit_at(
+            &id,
+            &dm,
+            &original,
+            "stale inbound wording",
+            Some(&MessageId("e-stale".to_owned())),
+            Some(older_key),
+        )?);
+        let after = daemon.message_get(&Caller::Local, &id, &dm, &original)?;
+        assert_eq!(
+            after.body.as_deref(),
+            Some("local edit wording"),
+            "an inbound edit older than the local edit must not revert it"
+        );
+        // A genuinely newer inbound edit still supersedes it.
+        let newer_key = (receipt.timestamp_unix + 60) * 1000;
+        assert!(daemon.store().apply_edit_at(
+            &id,
+            &dm,
+            &original,
+            "newer inbound wording",
+            Some(&MessageId("e-newer".to_owned())),
+            Some(newer_key),
+        )?);
+        let after = daemon.message_get(&Caller::Local, &id, &dm, &original)?;
+        assert_eq!(after.body.as_deref(), Some("newer inbound wording"));
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn r8_receipt_without_a_finer_key_does_not_block_a_later_inbound_edit() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("edit-legacy-key").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let dm = prepare_writable(&daemon, &id).await?;
+        let original = MessageId("FAKE-M1".to_owned());
+        // The fake adapter reports no millisecond key, so this
+        // receipt is ordered at second precision like a legacy
+        // receipt: it must not block an inbound edit made later
+        // in the same second.
+        let receipt = daemon
+            .edit_message(
+                &Caller::Local,
+                &id,
+                &OperationId::new_random(),
+                &dm,
+                &original,
+                "local edit wording",
+                true,
+            )
+            .await?;
+        assert!(receipt.edit_timestamp_ms.is_none());
+        let later_same_second = receipt.timestamp_unix * 1000 + 500;
+        assert!(daemon.store().apply_edit_at(
+            &id,
+            &dm,
+            &original,
+            "later inbound wording",
+            Some(&MessageId("e-later".to_owned())),
+            Some(later_same_second),
+        )?);
+        let after = daemon.message_get(&Caller::Local, &id, &dm, &original)?;
+        assert_eq!(
+            after.body.as_deref(),
+            Some("later inbound wording"),
+            "an inbound edit made later in the receipt's second must apply"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn session_send_reply_carries_quote_to_adapter_and_store() -> TestResult {
         let (daemon, cfg, id) = daemon_with_session("send-reply-quote").await?;
         daemon.start_session(&Caller::Local, &id).await?;
@@ -8463,6 +11627,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_exp_wait_new_matches_a_canonicalized_event_with_a_lid_filter() -> TestResult {
+        // CodeRabbit review 6217891885 on PR #55: the actor
+        // publishes events under the canonical chat, so a
+        // delivery that teaches a pairing now publishes under
+        // the phone number chat. A waiter filtering on the
+        // linked id must still match it: the waiter compares
+        // canonical chat identities on each arrival, which also
+        // covers a wait that started before the pairing was
+        // learned.
+        let (daemon, cfg, id) = daemon_with_session("exp-wait-lid").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        assert_eq!(wait_unread(&daemon, &id, 3).await?, 3);
+        let pn = jid(DM_JID)?;
+        let lid = jid("27170734866654@lid")?;
+        let handle = match daemon.fake_handle(&id) {
+            Some(handle) => handle,
+            None => {
+                daemon.shutdown().await;
+                unreachable!("fake handle missing");
+            }
+        };
+        // The wait starts before the pairing is learned.
+        let waiter = {
+            let daemon_clone = Arc::clone(&daemon);
+            let id_clone = id.clone();
+            let lid_clone = lid.clone();
+            tokio::spawn(async move {
+                daemon_clone
+                    .wait_new_message(&Caller::Local, &id_clone, Some(&lid_clone), 10)
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // Teaching the pairing through the store merges the
+        // threads: the linked id now names the phone number
+        // thread.
+        let trigger = NormalizedMessage {
+            id: MessageId("FAKE-TRIGGER-1".to_owned()),
+            chat_jid: lid.clone(),
+            sender_jid: lid.clone(),
+            timestamp_unix: 1_700_000_000,
+            kind: MessageKind::Text,
+            body: Some("trigger body".to_owned()),
+            media: None,
+            is_from_me: false,
+            quoted_id: None,
+            sender_alt: Some(pn.clone()),
+            recipient_alt: None,
+            edit_of: None,
+            edit_timestamp_ms: None,
+        };
+        daemon.store().upsert_message(&id, &trigger)?;
+        handle.inject_incoming(&pn, &pn, "hello pn");
+        let found = waiter.await??;
+        match found {
+            Some(message) => {
+                assert_eq!(message.body.as_deref(), Some("hello pn"));
+                assert_eq!(message.chat_jid, pn);
+            }
+            None => unreachable!("a lid filtered wait must match the canonicalized event"),
+        }
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn session_exp_wait_new_timeout_returns_none() -> TestResult {
         let (daemon, cfg, id) = daemon_with_session("exp-wait-timeout").await?;
         daemon.start_session(&Caller::Local, &id).await?;
@@ -8989,6 +12220,498 @@ mod tests {
             !dir.exists(),
             "session dir must be deleted with the session: {}",
             dir.display()
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_remove_keep_dir_keeps_a_pre_existing_directory() -> TestResult {
+        // A failed add over a directory that pre-existed the run
+        // must drop the registry row but leave the directory and
+        // its contents on disk: the directory may hold another
+        // session's credentials, and the cleanup must not delete
+        // what it did not create.
+        let (daemon, cfg, id) = daemon_with_session("remove-keep-dir").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        assert!(dir.is_dir(), "session dir exists while the session lives");
+        std::fs::write(dir.join("keep.txt"), "pre-existing")?;
+        daemon
+            .remove_session_keep_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        assert!(
+            dir.join("keep.txt").exists(),
+            "a keep-dir removal must leave the directory and its contents"
+        );
+        assert!(
+            daemon.store().session(&id)?.is_none(),
+            "a keep-dir removal must still drop the registry row"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_remove_keep_dir_leaves_a_retry_record() -> TestResult {
+        // Dropping the registry row while keeping the directory
+        // must leave a record in the kept directory: without one
+        // the retained credentials are orphaned, with no way to
+        // find them again for a full deletion retry.
+        let (daemon, cfg, id) = daemon_with_session("remove-keep-dir-record").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        std::fs::write(dir.join("keep.txt"), "pre-existing")?;
+        daemon
+            .remove_session_keep_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        let marker = dir.join(".whandlr-retained");
+        assert!(
+            marker.exists(),
+            "a keep-dir removal must leave a record in the kept directory"
+        );
+        let text = std::fs::read_to_string(&marker)?;
+        assert!(
+            text.contains(id.as_str()),
+            "the record must name the removed session"
+        );
+        assert!(
+            dir.join("keep.txt").exists(),
+            "the record must not disturb the kept contents"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_remove_keep_dir_never_writes_through_a_linked_marker() -> TestResult {
+        // A pre-planted symlink at the marker path must survive a
+        // keep-dir removal untouched: writing through it would
+        // clobber whatever it points at.
+        let (daemon, cfg, id) = daemon_with_session("remove-keep-dir-link").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "victim")?;
+        std::os::unix::fs::symlink(&victim, dir.join(".whandlr-retained"))?;
+        daemon
+            .remove_session_keep_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        assert_eq!(
+            std::fs::read_to_string(&victim)?,
+            "victim",
+            "the removal must not write through a linked marker"
+        );
+        assert!(
+            dir.join(".whandlr-retained").is_symlink(),
+            "the linked marker must be left alone"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retained_dir_deletion_after_keep_dir_deletes_the_directory() -> TestResult {
+        // A keep-dir removal drops the registry row and keeps the
+        // directory. The explicit retained-dir deletion is the
+        // full deletion path for that directory: without it the
+        // leftover credentials could only be removed by hand,
+        // outside every supported surface. A plain removal of the
+        // gone id must not do it as a side effect, so a stale
+        // cleanup cannot erase a newer session's retained
+        // credentials after the id was reused.
+        let (daemon, cfg, id) = daemon_with_session("remove-retained-dir").await?;
+        daemon.start_session(&Caller::Local, &id).await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        std::fs::write(dir.join("keep.txt"), "retained")?;
+        daemon
+            .remove_session_keep_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        assert!(dir.is_dir(), "the retained directory survives keep_dir");
+        let plain = daemon
+            .remove_session(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await;
+        assert!(
+            matches!(plain, Err(SessionError::NotFound)),
+            "a plain removal of a gone session stays not found: {plain:?}"
+        );
+        assert!(
+            dir.is_dir(),
+            "a plain removal must not delete the retained directory"
+        );
+        daemon
+            .remove_retained_session_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        assert!(
+            !dir.exists(),
+            "the explicit retained deletion must delete the retained directory"
+        );
+        let rows = daemon.store().list_audit(Some(&id), 100)?;
+        assert!(
+            rows.iter().any(|row| {
+                row.action == "session_remove_retained_dir"
+                    && row.decision == "allow"
+                    && row.session == format!("retained-dir:{}", id.as_str())
+                    && row.target == id.as_str()
+            }),
+            "the retained directory deletion must leave its audit row: {rows:?}"
+        );
+        // A successor session reusing the id purges audit rows
+        // keyed to the id when it is removed; the daemon-level
+        // cleanup record must survive that.
+        daemon.create_session(&Caller::Local, id.clone(), false)?;
+        daemon
+            .remove_session(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        let rows = daemon.store().list_audit(Some(&id), 100)?;
+        assert!(
+            rows.iter().any(|row| {
+                row.action == "session_remove_retained_dir" && row.target == id.as_str()
+            }),
+            "the cleanup record must survive a successor removal: {rows:?}"
+        );
+        // The daemon-level row must not leak to an unrelated
+        // session scoped listing.
+        let beta = sid("beta")?;
+        daemon.create_session(&Caller::Local, beta.clone(), false)?;
+        let beta_rows = daemon.audit_list(&Caller::Session(beta), None, 100)?;
+        assert!(
+            beta_rows
+                .iter()
+                .all(|row| row.action != "session_remove_retained_dir"),
+            "an unrelated session must not read the cleanup record: {beta_rows:?}"
+        );
+        let alpha_rows = daemon.audit_list(&Caller::Session(id.clone()), None, 100)?;
+        assert!(
+            alpha_rows.iter().any(|row| {
+                row.action == "session_remove_retained_dir" && row.target == id.as_str()
+            }),
+            "the removed id's own listing must keep the cleanup record: {alpha_rows:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retained_dir_deletion_refuses_a_live_session() -> TestResult {
+        // The retained path must never delete the directory of a
+        // session that still exists; that session goes through a
+        // plain removal instead.
+        let (daemon, cfg, id) = daemon_with_session("remove-retained-live").await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        let denied = daemon
+            .remove_retained_session_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::Validation(_))),
+            "retained deletion of a live session must refuse: {denied:?}"
+        );
+        assert!(dir.is_dir(), "the live session directory must survive");
+        assert!(
+            daemon.store().session(&id)?.is_some(),
+            "the live session row must survive"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retained_dir_deletion_of_a_missing_directory_is_not_found() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("remove-retained-missing").await?;
+        daemon
+            .remove_session(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        let again = daemon
+            .remove_session(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await;
+        assert!(
+            matches!(again, Err(SessionError::NotFound)),
+            "removing a session with no row and no retained directory stays not found: {again:?}"
+        );
+        let retained = daemon
+            .remove_retained_session_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await;
+        assert!(
+            matches!(retained, Err(SessionError::NotFound)),
+            "deleting a retained directory that is not there is not found: {retained:?}"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retained_dir_deletion_never_follows_a_linked_directory() -> TestResult {
+        // A retained path swapped for a symlink must be refused,
+        // never recursed through: the link target may hold data
+        // that was never a session directory.
+        let (daemon, cfg, id) = daemon_with_session("remove-retained-link").await?;
+        daemon
+            .remove_session_keep_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        std::fs::remove_dir_all(&dir)?;
+        let outside = cfg.data_dir.join("outside");
+        std::fs::create_dir_all(&outside)?;
+        std::fs::write(outside.join("victim.txt"), "victim")?;
+        std::os::unix::fs::symlink(&outside, &dir)?;
+        let denied = daemon
+            .remove_retained_session_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::Validation(_))),
+            "a linked retained directory must be refused: {denied:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("victim.txt"))?,
+            "victim",
+            "the link target must survive untouched"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retained_dir_deletion_keeps_inner_link_targets() -> TestResult {
+        // Links inside a real retained directory are removed as
+        // links; their targets outside the directory survive.
+        let (daemon, cfg, id) = daemon_with_session("remove-retained-inner-link").await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        let outside = cfg.data_dir.join("outside.txt");
+        std::fs::write(&outside, "outside")?;
+        std::os::unix::fs::symlink(&outside, dir.join("linked.txt"))?;
+        daemon
+            .remove_session_keep_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        daemon
+            .remove_retained_session_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        assert!(!dir.exists(), "the retained directory must be deleted");
+        assert_eq!(
+            std::fs::read_to_string(&outside)?,
+            "outside",
+            "an inner link target must survive the deletion"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retained_dir_deletion_refuses_a_still_locked_directory() -> TestResult {
+        // A keep-dir removal can drop the row while the previous
+        // actor still owns the session directory lock. Deleting
+        // the directory then would unlink the lock pathname under
+        // the running actor, so the deletion must refuse until
+        // the lock is released.
+        let (daemon, cfg, id) = daemon_with_session("remove-retained-locked").await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        daemon
+            .remove_session_keep_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        let lock_file = open_lock_file_guarded(&dir.join("session.lock"))?;
+        lock_file.try_lock_exclusive()?;
+        let denied = daemon
+            .remove_retained_session_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await;
+        assert!(
+            matches!(denied, Err(SessionError::Validation(_))),
+            "a still locked retained directory must refuse deletion: {denied:?}"
+        );
+        assert!(dir.is_dir(), "the locked retained directory must survive");
+        drop(lock_file);
+        daemon
+            .remove_retained_session_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        assert!(
+            !dir.exists(),
+            "the retained directory deletes once the lock is released"
+        );
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_refuses_a_directory_whose_purge_failed() -> TestResult {
+        // A partly cleaned retained directory carries a
+        // purge-failed marker: creation must refuse to adopt it,
+        // and the retained deletion stays available to finish
+        // cleanup.
+        let (daemon, cfg, id) = daemon_with_session("create-purge-failed").await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        daemon
+            .remove_session_keep_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        // Each quarantine guard on its own: first the external
+        // purge record with no in-directory marker, then the
+        // in-directory marker with no external record, so neither
+        // can mask removal of the other guard.
+        let (record, _) = write_retained_purge_record(&cfg.data_dir, &id)?;
+        assert!(record.exists(), "the purge record must exist");
+        assert!(
+            !dir.join(".whandlr-purge-failed").exists(),
+            "no in-directory marker in the external-record case"
+        );
+        let denied = daemon.create_session(&Caller::Local, id.clone(), false);
+        assert!(
+            matches!(denied, Err(SessionError::Validation(_))),
+            "an external purge record alone must refuse creation: {denied:?}"
+        );
+        clear_retained_purge_record(&record)?;
+        leave_purge_failed_marker(&dir, &id);
+        assert!(
+            dir.join(".whandlr-purge-failed").exists(),
+            "the purge-failed marker must be left in the directory"
+        );
+        let denied = daemon.create_session(&Caller::Local, id.clone(), false);
+        assert!(
+            matches!(denied, Err(SessionError::Validation(_))),
+            "creating over a purge-failed directory must refuse: {denied:?}"
+        );
+        assert!(
+            daemon.store().session(&id)?.is_none(),
+            "the refused create must not register a row"
+        );
+        daemon
+            .remove_retained_session_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        assert!(
+            !dir.exists(),
+            "the retained deletion must still finish the cleanup"
+        );
+        assert!(!record.exists(), "a finished purge must clear its record");
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retained_dir_deletion_needs_admin_and_typed_confirmation() -> TestResult {
+        let (daemon, cfg, id) = daemon_with_session("remove-retained-auth").await?;
+        let dir = cfg.data_dir.join("sessions").join(id.as_str());
+        daemon
+            .remove_session_keep_dir(
+                &Caller::Local,
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await?;
+        let scoped = daemon
+            .remove_retained_session_dir(
+                &Caller::Session(id.clone()),
+                &id,
+                Confirmation::TypedExact(id.as_str().to_owned()),
+            )
+            .await;
+        assert!(
+            matches!(scoped, Err(SessionError::Forbidden)),
+            "a session scoped caller must not delete a retained directory: {scoped:?}"
+        );
+        let unconfirmed = daemon
+            .remove_retained_session_dir(
+                &Caller::Admin,
+                &id,
+                Confirmation::TypedExact("wrong".to_owned()),
+            )
+            .await;
+        assert!(
+            unconfirmed.is_err(),
+            "a wrong typed confirmation must refuse: {unconfirmed:?}"
+        );
+        assert!(
+            dir.is_dir(),
+            "refused retained deletions must leave the directory"
         );
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&cfg.data_dir);

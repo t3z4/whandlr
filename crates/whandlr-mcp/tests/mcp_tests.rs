@@ -17,7 +17,7 @@ use axum::http::{HeaderMap, Method, Request, StatusCode};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use whandlr_core::{Jid, OwnerConfig, SessionId};
+use whandlr_core::{Confirmation, Jid, OwnerConfig, SessionId};
 use whandlr_mcp::{render_elicitation_message, router, McpConfig};
 use whandlr_policy::Caller;
 use whandlr_session::{AdapterMode, Daemon, DaemonConfig};
@@ -47,6 +47,7 @@ async fn fake_daemon_with_owner(name: &str, owner: OwnerConfig) -> Arc<Daemon> {
         max_sessions: 20,
         adapter_mode: AdapterMode::Fake,
         owner,
+        require_session: None,
     })
     .await
     {
@@ -874,6 +875,54 @@ async fn mcp_exp_session_logout_without_elicitation_is_audited_deny() {
     assert_eq!(deny_rows[0].result, "CONFIRMATION_REQUIRED");
     assert_eq!(deny_rows[0].session, ACCOUNT);
     assert_eq!(deny_rows[0].caller, "admin");
+}
+
+#[tokio::test]
+async fn mcp_session_remove_retained_dir_without_elicitation_keeps_the_directory() {
+    // session_remove with retained_dir set is the explicit
+    // retained-directory deletion. Without elicitation it must
+    // refuse with CONFIRMATION_REQUIRED and leave the retained
+    // directory in place.
+    let daemon = fake_daemon("session-remove-retained").await;
+    started_session(&daemon).await;
+    let dir = std::env::temp_dir()
+        .join(format!(
+            "whandlr-mcp-test-{}-session-remove-retained",
+            std::process::id()
+        ))
+        .join("sessions")
+        .join(ACCOUNT);
+    assert!(dir.is_dir(), "session dir exists while the session lives");
+    daemon
+        .remove_session_keep_dir(
+            &Caller::Local,
+            &session_id(),
+            Confirmation::TypedExact(ACCOUNT.to_owned()),
+        )
+        .await
+        .expect("keep-dir removal");
+    assert!(dir.is_dir(), "the retained directory survives keep_dir");
+    let admin = token(&daemon, "admin", None);
+    let app = router(Arc::clone(&daemon), enabled_config());
+    let (mcp_session, _) = initialize(app.clone(), &admin, false).await;
+    let body = call_tool(
+        app,
+        &admin,
+        &mcp_session,
+        "session_remove",
+        json!({ "account_id": ACCOUNT, "retained_dir": true }),
+    )
+    .await;
+    assert_eq!(body["result"]["isError"], json!(true), "body: {body}");
+    let text = result_text(&body);
+    assert!(
+        text.contains("CONFIRMATION_REQUIRED"),
+        "expected CONFIRMATION_REQUIRED, got: {text}"
+    );
+    assert!(
+        dir.is_dir(),
+        "an unconfirmed retained-dir deletion must keep the directory"
+    );
 }
 
 #[tokio::test]
@@ -1775,4 +1824,62 @@ async fn mcp_chat_toggles_report_the_applied_state() {
             "{tool} reported the wrong state: {body}"
         );
     }
+}
+
+#[tokio::test]
+async fn mcp_session_view_masks_the_changed_owner_for_a_session_token() {
+    let daemon = fake_daemon("owner-view-mask").await;
+    started_session(&daemon).await;
+    let session = session_id();
+    // Move the trusted owner to a different number locally; that
+    // third number must never reach a session scoped token in full.
+    let next = Jid::parse("15550100009@s.whatsapp.net").unwrap();
+    daemon
+        .set_owner(
+            &Caller::Local,
+            &session,
+            &next,
+            &Confirmation::InteractiveLocal,
+        )
+        .unwrap();
+    let session_token = token(&daemon, "session", Some(&session));
+    let app = router(Arc::clone(&daemon), enabled_config());
+    let (mcp_session, _) = initialize(app.clone(), &session_token, false).await;
+    // The masked owner must actually be present in owner_jid: a bare
+    // "full number absent" check also passes on an error body or when
+    // the view stops emitting owner_jid at all. The expected mask is
+    // a literal, not derived from Jid::masked(): the serializers
+    // under test call that same function, so deriving it here would
+    // let a masking regression pass on both sides.
+    let masked = "+15 *** *** 0009";
+    for (tool, args) in [
+        ("session_list", json!({})),
+        ("session_get_status", json!({ "account_id": ACCOUNT })),
+        ("session_get_health", json!({ "account_id": ACCOUNT })),
+    ] {
+        let body = call_tool(app.clone(), &session_token, &mcp_session, tool, args).await;
+        assert_eq!(body["result"]["isError"], json!(false), "{tool}: {body}");
+        let structured = &body["result"]["structuredContent"];
+        // The masked owner must sit in the owner_jid field itself,
+        // not just somewhere in the response text.
+        let owner_jid = match tool {
+            "session_list" => structured["sessions"]
+                .as_array()
+                .and_then(|sessions| sessions.iter().find(|entry| entry["account_id"] == ACCOUNT))
+                .map(|entry| entry["owner_jid"].clone()),
+            "session_get_health" => Some(structured["session"]["owner_jid"].clone()),
+            _ => Some(structured["owner_jid"].clone()),
+        };
+        assert_eq!(
+            owner_jid.as_ref().and_then(Value::as_str),
+            Some(masked),
+            "{tool} must carry the masked owner as owner_jid: {body}"
+        );
+        let text = body.to_string();
+        assert!(
+            !text.contains("15550100009"),
+            "{tool} must not disclose the changed owner in full: {text}"
+        );
+    }
+    daemon.shutdown().await;
 }

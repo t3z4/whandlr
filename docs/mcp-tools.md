@@ -87,7 +87,7 @@ The REST surface uses the `x-whandlr-confirm` header for confirmations:
 | `session_get_health` | Session health: adapter state plus stored message and chat counts | read |
 | `session_stop` | Stop a session without logging it out; stored credentials are kept | write |
 | `session_logout` | Log a session out (requires re-pairing) | confirmed |
-| `session_remove` | Remove a session and its local data | confirmed |
+| `session_remove` | Remove a session and its local data; with `retained_dir` set, delete a retained session directory left by an earlier removal | confirmed |
 
 `session_logout` and `session_remove` are L4 destructive and run only
 after the double elicitation described above, and only for admin or

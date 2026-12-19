@@ -80,6 +80,7 @@ pub enum Sensitivity {
 const L4_ACTIONS: &[&str] = &[
     "session_logout",
     "session_remove",
+    "owner_change",
     "chat_delete",
     "chat_clear",
     "message_revoke",
@@ -597,6 +598,7 @@ mod tests {
         assert_eq!(sensitivity_of("chat_delete"), Sensitivity::L4Destructive);
         assert_eq!(sensitivity_of("session_logout"), Sensitivity::L4Destructive);
         assert_eq!(sensitivity_of("session_remove"), Sensitivity::L4Destructive);
+        assert_eq!(sensitivity_of("owner_change"), Sensitivity::L4Destructive);
         assert_eq!(sensitivity_of("message_revoke"), Sensitivity::L4Destructive);
         assert_eq!(sensitivity_of("group_leave"), Sensitivity::L4Destructive);
     }

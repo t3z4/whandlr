@@ -64,6 +64,7 @@ async fn start_server() -> Result<TestServer, Box<dyn Error>> {
         max_sessions: whandlr_core::DEFAULT_MAX_SESSIONS,
         adapter_mode: AdapterMode::Fake,
         owner: whandlr_core::OwnerConfig::NotConfigured,
+        require_session: None,
     })
     .await
     .map_err(bx)?;
